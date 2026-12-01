@@ -64,17 +64,57 @@ describe('ToolsPanel', () => {
   beforeEach(setupToolsPanelTest);
   afterEach(teardownToolsPanelTest);
 
-  it.each([
-    ['healthy', true, true, 'PDM: PDM Tool', 'Linked to SolidWorks PDM tool PDM Tool, vault PDM'],
-    ['missing', false, false, 'PDM unavailable', 'The linked PDM tool no longer exists.'],
-    [
-      'disabled',
-      true,
-      false,
+  it('summarizes multiple vaults using effective per-vault write access', async () => {
+    apiMock.listToolConfigs.mockResolvedValue([
+      {
+        ...linkedSolidworksTool,
+        allow_write: true,
+        pdm_links: [
+          {
+            tool_id: 'a',
+            tool_name: 'A',
+            exists: true,
+            enabled: true,
+            allow_write: true,
+            approved_folders: ['\\A'],
+          },
+          {
+            tool_id: 'b',
+            tool_name: 'B',
+            exists: true,
+            enabled: true,
+            allow_write: false,
+            approved_folders: [],
+          },
+          {
+            tool_id: 'c',
+            tool_name: 'C',
+            exists: false,
+            enabled: false,
+            allow_write: false,
+            approved_folders: [],
+          },
+        ],
+      },
+    ]);
+    render(<ToolsPanel />);
+    await screen.findByRole('heading', { name: 'CAD workstation' });
+    expect(document.querySelector('[data-solidworks-pdm-count="3"]')?.textContent).toBe(
+      'PDM: 3 vaults',
+    );
+    expect(document.querySelector('[data-solidworks-write-count="1"]')?.textContent).toBe(
+      'Write in 1 of 3 vaults',
+    );
+    expect(document.querySelector('[data-solidworks-pdm-unavailable]')?.textContent).toBe(
       'PDM unavailable',
-      '“PDM Tool” is disabled, so the AI cannot search it. Enable it or choose another tool.',
-    ],
-  ])('shows the %s PDM link badge', async (_state, exists, enabled, label, description) => {
+    );
+  });
+
+  it.each([
+    ['healthy', true, true],
+    ['missing', false, false],
+    ['disabled', true, false],
+  ])('shows the %s PDM link badge', async (_state, exists, enabled) => {
     apiMock.listToolConfigs.mockResolvedValue([
       {
         ...linkedSolidworksTool,
@@ -85,9 +125,11 @@ describe('ToolsPanel', () => {
     render(<ToolsPanel />);
     await screen.findByRole('heading', { name: 'CAD workstation' });
     const badge = document.querySelector('[data-solidworks-pdm-badge]')!;
-    expect(badge.textContent).toBe(label);
-    expect(badge.parentElement?.getAttribute('data-popover-content')).toBe(description);
-    expect(badge.classList.contains('badge-warning')).toBe(!exists || !enabled);
+    expect(badge.textContent).toBe('PDM: PDM Tool');
+    expect(badge.getAttribute('data-solidworks-pdm-count')).toBe('1');
+    expect(Boolean(document.querySelector('[data-solidworks-pdm-unavailable]'))).toBe(
+      !exists || !enabled,
+    );
   });
 
   it('shows SolidWorks connection and relevant badges without write or working directory', async () => {

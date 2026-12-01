@@ -3,12 +3,27 @@
 import json
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ragtime.core.database import get_db
 from ragtime.indexer.repository import repository
 from ragtime.indexer.utils import safe_tool_name
+from ragtime.solidworks.linking import (
+    any_effective_write as any_effective_write,
+)
+from ragtime.solidworks.linking import (
+    effective_link_write as effective_link_write,
+)
+from ragtime.solidworks.linking import (
+    links_of as links_of,
+)
+from ragtime.solidworks.linking import (
+    normalize_vault_folder as normalize_vault_folder,
+)
+from ragtime.solidworks.linking import (
+    validate_approved_folders as validate_approved_folders,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +46,8 @@ MAX_LOOKUP_OFFSET = 1000
 MAX_RESULT_BYTES = 32768
 TOO_LARGE_NOTE = "One item is too large for detail=full; use detail=summary or document_id."
 SEMANTIC_UNAVAILABLE_NOTE = "Semantic search is unavailable (the embedding provider failed or is not configured); only filename matches are shown."
-_SEARCH_ARGUMENTS = frozenset({"limit", "query", "document_type"})
-_LOOKUP_ARGUMENTS = frozenset({"limit", "document_id", "filename", "part_number", "configuration", "document_type", "offset", "detail"})
+_SEARCH_ARGUMENTS = frozenset({"limit", "query", "document_type", "vault"})
+_LOOKUP_ARGUMENTS = frozenset({"limit", "document_id", "filename", "part_number", "configuration", "document_type", "offset", "detail", "vault"})
 _LOOKUP_KEYS = ("document_id", "filename", "part_number")
 
 
@@ -43,7 +58,9 @@ class PdmLinkError(ValueError):
 
 
 class PdmArgumentError(ValueError):
-    pass
+    def __init__(self, message: str, *, vaults: list[str] | None = None):
+        self.vaults = vaults
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -52,36 +69,8 @@ class PdmLink:
     tool_name: str
     index_name: str
     vault: str
-
-
-def normalize_vault_folder(value: str) -> str:
-    if not isinstance(value, str) or not value or len(value) > 260:
-        raise ValueError("A vault path must contain 1-260 characters.")
-    if any(ord(char) < 32 or ord(char) == 127 for char in value):
-        raise ValueError("A vault path cannot contain control characters.")
-    if any(ord(char) > 126 for char in value):
-        raise ValueError("Use plain ASCII characters in approved folder paths.")
-    path = value.replace("/", "\\")
-    if not path.startswith("\\") or path.startswith("\\\\") or any(char in path for char in ':*?"<>|'):
-        raise ValueError("A vault path must be vault-relative.")
-    if path == "\\":
-        return path
-    segments = path[1:].split("\\")
-    if any(not part or part in (".", "..") or part != part.strip(" ") or part.endswith(".") for part in segments):
-        raise ValueError("A vault path contains an invalid segment.")
-    return "\\" + "\\".join(segments)
-
-
-def validate_approved_folders(values: list[str]) -> list[str]:
-    if not isinstance(values, list) or len(values) > 25:
-        raise ValueError("Provide at most 25 approved folders.")
-    folders = [normalize_vault_folder(value) for value in values]
-    folded = [folder.casefold() for folder in folders]
-    if "\\" in folded or len(set(folded)) != len(folded):
-        raise ValueError("Approved folders cannot include the root or duplicates.")
-    if any(other.startswith(folder + "\\") for folder in folded for other in folded if folder != other):
-        raise ValueError("Approved folders cannot overlap.")
-    return folders
+    allow_write: bool = False
+    approved_folders: tuple[str, ...] = ()
 
 
 async def load_stored_pdm_settings(config: dict) -> dict | None:
@@ -91,44 +80,86 @@ async def load_stored_pdm_settings(config: dict) -> dict | None:
     tool = await repository.get_tool_config(tool_id)
     if tool is None:
         raise PdmLinkError("no_link")
-    connection = tool.connection_config or {}
     return {
         "allow_write": bool(tool.allow_write),
-        "pdm_tool_id": connection.get("pdm_tool_id"),
-        "pdm_approved_folders": connection.get("pdm_approved_folders") or [],
+        "pdm_links": links_of(tool.model_dump()),
         "enabled": bool(tool.enabled),
     }
 
 
 async def vault_linked(connection: dict) -> bool:
     """True when the connection links an enabled solidworks_pdm tool. A failed lookup counts as not linked."""
-    tool_id = connection.get("pdm_tool_id")
-    if not tool_id:
-        return False
-    try:
-        tool = await repository.get_tool_config(tool_id)
-    except Exception as exc:
-        logger.warning("Could not read the linked PDM tool (%s); treating the vault as not linked.", type(exc).__name__)
-        return False
-    return tool is not None and tool.tool_type == "solidworks_pdm" and bool(tool.enabled)
+    for entry in links_of(connection):
+        try:
+            tool = await repository.get_tool_config(entry["pdm_tool_id"])
+        except Exception as exc:
+            logger.warning("Could not read the linked PDM tool (%s); treating the vault as not linked.", type(exc).__name__)
+            continue
+        if tool is not None and tool.tool_type == "solidworks_pdm" and tool.enabled:
+            return True
+    return False
 
 
-async def resolve_pdm_link(config: dict) -> PdmLink:
-    tool_id = (config.get("connection_config") or {}).get("pdm_tool_id")
-    if not tool_id:
-        raise PdmLinkError("no_link")
-    tool = await repository.get_tool_config(tool_id)
-    if tool is None or tool.tool_type != "solidworks_pdm":
-        raise PdmLinkError("linked_tool_missing")
-    if not tool.enabled:
-        raise PdmLinkError("linked_tool_disabled")
-    name = safe_tool_name(tool.name)
-    index_name = f"pdm_{name}"
+async def resolve_pdm_links(config: dict, *, require_any: bool = True, resolve_indexes: bool = False) -> list[PdmLink]:
+    raw_links = links_of(config)
+    if not raw_links:
+        if require_any:
+            raise PdmLinkError("no_link")
+        return []
+    enabled = []
+    found = False
+    invalid = False
+    vaults: set[str] = set()
+    for entry in raw_links:
+        tool = await repository.get_tool_config(entry["pdm_tool_id"])
+        if tool is None or tool.tool_type != "solidworks_pdm":
+            continue
+        found = True
+        if not tool.enabled:
+            continue
+        vault = (tool.connection_config or {}).get("database")
+        if not isinstance(vault, str) or not vault.strip():
+            invalid = True
+            continue
+        if vault.casefold() in vaults:
+            raise PdmLinkError("duplicate_vault")
+        vaults.add(vault.casefold())
+        enabled.append((entry, tool, vault))
+    if not enabled:
+        if require_any:
+            raise PdmLinkError("linked_vault_invalid" if invalid else "linked_tool_disabled" if found else "linked_tool_missing")
+        return []
+    links = []
+    for entry, tool, vault in enabled:
+        tool_id = entry["pdm_tool_id"]
+        link = PdmLink(tool_id, tool.name, "", vault, bool(entry.get("allow_write", False)), tuple(entry.get("approved_folders") or ()))
+        if resolve_indexes:
+            link = replace(link, index_name=await resolve_link_index_name(link))
+        links.append(link)
+    return links
+
+
+async def resolve_link_index_name(link: PdmLink) -> str:
+    if link.index_name:
+        return link.index_name
+    index_name = f"pdm_{safe_tool_name(link.tool_name)}"
     db = await get_db()
-    rows = await db.query_raw("SELECT COUNT(*) as count FROM pdm_embeddings WHERE index_name = $1", index_name)
-    if not rows or not int(rows[0].get("count", 0)):
-        index_name = f"pdm_{tool_id}"
-    return PdmLink(tool_id, tool.name, index_name, tool.connection_config["database"])
+    rows = await db.query_raw("SELECT 1 FROM pdm_embeddings WHERE index_name = $1 LIMIT 1", index_name)
+    return index_name if rows else f"pdm_{link.tool_id}"
+
+
+def select_pdm_link(links: list[PdmLink], vault: str | None) -> PdmLink:
+    available = [link.vault for link in links]
+    if vault is None:
+        if len(links) == 1:
+            return links[0]
+        raise PdmArgumentError(f"Multiple PDM vaults are linked ({', '.join(available)}). Specify vault.", vaults=available)
+    if not isinstance(vault, str) or not vault.strip():
+        raise PdmArgumentError("vault must be a non-empty vault name.", vaults=available)
+    for link in links:
+        if link.vault.casefold() == vault.strip().casefold():
+            return link
+    raise PdmArgumentError(f"Unknown vault '{vault.strip()}'. Linked vaults: {', '.join(available)}.", vaults=available)
 
 
 async def resolve_actor_label() -> str:
@@ -174,7 +205,9 @@ def build_pdm_context(config: dict, link: PdmLink, actor: str) -> dict:
     return {
         "tool_id": pdm_context_tool_id(config),
         "vault": link.vault,
-        "approved_folders": (config.get("connection_config") or {}).get("pdm_approved_folders") or [],
+        "approved_folders": list(link.approved_folders)
+        if link.approved_folders or "pdm_links" in (config.get("connection_config") or {})
+        else list((config.get("connection_config") or {}).get("pdm_approved_folders") or []),
         "comment_prefix": f"[Ragtime: {clean(config.get('name') or '')}; user: {clean(actor)}] ",
     }
 
@@ -238,10 +271,10 @@ async def _index_result(link: PdmLink, items: list[dict]) -> dict:
     from ragtime.indexer.pdm_service import get_pdm_index_summary  # inline-import: keep
 
     summary = await get_pdm_index_summary(link.index_name)
-    return {"items": items, "index": {"tool": link.tool_name, **summary}, "note": _NOTE}
+    return {"items": items, "index": {**summary, "tool": link.tool_name, "vault": link.vault}, "note": _NOTE}
 
 
-async def execute_index_operation(config: dict, link: PdmLink, operation: str, arguments: dict) -> dict:
+async def execute_index_operation(config: dict, link_or_links: PdmLink | list[PdmLink], operation: str, arguments: dict) -> dict:
     from ragtime.indexer.pdm_service import lookup_pdm_document_page, search_pdm_documents  # inline-import: keep
 
     allowed = _SEARCH_ARGUMENTS if operation == "pdm.search" else _LOOKUP_ARGUMENTS
@@ -249,14 +282,41 @@ async def execute_index_operation(config: dict, link: PdmLink, operation: str, a
         raise PdmArgumentError("Invalid arguments.")
     limit = _limit_argument(arguments)
     document_type = _document_type_argument(arguments)
+    links = [link_or_links] if isinstance(link_or_links, PdmLink) else list(link_or_links)
     if operation == "pdm.search":
-        found = await search_pdm_documents(_search_query(arguments), link.index_name, document_type, limit)
-        result = _fit_to_budget(await _index_result(link, found.items))
-        if found.semantic_unavailable:
-            result["note"] = SEMANTIC_UNAVAILABLE_NOTE
-        return result
+        query = _search_query(arguments)
+        if arguments.get("vault") is not None or len(links) <= 1:
+            link = select_pdm_link(links, arguments.get("vault"))
+            link = replace(link, index_name=await resolve_link_index_name(link))
+            found = await search_pdm_documents(query, link.index_name, document_type, limit)
+            result = await _index_result(link, found.items)
+            if found.semantic_unavailable:
+                result["note"] = SEMANTIC_UNAVAILABLE_NOTE
+            return _fit_to_budget(result)
+        item_lists = []
+        summaries = []
+        unavailable = []
+        semantic_unavailable = False
+        for link in links:
+            try:
+                link = replace(link, index_name=await resolve_link_index_name(link))
+                found = await search_pdm_documents(query, link.index_name, document_type, limit)
+                index_result = await _index_result(link, found.items)
+            except Exception:
+                unavailable.append({"vault": link.vault, "tool": link.tool_name, "error": "Search failed for this vault."})
+                continue
+            summaries.append(index_result["index"])
+            item_lists.append([{**item, "vault": link.vault, "tool": link.tool_name} for item in found.items])
+            semantic_unavailable |= found.semantic_unavailable
+        items = [items[i] for i in range(limit) for items in item_lists if i < len(items)][:limit]
+        result = {"items": items, "indexes": summaries, "note": SEMANTIC_UNAVAILABLE_NOTE if semantic_unavailable else _NOTE}
+        if unavailable:
+            result["unavailable"] = unavailable
+        return _fit_to_budget(result)
 
     _validate_lookup_arguments(arguments)
+    link = select_pdm_link(links, arguments.get("vault"))
+    link = replace(link, index_name=await resolve_link_index_name(link))
     offset = _offset_argument(arguments)
     page = await lookup_pdm_document_page(
         link.index_name,

@@ -257,37 +257,36 @@
 }
 
 /* Both folder browsers (approve and sandbox parent pick) share these rules through their id prefixes. */
-:is(#solidworks-pdm-folder-browser, #solidworks-pdm-sandbox-browser) {
+:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])[role='group'] {
   display: grid;
   gap: var(--space-sm);
 }
-#solidworks-pdm-folder-browser-label,
-#solidworks-pdm-sandbox-browser-label {
+:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])[id$='-label'] {
   margin-bottom: 0;
 }
-#solidworks-pdm-folder-browser-help,
-#solidworks-pdm-sandbox-browser-help,
-:is(#solidworks-pdm-folder-browser, #solidworks-pdm-sandbox-browser) [data-browser-select-reason] {
+:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])[id$='-help'],
+:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])
+  [data-browser-select-reason] {
   color: var(--color-text-secondary);
 }
-:is(#solidworks-pdm-folder-browser, #solidworks-pdm-sandbox-browser) [data-browser-select-reason] {
+:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])
+  [data-browser-select-reason] {
   padding: var(--space-xs) var(--space-sm);
 }
-#solidworks-pdm-folder-browser-header,
-#solidworks-pdm-sandbox-browser-header {
+:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])[id$='-header'] {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-sm);
 }
-:is(#solidworks-pdm-folder-browser, #solidworks-pdm-sandbox-browser)
+:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])
   :is(.browser-entry, .breadcrumb-btn, .mount-header, .browser-filter-input):focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: -2px;
 }
 @media (pointer: coarse) {
-  :is(#solidworks-pdm-folder-browser, #solidworks-pdm-sandbox-browser)
+  :is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])
     :is(.browser-entry, .breadcrumb-btn, .mount-header, .browser-filter-input) {
     min-height: 44px;
   }
@@ -384,6 +383,150 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-md) var(--space-lg);
   align-items: stretch;
+}
+.sw-vault-grid .sw-facts {
+  grid-template-columns: minmax(0, 1fr);
+}
+.sw-vault-list {
+  display: grid;
+}
+.sw-vault-list--capped {
+  max-height: calc(5.5 * 2.75rem);
+  overflow-y: auto;
+}
+.sw-vault-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  min-height: 2.75rem;
+  padding: var(--space-xs) var(--space-sm);
+  border-bottom: 1px solid var(--color-border);
+  cursor: pointer;
+}
+.sw-vault-row[data-sw-selected='true'] {
+  background: var(--color-primary-light);
+  box-shadow: inset 3px 0 0 var(--color-primary);
+}
+.sw-vault-row[data-sw-selected='true'] strong {
+  font-weight: 600;
+}
+.sw-vault-row:has(input:focus-visible) {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+.sw-vault-row-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  margin-inline-start: auto;
+}
+.sw-add-bar,
+.sw-suggestions,
+.sw-setup-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+.sw-add-bar select {
+  width: auto;
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+.sw-detail-actions {
+  margin-inline-start: auto;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+.sw-box-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+.sw-empty-state {
+  display: grid;
+  gap: var(--space-sm);
+}
+.sw-setup-intro-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+  margin-bottom: var(--space-sm);
+}
+.sw-setup-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-md);
+  align-items: start;
+}
+.sw-review-vault {
+  padding-block: var(--space-sm);
+  border-top: 1px solid var(--color-border);
+}
+.sw-review-dl {
+  display: grid;
+  gap: var(--space-sm);
+  margin: var(--space-sm) 0 0;
+}
+.sw-review-dl dt {
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+}
+.sw-review-dl dd {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-sm);
+}
+.sw-review-sql-user {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-xs);
+}
+.sw-review-vault-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+.sw-review-folders {
+  flex-basis: 100%;
+  list-style: none;
+  margin: var(--space-xs) 0 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-xs);
+}
+.sw-review-folders li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+@media (max-width: 40rem) {
+  .sw-setup-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 30rem) {
+  .sw-add-bar > select {
+    width: 100%;
+    flex-basis: 100%;
+  }
+}
+@media (pointer: coarse) {
+  .sw-vault-row,
+  .sw-add-bar select,
+  .sw-panel-header .sw-inline-link,
+  .sw-detail-actions .sw-inline-link {
+    min-height: 44px;
+  }
 }
 .sw-vault-grid > .sw-box + .sw-box {
   border-inline-start: 1px solid var(--color-border);
@@ -613,30 +756,30 @@
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;
 }
-#solidworks-pdm-changes {
+:is(#solidworks-pdm-changes, [data-sw-pdm-changes='true']) {
   padding-top: var(--space-sm);
   border-top: 1px solid var(--color-border);
 }
-#solidworks-pdm-changes-detail {
+:is(#solidworks-pdm-changes-detail, [id^='solidworks-pdm-changes-detail-']) {
   margin-top: var(--space-sm);
 }
 /* Sandbox setup: divided from the toggle row above it, as #solidworks-pdm-changes-detail is. */
-#solidworks-pdm-sandbox {
+:is(#solidworks-pdm-sandbox, [data-sw-sandbox='true']) {
   margin-top: var(--space-sm);
   padding-top: var(--space-sm);
   border-top: 1px solid var(--color-border);
 }
 /* Sandbox setup: one column; long vault paths wrap instead of widening the box on 390 px. */
-#solidworks-pdm-sandbox-form {
+:is(#solidworks-pdm-sandbox-form, [id^='solidworks-pdm-sandbox-form-']) {
   display: grid;
   gap: var(--space-md);
 }
-#solidworks-pdm-sandbox-parent-group {
+:is(#solidworks-pdm-sandbox-parent-group, [id^='solidworks-pdm-sandbox-parent-group-']) {
   display: grid;
   gap: var(--space-xs);
 }
 .sw-sandbox-target,
-#solidworks-pdm-sandbox-parent {
+[data-sw-sandbox-parent='true'] {
   font-family: var(--font-mono);
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
@@ -649,37 +792,40 @@ button.sw-inline-link {
   text-align: start;
   cursor: pointer;
 }
-#solidworks-pdm-sandbox-name-help {
+:is(#solidworks-pdm-sandbox-name-help, [id^='solidworks-pdm-sandbox-name-help-']) {
   color: var(--color-text-secondary);
 }
 /* The invalid state keeps text primary; the error colour goes on the field border. */
-#solidworks-pdm-sandbox-name-help[data-invalid='true'] {
+:is(
+  #solidworks-pdm-sandbox-name-help,
+  [id^='solidworks-pdm-sandbox-name-help-']
+)[data-invalid='true'] {
   color: var(--color-text-primary);
 }
-#solidworks-pdm-sandbox-name[aria-invalid='true'] {
+:is(#solidworks-pdm-sandbox-name, input[id^='solidworks-pdm-sandbox-name-'])[aria-invalid='true'] {
   border-color: var(--color-error);
 }
-#solidworks-pdm-sandbox-success {
+:is(#solidworks-pdm-sandbox-success, [id^='solidworks-pdm-sandbox-success-']) {
   display: grid;
   gap: var(--space-sm);
   font-size: var(--text-sm);
 }
-#solidworks-pdm-sandbox-success:focus-visible {
+:is(#solidworks-pdm-sandbox-success, [id^='solidworks-pdm-sandbox-success-']):focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;
 }
 /* A link by underline and text colour: the shared .sw-inline-link is plain text, and the primary colour fails contrast on some packs. */
-#solidworks-pdm-sandbox-scripts-link {
+:is(#solidworks-pdm-sandbox-scripts-link, [id^='solidworks-pdm-sandbox-scripts-link-']) {
   color: var(--color-text-primary);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
-#solidworks-pdm-sandbox-scripts-link:hover {
+:is(#solidworks-pdm-sandbox-scripts-link, [id^='solidworks-pdm-sandbox-scripts-link-']):hover {
   color: var(--color-text-strong);
 }
 @media (pointer: coarse) {
-  #solidworks-pdm-sandbox-scripts-link,
-  #solidworks-pdm-sandbox-name {
+  :is(#solidworks-pdm-sandbox-scripts-link, [id^='solidworks-pdm-sandbox-scripts-link-']),
+  :is(#solidworks-pdm-sandbox-name, input[id^='solidworks-pdm-sandbox-name-']) {
     min-height: 44px;
   }
 }
@@ -687,8 +833,10 @@ button.sw-inline-link {
 .sw-box > .form-group {
   margin: 0;
 }
-#solidworks-pdm-suggestion-link {
-  justify-self: start;
+#solidworks-pdm-setup-fallback a {
+  color: var(--color-link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .sw-subsection {
   display: grid;
@@ -731,7 +879,7 @@ button.sw-inline-link {
   }
 }
 /* The id outranks Modern's long `input:not(...)` box rule; the chip box draws the border. */
-.sw-chip-input #solidworks-pdm-folder-input {
+.sw-chip-input :is(#solidworks-pdm-folder-input, [id^='solidworks-pdm-folder-input-']) {
   flex: 1 1 10rem;
   min-width: 0;
   height: auto;
@@ -742,7 +890,7 @@ button.sw-inline-link {
   box-shadow: none;
   outline: none;
 }
-.sw-chip-input #solidworks-pdm-folder-input:focus {
+.sw-chip-input :is(#solidworks-pdm-folder-input, [id^='solidworks-pdm-folder-input-']):focus {
   box-shadow: none;
   outline: none;
 }
@@ -906,7 +1054,7 @@ button.sw-inline-link {
   height: 14px;
   margin-top: 0.125em;
 }
-#solidworks-pdm-folder-suggest-retry {
+:is(#solidworks-pdm-folder-suggest-retry, [data-sw-suggest-retry='true']) {
   margin: 0 var(--space-sm) var(--space-sm);
 }
 @media (pointer: coarse) {

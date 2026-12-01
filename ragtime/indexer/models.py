@@ -2210,6 +2210,19 @@ class SSHShellConnectionConfig(BaseModel):
     )
 
 
+class SolidworksPdmLinkConfig(BaseModel):
+    pdm_tool_id: str = Field(min_length=1, max_length=128)
+    allow_write: bool = False
+    approved_folders: list[str] = Field(default_factory=list)
+
+    @field_validator("approved_folders")
+    @classmethod
+    def _validate_approved_folders(cls, values: list[str]) -> list[str]:
+        from ragtime.solidworks.linking import validate_approved_folders
+
+        return validate_approved_folders(values)
+
+
 class SolidworksConnectionConfig(SSHShellConnectionConfig):
     """Connection configuration for a SolidWorks agent over SSH."""
 
@@ -2221,16 +2234,40 @@ class SolidworksConnectionConfig(SSHShellConnectionConfig):
     max_instances: int = Field(default=1, ge=1, le=4, description="Maximum background instances")
     idle_shutdown_seconds: int = Field(default=900, ge=60, le=86400, description="Background instance idle shutdown time in seconds")
     allow_scripts: bool = False
-    pdm_tool_id: str | None = None
-    pdm_approved_folders: list[str] = Field(default_factory=list)
+    pdm_links: list[SolidworksPdmLinkConfig] = Field(default_factory=list, max_length=10)
     auto_update_host: bool = Field(default=True, description="Update the SolidWorks agent automatically when it is idle")
 
-    @field_validator("pdm_approved_folders")
+    @model_validator(mode="before")
     @classmethod
-    def _validate_pdm_approved_folders(cls, values: list[str]) -> list[str]:
-        from ragtime.solidworks.pdm_link import validate_approved_folders
+    def _convert_legacy_pdm_link(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data = data.copy()
+        if "pdm_links" not in data:
+            tool_id = data.get("pdm_tool_id")
+            if tool_id:
+                data["pdm_links"] = [
+                    {
+                        "pdm_tool_id": tool_id,
+                        "allow_write": bool(data.get("pdm_allow_write", False)),
+                        "approved_folders": data.get("pdm_approved_folders") or [],
+                    }
+                ]
+            elif data.get("pdm_approved_folders"):
+                raise ValueError("Approved folders need a linked PDM tool.")
+            else:
+                data["pdm_links"] = []
+        for key in ("pdm_tool_id", "pdm_approved_folders", "pdm_allow_write"):
+            data.pop(key, None)
+        return data
 
-        return validate_approved_folders(values)
+    @field_validator("pdm_links")
+    @classmethod
+    def _validate_pdm_links(cls, links: list[SolidworksPdmLinkConfig]) -> list[SolidworksPdmLinkConfig]:
+        ids = [link.pdm_tool_id for link in links]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Linked PDM tool IDs must be unique.")
+        return links
 
 
 class FilesystemConnectionConfig(BaseModel):
@@ -2591,6 +2628,7 @@ class ToolConfig(BaseModel):
     group_id: Optional[str] = Field(default=None, description="Tool group ID")
     group_name: Optional[str] = Field(default=None, description="Tool group name (read-only)")
     pdm_link: Optional[dict] = Field(default=None, description="Computed linked PDM tool metadata")
+    pdm_links: Optional[list[dict]] = Field(default=None, description="Computed linked PDM tools metadata")
     solidworks_host_update: Optional[dict] = Field(default=None, description="Computed SolidWorks agent auto-update state")
     tunnel_client: Optional[dict] = Field(default=None, description="Computed tunnel client version state")
     enabled: bool = Field(default=True, description="Whether this tool is enabled")

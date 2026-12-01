@@ -2260,6 +2260,17 @@ export interface TunnelClientState {
   outdated: boolean;
 }
 
+export interface ToolConfigPdmLinkSummary {
+  tool_id: string;
+  tool_name: string | null;
+  database?: string | null;
+  sql_user?: string | null;
+  enabled: boolean;
+  exists: boolean;
+  allow_write: boolean;
+  approved_folders: string[];
+}
+
 export interface ToolConfig {
   id: string;
   name: string;
@@ -2280,6 +2291,7 @@ export interface ToolConfig {
     enabled: boolean;
     exists: boolean;
   } | null;
+  pdm_links?: ToolConfigPdmLinkSummary[] | null;
   /** Computed by the server for SolidWorks tools; never stored. */
   solidworks_host_update?: SolidworksHostAutoUpdate | null;
   /** Computed by the server for tunnel tools; never stored. */

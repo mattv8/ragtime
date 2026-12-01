@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SolidWorksPdmSetupForm } from './SolidWorksPdmSetupForm';
+import type { ToolConfig } from '../types/api';
 
 const client = vi.hoisted(() => ({
   discoverMssqlDatabases: vi.fn(),
@@ -13,9 +14,9 @@ vi.mock('../api/client', () => ({ api: client }));
 
 function fill() {
   fireEvent.change(screen.getByLabelText('SQL Server host'), { target: { value: 'sql' } });
-  fireEvent.change(screen.getByLabelText('User'), { target: { value: 'user' } });
-  fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'secret' } });
-  fireEvent.change(screen.getByLabelText('Database'), { target: { value: 'PDM' } });
+  fireEvent.change(screen.getByLabelText('SQL user (read-only)'), { target: { value: 'user' } });
+  fireEvent.change(screen.getByLabelText('SQL password'), { target: { value: 'secret' } });
+  fireEvent.change(screen.getByLabelText('Vault database'), { target: { value: 'PDM' } });
 }
 
 describe('SolidWorksPdmSetupForm', () => {
@@ -33,8 +34,60 @@ describe('SolidWorksPdmSetupForm', () => {
     render(<SolidWorksPdmSetupForm onCreated={vi.fn()} onCancel={vi.fn()} />);
     expect(screen.getByRole('group', { name: 'New search index connection' })).toBeTruthy();
     expect(document.getElementById('solidworks-pdm-setup-intro')?.textContent).toContain(
-      'Vault access on this machine uses the PDM user, not this login.',
+      'Read-only SQL login for the search index.',
     );
+    fireEvent.click(screen.getByRole('button', { name: 'About the SQL login' }));
+    expect(screen.getByText(/It is never used to open or change vault files/)).toBeTruthy();
+  });
+
+  it('closes help on Escape without cancelling the form', () => {
+    const onCancel = vi.fn();
+    render(<SolidWorksPdmSetupForm onCreated={vi.fn()} onCancel={onCancel} />);
+    const trigger = screen.getByRole('button', { name: 'About the SQL login' });
+    fireEvent.click(trigger);
+    fireEvent.keyDown(trigger, { key: 'Escape' });
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it('blocks linked databases immediately, ignoring case and whitespace', () => {
+    render(
+      <SolidWorksPdmSetupForm onCreated={vi.fn()} onCancel={vi.fn()} linkedDatabases={[' pdm ']} />,
+    );
+    fill();
+    fireEvent.change(screen.getByLabelText('Vault database'), { target: { value: ' pDm ' } });
+    expect(document.getElementById('solidworks-pdm-setup-database-error')?.textContent).toBe(
+      '“pDm” is already linked.',
+    );
+    const submit = screen.getByRole('button', {
+      name: 'Connect and start indexing',
+    }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(submit);
+    expect(client.createToolConfig).not.toHaveBeenCalled();
+  });
+
+  it('suggests linking an existing tool and disables creation when linking is available', () => {
+    const tool = { name: 'Existing', connection_config: { database: ' pdm ' } } as ToolConfig;
+    const onLinkExisting = vi.fn();
+    render(
+      <SolidWorksPdmSetupForm
+        onCreated={vi.fn()}
+        onCancel={vi.fn()}
+        existingTools={[tool]}
+        onLinkExisting={onLinkExisting}
+      />,
+    );
+    fill();
+    expect(document.getElementById('solidworks-pdm-setup-database-error')?.textContent).toBe(
+      'A PDM tool for “PDM” already exists.',
+    );
+    expect(
+      (screen.getByRole('button', { name: 'Connect and start indexing' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Link Existing' }));
+    expect(onLinkExisting).toHaveBeenCalledWith(tool);
   });
 
   it('requires fields, discovers databases and creates with a deny policy', async () => {
@@ -46,7 +99,7 @@ describe('SolidWorksPdmSetupForm', () => {
     ).toBe(true);
     fill();
     fireEvent.click(screen.getByRole('button', { name: 'Discover' }));
-    await waitFor(() => expect(screen.getByLabelText('Database').tagName).toBe('SELECT'));
+    await waitFor(() => expect(screen.getByLabelText('Vault database').tagName).toBe('SELECT'));
     fireEvent.click(screen.getByRole('button', { name: 'Connect and start indexing' }));
     await waitFor(() => expect(onCreated).toHaveBeenCalled());
     expect(client.createToolConfig).toHaveBeenCalledWith(
@@ -79,7 +132,7 @@ describe('SolidWorksPdmSetupForm', () => {
     expect((await screen.findByRole('alert')).textContent).toContain(
       'Could not connect: offline. Nothing was created.',
     );
-    expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe('secret');
+    expect((screen.getByLabelText('SQL password') as HTMLInputElement).value).toBe('secret');
     expect(client.createToolConfig).not.toHaveBeenCalled();
   });
 
@@ -135,18 +188,24 @@ describe('SolidWorksPdmSetupForm', () => {
 
   it('marks required fields and explains invalid values after blur', () => {
     render(<SolidWorksPdmSetupForm onCreated={vi.fn()} onCancel={vi.fn()} />);
-    for (const name of ['SQL Server host', 'Port', 'User', 'Password', 'Database']) {
+    for (const name of [
+      'SQL Server host',
+      'Port',
+      'SQL user (read-only)',
+      'SQL password',
+      'Vault database',
+    ]) {
       const input = screen.getByLabelText(name) as HTMLInputElement;
       expect(input.required).toBe(true);
       if (name !== 'Port') {
         fireEvent.blur(input);
         expect(input.getAttribute('aria-invalid')).toBe('true');
-        const errorId = `solidworks-pdm-setup-${name === 'SQL Server host' ? 'host' : name.toLowerCase()}-error`;
+        const errorId = `solidworks-pdm-setup-${({ 'SQL Server host': 'host', 'SQL user (read-only)': 'user', 'SQL password': 'password', 'Vault database': 'database' } as Record<string, string>)[name]}-error`;
         expect(input.getAttribute('aria-describedby')).toContain(errorId);
         expect(document.getElementById(errorId)?.textContent).toBeTruthy();
       }
     }
-    for (const name of ['SQL Server host', 'User', 'Database']) {
+    for (const name of ['SQL Server host', 'SQL user (read-only)', 'Vault database']) {
       expect((screen.getByLabelText(name) as HTMLInputElement).type).toBe('text');
     }
     const port = screen.getByLabelText('Port') as HTMLInputElement;
@@ -160,17 +219,17 @@ describe('SolidWorksPdmSetupForm', () => {
     );
   });
 
-  it.each(['SQL Server host', 'User', 'Password', 'Port'])(
+  it.each(['SQL Server host', 'SQL user (read-only)', 'SQL password', 'Port'])(
     'invalidates discovered databases when %s changes',
     async (field) => {
       render(<SolidWorksPdmSetupForm onCreated={vi.fn()} onCancel={vi.fn()} />);
       fill();
       fireEvent.click(screen.getByRole('button', { name: 'Discover' }));
-      await waitFor(() => expect(screen.getByLabelText('Database').tagName).toBe('SELECT'));
+      await waitFor(() => expect(screen.getByLabelText('Vault database').tagName).toBe('SELECT'));
       fireEvent.change(screen.getByLabelText(field), {
         target: { value: field === 'Port' ? '1434' : 'changed' },
       });
-      expect(screen.getByLabelText('Database').tagName).toBe('INPUT');
+      expect(screen.getByLabelText('Vault database').tagName).toBe('INPUT');
     },
   );
 
@@ -180,7 +239,7 @@ describe('SolidWorksPdmSetupForm', () => {
     fill();
     fireEvent.click(screen.getByRole('button', { name: 'Discover' }));
     expect(await screen.findByText(/No databases found/)).toBeTruthy();
-    expect((screen.getByLabelText('Database') as HTMLInputElement).value).toBe('PDM');
+    expect((screen.getByLabelText('Vault database') as HTMLInputElement).value).toBe('PDM');
   });
 
   it('shows discovery progress and reports busy until discovery settles', async () => {

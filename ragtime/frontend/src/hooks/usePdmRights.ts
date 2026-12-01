@@ -5,12 +5,77 @@ import { resolveRightsState, type RightsState } from '../utils/solidworksPdmRigh
 
 const DEBOUNCE_MS = 400;
 
+interface RightsRequest {
+  priority: boolean;
+  signal: AbortSignal;
+  run: () => Promise<PdmRightsResponse>;
+  resolve: (response: PdmRightsResponse) => void;
+  reject: (error: unknown) => void;
+}
+
+const queues = new Map<string, { running: boolean; waiting: RightsRequest[] }>();
+
+function drainRightsQueue(toolId: string) {
+  const queue = queues.get(toolId);
+  if (!queue || queue.running) return;
+  const request = queue.waiting.shift();
+  if (!request) {
+    queues.delete(toolId);
+    return;
+  }
+  queue.running = true;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    request.signal.removeEventListener('abort', release);
+    queue.running = false;
+    drainRightsQueue(toolId);
+  };
+  request.signal.addEventListener('abort', release, { once: true });
+  void request.run().then(request.resolve, request.reject).finally(release);
+}
+
+function enqueueRights(
+  toolId: string,
+  request: Omit<RightsRequest, 'resolve' | 'reject'>,
+): Promise<PdmRightsResponse> {
+  return new Promise((resolve, reject) => {
+    if (request.signal.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'));
+      return;
+    }
+    const queue = queues.get(toolId) ?? { running: false, waiting: [] };
+    queues.set(toolId, queue);
+    const entry: RightsRequest = { ...request, resolve, reject };
+    const onAbort = () => {
+      const index = queue.waiting.indexOf(entry);
+      if (index >= 0) {
+        queue.waiting.splice(index, 1);
+        reject(new DOMException('Aborted', 'AbortError'));
+        drainRightsQueue(toolId);
+      }
+    };
+    request.signal.addEventListener('abort', onAbort, { once: true });
+    const originalRun = entry.run;
+    entry.run = () => {
+      request.signal.removeEventListener('abort', onAbort);
+      return originalRun();
+    };
+    const firstBackground = queue.waiting.findIndex((item) => !item.priority);
+    if (entry.priority && firstBackground >= 0) queue.waiting.splice(firstBackground, 0, entry);
+    else queue.waiting.push(entry);
+    drainRightsQueue(toolId);
+  });
+}
+
 interface UsePdmRightsInput {
   toolId: string | null;
   pdmToolId: string | null;
   folders: string[];
   allowChanges: boolean;
   enabled: boolean;
+  priority?: boolean;
 }
 
 interface UsePdmRightsResult {
@@ -59,12 +124,18 @@ export function usePdmRights(input: UsePdmRightsInput): UsePdmRightsResult {
     const generation = carried.current.generation;
     controller.current = abort;
     setResult({ key: requestKey, generation, response: null, error: null, loading: true });
-    void solidworksApi
-      .checkPdmRights(
-        options.toolId,
-        { pdm_tool_id: options.pdmToolId, folders: options.allowChanges ? options.folders : [] },
-        abort.signal,
-      )
+    const requestToolId = options.toolId;
+    const requestPdmId = options.pdmToolId;
+    void enqueueRights(requestToolId, {
+      priority: options.priority ?? true,
+      signal: abort.signal,
+      run: () =>
+        solidworksApi.checkPdmRights(
+          requestToolId,
+          { pdm_tool_id: requestPdmId, folders: options.allowChanges ? options.folders : [] },
+          abort.signal,
+        ),
+    })
       .then((response) => {
         if (
           !abort.signal.aborted &&

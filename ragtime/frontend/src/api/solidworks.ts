@@ -9,8 +9,27 @@ export interface SolidworksOptions {
   allow_scripts?: boolean;
   auto_update_host?: boolean;
 }
+export interface SolidworksPdmLinkConfig {
+  pdm_tool_id: string;
+  allow_write: boolean;
+  approved_folders: string[];
+}
+
+export interface SolidworksPdmLinkedVaultStatus {
+  pdm_tool_id?: string | null;
+  tool_name?: string | null;
+  vault: string;
+  root: string | null;
+  logged_in: boolean;
+  user: string | null;
+  writes_enabled: boolean;
+  approved_folders: string[];
+  problem: string | null;
+}
+
 export type SolidworksConnectionConfig = SSHShellConnectionConfig &
   SolidworksOptions & {
+    pdm_links?: SolidworksPdmLinkConfig[];
     pdm_tool_id?: string | null;
     pdm_approved_folders?: string[];
   };
@@ -40,6 +59,8 @@ export interface SolidworksHostStatus {
     client_installed: boolean;
     client_version: string | null;
     views: { vault: string; root: string; logged_in: boolean; user: string | null }[];
+    linked?: SolidworksPdmLinkedVaultStatus | null;
+    linked_vaults?: SolidworksPdmLinkedVaultStatus[];
   } | null;
   error: { code: string; message: string } | null;
   /** Non-blocking note, e.g. an uninstall that could not delete locked files. */
@@ -105,6 +126,7 @@ export interface PdmSandboxRequest {
 }
 
 export interface PdmSandboxResponse {
+  pdm_tool_id?: string;
   folder: string;
   /** Always a new folder: true, or absent. An existing name is a `sandbox_exists` error. */
   created?: true;

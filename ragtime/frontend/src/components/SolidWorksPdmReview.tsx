@@ -1,196 +1,134 @@
-import type { ReactNode } from 'react';
-import type { SolidworksHostStatus } from '../api/solidworks';
-import type { SolidworksPdmConnectionConfig, ToolConfig } from '../types/api';
+import { AlertTriangle, CheckCircle, Info, LoaderCircle, MinusCircle, XCircle } from 'lucide-react';
+import type { SolidworksHostStatus, SolidworksPdmLinkConfig } from '../api/solidworks';
+import type { SolidworksPdmConnectionConfig } from '../types/api';
 import {
   findMatchingView,
+  formatLastIndexed,
   resolveLinkState,
   resolveMachineState,
+  resolveVaultRowPill,
   vaultFolderKey,
-  type PdmLinkState,
-  type PdmMachineState,
-  type PdmViewFacts,
+  type VaultStatusPill,
 } from '../utils/solidworksPdmLink';
-import type { RightsState, FolderRightsState } from '../utils/solidworksPdmRights';
-import {
-  formatLastIndexed,
-  type PdmLinkValue,
-  type PdmResolution,
-  type PdmTarget,
-} from './SolidWorksPdmLinkPanel';
+import type { FolderRightsState, RightsState } from '../utils/solidworksPdmRights';
+import type { PdmLinkValue, PdmResolution, PdmTarget } from './SolidWorksPdmLinkPanel';
 import { PdmMessage } from './shared/PdmMessage';
 
 export interface SolidWorksPdmReviewProps {
-  link: PdmLinkValue;
-  allowChanges: boolean;
-  target: PdmTarget | null;
-  hostStatus: SolidworksHostStatus | null;
-  resolution?: PdmResolution;
+  links?: SolidworksPdmLinkConfig[];
+  targets?: Record<string, PdmTarget>;
+  rightsMap?: Record<string, RightsState | null>;
+  resolutions?: Record<string, PdmResolution>;
+  link?: PdmLinkValue;
+  allowChanges?: boolean;
+  target?: PdmTarget | null;
   rights?: RightsState | null;
+  resolution?: PdmResolution;
+  hostStatus: SolidworksHostStatus | null;
 }
 
-const warning = (text: string) => <PdmMessage tone="warning">{text}</PdmMessage>;
-const databaseOf = (tool: ToolConfig) =>
-  (tool.connection_config as SolidworksPdmConnectionConfig).database;
-
-function indexLine(state: PdmLinkState, status: PdmTarget['status']): ReactNode {
-  switch (state) {
-    case 'linked_ready':
-      return `Index: ${status?.document_count.toLocaleString()} documents, last indexed ${formatLastIndexed(status)}`;
-    case 'linked_disabled':
-      return warning('Index: the PDM tool is disabled, so the AI cannot search the vault.');
-    case 'never_indexed':
-      return warning('Index: not indexed yet.');
-    case 'indexing':
-      return warning('Index: indexing in progress.');
-    case 'index_failed':
-      return warning('Index: the last index failed.');
-    case 'index_empty':
-      return warning('Index: empty, the last index found no documents.');
-    default:
-      return 'Index: not checked yet';
-  }
-}
-
-function machineLine(
-  state: PdmMachineState,
-  database: string,
-  view: PdmViewFacts | null,
-): ReactNode {
-  switch (state) {
-    case 'unknown':
-      return 'Vault view on the machine: not checked';
-    case 'client_missing':
-      return warning('Vault view on the machine: the PDM client is not installed.');
-    case 'no_views':
-      return warning('Vault view on the machine: none. Create one with the PDM View Setup wizard.');
-    case 'vault_mismatch':
-      return warning(`Vault view on the machine: none for “${database}”.`);
-    case 'logged_out':
-      return warning(`Vault view on the machine: “${view?.vault ?? database}” is not logged in.`);
-    case 'ready':
-      return `Vault view on the machine: ${view?.vault ?? database} at ${view?.root ?? ''}, logged in${view?.user ? ` as ${view.user}` : ''}.`;
-  }
-}
-
+const unchecked: RightsState = {
+  root: 'not_checked',
+  folders: {},
+  extraWriteInfo: false,
+  user: null,
+};
+const icons = {
+  success: CheckCircle,
+  warning: AlertTriangle,
+  danger: XCircle,
+  info: Info,
+  muted: MinusCircle,
+};
 const folderLabels: Record<FolderRightsState, string> = {
-  write_ready: 'can add and check out',
-  missing_write: 'missing add or check-out rights',
-  not_found: 'not found, or hidden from this PDM user',
-  not_checked: 'rights not checked',
+  write_ready: 'Can add and check out',
+  missing_write: 'Missing rights',
+  not_found: 'Not found',
+  not_checked: 'Not checked',
+};
+const machineLabels = {
+  unknown: 'Not checked',
+  client_missing: 'PDM client missing',
+  no_views: 'No vault view',
+  vault_mismatch: 'Vault mismatch',
+  logged_out: 'Not logged in',
+  ready: 'Logged in',
 };
 
-function ChangesRows({
-  folders,
-  user,
-  rights,
-}: {
-  folders: string[];
-  user: string | null;
-  rights?: RightsState | null;
-}) {
-  const count = `${folders.length} ${folders.length === 1 ? 'folder' : 'folders'}`;
+function Pill({ label, tone, spinner }: Pick<VaultStatusPill, 'label' | 'tone' | 'spinner'>) {
+  const Icon = spinner ? LoaderCircle : icons[tone];
   return (
-    <>
-      <li>
-        Vault changes: On, in {count}
-        {folders.length > 0 && (
-          <ul id="solidworks-review-pdm-folders">
-            {folders.map((folder) => {
-              const state = rights?.folders[vaultFolderKey(folder)] ?? 'not_checked';
-              return (
-                <li key={folder} data-sw-folder={folder.toLowerCase()} data-sw-rights={state}>
-                  <code>{folder}</code>
-                  {state === 'missing_write' || state === 'not_found' ? (
-                    <PdmMessage tone="warning"> — {folderLabels[state]}</PdmMessage>
-                  ) : (
-                    <> — {folderLabels[state]}</>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </li>
-      {folders.length === 0 && (
-        <li>
-          {warning('Changes are on but no folders are approved, so every change will be refused.')}
-        </li>
-      )}
-      <li>
-        {user
-          ? `Changes appear in PDM as ${user}.`
-          : 'Changes appear in PDM under the PDM user logged in to the vault view on this machine.'}
-      </li>
-    </>
+    <span className="sw-pill" data-tone={tone}>
+      <Icon size={14} aria-hidden="true" />
+      {label}
+    </span>
   );
 }
 
-function LinkedRows({
-  link,
-  allowChanges,
-  target,
-  hostStatus,
-  rights,
-}: SolidWorksPdmReviewProps & { target: PdmTarget }) {
-  const { tool, status } = target;
-  const database = databaseOf(tool);
-  const state = resolveLinkState({
-    loading: false,
-    loadError: null,
-    tools: [tool],
-    linkedToolId: tool.id,
-    indexStatus: status,
+export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
+  const links =
+    props.links ??
+    (props.link?.pdm_tool_id
+      ? [
+          {
+            pdm_tool_id: props.link.pdm_tool_id,
+            approved_folders: props.link.approved_folders,
+            allow_write: Boolean(props.allowChanges),
+          },
+        ]
+      : []);
+  const vaults = links.map((link) => {
+    const id = link.pdm_tool_id;
+    const target = props.targets?.[id] ?? (props.target?.tool.id === id ? props.target : null);
+    const resolution = props.resolutions?.[id] ?? props.resolution;
+    const rights =
+      props.rightsMap?.[id] ?? (props.link?.pdm_tool_id === id ? props.rights : null) ?? unchecked;
+    const database = target
+      ? (target.tool.connection_config as SolidworksPdmConnectionConfig).database
+      : null;
+    const machineState = resolveMachineState(props.hostStatus, database);
+    const linkState = resolveLinkState({
+      loading: !target && resolution !== 'missing' && resolution !== 'failed',
+      loadError: !target && resolution === 'failed' ? 'Load failed' : null,
+      tools: target ? [target.tool] : [],
+      linkedToolId: id,
+      indexStatus: target?.status ?? null,
+    });
+    const pill = resolveVaultRowPill({
+      linkState,
+      indexStatus: target?.status ?? null,
+      machineState,
+      rights,
+      rightsLoading: false,
+      rightsError: null,
+      allowChanges: link.allow_write,
+      approvedFolders: link.approved_folders,
+    });
+    const indexPill = resolveVaultRowPill({
+      linkState,
+      indexStatus: target?.status ?? null,
+      machineState: 'ready',
+      rights: { ...unchecked, root: 'ok' },
+      rightsLoading: false,
+      rightsError: null,
+      allowChanges: false,
+      approvedFolders: [],
+    });
+    return {
+      link,
+      id,
+      target,
+      resolution,
+      rights,
+      database,
+      machineState,
+      linkState,
+      pill,
+      indexPill,
+    };
   });
-  const view = findMatchingView(hostStatus?.pdm?.views ?? [], database);
-  const machineState = resolveMachineState(hostStatus, database);
-  return (
-    <ul id="solidworks-review-pdm-rows">
-      <li>Search index: {tool.name}</li>
-      <li>Vault database: {database}</li>
-      <li>{indexLine(state, status)}</li>
-      <li>{machineLine(machineState, database, view)}</li>
-      {!allowChanges && (
-        <li data-sw-review-row="pdm-user">
-          PDM user on this machine: {rights?.user ?? 'not checked'}
-        </li>
-      )}
-      <li data-sw-review-row="vault-access">
-        {rights?.root === 'ok'
-          ? 'Vault access: can read the vault'
-          : rights?.root === 'no_read'
-            ? warning('Vault access: the PDM user cannot read the vault.')
-            : 'Vault access: not checked'}
-      </li>
-      {allowChanges ? (
-        <ChangesRows
-          folders={link.approved_folders}
-          user={rights?.user ?? view?.user ?? null}
-          rights={rights}
-        />
-      ) : (
-        <li>Vault changes: Off</li>
-      )}
-      {!allowChanges && rights?.extraWriteInfo && (
-        <li data-sw-review-row="extra-write">
-          <PdmMessage tone="info">
-            The PDM user can also change files. Ragtime refuses changes while vault changes are off.
-          </PdmMessage>
-        </li>
-      )}
-    </ul>
-  );
-}
+  const attentionCount = vaults.filter(({ pill }) => pill.needsAttention).length;
 
-/** Review step rows for the PDM link (ux-spec §4). Display only. */
-export function SolidWorksPdmReview({
-  link,
-  allowChanges,
-  target,
-  hostStatus,
-  resolution,
-  rights,
-}: SolidWorksPdmReviewProps) {
-  const matchingTarget = target?.tool.id === link.pdm_tool_id ? target : null;
   return (
     <div
       id="solidworks-review-pdm"
@@ -198,27 +136,175 @@ export function SolidWorksPdmReview({
       data-testid="solidworks-review-pdm"
       data-sw-review="pdm"
     >
-      <h4>PDM vault</h4>
-      {link.pdm_tool_id === null ? (
+      <h4>PDM vaults</h4>
+      {vaults.length === 0 ? (
         <p>Not linked</p>
-      ) : matchingTarget === null ? (
-        resolution === 'missing' ? (
-          warning(
-            'The linked PDM tool no longer exists. Choose another PDM tool or set up a new one.',
-          )
-        ) : resolution === 'failed' ? (
-          warning('PDM tools could not be loaded. Return to the SolidWorks step and try again.')
-        ) : (
-          <p>Loading PDM tool…</p>
-        )
       ) : (
-        <LinkedRows
-          link={link}
-          allowChanges={allowChanges}
-          target={matchingTarget}
-          hostStatus={hostStatus}
-          rights={rights}
-        />
+        <>
+          <p className="sw-muted">
+            {vaults.length} {vaults.length === 1 ? 'vault' : 'vaults'} linked
+            {attentionCount > 0
+              ? `, ${attentionCount} ${attentionCount === 1 ? 'needs' : 'need'} attention. Warnings don't block saving.`
+              : '.'}
+          </p>
+          {vaults.map(
+            ({
+              link,
+              id,
+              target,
+              resolution,
+              rights,
+              database,
+              machineState,
+              linkState,
+              pill,
+              indexPill,
+            }) => {
+              const view = findMatchingView(props.hostStatus?.pdm?.views ?? [], database);
+              const user = rights.user ?? view?.user;
+              const sqlUser =
+                target && (target.tool.connection_config as SolidworksPdmConnectionConfig).user;
+              return (
+                <section
+                  id={`solidworks-review-pdm-vault-${id}`}
+                  className="sw-review-vault"
+                  data-sw-review-vault={id}
+                  key={id}
+                >
+                  {!target ? (
+                    resolution === 'missing' ? (
+                      <>
+                        <header className="sw-review-vault-header">
+                          <h5>Missing PDM tool</h5>
+                          <Pill {...pill} />
+                        </header>
+                        <PdmMessage tone="warning">
+                          The linked PDM tool no longer exists.
+                        </PdmMessage>
+                      </>
+                    ) : (
+                      <p>
+                        {resolution === 'failed'
+                          ? 'PDM tools could not be loaded.'
+                          : 'Loading PDM tool…'}
+                      </p>
+                    )
+                  ) : (
+                    <>
+                      <header className="sw-review-vault-header">
+                        <h5>{database}</h5>
+                        <Pill {...pill} />
+                      </header>
+                      <dl className="sw-review-dl">
+                        <div>
+                          <dt>Search index (SQL)</dt>
+                          <dd>
+                            <span>{target.tool.name}</span>
+                            {sqlUser && (
+                              <span className="sw-review-sql-user">
+                                <span className="sw-muted">SQL user</span> <code>{sqlUser}</code>
+                              </span>
+                            )}
+                            {linkState === 'linked_ready' && target.status ? (
+                              <>
+                                <Pill
+                                  label={`${target.status.document_count.toLocaleString()} documents`}
+                                  tone="success"
+                                />
+                                <span>Indexed {formatLastIndexed(target.status)}</span>
+                              </>
+                            ) : (
+                              <Pill {...indexPill} />
+                            )}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>Vault files (Windows PDM)</dt>
+                          <dd>
+                            <span data-sw-review-row="pdm-user">
+                              {machineState === 'ready' && user
+                                ? `Logged in as ${user}`
+                                : machineLabels[machineState]}
+                            </span>
+                            {view?.root && <code>{view.root}</code>}
+                            <span
+                              data-sw-review-row="vault-access"
+                              className="sw-pill"
+                              data-tone={
+                                rights.root === 'ok'
+                                  ? 'success'
+                                  : rights.root === 'no_read'
+                                    ? 'warning'
+                                    : 'muted'
+                              }
+                            >
+                              {rights.root === 'ok'
+                                ? 'Can read'
+                                : rights.root === 'no_read'
+                                  ? 'Cannot read'
+                                  : 'Not checked'}
+                            </span>
+                            {!link.allow_write && rights.extraWriteInfo && (
+                              <span
+                                data-sw-review-row="extra-write"
+                                className="sw-pill"
+                                data-tone="info"
+                              >
+                                Can also write
+                              </span>
+                            )}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>Changes</dt>
+                          <dd>
+                            <Pill
+                              label={link.allow_write ? 'On' : 'Off'}
+                              tone={link.allow_write ? 'warning' : 'muted'}
+                            />
+                            {link.allow_write &&
+                              (link.approved_folders.length === 0 ? (
+                                <Pill label="No folders approved" tone="warning" />
+                              ) : (
+                                <ul
+                                  id={`solidworks-review-pdm-folders-${id}`}
+                                  className="sw-review-folders"
+                                >
+                                  {link.approved_folders.map((folder) => {
+                                    const state =
+                                      rights.folders[vaultFolderKey(folder)] ?? 'not_checked';
+                                    return (
+                                      <li
+                                        key={folder}
+                                        data-sw-folder={folder.toLowerCase()}
+                                        data-sw-rights={state}
+                                      >
+                                        <code>{folder}</code>{' '}
+                                        <Pill
+                                          label={folderLabels[state]}
+                                          tone={
+                                            state === 'write_ready'
+                                              ? 'success'
+                                              : state === 'not_checked'
+                                                ? 'muted'
+                                                : 'warning'
+                                          }
+                                        />
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              ))}
+                          </dd>
+                        </div>
+                      </dl>
+                    </>
+                  )}
+                </section>
+              );
+            },
+          )}
+        </>
       )}
     </div>
   );

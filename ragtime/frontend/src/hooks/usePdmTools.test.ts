@@ -32,6 +32,26 @@ describe('usePdmTools', () => {
     await waitFor(() => expect(result.current.indexStatus).toEqual(status(null)));
   });
 
+  it('keeps existing status while linking another vault', async () => {
+    client.getPdmIndexStatus.mockImplementation((id: string) =>
+      id === 'b' ? new Promise(() => {}) : Promise.resolve(status(null)),
+    );
+    const observed: unknown[] = [];
+    const { result, rerender } = renderHook(
+      ({ ids }) => {
+        const value = usePdmTools(ids);
+        observed.push(value.indexStatuses.a);
+        return value;
+      },
+      { initialProps: { ids: ['a'] } },
+    );
+    await waitFor(() => expect(result.current.indexStatuses.a).toEqual(status(null)));
+    observed.length = 0;
+    rerender({ ids: ['a', 'b'] });
+    expect(observed.every((value) => value != null)).toBe(true);
+    expect(client.getPdmIndexStatus.mock.calls.map(([id]) => id)).toEqual(['a', 'b']);
+  });
+
   it('polls active jobs, pauses while hidden and stops on unmount', async () => {
     vi.useFakeTimers();
     let hidden = false;
@@ -145,6 +165,57 @@ describe('usePdmTools', () => {
       await vi.advanceTimersByTimeAsync(9000);
     });
     expect(client.getPdmIndexStatus).toHaveBeenCalledTimes(2);
+    unmount();
+  });
+
+  it('fetches unique linked IDs independently and retains per-ID errors', async () => {
+    client.getPdmIndexStatus.mockImplementation((id: string) =>
+      id === 'b' ? Promise.reject(new Error('offline')) : Promise.resolve(status(null)),
+    );
+    const { result } = renderHook(() => usePdmTools(['a', 'b', 'a']));
+    await waitFor(() => expect(result.current.statusErrors.b).toBe('offline'));
+    expect(client.getPdmIndexStatus.mock.calls.map((call) => call[0])).toEqual(['a', 'b']);
+    expect(result.current.indexStatuses.a).toEqual(status(null));
+    expect(result.current.indexStatus).toEqual(status(null));
+    expect(result.current.statusError).toBeNull();
+  });
+
+  it('ignores stale generations even when an ID is linked again', async () => {
+    let finish!: (value: ReturnType<typeof status>) => void;
+    client.getPdmIndexStatus
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValue(status('indexing'));
+    const { result, rerender } = renderHook(({ ids }) => usePdmTools(ids), {
+      initialProps: { ids: ['a'] },
+    });
+    rerender({ ids: ['b'] });
+    rerender({ ids: ['a'] });
+    await waitFor(() => expect(result.current.indexStatuses.a).toEqual(status('indexing')));
+    await act(async () => finish(status(null)));
+    expect(result.current.indexStatuses).toEqual({ a: status('indexing') });
+  });
+
+  it('polls linked IDs while any multi-vault job is active', async () => {
+    vi.useFakeTimers();
+    client.getPdmIndexStatus.mockImplementation((id: string) =>
+      Promise.resolve(status(id === 'a' ? 'pending' : null)),
+    );
+    const { unmount } = renderHook(() => usePdmTools(['a', 'b']));
+    await act(async () => {});
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(client.getPdmIndexStatus.mock.calls.map((call) => call[0])).toEqual([
+      'a',
+      'b',
+      'a',
+      'b',
+    ]);
     unmount();
   });
 });

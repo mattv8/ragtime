@@ -56,6 +56,7 @@ from ragtime.skills.contract import (
     render_skill_markdown,
 )
 from ragtime.skills.repository import enabled_skill_records, list_enabled_skill_records
+from ragtime.solidworks.linking import any_effective_write
 from ragtime.tools.ssh_transfer import build_workspace_file_callbacks
 from ragtime.userspace.development_accounts import (
     AccountWorkspaceCreateRequest,
@@ -845,10 +846,7 @@ def _register_handlers(
                                     ToolAnnotations(
                                         readOnlyHint=not (
                                             destructive := bool(
-                                                (
-                                                    tool_def.tool_config.get("allow_write")
-                                                    and (tool_def.tool_config.get("connection_config") or {}).get("pdm_approved_folders")
-                                                )
+                                                any_effective_write(tool_def.tool_config)
                                                 or (tool_def.tool_config.get("connection_config") or {}).get("allow_scripts")
                                             )
                                         ),

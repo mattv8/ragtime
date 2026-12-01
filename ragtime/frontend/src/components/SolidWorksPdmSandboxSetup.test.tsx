@@ -121,6 +121,42 @@ function deferred<T>() {
 }
 
 describe('SolidWorksPdmSandboxSetup', () => {
+  it('keeps IDs and references unique across two open scoped forms', () => {
+    const { container } = render(
+      <>
+        {['pdm-a', 'pdm-b'].map((idScope) => (
+          <SolidWorksPdmSandboxSetup
+            key={idScope}
+            idScope={idScope}
+            target={TARGET}
+            unavailableReason={null}
+            allowScripts={false}
+            onBusyChange={vi.fn()}
+            onCreated={vi.fn()}
+          />
+        ))}
+      </>,
+    );
+    screen
+      .getAllByRole('button', { name: 'Create sandbox folder…' })
+      .forEach((button) => fireEvent.click(button));
+    expect(container.querySelectorAll('[data-sw-sandbox-form]')).toHaveLength(2);
+    expect(
+      screen.getAllByTestId('sandbox-browser').map((browser) => browser.dataset.idPrefix),
+    ).toEqual(['solidworks-pdm-sandbox-browser-pdm-a', 'solidworks-pdm-sandbox-browser-pdm-b']);
+    const ids = Array.from(container.querySelectorAll('[id]'), (element) => element.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    container
+      .querySelectorAll('[aria-controls], [aria-describedby], [aria-labelledby], [for]')
+      .forEach((element) => {
+        for (const attribute of ['aria-controls', 'aria-describedby', 'aria-labelledby', 'for']) {
+          const value = element.getAttribute(attribute);
+          if (value)
+            value.split(/\s+/).forEach((id) => expect(document.getElementById(id)).not.toBeNull());
+        }
+      });
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {

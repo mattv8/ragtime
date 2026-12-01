@@ -3,6 +3,7 @@ import { CheckCircle } from 'lucide-react';
 import { solidworksApi, SolidworksApiError, type PdmSandboxResponse } from '../api/solidworks';
 import { SolidWorksPdmFolderBrowser } from './SolidWorksPdmFolderBrowser';
 import { PdmMessage } from './shared/PdmMessage';
+import { scopedId } from './SolidWorksFolderSuggestions';
 
 /** What the sandbox needs from the linked tool; present only when the trigger can work. */
 export interface SandboxTarget {
@@ -12,6 +13,7 @@ export interface SandboxTarget {
 }
 
 export interface SolidWorksPdmSandboxSetupProps {
+  idScope?: string;
   target: SandboxTarget | null;
   /** Why the trigger is disabled; shown as help while `target` is null. */
   unavailableReason: string | null;
@@ -108,6 +110,7 @@ function goToAllowScripts() {
 }
 
 export function SolidWorksPdmSandboxSetup({
+  idScope,
   target,
   unavailableReason,
   allowScripts,
@@ -246,32 +249,37 @@ export function SolidWorksPdmSandboxSetup({
 
   return (
     <div
-      id="solidworks-pdm-sandbox"
+      id={scopedId('solidworks-pdm-sandbox', idScope)}
+      data-sw-sandbox="true"
       className="sw-box"
       data-sw-box="sandbox"
       data-sw-sandbox-state={phase}
       role="group"
-      aria-labelledby="solidworks-pdm-sandbox-title"
+      aria-labelledby={scopedId('solidworks-pdm-sandbox-title', idScope)}
     >
-      <h4 id="solidworks-pdm-sandbox-title" className="sw-box-title">
+      <h5 id={scopedId('solidworks-pdm-sandbox-title', idScope)} className="sw-box-title">
         Sandbox folder
-      </h4>
-      <p id="solidworks-pdm-sandbox-intro" className="field-help">
+      </h5>
+      <p id={scopedId('solidworks-pdm-sandbox-intro', idScope)} className="field-help">
         A vault folder for the AI to work in. One step creates it, approves it and turns on Allow
         changes.
       </p>
-      <PdmMessage id="solidworks-pdm-sandbox-no-delete" tone="info">
+      <PdmMessage id={scopedId('solidworks-pdm-sandbox-no-delete', idScope)} tone="info">
         {NO_DELETE_TEXT}
       </PdmMessage>
       {!formVisible && !success && (
         <>
           <div className="sw-actions">
             <button
-              id="solidworks-pdm-sandbox-open"
+              id={scopedId('solidworks-pdm-sandbox-open', idScope)}
               ref={triggerRef}
               type="button"
               className="btn btn-secondary btn-sm"
-              aria-describedby={unavailableReason ? 'solidworks-pdm-sandbox-reason' : undefined}
+              aria-describedby={
+                target === null && unavailableReason
+                  ? scopedId('solidworks-pdm-sandbox-reason', idScope)
+                  : undefined
+              }
               disabled={disabled === true || target === null}
               onClick={openForm}
             >
@@ -279,14 +287,19 @@ export function SolidWorksPdmSandboxSetup({
             </button>
           </div>
           {target === null && unavailableReason && (
-            <p id="solidworks-pdm-sandbox-reason" className="field-help">
+            <p id={scopedId('solidworks-pdm-sandbox-reason', idScope)} className="field-help">
               {unavailableReason}
             </p>
           )}
         </>
       )}
       {success && !formVisible && (
-        <div id="solidworks-pdm-sandbox-success" ref={successRef} tabIndex={-1}>
+        <div
+          id={scopedId('solidworks-pdm-sandbox-success', idScope)}
+          data-sw-sandbox-success="true"
+          ref={successRef}
+          tabIndex={-1}
+        >
           <div className="sw-check" data-tone="success">
             <CheckCircle size={14} aria-hidden="true" />
             <span>
@@ -295,7 +308,7 @@ export function SolidWorksPdmSandboxSetup({
           </div>
           <div className="sw-actions">
             <button
-              id="solidworks-pdm-sandbox-again"
+              id={scopedId('solidworks-pdm-sandbox-again', idScope)}
               type="button"
               className="btn btn-secondary btn-sm"
               disabled={disabled === true || target === null}
@@ -308,35 +321,50 @@ export function SolidWorksPdmSandboxSetup({
       )}
       {formVisible && target && (
         <div
-          id={FORM_ID}
+          id={scopedId(FORM_ID, idScope)}
+          data-sw-sandbox-form="true"
           ref={formRef}
           role="group"
           aria-label="Create sandbox folder"
           aria-busy={busy || undefined}
           onKeyDown={onFormKeyDown}
         >
-          <div id="solidworks-pdm-sandbox-parent-group">
+          <div
+            id={scopedId('solidworks-pdm-sandbox-parent-group', idScope)}
+            data-sw-sandbox-parent-group="true"
+          >
             <span className="sw-group-label">Parent folder</span>
-            <code id="solidworks-pdm-sandbox-parent">{parent ?? 'None chosen'}</code>
+            <code
+              id={scopedId('solidworks-pdm-sandbox-parent', idScope)}
+              data-sw-sandbox-parent="true"
+            >
+              {parent ?? 'None chosen'}
+            </code>
             {parent === null && (
-              <p id="solidworks-pdm-sandbox-parent-help" className="field-help">
+              <p
+                id={scopedId('solidworks-pdm-sandbox-parent-help', idScope)}
+                className="field-help"
+              >
                 Choose a parent folder first.
               </p>
             )}
-            <SolidWorksPdmFolderBrowser
-              key={`${target.toolId}:${target.pdmToolId}:${target.vaultName}`}
-              idPrefix="solidworks-pdm-sandbox-browser"
-              toolId={target.toolId}
-              pdmToolId={target.pdmToolId}
-              vaultName={target.vaultName}
-              onPick={pickParent}
-              disabled={locked}
-            />
+            <div data-sw-sandbox-browser="true">
+              <SolidWorksPdmFolderBrowser
+                key={`${target.toolId}:${target.pdmToolId}:${target.vaultName}`}
+                idPrefix={scopedId('solidworks-pdm-sandbox-browser', idScope)}
+                toolId={target.toolId}
+                pdmToolId={target.pdmToolId}
+                vaultName={target.vaultName}
+                onPick={pickParent}
+                disabled={locked}
+              />
+            </div>
           </div>
           <div className="form-group">
-            <label htmlFor="solidworks-pdm-sandbox-name">Folder name</label>
+            <label htmlFor={scopedId('solidworks-pdm-sandbox-name', idScope)}>Folder name</label>
             <input
-              id="solidworks-pdm-sandbox-name"
+              id={scopedId('solidworks-pdm-sandbox-name', idScope)}
+              data-sw-sandbox-name="true"
               ref={nameRef}
               type="text"
               value={name}
@@ -345,12 +373,13 @@ export function SolidWorksPdmSandboxSetup({
               spellCheck={false}
               disabled={locked}
               aria-invalid={nameInvalid ? true : undefined}
-              aria-describedby="solidworks-pdm-sandbox-name-help"
+              aria-describedby={scopedId('solidworks-pdm-sandbox-name-help', idScope)}
               onChange={(event) => changeName(event.target.value)}
               onBlur={() => setTouched(true)}
             />
             <p
-              id="solidworks-pdm-sandbox-name-help"
+              id={scopedId('solidworks-pdm-sandbox-name-help', idScope)}
+              data-sw-sandbox-name-help="true"
               className="field-help"
               role={nameError ? 'alert' : undefined}
               data-invalid={nameInvalid ? 'true' : undefined}
@@ -359,19 +388,20 @@ export function SolidWorksPdmSandboxSetup({
             </p>
           </div>
           {parent !== null && (
-            <p id="solidworks-pdm-sandbox-target" className="sw-muted">
+            <p id={scopedId('solidworks-pdm-sandbox-target', idScope)} className="sw-muted">
               Will create <code className="sw-sandbox-target">{`${parent}\\${name}`}</code>
             </p>
           )}
-          <ul id="solidworks-pdm-sandbox-effects" className="sw-checks">
+          <ul id={scopedId('solidworks-pdm-sandbox-effects', idScope)} className="sw-checks">
             <li>Creates the folder in the vault.</li>
             <li>Approves it for vault changes.</li>
             <li>Turns on Allow changes.</li>
           </ul>
-          <PdmMessage id="solidworks-pdm-sandbox-scripts" tone="info">
+          <PdmMessage id={scopedId('solidworks-pdm-sandbox-scripts', idScope)} tone="info">
             {allowScripts ? SCRIPTS_ON : SCRIPTS_OFF}{' '}
             <button
-              id="solidworks-pdm-sandbox-scripts-link"
+              id={scopedId('solidworks-pdm-sandbox-scripts-link', idScope)}
+              data-sw-sandbox-scripts-link="true"
               type="button"
               className="sw-inline-link"
               disabled={locked}
@@ -380,22 +410,30 @@ export function SolidWorksPdmSandboxSetup({
               Go to Allow scripts
             </button>
           </PdmMessage>
-          <div id="solidworks-pdm-sandbox-result" role="status" aria-live="polite">
+          <div
+            id={scopedId('solidworks-pdm-sandbox-result', idScope)}
+            role="status"
+            aria-live="polite"
+          >
             {busy && (
-              <p id="solidworks-pdm-sandbox-busy" className="sw-muted">
+              <p id={scopedId('solidworks-pdm-sandbox-busy', idScope)} className="sw-muted">
                 Checking rights and creating the folder…
               </p>
             )}
           </div>
           {failure && (
             <>
-              <PdmMessage id="solidworks-pdm-sandbox-error" tone={failure.tone} alert>
+              <PdmMessage
+                id={scopedId('solidworks-pdm-sandbox-error', idScope)}
+                tone={failure.tone}
+                alert
+              >
                 {failure.text}
               </PdmMessage>
               {failure.retry && (
                 <div className="sw-actions">
                   <button
-                    id="solidworks-pdm-sandbox-retry"
+                    id={scopedId('solidworks-pdm-sandbox-retry', idScope)}
                     type="button"
                     className="btn btn-secondary btn-sm"
                     disabled={locked}
@@ -409,7 +447,7 @@ export function SolidWorksPdmSandboxSetup({
           )}
           <div className="sw-actions">
             <button
-              id="solidworks-pdm-sandbox-create"
+              id={scopedId('solidworks-pdm-sandbox-create', idScope)}
               ref={createRef}
               type="button"
               className="btn"
@@ -419,7 +457,7 @@ export function SolidWorksPdmSandboxSetup({
               {busy ? 'Creating…' : 'Create folder'}
             </button>
             <button
-              id="solidworks-pdm-sandbox-cancel"
+              id={scopedId('solidworks-pdm-sandbox-cancel', idScope)}
               type="button"
               className="btn btn-secondary"
               disabled={locked}

@@ -1,7 +1,18 @@
-import type { SolidworksConnectionConfig, SolidworksHostStatus } from '../api/solidworks';
+import type {
+  SolidworksConnectionConfig,
+  SolidworksHostStatus,
+  SolidworksPdmLinkConfig,
+} from '../api/solidworks';
 import type { PdmIndexStatus, PdmIndexStatusResponse, ToolConfig } from '../types/api';
+import type { RightsState } from './solidworksPdmRights';
 
 export const MAX_APPROVED_FOLDERS = 25;
+export const MAX_PDM_LINKS = 10;
+
+export function formatLastIndexed(status: PdmIndexStatusResponse | null): string {
+  if (!status) return 'Unknown';
+  return status.last_indexed ? new Date(status.last_indexed).toLocaleString() : 'Never';
+}
 
 const MAX_PATH_LENGTH = 260;
 const EXAMPLE_FOLDER = '\\13_Ragtime';
@@ -30,6 +41,106 @@ export type PdmMachineState =
   | 'vault_mismatch'
   | 'logged_out'
   | 'ready';
+
+export type VaultPillTone = 'success' | 'warning' | 'info' | 'danger' | 'muted';
+export interface VaultStatusPill {
+  label: string;
+  tone: VaultPillTone;
+  spinner?: boolean;
+  needsAttention: boolean;
+}
+
+export function resolveVaultRowPill(input: {
+  linkState: PdmLinkState;
+  indexStatus: PdmIndexStatusResponse | null;
+  machineState: PdmMachineState;
+  rights: RightsState;
+  rightsLoading: boolean;
+  rightsError: string | null;
+  allowChanges: boolean;
+  approvedFolders: string[];
+}): VaultStatusPill {
+  const problem = (label: string, tone: VaultPillTone = 'warning'): VaultStatusPill => ({
+    label,
+    tone,
+    needsAttention: true,
+  });
+  if (input.linkState === 'linked_missing') return problem('Tool not found', 'danger');
+  if (input.linkState === 'linked_disabled') return problem('Tool disabled');
+  if (input.linkState === 'index_failed') {
+    return input.indexStatus && input.indexStatus.document_count > 0
+      ? problem('Index outdated')
+      : problem('Index failed', 'danger');
+  }
+  if (input.linkState === 'never_indexed') return problem('Not indexed');
+  if (input.linkState === 'index_empty') return problem('Index empty');
+  if (input.machineState === 'client_missing') return problem('No PDM client');
+  if (input.machineState === 'no_views') return problem('No vault view');
+  if (input.machineState === 'vault_mismatch') return problem('Vault mismatch');
+  if (input.machineState === 'logged_out') return problem('Not logged in');
+  if (input.rights.root === 'no_read') return problem('Cannot read vault');
+  if (
+    input.allowChanges &&
+    Object.values(input.rights.folders).some(
+      (state) => state === 'missing_write' || state === 'not_found',
+    )
+  )
+    return problem('Missing write rights');
+  if (input.allowChanges && input.approvedFolders.length === 0)
+    return problem('No folders approved');
+  if (input.linkState === 'indexing')
+    return { label: 'Indexing…', tone: 'info', spinner: true, needsAttention: false };
+  if (input.rightsLoading || input.linkState === 'loading')
+    return { label: 'Checking…', tone: 'muted', spinner: true, needsAttention: false };
+  if (
+    input.rightsError ||
+    input.machineState !== 'ready' ||
+    input.linkState !== 'linked_ready' ||
+    input.rights.root !== 'ok' ||
+    (input.allowChanges &&
+      input.approvedFolders.some(
+        (folder) => input.rights.folders[vaultFolderKey(folder)] !== 'write_ready',
+      ))
+  ) {
+    return { label: 'Not checked', tone: 'muted', needsAttention: false };
+  }
+  return { label: 'Ready', tone: 'success', needsAttention: false };
+}
+
+export function resolveAggregatePill(input: {
+  loading: boolean;
+  loadError: string | null;
+  vaultPills: VaultStatusPill[];
+}): VaultStatusPill {
+  if (input.loading) return { label: 'Loading…', tone: 'muted', needsAttention: false };
+  if (input.loadError) return { label: 'Load failed', tone: 'danger', needsAttention: true };
+  if (!input.vaultPills.length)
+    return { label: 'Not linked', tone: 'muted', needsAttention: false };
+  const problems = input.vaultPills.filter((pill) => pill.needsAttention);
+  if (problems.length)
+    return {
+      label: `${problems.length} ${problems.length === 1 ? 'needs' : 'need'} attention`,
+      tone: problems.some((pill) => pill.tone === 'danger') ? 'danger' : 'warning',
+      needsAttention: true,
+    };
+  if (input.vaultPills.some((pill) => pill.spinner && pill.label === 'Indexing…'))
+    return { label: 'Indexing…', tone: 'info', spinner: true, needsAttention: false };
+  if (input.vaultPills.some((pill) => pill.spinner))
+    return { label: 'Checking…', tone: 'muted', spinner: true, needsAttention: false };
+  const unchecked = input.vaultPills.filter((pill) => pill.label === 'Not checked').length;
+  if (unchecked)
+    return {
+      label: unchecked === 1 ? 'Not checked' : `${unchecked} not checked`,
+      tone: 'muted',
+      needsAttention: false,
+    };
+  const count = input.vaultPills.length;
+  return {
+    label: `${count} ${count === 1 ? 'vault' : 'vaults'} ready`,
+    tone: 'success',
+    needsAttention: false,
+  };
+}
 
 export interface PdmViewFacts {
   vault: string;
@@ -62,33 +173,6 @@ export interface PdmLinkRelation {
   pdmToolId: string;
   allowWrite: boolean;
   approvedFolderCount: number;
-}
-
-const MAX_NAMED_TOOLS = 3;
-
-/** "A", "A and B", or "A, B, and C" (the Oxford comma, as Intl.ListFormat('en') writes it). */
-function joinConjunction(items: string[]): string {
-  if (items.length <= 2) return items.join(' and ');
-  return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
-}
-
-/**
- * Card note for a PDM tool that enabled SolidWorks tools serve. Returns null
- * when none is enabled, so the note is omitted and the PDM tool stays visible.
- */
-export function describePdmLinkedNote(relations: PdmLinkRelation[]): string | null {
-  const names = relations
-    .filter((relation) => relation.solidworksEnabled)
-    .map((relation) => relation.solidworksToolName);
-  if (names.length === 0) return null;
-  if (names.length === 1) {
-    return `Served through “${names[0]}” for callers who can use it. They don't see this tool separately.`;
-  }
-  const quoted = names.slice(0, MAX_NAMED_TOOLS).map((name) => `“${name}”`);
-  const hidden = names.length - quoted.length;
-  const listed = joinConjunction(hidden > 0 ? [...quoted, `${hidden} more`] : quoted);
-  const who = names.length === 2 ? 'either' : 'any of them';
-  return `Served through ${listed} for callers who can use ${who}. They don't see this tool separately.`;
 }
 
 const MESSAGES = {
@@ -302,18 +386,39 @@ export function getPdmLinkRelations(tools: ToolConfig[]): PdmLinkRelation[] {
   return tools.flatMap((tool) => {
     if (tool.tool_type !== 'solidworks') return [];
     const config = tool.connection_config as Partial<SolidworksConnectionConfig>;
-    if (!config.pdm_tool_id) return [];
-    return [
-      {
-        solidworksToolId: tool.id,
-        solidworksToolName: tool.name,
-        solidworksEnabled: tool.enabled,
-        pdmToolId: config.pdm_tool_id,
-        allowWrite: tool.allow_write,
-        approvedFolderCount: config.pdm_approved_folders?.length ?? 0,
-      },
-    ];
+    return normalizePdmLinks(config, tool.allow_write).map((link) => ({
+      solidworksToolId: tool.id,
+      solidworksToolName: tool.name,
+      solidworksEnabled: tool.enabled,
+      pdmToolId: link.pdm_tool_id,
+      allowWrite: Boolean(tool.allow_write && link.allow_write),
+      approvedFolderCount: link.approved_folders.length,
+    }));
   });
+}
+
+export function normalizePdmLinks(
+  config: Partial<SolidworksConnectionConfig> | null | undefined,
+  fallbackAllowWrite = false,
+): SolidworksPdmLinkConfig[] {
+  if (Array.isArray(config?.pdm_links)) {
+    return config.pdm_links
+      .filter((link) => Boolean(link.pdm_tool_id))
+      .map((link) => ({
+        pdm_tool_id: link.pdm_tool_id,
+        allow_write: Boolean(link.allow_write),
+        approved_folders: link.approved_folders ?? [],
+      }));
+  }
+  return config?.pdm_tool_id
+    ? [
+        {
+          pdm_tool_id: config.pdm_tool_id,
+          allow_write: fallbackAllowWrite,
+          approved_folders: config.pdm_approved_folders ?? [],
+        },
+      ]
+    : [];
 }
 
 export function formatPdmSchedule(intervalHours: number | null | undefined): string {

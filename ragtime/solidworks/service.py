@@ -303,40 +303,47 @@ class SolidworksService:
             if operation.startswith("host."):
                 return self._error(operation, "unknown_operation", UNKNOWN_OPERATION_MESSAGE)
 
-            if operation.startswith("pdm."):
+            links = []
+            if operation.startswith("pdm.") or operation in ("describe", "status"):
                 try:
                     settings = await pdm_link.load_stored_pdm_settings(config)
                     if settings is not None:
-                        if not settings["enabled"]:
+                        if not settings["enabled"] and operation.startswith("pdm."):
                             raise pdm_link.PdmLinkError("no_link")
                         config = {
                             **config,
                             "allow_write": settings["allow_write"],
                             "connection_config": {
                                 **(config.get("connection_config") or {}),
-                                "pdm_tool_id": settings["pdm_tool_id"],
-                                "pdm_approved_folders": settings["pdm_approved_folders"],
+                                "pdm_links": settings["pdm_links"] if settings["enabled"] else [],
                             },
                         }
                 except pdm_link.PdmLinkError as exc:
-                    return self._error(operation, "pdm_not_linked", "The PDM tool is not linked.", {"reason": exc.reason})
+                    if operation.startswith("pdm."):
+                        return self._error(operation, "pdm_not_linked", "The PDM tool is not linked.", {"reason": exc.reason})
+                    config = {**config, "connection_config": {**(config.get("connection_config") or {}), "pdm_links": []}}
+                except Exception as exc:
+                    if operation not in ("describe", "status"):
+                        raise
+                    logger.warning("Could not read the stored SolidWorks settings for %s (%s); using the request config.", operation, type(exc).__name__)
 
             link = None
-            try:
-                link = await pdm_link.resolve_pdm_link(config)
-            except pdm_link.PdmLinkError as exc:
-                if operation.startswith("pdm.") and operation != "pdm.status":
-                    return self._error(operation, "pdm_not_linked", "The PDM tool is not linked.", {"reason": exc.reason})
-            except Exception:
-                if operation.startswith("pdm.") and operation != "pdm.status":
-                    raise
-            if operation in pdm_link.PDM_INDEX_OPERATIONS:
-                if link is None:
-                    return self._error(operation, "pdm_not_linked", "The PDM tool is not linked.", {"reason": "no_link"})
+            if operation.startswith("pdm.") or operation == "describe":
                 try:
-                    result = await pdm_link.execute_index_operation(config, link, operation, arguments or {})
+                    links = await pdm_link.resolve_pdm_links(config, require_any=operation not in ("describe", "pdm.status"))
+                except pdm_link.PdmLinkError as exc:
+                    if operation not in ("describe", "pdm.status"):
+                        return self._error(operation, "pdm_not_linked", "The PDM tool is not linked.", {"reason": exc.reason})
+                except Exception as exc:
+                    if operation not in ("describe", "pdm.status"):
+                        raise
+                    logger.warning("Could not resolve PDM links for %s (%s).", operation, type(exc).__name__)
+            if operation in pdm_link.PDM_INDEX_OPERATIONS:
+                try:
+                    result = await pdm_link.execute_index_operation(config, links, operation, arguments or {})
                 except pdm_link.PdmArgumentError as exc:
-                    return self._error(operation, "invalid_arguments", str(exc))
+                    details = {"field": "vault", "vaults": exc.vaults} if exc.vaults is not None else None
+                    return self._error(operation, "invalid_arguments", str(exc), details)
                 except Exception as exc:
                     frames = [(frame.filename, frame.lineno, frame.name) for frame in traceback.extract_tb(exc.__traceback__)]
                     logger.error("PDM index operation failed for tool %s, operation %s: %s; frames %s", config.get("id"), operation, type(exc).__name__, frames)
@@ -346,6 +353,17 @@ class SolidworksService:
                 response.update(ok=True, result=result)
                 return self._json(response)
 
+            if operation.startswith("pdm.") and (operation != "pdm.status" or "vault" in (arguments or {})):
+                try:
+                    link = pdm_link.select_pdm_link(links, (arguments or {}).get("vault"))
+                except pdm_link.PdmArgumentError as exc:
+                    details = {"field": "vault", "vaults": exc.vaults} if exc.vaults is not None else None
+                    return self._error(operation, "invalid_arguments", str(exc), details)
+            elif operation == "pdm.status" and len(links) == 1:
+                link = links[0]
+            if operation.startswith("pdm.") and arguments:
+                arguments = {k: v for k, v in arguments.items() if k != "vault"}
+
             cap = resolve_timeout_cap(config)
             if operation == "script.run":
                 cap = min(600, cap)
@@ -353,18 +371,20 @@ class SolidworksService:
             deadline = self.clock() + budget
             connection = config.get("connection_config") or {}
             allow_write = bool(config.get("allow_write", False))
+            if link is not None and operation.startswith("pdm."):
+                allow_write = allow_write and link.allow_write
             key = _tool_key(config)
             if operation in pdm_link.PDM_WRITE_OPERATIONS:
                 cached = self._cached_contract(key)
                 if not allow_write:
                     return await self._write_refused(operation, connection, cached)
-                if not connection.get("pdm_approved_folders"):
+                if link is None or not link.approved_folders:
                     return await self._no_folder_refused(operation, connection, cached)
 
             async def work(ticket):
                 if ticket.waited and self._remaining(deadline) < MIN_OPERATION_SECONDS:
                     return self._updating_error(operation, config)
-                return await self._execute_host(config, operation, arguments, connection, allow_write, key, link, deadline)
+                return await self._execute_host(config, operation, arguments, connection, allow_write, key, link, deadline, links)
 
             return await host_activity.run_call(host_key(config), max(0.0, self._remaining(deadline) - MIN_OPERATION_SECONDS), work)
         except HostUpdatingError:
@@ -382,7 +402,7 @@ class SolidworksService:
         except Exception:
             return self._error(safe_operation, "internal_error", "The operation failed; check the SolidWorks agent and the tool's connection settings.")
 
-    async def _execute_host(self, config, operation, arguments, connection, allow_write, key, link, deadline):
+    async def _execute_host(self, config, operation, arguments, connection, allow_write, key, link, deadline, links):
         transport = self.transport_factory(config)
         pdm_context = pdm_link.build_pdm_context(config, link, await pdm_link.resolve_actor_label()) if link and operation != "script.run" else None
 
@@ -394,8 +414,20 @@ class SolidworksService:
 
         if operation == "describe":
             response = await self._describe(transport, key, context(), self._remaining(deadline), config)
-            if link and response.get("ok"):
+            if links and response.get("ok"):
                 response["result"]["operations"].extend(copy.deepcopy(_PDM_OPERATIONS))
+                for entry in response["result"]["operations"]:
+                    if entry.get("name", "").startswith("pdm."):
+                        schema = entry.setdefault("arguments", {})
+                        schema.setdefault("properties", {})["vault"] = {
+                            "type": "string",
+                            "enum": [item.vault for item in links],
+                            "description": "Linked vault database name.",
+                        }
+                        if len(links) > 1 and entry["name"] not in ("pdm.status", "pdm.search"):
+                            required = schema.setdefault("required", [])
+                            if "vault" not in required:
+                                required.append("vault")
             if response.get("ok"):
                 response["result"]["scripts_enabled"] = bool(connection.get("allow_scripts", False))
             return self._json(response)
@@ -416,12 +448,14 @@ class SolidworksService:
             if denied is not None:
                 return denied
             entry = next(item for item in contract["result"]["operations"] if item.get("name") == operation)
-            if operation.startswith("pdm.") and entry.get("access") == "write" and not connection.get("pdm_approved_folders"):
+            if operation.startswith("pdm.") and entry.get("access") == "write" and (link is None or not link.approved_folders):
                 return await self._no_folder_refused(operation, connection, contract)
         remaining = self._remaining(deadline)
         if fetched and remaining < MIN_OPERATION_SECONDS:
             return self._error(operation, "operation_timeout", "The operation timed out; check the SolidWorks agent and the timeout.")
 
+        if operation == "pdm.status" and len(links) > 1 and link is None:
+            return await self._multi_pdm_status(config, arguments, connection, key, links, deadline, transport)
         request = build_request(operation, arguments, context())
         try:
             encode_request(request)
@@ -429,6 +463,12 @@ class SolidworksService:
             details = {"field": "source"} if operation == "script.run" else None
             return self._error(operation, "invalid_arguments", "The request is invalid or too large.", details)
         response = await self._call(transport, key, request, remaining, config)
+        if operation == "pdm.status" and response.get("ok"):
+            linked = response["result"].get("linked")
+            if link and isinstance(linked, dict):
+                linked = {**linked, "pdm_tool_id": link.tool_id, "tool_name": link.tool_name}
+                response["result"]["linked"] = linked
+            response["result"]["linked_vaults"] = [linked] if link and isinstance(linked, dict) else []
         if operation in ("model.export", "model.preview"):
             if response.get("ok"):
                 return await self._fetch_artifacts(response, transport, config, deadline)
@@ -436,6 +476,56 @@ class SolidworksService:
         if operation == "status" and response.get("ok"):
             response["result"]["scripts_enabled"] = bool(connection.get("allow_scripts", False))
             response["result"]["ragtime"] = await self._ragtime_status(config, connection)
+        return self._json(response)
+
+    async def _multi_pdm_status(self, config, arguments, connection, key, links, deadline, transport):
+        actor = await pdm_link.resolve_actor_label()
+        entries = [{"pdm_tool_id": link.tool_id, "tool_name": link.tool_name, "vault": link.vault, "problem": "unchecked"} for link in links]
+        result = None
+        response = None
+        for index, link in enumerate(links):
+            remaining = self._remaining(deadline)
+            if remaining <= 0:
+                if response is None:
+                    return self._error("pdm.status", "operation_timeout", "The operation timed out; check the SolidWorks agent and the timeout.")
+                break
+            budget = max(MIN_OPERATION_SECONDS, remaining / (len(links) - index))
+            context = self._context(connection, bool(config.get("allow_write")) and link.allow_write, budget)
+            context["pdm"] = pdm_link.build_pdm_context(config, link, actor)
+            request = build_request("pdm.status", arguments, context)
+            try:
+                current = await self._call(transport, key, request, min(budget, remaining), config)
+            except SolidworksTransportError as exc:
+                if response is None:
+                    raise
+                entries[index]["problem"] = "timeout" if exc.kind == "timeout" else "error"
+                break
+            if not current.get("ok"):
+                if response is None:
+                    return self._json(current)
+                error = current.get("error") or {}
+                code = error.get("code")
+                entries[index]["problem"] = "timeout" if code in ("timeout", "operation_timeout") else "busy" if code in ("busy", "host_busy") else "error"
+                break
+            current_result = current.get("result") or {}
+            linked = current_result.get("linked")
+            if isinstance(linked, dict):
+                entries[index] = {**linked, "pdm_tool_id": link.tool_id, "tool_name": link.tool_name}
+            if result is None:
+                response, result = current, current_result
+            else:
+                for view in current_result.get("views") or []:
+                    if view.get("vault", "").casefold() != link.vault.casefold():
+                        continue
+                    for existing in result.get("views") or []:
+                        if existing.get("vault", "").casefold() == view.get("vault", "").casefold():
+                            existing.update({k: view.get(k) for k in ("logged_in", "user")})
+            if isinstance(linked, dict) and linked.get("problem") in ("busy", "timeout"):
+                break
+        if response is None:
+            return self._error("pdm.status", "operation_timeout", "The operation timed out; check the SolidWorks agent and the timeout.")
+        response["result"]["linked"] = None
+        response["result"]["linked_vaults"] = entries
         return self._json(response)
 
     async def _fetch_artifacts(self, response, transport, config, deadline):
@@ -624,29 +714,20 @@ class SolidworksService:
 
     @staticmethod
     async def _ragtime_status(config: dict, connection: dict) -> dict:
-        """Ragtime-side facts from the stored tool. A failed read falls back to the request config."""
-        stored: dict | None
-        try:
-            stored = await pdm_link.load_stored_pdm_settings(config)
-        except pdm_link.PdmLinkError:
-            stored = {"enabled": False, "allow_write": False, "pdm_tool_id": None, "pdm_approved_folders": []}
-        except Exception as exc:
-            logger.warning("Could not read the stored SolidWorks settings for status (%s); using the request config.", type(exc).__name__)
-            stored = None
-        if stored is None:
-            stored = {
-                "enabled": True,
-                "allow_write": bool(config.get("allow_write", False)),
-                "pdm_tool_id": connection.get("pdm_tool_id"),
-                "pdm_approved_folders": connection.get("pdm_approved_folders") or [],
-            }
-        linked = bool(stored["enabled"]) and await pdm_link.vault_linked({"pdm_tool_id": stored["pdm_tool_id"]})
-        folders = list(stored["pdm_approved_folders"])
+        """Ragtime-side facts from the refreshed tool settings."""
+        links = pdm_link.links_of(config)
+        entries = []
+        for link in links:
+            linked = await pdm_link.vault_linked({"pdm_links": [link]})
+            entries.append({**link, "changes_enabled": linked and pdm_link.effective_link_write(config, link)})
+        linked = bool(links) and await pdm_link.vault_linked(config)
+        folders = list(links[0]["approved_folders"]) if len(links) == 1 else []
         return {
             "scripts_enabled": bool(connection.get("allow_scripts", False)),
             "vault_linked": linked,
-            "vault_changes_enabled": linked and bool(stored["allow_write"]) and bool(folders),
+            "vault_changes_enabled": any(entry["changes_enabled"] for entry in entries),
             "approved_folders": folders,
+            "linked_vaults": entries,
         }
 
     @staticmethod

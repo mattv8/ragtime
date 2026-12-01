@@ -15,6 +15,7 @@ from ragtime.indexer.repository import repository
 from ragtime.mcp.server import notify_tools_changed
 from ragtime.solidworks.host_activity import HostUpdatingError, host_activity, host_key
 from ragtime.solidworks.host_updater import host_updater
+from ragtime.solidworks.linking import links_of
 from ragtime.solidworks.pdm_link import PdmLink, build_pdm_context, normalize_vault_folder, resolve_actor_label, validate_approved_folders
 from ragtime.solidworks.pdm_rights import PdmToolNotFound, pdm_rights_service
 from ragtime.solidworks.protocol import build_request, encode_request
@@ -43,8 +44,14 @@ def _agent_failure(error: dict) -> NoReturn:
 
 async def _load(tool_id: str, pdm_tool_id: str) -> tuple[dict, ToolConfig]:
     tool = await repository.get_tool_config(tool_id)
-    if tool is None or tool.tool_type != ToolType.SOLIDWORKS or (tool.connection_config or {}).get("pdm_tool_id") != pdm_tool_id:
+    if tool is None or tool.tool_type != ToolType.SOLIDWORKS or not any(link["pdm_tool_id"] == pdm_tool_id for link in links_of(tool.model_dump())):
         _fail(409, "pdm_link_not_saved", _LINK_MESSAGE)
+    if not tool.allow_write and any(link["pdm_tool_id"] != pdm_tool_id and link["allow_write"] for link in links_of(tool.model_dump())):
+        _fail(
+            409,
+            "master_write_disabled",
+            "Vault writes are turned off at the tool level while another vault has changes enabled. Enable tool writes or turn off changes on other vaults first.",
+        )
     pdm = await repository.get_tool_config(pdm_tool_id)
     if pdm is None or pdm.tool_type != ToolType.SOLIDWORKS_PDM:
         _fail(409, "pdm_link_not_saved", _LINK_MESSAGE)
@@ -53,9 +60,9 @@ async def _load(tool_id: str, pdm_tool_id: str) -> tuple[dict, ToolConfig]:
     return copy.deepcopy(tool.model_dump()), copy.deepcopy(pdm)
 
 
-def _approval(config: dict, target: str) -> tuple[object, list[str], bool]:
-    connection = config.get("connection_config") or {}
-    old = connection.get("pdm_approved_folders")
+def _approval(config: dict, pdm_tool_id: str, target: str) -> tuple[object, list[str], bool]:
+    entry = next(link for link in links_of(config) if link["pdm_tool_id"] == pdm_tool_id)
+    old = entry["approved_folders"]
     try:
         folders = validate_approved_folders(old if old is not None else [])
         folded = target.casefold()
@@ -124,6 +131,7 @@ async def _create(config: dict, pdm_tool_id: str, target: str, pdm: ToolConfig) 
 def _security_state(config: dict, pdm: ToolConfig) -> tuple:
     connection = dict(config.get("connection_config") or {})
     connection.pop("pdm_approved_folders", None)
+    connection["pdm_links"] = [{"pdm_tool_id": link["pdm_tool_id"], "allow_write": link["allow_write"]} for link in links_of(config)]
     return (
         config.get("id"),
         config.get("name"),
@@ -149,7 +157,7 @@ async def create_sandbox(tool_id: str, pdm_tool_id: str, parent: str, name: str)
     target = parent + "\\" + name
     config, pdm = await _load(tool_id, pdm_tool_id)
     initial_security = _security_state(config, pdm)
-    old, approved, covered = _approval(config, target)
+    old, approved, covered = _approval(config, pdm_tool_id, target)
     try:
         rights = await pdm_rights_service.rights(config, pdm_tool_id, [parent], tool=pdm)
     except PdmToolNotFound:
@@ -167,14 +175,25 @@ async def create_sandbox(tool_id: str, pdm_tool_id: str, parent: str, name: str)
     db = await get_db()
     for attempt in range(2):
         count = await db.execute_raw(
-            """UPDATE tool_configs SET connection_config = jsonb_set(connection_config, '{pdm_approved_folders}', $1::jsonb, true),
-               allow_write = true, updated_at = CURRENT_TIMESTAMP WHERE id = $2 AND connection_config->'pdm_approved_folders' IS NOT DISTINCT FROM $3::jsonb
-               AND connection_config->>'pdm_tool_id' = $4 AND tool_type = 'solidworks' AND enabled = true AND updated_at = $5
+            """UPDATE tool_configs SET connection_config = jsonb_set(connection_config, '{pdm_links}',
+               COALESCE((SELECT jsonb_agg(CASE WHEN elem->>'pdm_tool_id' = $4
+                   THEN elem || jsonb_build_object('allow_write', true, 'approved_folders', $1::jsonb)
+                   ELSE elem END ORDER BY ord)
+                   FROM jsonb_array_elements(connection_config->'pdm_links') WITH ORDINALITY AS t(elem, ord)), '[]'::jsonb), true),
+               allow_write = true, updated_at = CURRENT_TIMESTAMP WHERE id = $2
+               AND tool_type = 'solidworks' AND enabled = true AND updated_at = $5
+               AND (allow_write = true OR NOT EXISTS (
+                   SELECT 1 FROM jsonb_array_elements(connection_config->'pdm_links') AS other
+                   WHERE other->>'pdm_tool_id' <> $4
+                   AND COALESCE((other->>'allow_write')::boolean, false) = true
+               ))
+               AND EXISTS (SELECT 1 FROM jsonb_array_elements(connection_config->'pdm_links') AS e
+                   WHERE e->>'pdm_tool_id' = $4 AND e->'approved_folders' IS NOT DISTINCT FROM $3::jsonb)
                AND EXISTS (SELECT 1 FROM tool_configs AS pdm WHERE pdm.id = $4 AND pdm.tool_type = 'solidworks_pdm'
                    AND pdm.enabled = true AND pdm.updated_at = $6 AND pdm.connection_config->>'database' = $7 FOR SHARE)""",
             json.dumps(approved),
             tool_id,
-            json.dumps(old) if "pdm_approved_folders" in (config.get("connection_config") or {}) else None,
+            json.dumps(old),
             pdm_tool_id,
             config["updated_at"],
             pdm.updated_at,
@@ -185,6 +204,7 @@ async def create_sandbox(tool_id: str, pdm_tool_id: str, parent: str, name: str)
             notify_tools_changed()
             solidworks_service._contracts.pop(tool_id, None)
             return {
+                "pdm_tool_id": pdm_tool_id,
                 "folder": target,
                 "created": created,
                 "covered": covered,
@@ -199,5 +219,5 @@ async def create_sandbox(tool_id: str, pdm_tool_id: str, parent: str, name: str)
                 _fail(409, "sandbox_conflict", "The tool settings changed while creating the sandbox. Try again.")
             if _security_state(config, pdm) != initial_security:
                 _fail(409, "sandbox_conflict", "The tool settings changed while creating the sandbox. Try again.")
-            old, approved, covered = _approval(config, target)
+            old, approved, covered = _approval(config, pdm_tool_id, target)
     _fail(409, "sandbox_conflict", "The tool settings changed while creating the sandbox. Try again.")

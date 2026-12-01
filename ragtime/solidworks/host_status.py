@@ -10,7 +10,7 @@ import paramiko
 
 from ragtime.core.tool_timeouts import resolve_effective_command_timeout
 from ragtime.solidworks.host_artifact import get_host_artifact
-from ragtime.solidworks.pdm_link import PdmLinkError, build_pdm_context, resolve_actor_label, resolve_pdm_link
+from ragtime.solidworks.pdm_link import PdmLinkError, build_pdm_context, resolve_actor_label, resolve_pdm_links
 from ragtime.solidworks.protocol import build_request
 from ragtime.solidworks.transport import SolidworksTransport, SolidworksTransportError, SshSolidworksTransport, _classify_failure
 
@@ -193,7 +193,7 @@ def _pdm_block(value: object) -> dict | None:
     views = _pdm_views(value.get("views"))
     if type(value.get("client_installed")) is not bool or (client_version is not None and not isinstance(client_version, str)) or views is None:
         return None
-    return {"client_installed": value["client_installed"], "client_version": client_version, "views": views, "linked": None}
+    return {"client_installed": value["client_installed"], "client_version": client_version, "views": views, "linked": None, "linked_vaults": []}
 
 
 def _ok_result(response: object, operation: str) -> dict | None:
@@ -307,37 +307,64 @@ class SolidworksHostStatusService:
         return status
 
     async def _add_pdm_views(self, config: dict, transport: SolidworksTransport, context: dict, status: dict, remaining: float) -> None:
-        """Replace the host's view facts with the linked vault's live state; a failure only adds a warning."""
+        """Merge live linked-vault facts within the remaining status budget."""
         pdm = status["pdm"]
+        deadline = time.monotonic() + remaining
+        pdm["linked"] = None
+        pdm["linked_vaults"] = []
         try:
-            link = await resolve_pdm_link(config)
+            links = await resolve_pdm_links(config, require_any=False)
         except PdmLinkError:
-            pdm["linked"] = None
             return
         except Exception as exc:
             # Logged by type only: the message or config may carry connection details.
             logger.warning("PDM link could not be resolved for the SolidWorks host status: %s", type(exc).__name__)
             status["warning"] = status["warning"] or PDM_VIEWS_WARNING
             return
-        views = None
-        if remaining >= 1:
+        linked_vaults = []
+        for index, link in enumerate(links):
+            rem = deadline - time.monotonic()
+            if rem < 1:
+                status["warning"] = status["warning"] or PDM_VIEWS_WARNING
+                break
+            vault_timeout = max(1, int(rem / (len(links) - index)))
             try:
                 actor = await resolve_actor_label()
                 pdm_context = build_pdm_context(config, link, actor)
+                call_context = {
+                    **context,
+                    "pdm": pdm_context,
+                    "allow_write": bool(config.get("allow_write", False)) and link.allow_write,
+                    "deadline_seconds": max(5, vault_timeout - 10) if vault_timeout >= 5 else max(1, vault_timeout - 2),
+                }
                 response = await transport.call(
-                    build_request("pdm.status", {}, {**context, "pdm": pdm_context}),
-                    timeout_seconds=int(remaining),
+                    build_request("pdm.status", {}, call_context),
+                    timeout_seconds=vault_timeout,
                 )
                 result = _ok_result(response, "pdm.status")
                 views = _pdm_views(result.get("views")) if result else None
+                linked = result.get("linked") if result else None
             except Exception:
                 views = None
-        if views is None:
-            status["warning"] = status["warning"] or PDM_VIEWS_WARNING
-            return
-        pdm["views"] = views
-        linked = result.get("linked") if result else None
-        pdm["linked"] = linked if isinstance(linked, dict) else None
+                linked = None
+            if (
+                views is None
+                or not isinstance(linked, dict)
+                or linked.get("problem") in ("busy", "timeout")
+                or (result and result.get("problem") in ("busy", "timeout"))
+            ):
+                status["warning"] = status["warning"] or PDM_VIEWS_WARNING
+                break
+            for view in views:
+                if view["logged_in"]:
+                    existing = next((i for i, item in enumerate(pdm["views"]) if item["vault"].casefold() == view["vault"].casefold()), None)
+                    if existing is None:
+                        pdm["views"].append(view)
+                    else:
+                        pdm["views"][existing] = view
+            linked_vaults.append({**linked, "pdm_tool_id": link.tool_id, "tool_name": link.tool_name})
+        pdm["linked_vaults"] = linked_vaults
+        pdm["linked"] = linked_vaults[0] if len(links) == 1 and linked_vaults else None
 
     async def test_connection(self, config: dict) -> tuple[bool, str, dict | None]:
         status = await self.host_status(config)
@@ -351,7 +378,10 @@ class SolidworksHostStatusService:
             "session_interactive": session["interactive"] if session else None,
         }
         pdm = status["pdm"]
-        linked = pdm["linked"] if pdm else None
+        logged_in = [item for item in pdm.get("linked_vaults", []) if item.get("logged_in") is True] if pdm else []
+        linked = logged_in[0] if len(logged_in) == 1 else None
+        if len(logged_in) > 1:
+            details["pdm_vaults"] = logged_in
         if linked and linked.get("logged_in") is True:
             details.update(
                 pdm_client_version=pdm["client_version"],

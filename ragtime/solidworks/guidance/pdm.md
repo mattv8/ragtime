@@ -1,6 +1,6 @@
 # PDM vault: search, live state, get latest, check-out and check-in
 
-The tool can be linked to one PDM vault. Two kinds of data are then available:
+The tool can be linked to multiple PDM vaults. Two kinds of data are then available:
 
 - **Index** (`pdm.search`, `pdm.lookup`): a snapshot of checked-in vault data. It can lag the vault.
   Use it to find files.
@@ -12,6 +12,7 @@ program on the Windows machine) supports them. Every one except `pdm.status` ans
 `pdm.search` and `pdm.lookup` appear only when a link resolves. An older SolidWorks agent answers `unknown_operation`;
 see the errors below.
 
+With one linked vault, `vault` is optional. With multiple linked vaults, pass `vault` (the vault database name from `describe` or `pdm.status`) to `pdm.lookup` and live operations other than `pdm.status`. Omitting it from `pdm.search` searches all linked vaults; `pdm.status` reports `linked_vaults`. A missing or unknown required vault returns `invalid_arguments` with the available names in `details.vaults`.
 ## Vault paths
 
 Prefer vault-relative paths that start with a backslash (`\13_Ragtime\Block1.SLDPRT`; a lone `\` is
@@ -31,7 +32,7 @@ Access: `index` reads the vault index, `read` asks the PDM client, `write` chang
 |---|---|---|---|
 | `pdm.search` | index | `query` (1-500 chars), `document_type?` (`SLDPRT`, `SLDASM`, `SLDDRW`), `limit?` (1-25, default 10) | `items` (`document_id`, `filename`, `document_type`, `part_number`, `description`, `revision`, `vault_paths`, `configurations`, `bom_count`, `match`), `index`, `note` |
 | `pdm.lookup` | index | one or more of `document_id`, `filename`, `part_number`; `document_type?`, `configuration?`, `limit?` (1-25), `offset?` (0-1,000), `detail?` (`summary` default, or `full`) | `items` (summary: `document_id`, `filename`, `document_type`, `part_number`, `description`, `revision`, `vault_paths`, `configuration_names`, `configuration_count`, `bom_count`, `matched_on`), `next_offset`, `index`, `note`, `truncated?` |
-| `pdm.status` | read | none | `client_installed`, `client_version`, `views`, `work_folder`, `linked` (`vault`, `root`, `logged_in`, `user`, `writes_enabled`, `approved_folders`, `problem`) or null |
+| `pdm.status` | read | `vault?` | `client_installed`, `client_version`, `views`, `work_folder`, `linked_vaults`, `linked` (`vault`, `root`, `logged_in`, `user`, `writes_enabled`, `approved_folders`, `problem`) or null |
 | `pdm.folder.list` | read | `path` (folder), `limit?`, `offset?`, `snapshot?` | paged `items`: `name`, `kind` (`file` or `folder`), `vault_path`, `latest_version`, `local_version`, `checked_out`; folders first |
 | `pdm.file.info` | read | `path` (file) | `vault_path`, `local_path`, `name`, `file_id`, `exists_locally`, `local_version`, `latest_version`, `checked_out`, `checked_out_by`, `checked_out_on`, `checked_out_here`, `checked_out_by_tool`, `workflow_state`, `in_approved_folder` |
 | `pdm.variables.get` | read | `path` (file), `configuration?` (default `@`, file level) | `configurations`, `configuration`, `variables` (`name`, `value`), only those with a value |

@@ -114,6 +114,40 @@ async function openRoot() {
 }
 
 describe('SolidWorksApprovedFolders', () => {
+  it('keeps IDs and references unique across two open scoped suggestions', async () => {
+    listChildren.mockResolvedValue({ items: TREE['\\'], total: TREE['\\'].length });
+    const { container } = render(
+      <>
+        {['pdm-a', 'pdm-b'].map((idScope) => (
+          <SolidWorksApprovedFolders
+            key={idScope}
+            idScope={idScope}
+            folders={[]}
+            vaultRoot={null}
+            suggestions={{ toolId: 'sw-a', pdmToolId: idScope }}
+            onChange={vi.fn()}
+          />
+        ))}
+      </>,
+    );
+    container.querySelectorAll<HTMLInputElement>('[data-sw-folder-input]').forEach((element) => {
+      fireEvent.click(element);
+    });
+    await waitFor(() => expect(container.querySelectorAll('[role="listbox"]')).toHaveLength(2));
+    const ids = Array.from(container.querySelectorAll('[id]'), (element) => element.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    container
+      .querySelectorAll('[aria-controls], [aria-describedby], [aria-labelledby], [for]')
+      .forEach((element) => {
+        for (const attribute of ['aria-controls', 'aria-describedby', 'aria-labelledby', 'for']) {
+          const value = element.getAttribute(attribute);
+          if (value)
+            value.split(/\s+/).forEach((id) => expect(document.getElementById(id)).not.toBeNull());
+        }
+      });
+    listChildren.mockReset();
+  });
+
   it('shows folder rights badges and defaults unchecked folders', () => {
     render(
       <SolidWorksApprovedFolders

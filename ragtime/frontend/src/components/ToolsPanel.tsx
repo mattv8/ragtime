@@ -946,8 +946,17 @@ export function ToolsPanel({
       current
         .filter((tool) => tool.id !== toolId)
         .map((tool) =>
-          tool.pdm_link?.tool_id === toolId
-            ? { ...tool, pdm_link: { ...tool.pdm_link, exists: false, enabled: false } }
+          tool.tool_type === 'solidworks'
+            ? {
+                ...tool,
+                pdm_link:
+                  tool.pdm_link?.tool_id === toolId
+                    ? { ...tool.pdm_link, exists: false, enabled: false }
+                    : tool.pdm_link,
+                pdm_links: tool.pdm_links?.map((link) =>
+                  link.tool_id === toolId ? { ...link, exists: false, enabled: false } : link,
+                ),
+              }
             : tool,
         ),
     );
@@ -991,8 +1000,17 @@ export function ToolsPanel({
       if (pdmTool) {
         setTools((current) =>
           current.map((tool) =>
-            tool.pdm_link?.tool_id === toolId
-              ? { ...tool, pdm_link: { ...tool.pdm_link, enabled: result.enabled } }
+            tool.tool_type === 'solidworks'
+              ? {
+                  ...tool,
+                  pdm_link:
+                    tool.pdm_link?.tool_id === toolId
+                      ? { ...tool.pdm_link, enabled: result.enabled }
+                      : tool.pdm_link,
+                  pdm_links: tool.pdm_links?.map((link) =>
+                    link.tool_id === toolId ? { ...link, enabled: result.enabled } : link,
+                  ),
+                }
               : tool,
           ),
         );

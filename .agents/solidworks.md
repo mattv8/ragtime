@@ -31,7 +31,9 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   "Agent updates" below).
 - Config: `SolidworksConnectionConfig` (`ragtime/indexer/models.py`) extends
   the SSH config. `_validate_solidworks_pdm_link` (`ragtime/indexer/routes.py`)
-  checks the link on create and update. Quick connect and tool deletion reuse
+  checks `pdm_links` on create and update: at most 10 links, no repeated tool,
+  and one link per distinct vault `database`. Legacy `pdm_tool_id` input is
+  converted to one link; on a tool with several links it is a 409. Quick connect and tool deletion reuse
   Windows Remote pairing (`WINDOWS_PAIRING_TOOL_TYPES`); deleting a tool never
   uninstalls the agent. The heartbeat is the SSH PowerShell check only; it does
   not prove the agent runs.
@@ -193,12 +195,17 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
 
 ## Safety invariants
 
-- Vault writes are gated on both sides; keep both. Ragtime reloads
-  `allow_write`, the link and the approved folders from the stored tool on
-  every `pdm.*` call (`load_stored_pdm_settings`) and refuses
-  `PDM_WRITE_OPERATIONS` early. The agent refuses `write` access without
-  `allow_write`, and targets outside the approved folders or with non-ASCII
-  paths, before any vault call.
+- Vault writes are gated on both sides; keep both. A link writes only when
+  `effective_write = tool.allow_write and link.allow_write and bool(link.approved_folders)`
+  (`effective_link_write`, `linking.py`). Ragtime reloads `allow_write` and
+  `pdm_links` from the stored tool on every `pdm.*` call
+  (`load_stored_pdm_settings`) and refuses `PDM_WRITE_OPERATIONS` early. The
+  agent refuses `write` access without `allow_write`, and targets outside the
+  approved folders or with non-ASCII paths, before any vault call.
+- Master and per-vault switches: `pdm_sandbox.py` changes one `pdm_links`
+  entry by key (`jsonb_agg`) and never the others. It refuses with 409
+  `master_write_disabled` while the tool-level `allow_write` is off and another
+  linked vault has `allow_write` on.
 - No delete, rename, move or workflow-state operation. A check-in covers one
   file, never its references. The comment prefix comes from
   `build_pdm_context`.
@@ -274,14 +281,16 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
 
 - Rule: `hidden_pdm_config_ids` (`ragtime/solidworks/linking.py`) hides a
   `solidworks_pdm` config when an enabled `solidworks` config in the same
-  candidate set links it through `connection_config.pdm_tool_id`. A PDM tool
-  that no SolidWorks tool links stays visible.
+  candidate set links it in `connection_config.pdm_links`. Every linked PDM
+  tool is hidden, not only the first. A PDM tool that no SolidWorks tool links
+  stays visible.
 - MCP: `get_available_tools` (`ragtime/mcp/tools.py`) applies the rule to the
   caller's route-selected, enabled configs. It covers the default route, group
   filters and custom routes. Health does not change it. The SolidWorks config
-  gets `pdm_link` (`id`, `name`, `description`, `skills`) and `pdm_link_name`
-  from the same set (`pdm_link_name` is kept for the description).
-- Skills: `tool_skill_lines` renders the PDM tool's enabled admin skills after
+  gets `pdm_links` (each `id`, `name`, `description`, `skills`), `pdm_link` only
+  when exactly one link resolves, and `pdm_link_name` from the same set
+  (`pdm_link_name` is kept for the description).
+- Skills: `tool_skill_lines` renders every linked PDM tool's enabled admin skills after
   the SolidWorks skills, under their PDM-owned URIs. `visible_skills`
   (`ragtime/mcp/skills.py`) registers those URIs whether or not the PDM
   definition is hidden. So `read_skill` and `resources/read` resolve them, and
@@ -289,7 +298,7 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   built-in is a SolidWorks skill and shows under the SolidWorks tool.
 - Chat: `_build_request_runtime_context` (`ragtime/rag/components.py`) applies
   the rule to the request's candidate configs (allowed IDs applied, and the
-  SolidWorks runtime tool present). It removes the hidden PDM tool's runtime
+  SolidWorks runtime tool present). It removes every hidden PDM tool's runtime
   tools and tool-skill entries, so `load_tool_skills` cannot re-add
   `search_<pdm>` or `lookup_<pdm>`. Its configs stay in the instruction loader,
   so the SolidWorks tool's PDM skill URIs resolve. The prompt
@@ -302,9 +311,11 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
 - Line order (`build_solidworks_tool_description`, `ragtime/solidworks/tool.py`):
   the prefix; the SolidWorks admin description; `Vault index: <PDM description>.`
   (SolidWorks text first; each trimmed to fit 1,499 characters); `Scripts: on.`
-  or `Scripts: off.`; `Vault changes: on in N approved folder(s).`,
-  `Vault changes: off.` or `No PDM vault linked.`; the linked sentence when a
-  PDM tool is linked; `Pinned to SolidWorks <version or any installed version>.`;
+  or `Scripts: off.`; `Vault changes: on in N approved folder(s).` or
+  `Vault changes: off.` for one link, `Linked PDM vaults: <name (changes in N
+  folders or read-only)>, ...` (three, then `and K more`) for several, or
+  `No PDM vault linked.`; the linked sentence (one vault names it, several add
+  `pass vault in pdm.* calls`); `Pinned to SolidWorks <version or any installed version>.`;
   then `Load the skills listed below before acting; call describe for argument
   schemas.`
 
@@ -378,8 +389,10 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   contract lists it and the tool is not in attach mode, because the copy routine
   needs `document.open`.
 - `status` returns `ragtime`, from `_ragtime_status` (the stored tool, not the
-  request): `scripts_enabled`, `vault_linked`, `vault_changes_enabled` and
-  `approved_folders`.
+  request): `scripts_enabled`, `vault_linked`, `vault_changes_enabled`,
+  `approved_folders` (only with one link, else `[]`) and `linked_vaults`, one
+  entry per link with `pdm_tool_id`, `allow_write`, `approved_folders` and
+  `changes_enabled`.
 
 ## Sandbox folders
 
@@ -390,8 +403,10 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   and must not end in a dot or a space (422 otherwise).
 - Order, and what each step may do:
   1. Validate the parent and name (422). Load the saved tool and PDM tool; the
-     link must match the stored `pdm_tool_id` (409 `pdm_link_not_saved`). A
-     disabled tool is 409 `tool_disabled`.
+     link must match one stored `pdm_links` entry's `pdm_tool_id` (409
+     `pdm_link_not_saved`). Tool-level `allow_write` off while another linked
+     vault has changes on is 409 `master_write_disabled`. A disabled tool is
+     409 `tool_disabled`.
   2. Compute the approval before any agent call (`_approval`). A target inside an
      approved folder is `covered` and the list stays as it is. A target that
      contains an approved folder, or fails `validate_approved_folders`, is 409
@@ -405,20 +420,21 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
      already exists) is 409 `sandbox_exists`. The route never approves an
      existing folder.
   5. Persist with one `UPDATE tool_configs` (`jsonb_set` on
-     `connection_config.pdm_approved_folders`, `allow_write = true`). The guard
-     compares `updated_at` on the tool and on the PDM tool, the link, the vault
-     database, the enabled flags and the approved list read in step 2. On zero
+     `connection_config.pdm_links`, rewriting only the entry whose `pdm_tool_id`
+     matches, and `allow_write = true`). The guard compares `updated_at` on the
+     tool and on the PDM tool, the enabled flags, the vault database, the
+     entry's approved list read in step 2, and the master rule from step 1. On zero
      rows it reloads, checks that security state (not the approved list) is
      unchanged, recomputes the approval and retries once without a second create.
-     Then 409 `sandbox_conflict`. The statement never rewrites
-     `connection_config`, because it holds encrypted fields.
+     Then 409 `sandbox_conflict`. The statement changes only the `pdm_links` path,
+     never the whole `connection_config`, because it holds encrypted fields.
   6. On success: `invalidate_settings_cache()`, `notify_tools_changed()`, and the
      cached contract for the tool is dropped (`solidworks_service._contracts`).
 - Agent failures: `host_not_running` and `host_updating` are 503, `timeout` is
   504 (`operation_timeout`), anything else is 502 `pdm_error` with the agent
   message (at most 1,024 characters). Error body: `{"detail": {"code",
   "message", "missing"?}}`.
-- Success: `{folder, created, covered, approved_folders, allow_write,
+- Success: `{pdm_tool_id, folder, created, covered, approved_folders, allow_write,
   scripts_enabled}`. `scripts_enabled` is read only; the route never changes
   `allow_scripts`.
 - The UI (`SolidWorksPdmSandboxSetup.tsx`) maps the error codes to form text.
@@ -427,10 +443,36 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
 
 ## PDM link
 
-- `connection_config.pdm_tool_id` links one `solidworks_pdm` tool. Its
-  `database` is the vault name sent to the agent, and its index serves
-  `pdm.search` and `pdm.lookup`. Without an enabled link, every `pdm.*`
-  operation except `pdm.status` answers `pdm_not_linked`.
+- `connection_config.pdm_links` is a list of `{pdm_tool_id, allow_write,
+  approved_folders}`, at most 10 (`MAX_LINKED_PDM_TOOLS`), with one link per
+  distinct vault `database`. `links_of` still reads the legacy flat
+  `pdm_tool_id` / `pdm_approved_folders` pair when `pdm_links` is absent.
+  The migration `prisma/migrations/20261201000000_migrate_solidworks_pdm_links`
+  moves that pair into one entry with pure JSONB SQL.
+- Each linked `solidworks_pdm` tool's `database` is the vault name sent to the
+  agent, and its index serves `pdm.search` and `pdm.lookup`. Disabled or
+  missing links are skipped. When none is enabled, every `pdm.*` operation
+  except `pdm.status` answers `pdm_not_linked`.
+- Multi-vault routing (`service.py`, `select_pdm_link` and
+  `execute_index_operation` in `pdm_link.py`):
+  - `describe` adds `vault` to each linked `pdm.*` schema as an enum of the
+    database names. With one link `vault` stays optional; with several it is
+    required on every `pdm.*` operation except `pdm.status` and `pdm.search`.
+  - `pdm.lookup` and live `pdm.*` operations match `vault` strictly, ignoring
+    case, against a linked database name. A missing or unknown value is
+    `invalid_arguments` with `details.vaults`. Ragtime strips `vault` before
+    forwarding, so the Windows agent never receives it.
+  - `pdm.search` takes an optional `vault`. Without it, the linked vaults are
+    searched in turn and merged by rank (round-robin); each item carries its
+    `vault` and `tool`. A failed vault is listed under `unavailable` and the
+    others still answer.
+  - `pdm.status` aggregates every link under bounded per-vault deadlines and
+    returns `linked_vaults`, with `problem` (`timeout`, `busy` or `error`) on a
+    vault that did not answer. `host_status` reports the same `linked_vaults`.
+    With `vault`, `pdm.status` checks one link.
+- Hiding: every linked PDM tool is hidden from Chat and MCP tool lists by
+  `hidden_pdm_config_ids`, and its admin skills stay resolvable under their
+  PDM-owned URIs (see "Linked pair").
 - The PDM tool's SQL login is for indexing only. The agent's `pdm.*`
   operations log in with `LoginAuto` as the vault-view user of the Windows
   account; that is the only PDM identity for vault files. Ragtime stores no

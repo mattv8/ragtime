@@ -3,6 +3,7 @@
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
+from ragtime.solidworks.linking import effective_link_write, links_of
 from ragtime.solidworks.service import solidworks_service
 
 _DESCRIPTION_MAX_LENGTH = 1499
@@ -27,33 +28,47 @@ def build_solidworks_tool_name(safe_name: str) -> str:
 def build_solidworks_tool_description(config: dict) -> str:
     prefix = (
         "Read SolidWorks model data (features, sketches, dimensions, mates, components, "
-        f"properties, mass properties) from '{config.get('name', 'Unknown')}' as JSON."
+        f"properties, mass properties) from '{str(config.get('name', 'Unknown'))[:100]}' as JSON."
     )
     connection = config.get("connection_config") or {}
     version = connection.get("solidworks_version")
-    linked = bool(connection.get("pdm_tool_id"))
-    folders = connection.get("pdm_approved_folders") or []
-    vault_changes = linked and config.get("allow_write") and folders
-    access = f"Vault changes: on in {len(folders)} approved folder(s)." if vault_changes else "Vault changes: off." if linked else "No PDM vault linked."
-    pdm_description = (
-        f" Linked to PDM vault '{config.get('pdm_link_name') or 'Unknown'}': find files with pdm.lookup and pdm.search, check state, get latest, check out and check in."
-        if linked
-        else ""
-    )
+    configured_links = links_of(config)
+    resolved_links = config.get("pdm_links") or ([config["pdm_link"]] if config.get("pdm_link") else [])
+    resolved_by_id = {str(link.get("id")): link for link in resolved_links if link.get("id")}
+    pdm_description = ""
+    if len(configured_links) == 1:
+        link = configured_links[0]
+        resolved = resolved_by_id.get(link["pdm_tool_id"]) or (resolved_links[0] if resolved_links else {})
+        name = (resolved.get("vault") or config.get("pdm_link_name") or resolved.get("name") or "Unknown")[:100]
+        access = f"Vault changes: on in {len(link['approved_folders'])} approved folder(s)." if effective_link_write(config, link) else "Vault changes: off."
+        pdm_description = f" Linked to PDM vault '{name}': find files with pdm.lookup and pdm.search, check state, get latest, check out and check in."
+    elif configured_links:
+        summaries = []
+        for link in configured_links[:3]:
+            resolved = resolved_by_id.get(link["pdm_tool_id"], {})
+            name = str(resolved.get("vault") or resolved.get("name") or "Unknown")[:40]
+            permission = f"changes in {len(link['approved_folders'])} folders" if effective_link_write(config, link) else "read-only"
+            summaries.append(f"{name} ({permission})")
+        more = f", and {len(configured_links) - 3} more" if len(configured_links) > 3 else ""
+        access = f"Linked PDM vaults: {', '.join(summaries)}{more}."
+        pdm_description = " Find files with pdm.lookup and pdm.search; pass vault in pdm.* calls."
+    else:
+        access = "No PDM vault linked."
     suffix = (
         f" Scripts: {'on' if connection.get('allow_scripts') else 'off'}. {access}{pdm_description}"
-        f" Pinned to SolidWorks {version if version is not None else 'any installed version'}. "
+        f" Pinned to SolidWorks {str(version)[:100] if version is not None else 'any installed version'}. "
         "Load the skills listed below before acting; call describe for argument schemas."
     )
     parts = []
     available = max(0, _DESCRIPTION_MAX_LENGTH - len(prefix) - len(suffix))
-    for label, text in (("", config.get("description")), ("Vault index: ", (config.get("pdm_link") or {}).get("description"))):
+    descriptions = [("", config.get("description")), *(("Vault index: ", link.get("description")) for link in resolved_links)]
+    for label, text in descriptions:
         text = (text or "").strip().rstrip(".")
         if text and available > len(label) + 2:
             part = f" {label}{text[: available - len(label) - 2]}."
             parts.append(part)
             available -= len(part)
-    return prefix + "".join(parts) + suffix
+    return (prefix + "".join(parts) + suffix)[:_DESCRIPTION_MAX_LENGTH]
 
 
 def create_solidworks_tool(config: dict, safe_name: str) -> StructuredTool:

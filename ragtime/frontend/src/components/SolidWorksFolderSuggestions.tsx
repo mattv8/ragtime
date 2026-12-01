@@ -4,6 +4,7 @@ import { isWithinFolder, vaultFolderKey } from '../utils/solidworksPdmLink';
 
 export const LISTBOX_ID = 'solidworks-pdm-folder-listbox';
 const OPTION_ID_PREFIX = 'solidworks-pdm-folder-option-';
+export const scopedId = (base: string, scope?: string) => (scope ? `${base}-${scope}` : base);
 
 export type SuggestionState =
   | 'approved'
@@ -90,15 +91,16 @@ export function describeSuggestion(folder: PdmFolderChild, approved: string[]): 
 }
 
 /** A stable, unique element id per folder: every character outside [a-z0-9] is hex-escaped. */
-export function suggestionOptionId(vaultPath: string): string {
+export function suggestionOptionId(vaultPath: string, idScope?: string): string {
   const escaped = vaultFolderKey(vaultPath).replace(
     /[^a-z0-9]/g,
     (char) => `_${char.charCodeAt(0).toString(16)}`,
   );
-  return `${OPTION_ID_PREFIX}${escaped}`;
+  return scopedId(`${OPTION_ID_PREFIX}${escaped}`, idScope);
 }
 
 interface SolidWorksFolderSuggestionsProps {
+  idScope?: string;
   parent: string;
   prefix: string;
   suggestions: FolderSuggestion[];
@@ -112,6 +114,7 @@ interface SolidWorksFolderSuggestionsProps {
 
 /** The suggestion popup of the approved-folders combobox. Focus always stays in the input. */
 export function SolidWorksFolderSuggestions({
+  idScope,
   parent,
   prefix,
   suggestions,
@@ -124,7 +127,7 @@ export function SolidWorksFolderSuggestions({
 }: SolidWorksFolderSuggestionsProps) {
   return (
     <div
-      id="solidworks-pdm-folder-suggest"
+      id={scopedId('solidworks-pdm-folder-suggest', idScope)}
       className="sw-suggest"
       aria-busy={busy || undefined}
       onMouseDown={(event) => event.preventDefault()}
@@ -135,7 +138,7 @@ export function SolidWorksFolderSuggestions({
             Folders in <code>{parent}</code>
           </p>
           <ul
-            id={LISTBOX_ID}
+            id={scopedId(LISTBOX_ID, idScope)}
             role="listbox"
             aria-label={`Vault folders in ${parent}`}
             className="sw-suggest-list"
@@ -144,6 +147,7 @@ export function SolidWorksFolderSuggestions({
               <SuggestionOption
                 key={vaultFolderKey(suggestion.folder.vault_path)}
                 suggestion={suggestion}
+                idScope={idScope}
                 prefixLength={prefix.length}
                 active={index === activeIndex}
                 onChoose={onChoose}
@@ -154,14 +158,18 @@ export function SolidWorksFolderSuggestions({
         </>
       )}
       {message && (
-        <p id="solidworks-pdm-folder-suggest-message" className="sw-suggest-status">
+        <p
+          id={scopedId('solidworks-pdm-folder-suggest-message', idScope)}
+          className="sw-suggest-status"
+        >
           {busy && <span className="rc-polling-indicator" aria-hidden="true" />}
           <span>{message}</span>
         </p>
       )}
       {onRetry && (
         <button
-          id="solidworks-pdm-folder-suggest-retry"
+          id={scopedId('solidworks-pdm-folder-suggest-retry', idScope)}
+          data-sw-suggest-retry="true"
           type="button"
           className="btn btn-secondary btn-sm"
           onClick={onRetry}
@@ -174,12 +182,14 @@ export function SolidWorksFolderSuggestions({
 }
 
 function SuggestionOption({
+  idScope,
   suggestion,
   prefixLength,
   active,
   onChoose,
   onOpen,
 }: {
+  idScope?: string;
   suggestion: FolderSuggestion;
   prefixLength: number;
   active: boolean;
@@ -189,7 +199,7 @@ function SuggestionOption({
   const { folder, state, badge, tone, description, selectable, canOpen } = suggestion;
   return (
     <li
-      id={suggestionOptionId(folder.vault_path)}
+      id={suggestionOptionId(folder.vault_path, idScope)}
       role="option"
       className="sw-suggest-option"
       aria-selected={active}
