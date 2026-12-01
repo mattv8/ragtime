@@ -39,10 +39,18 @@ def _always_sections(skills: list[SkillRecord]) -> list[str]:
     return [f"### {skill['name']}\n{skill['content'].strip()}" for skill in skills]
 
 
-def tool_skill_lines(config: dict[str, Any]) -> str:
+def _skill_owners(config: dict) -> list[dict]:
     owners = [config]
-    if config.get("pdm_link"):
-        owners.append(config["pdm_link"])
+    seen = {config.get("id")}
+    for owner in config.get("pdm_links") or ([config["pdm_link"]] if config.get("pdm_link") else []):
+        if owner.get("id") not in seen:
+            owners.append(owner)
+            seen.add(owner.get("id"))
+    return owners
+
+
+def tool_skill_lines(config: dict[str, Any]) -> str:
+    owners = _skill_owners(config)
     skills = [(owner, skill) for owner in owners for skill in owner.get("skills") or []]
     if not skills:
         return ""
@@ -70,7 +78,7 @@ def visible_skills(definitions: list[Any], route_id: str | None, route_skills: l
         config = definition.tool_config
         if not config.get("id"):
             continue
-        for owner in (config, config.get("pdm_link") or {}):
+        for owner in _skill_owners(config):
             if not owner.get("id"):
                 continue
             for skill in owner.get("skills") or []:

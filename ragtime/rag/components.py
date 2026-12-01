@@ -286,6 +286,7 @@ from ragtime.rag.tool_skills import (
 from ragtime.rag.userspace_window_validator import find_cross_origin_window_access
 from ragtime.skills.chat_tool import build_read_skill_tool
 from ragtime.skills.contract import READ_SKILL_TOOL_NAME
+from ragtime.solidworks.linking import links_of
 from ragtime.tools import get_all_tools, get_enabled_tools
 from ragtime.tools.chart import (
     CHAT_CHART_DESCRIPTION_SUFFIX,
@@ -5198,10 +5199,13 @@ class RAGComponents:
     async def _create_solidworks_tool(self, config: dict, tool_name: str, _tool_id: str):
         from ragtime.solidworks.tool import create_solidworks_tool
 
-        linked_id = (config.get("connection_config") or {}).get("pdm_tool_id")
-        linked = await repository.get_tool_config(linked_id) if linked_id else None
-        link_name = linked.name if linked and linked.tool_type.value == "solidworks_pdm" and linked.enabled else None
-        return create_solidworks_tool({**config, "pdm_link_name": link_name, "pdm_link": None}, tool_name)
+        resolved = []
+        for link in links_of(config):
+            linked = await repository.get_tool_config(link["pdm_tool_id"])
+            if linked and linked.tool_type.value == "solidworks_pdm" and linked.enabled:
+                resolved.append({"id": link["pdm_tool_id"], "name": linked.name, "vault": (getattr(linked, "connection_config", None) or {}).get("database")})
+        single = resolved[0] if len(resolved) == 1 else None
+        return create_solidworks_tool({**config, "pdm_links": resolved, "pdm_link_name": single["name"] if single else None, "pdm_link": single}, tool_name)
 
     async def _create_http_api_tool(self, config: dict, tool_name: str, tool_id: str):
         """Create an HTTP API request tool from config."""
@@ -16007,9 +16011,16 @@ class RAGComponents:
             for config in candidates:
                 if config.get("tool_type") != "solidworks" or not config.get("enabled", True):
                     continue
-                linked = pdm_by_id.get(str((config.get("connection_config") or {}).get("pdm_tool_id")))
+                linked = [
+                    {**pdm_by_id[link["pdm_tool_id"]], "vault": (pdm_by_id[link["pdm_tool_id"]].get("connection_config") or {}).get("database")}
+                    for link in links_of(config)
+                    if link["pdm_tool_id"] in pdm_by_id
+                ]
                 if linked:
-                    description = build_solidworks_tool_description({**config, "pdm_link_name": linked.get("name"), "pdm_link": linked})
+                    single = linked[0] if len(linked) == 1 else None
+                    description = build_solidworks_tool_description(
+                        {**config, "pdm_links": linked, "pdm_link_name": single.get("name") if single else None, "pdm_link": single}
+                    )
                     descriptions.update({name: description for name in self._derive_config_tool_names(config)})
             runtime_tools = [
                 self._clone_structured_tool(tool, description=descriptions[tool.name]) if getattr(tool, "name", "") in descriptions else tool
@@ -16040,7 +16051,7 @@ class RAGComponents:
                 or str(config.get("id")) in linked_hidden_ids
                 and any(
                     item.get("tool_type") == "solidworks"
-                    and (item.get("connection_config") or {}).get("pdm_tool_id") == config.get("id")
+                    and any(link["pdm_tool_id"] == config.get("id") for link in links_of(item))
                     and item.get("id") in instruction_skill_runnable_ids
                     for item in self._tool_configs or []
                 )
@@ -16201,12 +16212,14 @@ class RAGComponents:
 
         if mode == "chat":
             by_id = {str(config.get("id")): config for config in candidate_tool_configs}
-            filtered_tool_configs = [
-                {**config, "pdm_link": by_id.get(str((config.get("connection_config") or {}).get("pdm_tool_id")))}
-                if config.get("tool_type") == "solidworks"
-                else config
-                for config in filtered_tool_configs
-            ]
+            for index, config in enumerate(filtered_tool_configs):
+                if config.get("tool_type") == "solidworks":
+                    linked = [
+                        by_id[link["pdm_tool_id"]]
+                        for link in links_of(config)
+                        if link["pdm_tool_id"] in by_id and by_id[link["pdm_tool_id"]].get("enabled", True)
+                    ]
+                    filtered_tool_configs[index] = {**config, "pdm_links": linked, "pdm_link": linked[0] if len(linked) == 1 else None}
 
         instruction_skill_loader_available = any(
             getattr(tool, "name", "") == READ_SKILL_TOOL_NAME and (getattr(tool, "metadata", None) or {}).get("instruction_skill_loader") is True

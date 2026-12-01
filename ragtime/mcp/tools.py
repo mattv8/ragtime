@@ -43,6 +43,7 @@ from ragtime.rag.components import (
     search_http_api_catalog_entries,
     serialize_knowledge_search_payload,
 )
+from ragtime.solidworks.linking import links_of
 from ragtime.solidworks.service import resolve_timeout_cap as resolve_solidworks_timeout_cap
 from ragtime.solidworks.tool import (
     SOLIDWORKS_TOOL_INPUT_SCHEMA,
@@ -532,16 +533,24 @@ class MCPToolAdapter:
             if config.get("tool_type") == "solidworks":
                 from ragtime.indexer.repository import repository
 
-                linked_id = (config.get("connection_config") or {}).get("pdm_tool_id")
-                linked = await repository.get_tool_config(linked_id) if linked_id else None
-                link_name = linked.name if linked and linked.tool_type == "solidworks_pdm" and linked.enabled else None
-                linked_config = configs_by_id.get(str(linked_id))
-                pdm_link = (
-                    {key: linked_config.get(key) for key in ("id", "name", "description", "skills")}
-                    if link_name and linked_config and linked_config.get("enabled", True)
-                    else None
-                )
-                config = {**config, "pdm_link_name": link_name, "pdm_link": pdm_link}
+                resolved_pdm_links = []
+                for link in links_of(config):
+                    linked_id = link["pdm_tool_id"]
+                    linked = await repository.get_tool_config(linked_id)
+                    if not linked or linked.tool_type != "solidworks_pdm" or not linked.enabled:
+                        continue
+                    linked_config = configs_by_id.get(str(linked_id)) or {}
+                    resolved_pdm_links.append(
+                        {
+                            "id": linked_id,
+                            "name": linked.name,
+                            "vault": (getattr(linked, "connection_config", None) or {}).get("database"),
+                            "description": linked_config.get("description"),
+                            "skills": linked_config.get("skills") or [],
+                        }
+                    )
+                single = resolved_pdm_links[0] if len(resolved_pdm_links) == 1 else None
+                config = {**config, "pdm_links": resolved_pdm_links, "pdm_link_name": single["name"] if single else None, "pdm_link": single}
             tool_id = config.get("id", "")
             tool_type = config.get("tool_type", "")
             enabled = config.get("enabled", True)

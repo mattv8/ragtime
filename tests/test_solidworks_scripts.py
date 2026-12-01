@@ -161,7 +161,6 @@ def test_disabled_protection_forwards_script_with_context_and_timeout(cap, timeo
         config["timeout_max_seconds"] = cap
     with (
         patch("ragtime.content_protection.service.load_config", new_callable=AsyncMock, return_value=SimpleNamespace(enabled=False)),
-        patch("ragtime.solidworks.pdm_link.resolve_pdm_link", new_callable=AsyncMock, return_value=None),
     ):
         result = json.loads(asyncio.run(service.execute(config, "script.run", {"source": "x" * 16384, "purpose": "build"}, timeout)))
     if expected is None:
@@ -184,7 +183,7 @@ def test_mcp_annotations(write, scripts):
         tool_config={
             "tool_type": "solidworks",
             "allow_write": write,
-            "connection_config": {"allow_scripts": scripts, "pdm_approved_folders": [r"\Design"]},
+            "connection_config": {"allow_scripts": scripts, "pdm_links": [{"pdm_tool_id": "pdm", "allow_write": True, "approved_folders": [r"\Design"]}]},
         },
         execute_fn=AsyncMock(),
     )

@@ -1700,8 +1700,7 @@ No tools configured. Answer from indexed knowledge sources only (code, documenta
             line += f": {description}"
         tool_lines.append(line)
         skill_owners = [config]
-        if config.get("pdm_link"):
-            skill_owners.append(config["pdm_link"])
+        skill_owners.extend(config.get("pdm_links") or ([config["pdm_link"]] if config.get("pdm_link") else []))
         for skill_owner, instruction_skill in ((owner, skill) for owner in skill_owners for skill in owner.get("skills") or []):
             skill_mode = instruction_skill["mode"]
             if skill_mode != SKILL_MODE_ALWAYS and not (skill_mode == SKILL_MODE_ON_DEMAND and instruction_skill_loader_available):

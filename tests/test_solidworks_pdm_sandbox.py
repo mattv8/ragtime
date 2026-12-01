@@ -48,8 +48,16 @@ class FakeTransport:
 @pytest.fixture
 def setup(monkeypatch):
     stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    config = {"id": "sw", "name": "SW", "enabled": True, "updated_at": stamp, "connection_config": {"pdm_tool_id": "pdm", "pdm_approved_folders": []}}
-    sw = SimpleNamespace(tool_type=ToolType.SOLIDWORKS, enabled=True, connection_config=config["connection_config"], model_dump=lambda: config)
+    config = {
+        "id": "sw",
+        "name": "SW",
+        "enabled": True,
+        "updated_at": stamp,
+        "connection_config": {"pdm_links": [{"pdm_tool_id": "pdm", "allow_write": False, "approved_folders": []}]},
+    }
+    sw = SimpleNamespace(
+        tool_type=ToolType.SOLIDWORKS, enabled=True, allow_write=False, connection_config=config["connection_config"], model_dump=lambda: config
+    )
     pdm = SimpleNamespace(id="pdm", name="Vault", enabled=True, updated_at=stamp, tool_type=ToolType.SOLIDWORKS_PDM, connection_config={"database": "vault"})
     monkeypatch.setattr(sandbox.repository, "get_tool_config", AsyncMock(side_effect=lambda key: sw if key == "sw" else pdm))
     transport = FakeTransport()
@@ -68,6 +76,7 @@ async def test_create_approves_and_invalidates(setup):
     config, _, transport, db, settings, notify = setup
     result = await sandbox.create_sandbox("sw", "pdm", "\\Parent", "Sandbox")
     assert result == {
+        "pdm_tool_id": "pdm",
         "folder": "\\Parent\\Sandbox",
         "created": True,
         "covered": False,
@@ -85,16 +94,35 @@ async def test_create_approves_and_invalidates(setup):
     assert (tool_id, json.loads(old), pdm_id, sw_updated, pdm_updated, database) == ("sw", [], "pdm", config["updated_at"], config["updated_at"], "vault")
     for predicate in (
         "jsonb_set(connection_config",
-        "connection_config->'pdm_approved_folders' IS NOT DISTINCT FROM $3::jsonb",
-        "connection_config->>'pdm_tool_id' = $4",
+        "e->'approved_folders' IS NOT DISTINCT FROM $3::jsonb",
+        "e->>'pdm_tool_id' = $4",
+        "jsonb_agg(CASE WHEN elem->>'pdm_tool_id' = $4",
+        "ELSE elem END ORDER BY ord",
         "enabled = true AND updated_at = $5",
         "pdm.id = $4",
         "pdm.enabled = true AND pdm.updated_at = $6",
         "pdm.connection_config->>'database' = $7",
+        "other->>'pdm_tool_id' <> $4",
     ):
         assert predicate in query
     settings.assert_called_once()
     notify.assert_called_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("sibling_write", [False, True])
+async def test_master_write_guard_for_sibling(setup, sibling_write):
+    config, _, transport, db, _, _ = setup
+    config["connection_config"]["pdm_links"].append({"pdm_tool_id": "other", "allow_write": sibling_write, "approved_folders": []})
+    if sibling_write:
+        with pytest.raises(HTTPException) as exc:
+            await sandbox.create_sandbox("sw", "pdm", "\\Parent", "Sandbox")
+        assert exc.value.status_code == 409
+        assert cast(Any, exc.value.detail)["code"] == "master_write_disabled"
+        assert not transport.requests
+        db.execute_raw.assert_not_awaited()
+    else:
+        assert (await sandbox.create_sandbox("sw", "pdm", "\\Parent", "Sandbox"))["created"]
 
 
 @pytest.mark.anyio
@@ -116,7 +144,7 @@ async def test_existing_folder_is_never_approved(setup):
 @pytest.mark.anyio
 async def test_covered_folder_is_still_created(setup):
     config, _, transport, _, _, _ = setup
-    config["connection_config"]["pdm_approved_folders"] = ["\\Parent"]
+    config["connection_config"]["pdm_links"][0]["approved_folders"] = ["\\Parent"]
     result = await sandbox.create_sandbox("sw", "pdm", "\\Parent", "Sandbox")
     assert result["covered"] is True
     assert result["approved_folders"] == ["\\Parent"]
@@ -126,7 +154,7 @@ async def test_covered_folder_is_still_created(setup):
 @pytest.mark.anyio
 async def test_overlap_rejected_before_agent(setup):
     config, _, transport, _, _, _ = setup
-    config["connection_config"]["pdm_approved_folders"] = ["\\Parent\\Sandbox\\Child"]
+    config["connection_config"]["pdm_links"][0]["approved_folders"] = ["\\Parent\\Sandbox\\Child"]
     with pytest.raises(HTTPException) as exc:
         await sandbox.create_sandbox("sw", "pdm", "\\Parent", "Sandbox")
     assert isinstance(exc.value.detail, dict)
@@ -144,7 +172,7 @@ async def test_missing_rights_and_unsaved_link(setup):
     assert isinstance(exc.value.detail, dict)
     assert cast(Any, exc.value.detail)["missing"] == ["add_folders"]
     assert len(transport.requests) == 1
-    sw.connection_config["pdm_tool_id"] = "other"
+    sw.connection_config["pdm_links"][0]["pdm_tool_id"] = "other"
     with pytest.raises(HTTPException) as exc:
         await sandbox.create_sandbox("sw", "pdm", "\\Parent", "Sandbox")
     assert isinstance(exc.value.detail, dict)
@@ -182,7 +210,7 @@ async def test_retry_merges_or_rejects_new_folder(setup, overlap):
 
     async def update(*args):
         if db.execute_raw.await_count == 1:
-            config["connection_config"]["pdm_approved_folders"] = ["\\Parent\\Sandbox\\Child" if overlap else "\\Other"]
+            config["connection_config"]["pdm_links"][0]["approved_folders"] = ["\\Parent\\Sandbox\\Child" if overlap else "\\Other"]
             return 0
         return 1
 
@@ -215,6 +243,49 @@ async def test_changed_vault_conflicts_after_creation(setup):
     assert [request["context"]["pdm"]["vault"] for request in transport.requests] == ["vault", "vault"]
     settings.assert_not_called()
     notify.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_other_vault_approval_change_retries_without_changing_it(setup):
+    config, _, _, db, _, _ = setup
+    other = {"pdm_tool_id": "other", "allow_write": False, "approved_folders": ["\\A"]}
+    config["connection_config"]["pdm_links"].insert(0, other)
+
+    async def update(*args):
+        if db.execute_raw.await_count == 1:
+            other["approved_folders"] = ["\\A", "\\B"]
+            return 0
+        return 1
+
+    db.execute_raw.side_effect = update
+    result = await sandbox.create_sandbox("sw", "pdm", "\\Parent", "Sandbox")
+    assert result["pdm_tool_id"] == "pdm"
+    assert other == {"pdm_tool_id": "other", "allow_write": False, "approved_folders": ["\\A", "\\B"]}
+    assert db.execute_raw.await_count == 2
+    query = db.execute_raw.await_args.args[0]
+    assert "ELSE elem END ORDER BY ord" in query
+    assert "elem->>'pdm_tool_id' = $4" in query
+    assert "FOR SHARE" in query
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["remove", "allow_write"])
+async def test_target_security_change_conflicts_on_retry(setup, change):
+    config, _, _, db, _, _ = setup
+
+    async def update(*args):
+        links = config["connection_config"]["pdm_links"]
+        if change == "remove":
+            links.clear()
+        else:
+            links[0]["allow_write"] = True
+        return 0
+
+    db.execute_raw.side_effect = update
+    with pytest.raises(HTTPException) as exc:
+        await sandbox.create_sandbox("sw", "pdm", "\\Parent", "Sandbox")
+    assert cast(Any, exc.value.detail)["code"] == "sandbox_conflict"
+    assert db.execute_raw.await_count == 1
 
 
 @pytest.mark.anyio

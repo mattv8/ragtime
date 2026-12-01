@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import sys
 import threading
@@ -94,6 +95,163 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     def forwarded(self):
         return [request["operation"] for request, _ in self.transport.calls]
+
+    async def test_multi_vault_describe_and_live_routing(self):
+        from ragtime.solidworks.service import _PDM_OPERATIONS
+
+        original_operations = copy.deepcopy(_PDM_OPERATIONS)
+        links = [
+            pdm_link.PdmLink("a", "A", "a", "VA", False, ("\\A",)),
+            pdm_link.PdmLink("b", "B", "b", "VB", True, ("\\B",)),
+        ]
+        self.config["allow_write"] = True
+        self.transport.operations = [
+            {"name": "pdm.file.checkout", "access": "write", "arguments": {"properties": {}}},
+        ]
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=links)):
+            description = await self.execute("describe")
+            entry = next(item for item in description["result"]["operations"] if item["name"] == "pdm.file.checkout")
+            self.assertEqual(entry["arguments"]["properties"]["vault"]["enum"], ["VA", "VB"])
+            self.assertIn("vault", entry["arguments"]["required"])
+            self.assertNotIn("vault", self.service._contracts["tool"][1]["result"]["operations"][0]["arguments"]["properties"])
+            self.assertEqual((await self.execute("pdm.file.checkout"))["error"]["details"]["vaults"], ["VA", "VB"])
+            self.assertEqual((await self.execute("pdm.file.checkout", {"vault": "unknown"}))["error"]["details"]["vaults"], ["VA", "VB"])
+            self.assertEqual((await self.execute("pdm.file.checkout", {"vault": "VA"}))["error"]["code"], "write_not_allowed")
+            self.assertTrue((await self.execute("pdm.file.checkout", {"vault": "VB", "path": "\\x"}))["ok"])
+            self.assertNotIn("vault", self.transport.calls[-1][0]["arguments"])
+            self.config["allow_write"] = False
+            self.assertEqual((await self.execute("pdm.file.checkout", {"vault": "VB"}))["error"]["code"], "write_not_allowed")
+        self.assertEqual(_PDM_OPERATIONS, original_operations)
+        self.assertNotIn("pdm.search", [entry["name"] for entry in self.service._contracts["tool"][1]["result"]["operations"]])
+
+    async def test_non_pdm_operation_does_not_resolve_links(self):
+        self.transport.operations = [{"name": "document.open", "access": "read"}]
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock()) as resolve:
+            await self.execute("document.open", {"path": "x"})
+            resolve.assert_not_awaited()
+
+    async def test_multi_vault_status_stops_on_busy(self):
+        links = [pdm_link.PdmLink("a", "A", "a", "VA"), pdm_link.PdmLink("b", "B", "b", "VB")]
+        self.transport.operations = [{"name": "pdm.status", "access": "read"}]
+        self.transport.result = {"views": [], "linked": {"vault": "VA", "logged_in": True}}
+
+        def busy_on_second(request):
+            if request["operation"] == "pdm.status" and request["context"]["pdm"]["vault"] == "VB":
+                self.transport.response_overrides = {"ok": False, "error": {"code": "host_busy"}}
+
+        self.transport.on_call = busy_on_second
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=links)):
+            response = await self.execute("pdm.status")
+        self.assertIsNone(response["result"]["linked"])
+        self.assertEqual(response["result"]["linked_vaults"][0]["pdm_tool_id"], "a")
+        self.assertEqual(response["result"]["linked_vaults"][1]["problem"], "busy")
+
+    async def test_multi_vault_status_preserves_views_and_stops_on_linked_busy(self):
+        links = [pdm_link.PdmLink(name, name, "", name) for name in ("VA", "VB", "VC")]
+        self.transport.operations = [{"name": "pdm.status", "access": "read"}]
+
+        def reply(request):
+            if request["operation"] != "pdm.status":
+                return
+            vault = request["context"]["pdm"]["vault"]
+            self.transport.result = {
+                "views": [{"vault": name, "logged_in": name == vault and vault == "VA"} for name in ("VA", "VB", "VC")],
+                "linked": {"vault": vault, **({"problem": "busy"} if vault == "VB" else {"logged_in": True})},
+            }
+
+        self.transport.on_call = reply
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=links)):
+            response = await self.execute("pdm.status")
+        self.assertTrue(response["result"]["views"][0]["logged_in"])
+        self.assertEqual([item.get("problem") for item in response["result"]["linked_vaults"]], [None, "busy", "unchecked"])
+        self.assertEqual(sum(request["operation"] == "pdm.status" for request, _ in self.transport.calls), 2)
+
+    async def test_multi_vault_status_first_failure_is_returned(self):
+        links = [pdm_link.PdmLink(name, name, "", name) for name in ("VA", "VB")]
+        self.transport.operations = [{"name": "pdm.status", "access": "read"}]
+
+        def fail(request):
+            if request["operation"] == "pdm.status":
+                self.transport.response_overrides = {"ok": False, "error": {"code": "host_busy"}}
+
+        self.transport.on_call = fail
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=links)):
+            response = await self.execute("pdm.status")
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"]["code"], "host_busy")
+
+    async def test_multi_vault_status_stops_on_transport_and_host_failures(self):
+        links = [pdm_link.PdmLink(name, name, name, name) for name in ("VA", "VB", "VC")]
+        for failure in ("timeout", "no_response", "host_busy", "pdm_unavailable", "internal_error"):
+            with self.subTest(failure=failure):
+                self.service._contracts.clear()
+                self.transport.calls.clear()
+                self.transport.response_overrides = {}
+                self.transport.operations = [{"name": "pdm.status", "access": "read"}]
+                self.transport.result = {"views": [], "linked": {"vault": "VA"}}
+                original_call = self.transport.call
+
+                async def failing_call(request, *, timeout_seconds):
+                    if request["operation"] == "pdm.status" and request["context"]["pdm"]["vault"] == "VB":
+                        if failure in ("timeout", "no_response"):
+                            raise SolidworksTransportError(failure, "private")
+                        self.transport.response_overrides = {"ok": False, "error": {"code": failure}}
+                    return await original_call(request, timeout_seconds=timeout_seconds)
+
+                with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=links)), patch.object(self.transport, "call", side_effect=failing_call):
+                    response = await self.execute("pdm.status")
+                self.assertEqual(response["result"]["linked_vaults"][0]["vault"], "VA")
+                expected = "timeout" if failure == "timeout" else "busy" if failure == "host_busy" else "error"
+                self.assertEqual([entry["problem"] for entry in response["result"]["linked_vaults"][1:]], [expected, "unchecked"])
+                self.assertFalse(
+                    any(request["operation"] == "pdm.status" and request["context"]["pdm"]["vault"] == "VC" for request, _ in self.transport.calls)
+                )
+
+    async def test_describe_and_status_tolerate_settings_read_failure(self):
+        self.load_settings.side_effect = RuntimeError("secret")
+        with (
+            patch.object(pdm_link, "resolve_pdm_links", AsyncMock(side_effect=RuntimeError("secret"))),
+            self.assertLogs("ragtime.solidworks.service", level="WARNING") as logs,
+        ):
+            self.assertTrue((await self.execute("describe"))["ok"])
+            self.assertTrue((await self.execute("status"))["ok"])
+        self.assertNotIn("secret", str(logs.output))
+
+    async def test_describe_and_status_reload_stored_links(self):
+        self.config["connection_config"] = {"pdm_links": [{"pdm_tool_id": "old", "allow_write": False, "approved_folders": []}]}
+        self.load_settings.return_value = {
+            "enabled": True,
+            "allow_write": True,
+            "pdm_links": [{"pdm_tool_id": "new", "allow_write": True, "approved_folders": ["\\A"]}],
+        }
+        link = pdm_link.PdmLink("new", "new", "index", "VA", True, ("\\A",))
+        self.vault_linked.return_value = True
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=[link])) as resolve:
+            response = await self.execute("describe")
+            assert resolve.await_args is not None
+            self.assertEqual(resolve.await_args.args[0]["connection_config"]["pdm_links"][0]["pdm_tool_id"], "new")
+            self.assertEqual(
+                next(item for item in response["result"]["operations"] if item["name"] == "pdm.lookup")["arguments"]["properties"]["vault"]["enum"], ["VA"]
+            )
+            status = await self.execute("status")
+        self.assertEqual(status["result"]["ragtime"]["linked_vaults"][0]["pdm_tool_id"], "new")
+        self.assertTrue(status["result"]["ragtime"]["vault_changes_enabled"])
+        self.assertEqual(self.config["connection_config"]["pdm_links"][0]["pdm_tool_id"], "old")
+
+    async def test_index_operations_route_links_and_report_vault_errors(self):
+        links = [pdm_link.PdmLink("a", "A", "a", "VA"), pdm_link.PdmLink("b", "B", "b", "VB")]
+        with (
+            patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=links)),
+            patch.object(pdm_link, "execute_index_operation", AsyncMock(return_value={"items": []})) as index,
+        ):
+            for operation in ("pdm.search", "pdm.lookup"):
+                args = {"vault": "VA"}
+                self.assertTrue((await self.execute(operation, args))["ok"])
+                index.assert_awaited_with(self.config, links, operation, args)
+                index.side_effect = pdm_link.PdmArgumentError("Choose a vault", vaults=["VA", "VB"])
+                response = await self.execute(operation, args)
+                self.assertEqual(response["error"]["details"], {"field": "vault", "vaults": ["VA", "VB"]})
+                index.side_effect = None
 
     async def test_lifecycle_delegates_with_transport_factory(self):
         status = MagicMock()
@@ -452,7 +610,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_admin_pdm_operations_are_hidden_and_rejected(self):
         self.transport.operations = [{"name": name, "access": "read"} for name in pdm_link.PDM_ADMIN_OPERATIONS]
-        with patch.object(pdm_link, "resolve_pdm_link", AsyncMock()) as resolve:
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock()) as resolve:
             for operation in pdm_link.PDM_ADMIN_OPERATIONS:
                 response = await self.execute(operation)
                 self.assertEqual(response["error"]["code"], "unknown_operation")
@@ -518,7 +676,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pdm_link_reasons_and_status(self):
         for reason in ("no_link", "linked_tool_missing", "linked_tool_disabled"):
-            with patch.object(pdm_link, "resolve_pdm_link", AsyncMock(side_effect=pdm_link.PdmLinkError(reason))):
+            with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(side_effect=pdm_link.PdmLinkError(reason))):
                 response = await self.execute("pdm.search", {"query": "x"})
                 self.assertEqual(response["error"]["code"], "pdm_not_linked")
                 self.assertEqual(response["error"]["details"]["reason"], reason)
@@ -529,29 +687,29 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_forwarded_context_and_describe_link_is_not_cached(self):
         link = pdm_link.PdmLink("id", "vault tool", "index", "PDM")
         self.config["name"] = "Machine"
-        self.transport.operations = [{"name": "features.list", "access": "read"}]
+        self.transport.operations = [{"name": "pdm.file.info", "access": "read"}, {"name": "features.list", "access": "read"}]
         with (
-            patch.object(pdm_link, "resolve_pdm_link", AsyncMock(return_value=link)) as resolve,
+            patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=[link])) as resolve,
             patch.object(pdm_link, "resolve_actor_label", AsyncMock(return_value="alice")),
         ):
             response = await self.execute("describe")
             self.assertEqual([x["name"] for x in response["result"]["operations"]][-3:], ["guide", "pdm.search", "pdm.lookup"])
-            self.assertTrue((await self.execute("features.list"))["ok"])
+            self.assertTrue((await self.execute("pdm.file.info"))["ok"])
             self.assertEqual(self.transport.calls[-1][0]["context"]["pdm"]["comment_prefix"], "[Ragtime: Machine; user: alice] ")
             self.assertEqual(self.transport.calls[-1][0]["context"]["pdm"]["tool_id"], "tool")
             self.assertEqual(resolve.await_count, 2)
-        with patch.object(pdm_link, "resolve_pdm_link", AsyncMock(side_effect=RuntimeError("broken"))):
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(side_effect=pdm_link.PdmLinkError("no_link"))):
             self.assertTrue((await self.execute("features.list"))["ok"])
             self.assertNotIn("pdm", self.transport.calls[-1][0]["context"])
             response = await self.execute("describe")
             self.assertNotIn("pdm.search", [x["name"] for x in response["result"]["operations"]])
 
     async def test_pdm_host_contract_and_write_gates(self):
-        link = pdm_link.PdmLink("id", "tool", "index", "vault")
+        link = pdm_link.PdmLink("id", "tool", "index", "vault", True, ("\\approved",))
         self.config["allow_write"] = True
         self.config["connection_config"] = {"pdm_approved_folders": ["\\approved"]}
         with (
-            patch.object(pdm_link, "resolve_pdm_link", AsyncMock(return_value=link)),
+            patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=[link])) as resolve,
             patch.object(pdm_link, "resolve_actor_label", AsyncMock(return_value="alice")),
         ):
             response = await self.execute("pdm.file.checkout")
@@ -562,7 +720,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             self.config["allow_write"] = False
             self.assertEqual((await self.execute("pdm.file.checkout"))["error"]["code"], "write_not_allowed")
             self.config["allow_write"] = True
-            self.config["connection_config"]["pdm_approved_folders"] = []
+            resolve.return_value = [pdm_link.PdmLink("id", "tool", "index", "vault", True)]
             response = await self.execute("pdm.file.checkout")
             self.assertEqual(response["error"]["code"], "pdm_folder_not_approved")
             self.assertEqual(response["error"]["message"], NO_FOLDER_MESSAGE)
@@ -571,10 +729,10 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.transport.calls, [])
 
     async def test_pdm_write_refusals_do_not_contact_host_with_cold_cache(self):
-        link = pdm_link.PdmLink("id", "tool", "index", "vault")
-        settings = {"enabled": True, "allow_write": False, "pdm_tool_id": "id", "pdm_approved_folders": []}
+        link = pdm_link.PdmLink("id", "tool", "index", "vault", True)
+        settings = {"enabled": True, "allow_write": False, "pdm_links": [{"pdm_tool_id": "id", "allow_write": True, "approved_folders": []}]}
         self.load_settings.return_value = settings
-        with patch.object(pdm_link, "resolve_pdm_link", AsyncMock(return_value=link)):
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=[link])):
             for operation in pdm_link.PDM_WRITE_OPERATIONS:
                 self.assertEqual((await self.execute(operation))["error"]["code"], "write_not_allowed")
             settings["allow_write"] = True
@@ -611,10 +769,10 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pdm_write_refusal_lists_linked_capabilities(self):
         link = pdm_link.PdmLink("id", "tool", "index", "vault")
-        settings = {"enabled": True, "allow_write": False, "pdm_tool_id": "id", "pdm_approved_folders": []}
+        settings = {"enabled": True, "allow_write": False, "pdm_links": [{"pdm_tool_id": "id", "allow_write": False, "approved_folders": []}]}
         self.load_settings.return_value = settings
         self.vault_linked.return_value = True
-        with patch.object(pdm_link, "resolve_pdm_link", AsyncMock(return_value=link)):
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=[link])):
             details = (await self.execute("pdm.file.checkout"))["error"]["details"]
         self.assertEqual(details["setting"], "PDM vault: Allow changes")
         self.assertEqual(details["still_available"], [READ_MODELS, FETCH, EXPORT])
@@ -628,7 +786,13 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(response["ok"])
         self.assertEqual(
             response["result"]["ragtime"],
-            {"scripts_enabled": False, "vault_linked": True, "vault_changes_enabled": True, "approved_folders": ["\\A"]},
+            {
+                "scripts_enabled": False,
+                "vault_linked": True,
+                "vault_changes_enabled": True,
+                "approved_folders": ["\\A"],
+                "linked_vaults": [{"pdm_tool_id": "pdm", "allow_write": True, "approved_folders": ["\\A"], "changes_enabled": True}],
+            },
         )
         self.assertIn("RuntimeError", captured.output[0])
         self.assertNotIn("db down", captured.output[0])
@@ -647,52 +811,72 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         response = await self.execute("status")
         self.assertEqual(
             response["result"]["ragtime"],
-            {"scripts_enabled": True, "vault_linked": True, "vault_changes_enabled": True, "approved_folders": ["\\A"]},
+            {
+                "scripts_enabled": True,
+                "vault_linked": True,
+                "vault_changes_enabled": True,
+                "approved_folders": ["\\A"],
+                "linked_vaults": [{"pdm_tool_id": "pdm", "allow_write": True, "approved_folders": ["\\A"], "changes_enabled": True}],
+            },
         )
-        self.load_settings.return_value = {"enabled": True, "allow_write": False, "pdm_tool_id": "pdm", "pdm_approved_folders": []}
+        self.load_settings.return_value = {
+            "enabled": True,
+            "allow_write": False,
+            "pdm_links": [{"pdm_tool_id": "pdm", "allow_write": True, "approved_folders": []}],
+        }
         response = await self.execute("status")
         self.assertEqual(
             response["result"]["ragtime"],
-            {"scripts_enabled": True, "vault_linked": True, "vault_changes_enabled": False, "approved_folders": []},
+            {
+                "scripts_enabled": True,
+                "vault_linked": True,
+                "vault_changes_enabled": False,
+                "approved_folders": [],
+                "linked_vaults": [{"pdm_tool_id": "pdm", "allow_write": True, "approved_folders": [], "changes_enabled": False}],
+            },
         )
         self.load_settings.side_effect = pdm_link.PdmLinkError("no_link")
         response = await self.execute("status")
         self.assertEqual(
             response["result"]["ragtime"],
-            {"scripts_enabled": True, "vault_linked": False, "vault_changes_enabled": False, "approved_folders": []},
+            {"scripts_enabled": True, "vault_linked": False, "vault_changes_enabled": False, "approved_folders": [], "linked_vaults": []},
         )
 
     async def test_pdm_stored_settings_override_stale_config(self):
-        link = pdm_link.PdmLink("pdm", "tool", "index", "vault")
         self.config.update(allow_write=True, connection_config={"pdm_tool_id": "pdm", "pdm_approved_folders": ["\\old"]})
         self.transport.operations = [{"name": "pdm.file.checkout", "access": "write"}]
         await self.execute("describe")
         self.transport.calls.clear()
-        settings = {"enabled": True, "allow_write": False, "pdm_tool_id": "pdm", "pdm_approved_folders": ["\\new"]}
+        settings = {"enabled": True, "allow_write": False, "pdm_links": [{"pdm_tool_id": "pdm", "allow_write": True, "approved_folders": ["\\new"]}]}
         self.load_settings.return_value = settings
+
+        async def resolve_links(config, **kwargs):
+            entry = config["connection_config"]["pdm_links"][0]
+            return [pdm_link.PdmLink("pdm", "tool", "index", "vault", entry["allow_write"], tuple(entry["approved_folders"]))]
+
         with (
-            patch.object(pdm_link, "resolve_pdm_link", AsyncMock(return_value=link)) as resolve,
+            patch.object(pdm_link, "resolve_pdm_links", AsyncMock(side_effect=resolve_links)) as resolve,
             patch.object(pdm_link, "resolve_actor_label", AsyncMock(return_value="alice")),
         ):
             self.assertEqual((await self.execute("pdm.file.checkout"))["error"]["code"], "write_not_allowed")
             self.assertEqual(self.transport.calls, [])
             settings["allow_write"] = True
-            settings["pdm_approved_folders"] = []
+            settings["pdm_links"][0]["approved_folders"] = []
             self.assertEqual((await self.execute("pdm.file.checkout"))["error"]["code"], "pdm_folder_not_approved")
             self.assertEqual(self.transport.calls, [])
-            settings["pdm_approved_folders"] = ["\\new"]
+            settings["pdm_links"][0]["approved_folders"] = ["\\new"]
             self.assertTrue((await self.execute("pdm.file.checkout"))["ok"])
             context = self.transport.calls[-1][0]["context"]
             self.assertTrue(context["allow_write"])
             self.assertEqual(context["pdm"]["approved_folders"], ["\\new"])
             assert resolve.await_args is not None
-            self.assertEqual(resolve.await_args.args[0]["connection_config"]["pdm_tool_id"], "pdm")
+            self.assertEqual(resolve.await_args.args[0]["connection_config"]["pdm_links"][0]["pdm_tool_id"], "pdm")
             self.assertEqual(self.config["connection_config"]["pdm_approved_folders"], ["\\old"])
-        self.assertEqual(self.load_settings.await_count, 3)
+        self.assertEqual(self.load_settings.await_count, 4)
 
     async def test_pdm_stored_settings_fail_closed(self):
         self.config["connection_config"] = {"pdm_tool_id": "old"}
-        settings = {"enabled": True, "allow_write": True, "pdm_tool_id": None, "pdm_approved_folders": []}
+        settings = {"enabled": True, "allow_write": True, "pdm_links": []}
         self.load_settings.return_value = settings
         response = await self.execute("pdm.search", {"query": "x"})
         self.assertEqual(response["error"]["code"], "pdm_not_linked")
@@ -709,9 +893,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.config.pop("id")
         self.config.update(allow_write=True, connection_config={"pdm_approved_folders": ["\\passed"]})
         self.transport.operations = [{"name": "pdm.file.checkout", "access": "write"}]
-        link = pdm_link.PdmLink("pdm", "tool", "index", "vault")
+        link = pdm_link.PdmLink("pdm", "tool", "index", "vault", True, ("\\passed",))
         with (
-            patch.object(pdm_link, "resolve_pdm_link", AsyncMock(return_value=link)),
+            patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=[link])),
             patch.object(pdm_link, "resolve_actor_label", AsyncMock(return_value="alice")),
         ):
             self.assertTrue((await self.execute("pdm.file.checkout"))["ok"])
@@ -722,7 +906,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_cached_pdm_operation_refreshes_contract_once(self):
         link = pdm_link.PdmLink("id", "tool", "index", "vault")
         with (
-            patch.object(pdm_link, "resolve_pdm_link", AsyncMock(return_value=link)),
+            patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=[link])),
             patch.object(pdm_link, "resolve_actor_label", AsyncMock(return_value="alice")),
         ):
             await self.execute("describe")
@@ -743,7 +927,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_pdm_index_envelope_and_failure(self):
         link = pdm_link.PdmLink("id", "tool", "index", "vault")
         with (
-            patch.object(pdm_link, "resolve_pdm_link", AsyncMock(return_value=link)),
+            patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=[link])),
             patch.object(pdm_link, "execute_index_operation", AsyncMock(return_value={"items": []})) as execute_index,
         ):
             response = await self.execute("pdm.search", {"query": "x"})

@@ -1,6 +1,7 @@
 import json
 import unittest
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest import mock
 
 from ragtime.core.ssh import SSHResult
@@ -8,10 +9,10 @@ from ragtime.solidworks.host_status import PDM_VIEWS_WARNING, PROBE_SCRIPT, Soli
 from ragtime.solidworks.pdm_link import PdmLink, PdmLinkError
 from ragtime.solidworks.transport import SolidworksTransportError, TransportErrorKind
 
-LINK = PdmLink(tool_id="pdm-1", tool_name="Render PC", index_name="pdm_render_pc", vault="PDM")
+LINK = PdmLink(tool_id="pdm-1", tool_name="Render PC", index_name="pdm_render_pc", vault="PDM", approved_folders=("\\13_Ragtime",))
 LINKED_CONFIG = {
     "name": "SolidWorks",
-    "connection_config": {"pdm_tool_id": "pdm-1", "pdm_approved_folders": ["\\13_Ragtime"]},
+    "connection_config": {"pdm_links": [{"pdm_tool_id": "pdm-1", "allow_write": False, "approved_folders": ["\\13_Ragtime"]}]},
 }
 HOST_VIEWS = [{"vault": "PDM", "root": "C:\\PDM", "logged_in": False, "user": None}]
 HOST_PDM = {"client_installed": True, "client_version": "32.3.1", "views": HOST_VIEWS}
@@ -262,15 +263,15 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
         host = response()
         host["result"]["pdm"] = HOST_PDM
         transport = FakeTransport(probe(), host)
-        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_link", new=mock.AsyncMock(return_value=LINK)) as resolve:
+        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(return_value=[LINK])) as resolve:
             status = await SolidworksHostStatusService(lambda _: transport).host_status(LINKED_CONFIG, include_pdm=False)
-        self.assertEqual(status["pdm"], {**HOST_PDM, "linked": None})
+        self.assertEqual(status["pdm"], {**HOST_PDM, "linked": None, "linked_vaults": []})
         self.assertEqual(len(transport.calls), 2)
         resolve.assert_not_awaited()
 
     async def test_old_host_reports_no_pdm_block_and_no_warning(self):
         transport = FakeTransport(probe(), response())
-        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_link", new=mock.AsyncMock(return_value=LINK)) as resolve:
+        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(return_value=[LINK])) as resolve:
             status = await SolidworksHostStatusService(lambda _: transport).host_status(LINKED_CONFIG)
         self.assertIsNone(status["pdm"])
         self.assertIsNone(status["warning"])
@@ -282,9 +283,9 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
         host = response()
         host["result"]["pdm"] = HOST_PDM
         transport = FakeTransport(probe(), host)
-        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_link", new=mock.AsyncMock(side_effect=PdmLinkError("no_link"))):
+        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(side_effect=PdmLinkError("no_link"))):
             status = await SolidworksHostStatusService(lambda _: transport).host_status({"connection_config": {}})
-        self.assertEqual(status["pdm"], {"client_installed": True, "client_version": "32.3.1", "views": HOST_VIEWS, "linked": None})
+        self.assertEqual(status["pdm"], {"client_installed": True, "client_version": "32.3.1", "views": HOST_VIEWS, "linked": None, "linked_vaults": []})
         self.assertIsNone(status["warning"])
         self.assertEqual(len(transport.calls), 2)
 
@@ -292,7 +293,7 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
         host = response()
         host["result"]["pdm"] = HOST_PDM
         failing_link = mock.AsyncMock(side_effect=RuntimeError("secret database detail"))
-        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_link", new=failing_link):
+        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=failing_link):
             transport = FakeTransport(probe(), host)
             status = await SolidworksHostStatusService(lambda _: transport).host_status(LINKED_CONFIG)
             transport = FakeTransport(probe(), dict(host))
@@ -300,13 +301,14 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(status["reachable"] and status["installed"] and status["running"])
         self.assertEqual(status["warning"], PDM_VIEWS_WARNING)
         self.assertIsNone(status["error"])
-        self.assertEqual(status["pdm"], {"client_installed": True, "client_version": "32.3.1", "views": HOST_VIEWS, "linked": None})
+        self.assertEqual(status["pdm"], {"client_installed": True, "client_version": "32.3.1", "views": HOST_VIEWS, "linked": None, "linked_vaults": []})
         self.assertNotIn("secret", str(status))
         self.assertTrue(ok)
         self.assertIn("is running as", message)
         self.assertTrue(message.startswith("SolidWorks agent "))
         assert details is not None
         self.assertNotIn("pdm_vault", details)
+        self.assertNotIn("pdm_client_version", details)
         self.assertEqual(len(transport.calls), 2)
 
     async def test_malformed_pdm_block_is_dropped(self):
@@ -327,14 +329,14 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
         }
         transport = FakeTransport(probe(), [host, pdm_status])
         with (
-            mock.patch("ragtime.solidworks.host_status.resolve_pdm_link", new=mock.AsyncMock(return_value=LINK)),
+            mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(return_value=[LINK])),
             mock.patch("ragtime.solidworks.host_status.resolve_actor_label", new=mock.AsyncMock(return_value="alice")),
         ):
             status = await SolidworksHostStatusService(lambda _: transport).host_status(LINKED_CONFIG)
         self.assertIsNone(status["warning"])
         self.assertIsNone(status["error"])
         self.assertEqual(status["pdm"]["views"], LIVE_VIEWS)
-        self.assertEqual(status["pdm"]["linked"], LIVE_LINKED)
+        self.assertEqual(status["pdm"]["linked"], {**LIVE_LINKED, "pdm_tool_id": LINK.tool_id, "tool_name": LINK.tool_name})
         self.assertEqual(len(transport.calls), 3)
         request = transport.calls[2][1]
         self.assertEqual(request["operation"], "pdm.status")
@@ -356,14 +358,14 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
         failure = {"operation": "pdm.status", "ok": False, "error": {"code": "operation_timeout", "message": "secret"}}
         transport = FakeTransport(probe(), [host, failure])
         with (
-            mock.patch("ragtime.solidworks.host_status.resolve_pdm_link", new=mock.AsyncMock(return_value=LINK)),
+            mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(return_value=[LINK])),
             mock.patch("ragtime.solidworks.host_status.resolve_actor_label", new=mock.AsyncMock(return_value="alice")),
         ):
             status = await SolidworksHostStatusService(lambda _: transport).host_status(LINKED_CONFIG)
         self.assertEqual(status["warning"], PDM_VIEWS_WARNING)
         self.assertIsNone(status["error"])
         self.assertTrue(status["running"])
-        self.assertEqual(status["pdm"], {"client_installed": True, "client_version": "32.3.1", "views": HOST_VIEWS, "linked": None})
+        self.assertEqual(status["pdm"], {"client_installed": True, "client_version": "32.3.1", "views": HOST_VIEWS, "linked": None, "linked_vaults": []})
         self.assertNotIn("secret", str(status))
 
     async def test_pdm_status_transport_failure_warns_and_keeps_existing_warning(self):
@@ -371,7 +373,7 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
         host["result"]["pdm"] = HOST_PDM
         transport = FakeTransport(probe(), [host, SolidworksTransportError("ssh_unreachable", "secret")])
         with (
-            mock.patch("ragtime.solidworks.host_status.resolve_pdm_link", new=mock.AsyncMock(return_value=LINK)),
+            mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(return_value=[LINK])),
             mock.patch("ragtime.solidworks.host_status.resolve_actor_label", new=mock.AsyncMock(return_value="alice")),
         ):
             service = SolidworksHostStatusService(lambda _: transport)
@@ -382,7 +384,7 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_probe_only_never_calls_pdm_status(self):
         transport = FakeTransport(probe(), response())
-        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_link", new=mock.AsyncMock(return_value=LINK)) as resolve:
+        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(return_value=[LINK])) as resolve:
             status = await SolidworksHostStatusService(lambda _: transport).host_status(LINKED_CONFIG, probe_only=True)
         self.assertEqual([call[0] for call in transport.calls], ["probe"])
         self.assertIsNone(status["pdm"])
@@ -398,7 +400,7 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
         }
         transport = FakeTransport(probe(), [host, pdm_status])
         with (
-            mock.patch("ragtime.solidworks.host_status.resolve_pdm_link", new=mock.AsyncMock(return_value=LINK)),
+            mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(return_value=[LINK])),
             mock.patch("ragtime.solidworks.host_status.resolve_actor_label", new=mock.AsyncMock(return_value="alice")),
         ):
             ok, _, details = await SolidworksHostStatusService(lambda _: transport).test_connection(LINKED_CONFIG)
@@ -413,12 +415,70 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
         host = response()
         host["result"]["pdm"] = HOST_PDM
         transport = FakeTransport(probe(), host)
-        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_link", new=mock.AsyncMock(side_effect=PdmLinkError("no_link"))):
+        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(side_effect=PdmLinkError("no_link"))):
             ok, _, details = await SolidworksHostStatusService(lambda _: transport).test_connection({"connection_config": {}})
         self.assertTrue(ok)
         assert details is not None
         self.assertNotIn("pdm_vault", details)
-        self.assertNotIn("pdm_client_version", details)
+
+    async def test_multiple_vaults_are_probed_sequentially_and_merged(self):
+        other = PdmLink("pdm-2", "Other", "index", "OTHER", True, ("\\Other",))
+        other_view = {"vault": "OTHER", "root": "C:\\Other", "logged_in": True, "user": "other"}
+        results = [
+            {"operation": "pdm.status", "ok": True, "result": {"views": LIVE_VIEWS, "linked": LIVE_LINKED}},
+            {"operation": "pdm.status", "ok": True, "result": {"views": [other_view], "linked": other_view}},
+        ]
+        transport = SimpleNamespace(call=mock.AsyncMock(side_effect=results))
+        status = {"pdm": {**HOST_PDM, "linked": None, "linked_vaults": []}, "warning": None}
+        with (
+            mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(return_value=[LINK, other])),
+            mock.patch("ragtime.solidworks.host_status.resolve_actor_label", new=mock.AsyncMock(return_value="alice")),
+        ):
+            await SolidworksHostStatusService()._add_pdm_views({"allow_write": True}, cast(Any, transport), {}, status, 40)
+        self.assertIsNone(status["pdm"]["linked"])
+        self.assertEqual([item["pdm_tool_id"] for item in status["pdm"]["linked_vaults"]], ["pdm-1", "pdm-2"])
+        self.assertEqual(status["pdm"]["views"], [*LIVE_VIEWS, other_view])
+        calls = transport.call.await_args_list
+        self.assertFalse(calls[0].args[0]["context"]["allow_write"])
+        self.assertTrue(calls[1].args[0]["context"]["allow_write"])
+        for call in calls:
+            self.assertLessEqual(call.args[0]["context"]["deadline_seconds"], call.kwargs["timeout_seconds"])
+        self.assertGreater(calls[1].kwargs["timeout_seconds"], calls[0].kwargs["timeout_seconds"])
+
+    async def test_busy_vault_stops_further_probes(self):
+        other = PdmLink("pdm-2", "Other", "index", "OTHER")
+        result = {"operation": "pdm.status", "ok": True, "result": {"views": [], "linked": {"problem": "busy"}}}
+        transport = SimpleNamespace(call=mock.AsyncMock(return_value=result))
+        status = {"pdm": {**HOST_PDM, "linked": None, "linked_vaults": []}, "warning": None}
+        with (
+            mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(return_value=[LINK, other])),
+            mock.patch("ragtime.solidworks.host_status.resolve_actor_label", new=mock.AsyncMock(return_value="alice")),
+        ):
+            await SolidworksHostStatusService()._add_pdm_views({}, cast(Any, transport), {}, status, 30)
+        self.assertEqual(status["warning"], PDM_VIEWS_WARNING)
+        self.assertEqual(transport.call.await_count, 1)
+        self.assertEqual(status["pdm"]["linked_vaults"], [])
+
+    async def test_connection_reports_multiple_logged_in_vaults(self):
+        vaults = [LIVE_LINKED, {**LIVE_LINKED, "vault": "Other"}]
+        service = SolidworksHostStatusService()
+        service.host_status = mock.AsyncMock(
+            return_value={
+                "host_version": "1",
+                "account": {"name": "user"},
+                "session": {"interactive": True},
+                "solidworks": {"installed_versions": [2024]},
+                "pdm": {"client_version": "1", "linked": None, "linked_vaults": vaults},
+                "error": None,
+                "reachable": True,
+                "running": True,
+            }
+        )
+        ok, _, details = await service.test_connection({})
+        self.assertTrue(ok)
+        assert details is not None
+        self.assertEqual(details["pdm_vaults"], vaults)
+        self.assertNotIn("pdm_vault", details)
 
 
 if __name__ == "__main__":
