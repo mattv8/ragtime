@@ -54,6 +54,11 @@ def test_conditions_and_listing(config):
     assert list_builtin_skills({"tool_type": "unknown"}, []) == []
 
 
+def test_pdm_builtin_applies_to_multiple_links(config):
+    config["connection_config"] = {"pdm_links": [{"pdm_tool_id": "one"}, {"pdm_tool_id": "two"}]}
+    assert next(item for item in list_builtin_skills(config, []) if item["name"] == "solidworks-pdm")["applies"]
+
+
 def test_records_order_and_overrides(config):
     admin = {"id": "admin", "name": "admin", "sort_order": -1000}
     config["skills"] = [admin]

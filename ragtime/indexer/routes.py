@@ -415,6 +415,7 @@ from ragtime.remote_client.removal import execute_windows_cleanup, is_windows_pa
 from ragtime.remote_client.repository import remote_pairing_repository
 from ragtime.skills import repository as instruction_skill_repository
 from ragtime.skills.models import CreateInstructionSkill
+from ragtime.solidworks.linking import MAX_LINKED_PDM_TOOLS, links_of
 from ragtime.solidworks.service import solidworks_service
 from ragtime.tools.influxdb import test_influxdb_connection
 from ragtime.tools.mssql import test_mssql_connection
@@ -492,41 +493,66 @@ def _format_validation_error(exc: Exception) -> str:
 
 
 def _parse_solidworks_connection_config(config: dict[str, Any]) -> dict[str, Any]:
-    config = {key: value for key, value in config.items() if key not in {"pdm_link", "pdm_link_name"}}
+    config = {key: value for key, value in config.items() if key not in {"pdm_link", "pdm_link_name", "pdm_links_meta"}}
+    links = links_of(config)
+    if "pdm_links" not in config and not links and config.get("pdm_approved_folders"):
+        raise HTTPException(status_code=400, detail="Approved folders need a linked PDM tool.")
+    if len(links) > MAX_LINKED_PDM_TOOLS:
+        raise HTTPException(status_code=400, detail="Too many linked PDM tools.")
+    ids = [link["pdm_tool_id"] for link in links]
+    if len(ids) != len(set(ids)):
+        raise HTTPException(status_code=400, detail="Duplicate linked PDM tool.")
     try:
         parsed = SolidworksConnectionConfig.model_validate(config).model_dump()
     except ValidationError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid SolidWorks configuration: {_format_validation_error(exc)}") from exc
-    return {**config, **parsed}
+    return {**{k: v for k, v in config.items() if k not in {"pdm_tool_id", "pdm_approved_folders", "pdm_allow_write"}}, **parsed}
 
 
 async def _validate_solidworks_pdm_link(config: dict[str, Any]) -> None:
-    tool_id = config.get("pdm_tool_id")
-    if not tool_id:
-        if config.get("pdm_approved_folders"):
-            raise HTTPException(status_code=400, detail="Approved folders need a linked PDM tool.")
-        return
-    tool = await repository.get_tool_config(tool_id)
-    if tool is None or tool.tool_type != ToolType.SOLIDWORKS_PDM:
-        raise HTTPException(status_code=400, detail="The linked PDM tool does not exist.")
+    links = links_of(config)
+    if not links and "pdm_links" not in config and config.get("pdm_approved_folders"):
+        raise HTTPException(status_code=400, detail="Approved folders need a linked PDM tool.")
+    if len(links) > MAX_LINKED_PDM_TOOLS:
+        raise HTTPException(status_code=400, detail="Too many linked PDM tools.")
+    ids: set[str] = set()
+    databases: set[str] = set()
+    for entry in links:
+        tool_id = entry["pdm_tool_id"]
+        if tool_id in ids:
+            raise HTTPException(status_code=400, detail="Duplicate linked PDM tool.")
+        ids.add(tool_id)
+        tool = await repository.get_tool_config(tool_id)
+        if tool is None or tool.tool_type != ToolType.SOLIDWORKS_PDM:
+            raise HTTPException(status_code=400, detail="The linked PDM tool does not exist.")
+        database = str((tool.connection_config or {}).get("database") or "").strip().casefold()
+        if database in databases:
+            raise HTTPException(status_code=400, detail="Cannot link multiple PDM tools for the same vault database.")
+        databases.add(database)
 
 
 def _with_pdm_link(config: ToolConfig, tools: list[ToolConfig]) -> ToolConfig:
     if config.tool_type != ToolType.SOLIDWORKS:
         return config
-    tool_id = (config.connection_config or {}).get("pdm_tool_id")
-    linked = next((tool for tool in tools if tool.id == tool_id and tool.tool_type == ToolType.SOLIDWORKS_PDM), None)
-    link = (
-        None
-        if not tool_id
-        else {
-            "tool_id": tool_id,
-            "tool_name": linked.name if linked else None,
-            "enabled": linked.enabled if linked else False,
-            "exists": linked is not None,
-        }
-    )
-    return config.model_copy(update={"pdm_link": link})
+    summary_links = []
+    for entry in links_of(config.model_dump()):
+        tool_id = entry["pdm_tool_id"]
+        linked = next((tool for tool in tools if tool.id == tool_id and tool.tool_type == ToolType.SOLIDWORKS_PDM), None)
+        pdm_conn = (linked.connection_config or {}) if linked else {}
+        summary_links.append(
+            {
+                "tool_id": tool_id,
+                "tool_name": linked.name if linked else None,
+                "database": pdm_conn.get("database") if linked else None,
+                "sql_user": pdm_conn.get("user") if linked else None,
+                "enabled": linked.enabled if linked else False,
+                "exists": linked is not None,
+                "allow_write": bool(entry.get("allow_write", False)),
+                "approved_folders": list(entry.get("approved_folders") or []),
+            }
+        )
+    link = {key: summary_links[0][key] for key in ("tool_id", "tool_name", "enabled", "exists")} if len(summary_links) == 1 else None
+    return config.model_copy(update={"pdm_link": link, "pdm_links": summary_links})
 
 
 async def _validate_vision_ocr_target(config: IndexConfig) -> None:
@@ -2863,6 +2889,8 @@ async def create_tool_config(request: CreateToolConfigRequest, _user: User = Dep
     elif request.tool_type == ToolType.SOLIDWORKS_PDM:
         connection_config = _validate_pdm_schedule(connection_config)
     elif request.tool_type == ToolType.SOLIDWORKS:
+        if "pdm_links" not in connection_config:
+            connection_config["pdm_allow_write"] = request.allow_write
         connection_config = _parse_solidworks_connection_config(connection_config)
         await _validate_solidworks_pdm_link(connection_config)
 
@@ -3095,16 +3123,71 @@ async def update_tool_config(tool_id: str, request: UpdateToolConfigRequest, _us
                     raise HTTPException(status_code=400, detail="OAuth session is invalid or expired") from exc
                 updates["connection_config"].update(_oauth_credentials_payload(credentials))
     elif original_config.tool_type == ToolType.SOLIDWORKS_PDM and isinstance(updates.get("connection_config"), dict):
+        incoming = updates["connection_config"]
+        if "database" in incoming:
+            raw_db = incoming["database"]
+            if not isinstance(raw_db, str) or not raw_db.strip():
+                raise HTTPException(status_code=400, detail="PDM database must be a non-empty string.")
+            new_db = raw_db.strip()
+            incoming["database"] = new_db
+        else:
+            new_db = ""
+        old_db = str((original_config.connection_config or {}).get("database") or "").strip()
+        if "database" in incoming and new_db.casefold() != old_db.casefold():
+            tools = await repository.list_tool_configs()
+            pdm_tools = {tool.id: tool for tool in tools if tool.tool_type == ToolType.SOLIDWORKS_PDM}
+            for sw in tools:
+                if sw.tool_type != ToolType.SOLIDWORKS:
+                    continue
+                ids = {link["pdm_tool_id"] for link in links_of(sw.model_dump())}
+                if tool_id not in ids:
+                    continue
+                for other_id in ids - {tool_id}:
+                    other = pdm_tools.get(other_id)
+                    other_db = (other.connection_config or {}).get("database") if other else None
+                    if isinstance(other_db, str) and other_db.strip().casefold() == new_db.casefold():
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"Cannot change database to '{new_db}': SolidWorks tool '{sw.name}' already links another PDM tool for that vault.",
+                        )
         updates["connection_config"] = _validate_pdm_schedule({**(original_config.connection_config or {}), **updates["connection_config"]})
     elif original_config.tool_type == ToolType.SOLIDWORKS and isinstance(updates.get("connection_config"), dict):
         incoming = dict(updates["connection_config"])
-        if incoming.get("pdm_tool_id") and incoming["pdm_tool_id"] != (original_config.connection_config or {}).get("pdm_tool_id"):
-            incoming.setdefault("pdm_approved_folders", [])
+        links_changed = any(key in incoming for key in ("pdm_links", "pdm_tool_id", "pdm_approved_folders"))
         for field in ("password", "key_content", "key_passphrase"):
             if incoming.get(field) in (None, "", "********"):
                 incoming.pop(field, None)
-        updates["connection_config"] = _parse_solidworks_connection_config({**(original_config.connection_config or {}), **incoming})
+        existing_links = links_of(original_config.model_dump())
+        legacy_keys = {"pdm_tool_id", "pdm_approved_folders", "pdm_allow_write"}
+        base = {k: v for k, v in (original_config.connection_config or {}).items() if k not in legacy_keys}
+        if "pdm_links" not in incoming and ({"pdm_tool_id", "pdm_approved_folders"} & incoming.keys()):
+            if len(existing_links) > 1:
+                raise HTTPException(status_code=409, detail="This tool links multiple PDM vaults; update pdm_links instead of legacy pdm_tool_id.")
+            previous = existing_links[0] if existing_links else {}
+            new_id = incoming.get("pdm_tool_id", previous.get("pdm_tool_id"))
+            folders = incoming.get("pdm_approved_folders", previous.get("approved_folders", []))
+            if new_id and new_id != previous.get("pdm_tool_id") and "pdm_approved_folders" not in incoming:
+                folders = []
+            if not new_id and folders:
+                raise HTTPException(status_code=400, detail="Approved folders need a linked PDM tool.")
+            incoming["pdm_links"] = (
+                [
+                    {
+                        "pdm_tool_id": new_id,
+                        "approved_folders": folders,
+                        "allow_write": previous.get("allow_write", updates.get("allow_write", original_config.allow_write)),
+                    }
+                ]
+                if new_id
+                else []
+            )
+        elif "pdm_links" not in incoming:
+            incoming["pdm_links"] = existing_links
+        incoming = {k: v for k, v in incoming.items() if k not in legacy_keys}
+        updates["connection_config"] = _parse_solidworks_connection_config({**base, **incoming})
         await _validate_solidworks_pdm_link(updates["connection_config"])
+        if not links_changed:
+            updates["connection_config"].pop("pdm_links", None)
 
     # Check if name is being changed - if so, use rename_tool_config for consistency
     if "name" in updates and updates["name"] is not None:
@@ -3579,14 +3662,27 @@ async def import_tool_config(
         connection_config = _parse_http_api_connection_config(connection_config)
     elif tool_type == ToolType.SOLIDWORKS:
         connection_config = _parse_solidworks_connection_config(connection_config)
-
     existing_tools = await repository.list_tool_configs()
     if tool_type == ToolType.SOLIDWORKS:
-        linked_id = connection_config.get("pdm_tool_id")
-        if linked_id and not any(tool.id == linked_id and tool.tool_type == ToolType.SOLIDWORKS_PDM for tool in existing_tools):
-            connection_config.update(pdm_tool_id=None, pdm_approved_folders=[])
-        if connection_config.get("pdm_approved_folders") and not connection_config.get("pdm_tool_id"):
-            raise HTTPException(status_code=400, detail="Approved folders need a linked PDM tool.")
+        valid_tools = {tool.id: tool for tool in existing_tools if tool.tool_type == ToolType.SOLIDWORKS_PDM}
+        seen_databases: set[str] = set()
+        imported_links = []
+        for link in connection_config["pdm_links"]:
+            linked = valid_tools.get(link["pdm_tool_id"])
+            if not linked:
+                continue
+            raw_database = (linked.connection_config or {}).get("database")
+            if not isinstance(raw_database, str) or not raw_database.strip():
+                continue
+            database = raw_database.strip().casefold()
+            if database in seen_databases:
+                continue
+            seen_databases.add(database)
+            if not bool(payload.get("allow_write", False)):
+                link["allow_write"] = False
+            imported_links.append(link)
+        connection_config["pdm_links"] = imported_links
+        connection_config = _parse_solidworks_connection_config(connection_config)
     existing_names = {tool.name for tool in existing_tools}
     imported_name = _deduplicate_tool_name(str(payload["name"]), existing_names)
 

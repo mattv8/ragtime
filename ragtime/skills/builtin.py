@@ -7,6 +7,7 @@ from typing import Any
 
 from ragtime.skills.contract import SkillMode, SkillRecord
 from ragtime.skills.models import InstructionSkill
+from ragtime.solidworks.linking import links_of
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,7 @@ def _always(config: dict) -> bool:
 
 
 def _linked_pdm(config: dict) -> bool:
-    return bool((config.get("connection_config") or {}).get("pdm_tool_id"))
+    return bool(links_of(config))
 
 
 def _scripts_enabled(config: dict) -> bool:

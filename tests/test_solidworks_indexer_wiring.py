@@ -12,6 +12,133 @@ from ragtime.indexer.tool_health import get_heartbeat_timeout_seconds
 
 
 class SolidworksIndexerWiringTests(unittest.IsolatedAsyncioTestCase):
+    async def test_create_multi_link(self):
+        pdms = {tid: ToolConfig(id=tid, name=tid, tool_type=ToolType.SOLIDWORKS_PDM, connection_config={"database": tid}) for tid in ("a", "b")}
+        links = [
+            {"pdm_tool_id": "a", "allow_write": True, "approved_folders": [r"\A"]},
+            {"pdm_tool_id": "b", "allow_write": False, "approved_folders": [r"\B"]},
+        ]
+        create = AsyncMock(side_effect=lambda config: config)
+        with (
+            mock.patch.object(routes.repository, "get_tool_config", AsyncMock(side_effect=lambda tid: pdms.get(tid))),
+            mock.patch.object(routes.repository, "create_tool_config", create),
+            mock.patch.object(routes.rag, "initialize", AsyncMock()),
+            mock.patch.object(routes, "invalidate_settings_cache", lambda: None),
+            mock.patch.object(routes, "notify_tools_changed", lambda: None),
+        ):
+            await routes.create_tool_config(
+                CreateToolConfigRequest(name="sw", tool_type=ToolType.SOLIDWORKS, connection_config={"host": "h", "user": "u", "pdm_links": links})
+            )
+        assert create.await_args is not None
+        self.assertEqual(create.await_args.args[0].connection_config["pdm_links"], links)
+
+    async def test_multiple_links_validation_and_metadata(self):
+        first = ToolConfig(id="a", name="A", tool_type=ToolType.SOLIDWORKS_PDM, connection_config={"database": "Vault A", "user": "sql", "password": "secret"})
+        second = ToolConfig(id="b", name="B", tool_type=ToolType.SOLIDWORKS_PDM, connection_config={"database": "Vault B"})
+        links = [
+            {"pdm_tool_id": "a", "allow_write": True, "approved_folders": [r"\A"]},
+            {"pdm_tool_id": "b", "allow_write": False, "approved_folders": [r"\B"]},
+        ]
+        sw = ToolConfig(name="sw", tool_type=ToolType.SOLIDWORKS, connection_config={"pdm_links": links})
+        with mock.patch.object(routes.repository, "get_tool_config", AsyncMock(side_effect=lambda tid: {"a": first, "b": second}.get(tid))):
+            await routes._validate_solidworks_pdm_link(sw.connection_config)
+            second.connection_config["database"] = " vault a "
+            with self.assertRaises(HTTPException) as exc:
+                await routes._validate_solidworks_pdm_link(sw.connection_config)
+            self.assertEqual(exc.exception.detail, "Cannot link multiple PDM tools for the same vault database.")
+            with self.assertRaises(HTTPException) as exc:
+                await routes._validate_solidworks_pdm_link({"pdm_links": [links[0], links[0]]})
+            self.assertEqual(exc.exception.detail, "Duplicate linked PDM tool.")
+        summary = routes._with_pdm_link(sw, [first, second])
+        self.assertIsNone(summary.pdm_link)
+        assert summary.pdm_links is not None
+        self.assertEqual(summary.pdm_links[0]["sql_user"], "sql")
+        self.assertNotIn("password", summary.pdm_links[0])
+        self.assertTrue(summary.pdm_links[0]["allow_write"])
+        self.assertEqual(summary.pdm_links[1]["approved_folders"], [r"\B"])
+
+    async def test_multi_link_update_preserves_links_and_rejects_legacy(self):
+        links = [{"pdm_tool_id": "a", "allow_write": True, "approved_folders": [r"\A"]}, {"pdm_tool_id": "b", "allow_write": False, "approved_folders": []}]
+        sw = ToolConfig(id="sw", name="sw", tool_type=ToolType.SOLIDWORKS, connection_config={"host": "h", "user": "u", "pdm_links": links})
+        pdms = {tid: ToolConfig(id=tid, name=tid, tool_type=ToolType.SOLIDWORKS_PDM, connection_config={"database": tid}) for tid in ("a", "b")}
+        save = AsyncMock(return_value=sw)
+        with (
+            mock.patch.object(routes.repository, "get_tool_config", AsyncMock(side_effect=lambda tid: sw if tid == "sw" else pdms.get(tid))),
+            mock.patch.object(routes.repository, "update_tool_config", save),
+            mock.patch.object(routes.rag, "initialize", AsyncMock()),
+            mock.patch.object(routes, "invalidate_settings_cache", lambda: None),
+            mock.patch.object(routes, "notify_tools_changed", lambda: None),
+        ):
+            await routes.update_tool_config("sw", UpdateToolConfigRequest(connection_config={"host": "new"}))
+            assert save.await_args is not None
+            self.assertNotIn("pdm_links", save.await_args.args[1]["connection_config"])
+            with self.assertRaises(HTTPException) as exc:
+                await routes.update_tool_config("sw", UpdateToolConfigRequest(connection_config={"pdm_tool_id": "a"}))
+            self.assertEqual(exc.exception.status_code, 409)
+
+    async def test_pdm_database_collision_on_edit(self):
+        first = ToolConfig(id="a", name="A", tool_type=ToolType.SOLIDWORKS_PDM, connection_config={"database": "first"})
+        second = ToolConfig(id="b", name="B", tool_type=ToolType.SOLIDWORKS_PDM, connection_config={"database": "Second"})
+        sw = ToolConfig(id="sw", name="SW", tool_type=ToolType.SOLIDWORKS, connection_config={"pdm_links": [{"pdm_tool_id": "a"}, {"pdm_tool_id": "b"}]})
+        with (
+            mock.patch.object(routes.repository, "get_tool_config", AsyncMock(return_value=first)),
+            mock.patch.object(routes.repository, "list_tool_configs", AsyncMock(return_value=[first, second, sw])),
+        ):
+            with self.assertRaises(HTTPException) as exc:
+                await routes.update_tool_config("a", UpdateToolConfigRequest(connection_config={"database": " second "}))
+            self.assertEqual(exc.exception.status_code, 400)
+            self.assertIn("already links another PDM tool", exc.exception.detail)
+
+    async def test_pdm_database_update_rejects_invalid_values(self):
+        pdm = ToolConfig(id="a", name="A", tool_type=ToolType.SOLIDWORKS_PDM, connection_config={"database": "first"})
+        with mock.patch.object(routes.repository, "get_tool_config", AsyncMock(return_value=pdm)):
+            for value in (None, 123, True, "   "):
+                with self.subTest(value=value), self.assertRaises(HTTPException) as exc:
+                    await routes.update_tool_config("a", UpdateToolConfigRequest(connection_config={"database": value}))
+                self.assertEqual((exc.exception.status_code, exc.exception.detail), (400, "PDM database must be a non-empty string."))
+
+    async def test_null_links_rejected_on_create_and_update(self):
+        sw = ToolConfig(id="sw", name="sw", tool_type=ToolType.SOLIDWORKS, connection_config={"host": "h", "user": "u"})
+        with mock.patch.object(routes.repository, "get_tool_config", AsyncMock(return_value=sw)):
+            for create in (True, False):
+                with self.subTest(create=create), self.assertRaises(HTTPException) as exc:
+                    if create:
+                        await routes.create_tool_config(
+                            CreateToolConfigRequest(name="sw", tool_type=ToolType.SOLIDWORKS, connection_config={"host": "h", "user": "u", "pdm_links": None})
+                        )
+                    else:
+                        await routes.update_tool_config("sw", UpdateToolConfigRequest(connection_config={"pdm_links": None}))
+                self.assertEqual(exc.exception.status_code, 400)
+
+    async def test_import_rejects_malformed_links_before_filtering(self):
+        for invalid in ({"allow_write": "invalid"}, {"approved_folders": "not a list"}, None):
+            links = None if invalid is None else [{"pdm_tool_id": "missing", **invalid}]
+            tool = ToolConfig(name="sw", tool_type=ToolType.SOLIDWORKS, connection_config={"host": "h", "user": "u", "pdm_links": links})
+            request = routes.ToolImportRequest(password="password", file_content=json.dumps(routes._build_tool_export_envelope(tool, "password")))
+            with self.subTest(invalid=invalid), self.assertRaises(HTTPException) as exc:
+                await routes.import_tool_config(request)
+            self.assertEqual(exc.exception.status_code, 400)
+
+    async def test_import_filters_links_and_disables_writes(self):
+        pdms = [
+            ToolConfig(id="a", name="A", tool_type=ToolType.SOLIDWORKS_PDM, connection_config={"database": "Vault"}),
+            ToolConfig(id="b", name="B", tool_type=ToolType.SOLIDWORKS_PDM, connection_config={"database": " vault "}),
+        ]
+        links = [{"pdm_tool_id": tid, "allow_write": True, "approved_folders": [r"\A"]} for tid in ("a", "missing", "b")]
+        tool = ToolConfig(name="sw", tool_type=ToolType.SOLIDWORKS, connection_config={"host": "h", "user": "u", "pdm_links": links}, allow_write=False)
+        request = routes.ToolImportRequest(password="password", file_content=json.dumps(routes._build_tool_export_envelope(tool, "password")))
+        create = AsyncMock(side_effect=lambda config: config)
+        with (
+            mock.patch.object(routes.repository, "list_tool_configs", AsyncMock(return_value=pdms)),
+            mock.patch.object(routes.repository, "create_tool_config", create),
+            mock.patch.object(routes.rag, "initialize", AsyncMock()),
+            mock.patch.object(routes, "invalidate_settings_cache", lambda: None),
+            mock.patch.object(routes, "notify_tools_changed", lambda: None),
+        ):
+            await routes.import_tool_config(request)
+        assert create.await_args is not None
+        self.assertEqual(create.await_args.args[0].connection_config["pdm_links"], [{"pdm_tool_id": "a", "allow_write": False, "approved_folders": [r"\A"]}])
+
     async def test_switching_link_clears_folders_unless_supplied(self):
         sw = ToolConfig(
             id="sw",
@@ -40,7 +167,7 @@ class SolidworksIndexerWiringTests(unittest.IsolatedAsyncioTestCase):
             ]:
                 await routes.update_tool_config("sw", UpdateToolConfigRequest(connection_config=incoming))
                 assert save.await_args is not None
-                self.assertEqual(save.await_args.args[1]["connection_config"]["pdm_approved_folders"], expected)
+                self.assertEqual(save.await_args.args[1]["connection_config"]["pdm_links"][0]["approved_folders"], expected)
 
     async def test_create_and_update_reject_invalid_links(self):
         wrong = ToolConfig(id="target", name="wrong", tool_type=ToolType.POSTGRES, connection_config={})
@@ -114,7 +241,7 @@ class SolidworksIndexerWiringTests(unittest.IsolatedAsyncioTestCase):
             config = save.await_args.args[1]["connection_config"]
             self.assertNotIn("pdm_link", save.await_args.args[1])
             self.assertNotIn("pdm_link_name", save.await_args.args[1])
-            self.assertEqual((config["pdm_tool_id"], config["pdm_approved_folders"]), ("pdm", [r"\New"]))
+            self.assertEqual((config["pdm_links"][0]["pdm_tool_id"], config["pdm_links"][0]["approved_folders"]), ("pdm", [r"\New"]))
             self.assertNotIn("pdm_link", config)
             self.assertNotIn("pdm_link_name", config)
             save.reset_mock()
@@ -125,8 +252,7 @@ class SolidworksIndexerWiringTests(unittest.IsolatedAsyncioTestCase):
             await routes.update_tool_config("sw", UpdateToolConfigRequest(connection_config={"pdm_tool_id": None, "pdm_approved_folders": []}))
             assert save.await_args is not None
             config = save.await_args.args[1]["connection_config"]
-            self.assertIsNone(config["pdm_tool_id"])
-            self.assertEqual(config["pdm_approved_folders"], [])
+            self.assertEqual(config["pdm_links"], [])
             save.reset_mock()
             with self.assertRaises(HTTPException):
                 await routes.update_tool_config("sw", UpdateToolConfigRequest(connection_config={"pdm_approved_folders": ["\\"]}))
@@ -203,8 +329,7 @@ class SolidworksIndexerWiringTests(unittest.IsolatedAsyncioTestCase):
             await routes.import_tool_config(request)
         assert create.await_args is not None
         config = create.await_args.args[0].connection_config
-        self.assertIsNone(config["pdm_tool_id"])
-        self.assertEqual(config["pdm_approved_folders"], [])
+        self.assertEqual(config["pdm_links"], [])
 
     async def test_deleting_pdm_does_not_update_solidworks(self):
         pdm = ToolConfig(id="pdm", name="vault", tool_type=ToolType.SOLIDWORKS_PDM, connection_config={})
@@ -291,8 +416,7 @@ class SolidworksIndexerWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config["pairing_id"], "pair")
         self.assertEqual(config["max_instances"], 2)
         self.assertTrue(config["allow_scripts"])
-        self.assertIsNone(config["pdm_tool_id"])
-        self.assertEqual(config["pdm_approved_folders"], [])
+        self.assertNotIn("pdm_links", config)
 
     async def test_saved_test_passes_full_config(self):
         tool = ToolConfig(id="id", name="sw", tool_type=ToolType.SOLIDWORKS, connection_config={"host": "host"}, timeout_max_seconds=42)

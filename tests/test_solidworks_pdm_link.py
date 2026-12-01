@@ -19,6 +19,8 @@ from ragtime.solidworks.pdm_link import (
     load_stored_pdm_settings,
     normalize_vault_folder,
     pdm_context_tool_id,
+    resolve_pdm_links,
+    select_pdm_link,
     validate_approved_folders,
     vault_linked,
 )
@@ -34,15 +36,18 @@ def run_async(function):
 
 @run_async
 async def test_load_stored_pdm_settings():
-    record = SimpleNamespace(allow_write=True, enabled=True, connection_config={"pdm_tool_id": "pdm", "pdm_approved_folders": ["\\approved"]})
+    record = SimpleNamespace(
+        allow_write=True,
+        enabled=True,
+        model_dump=lambda: {"allow_write": True, "connection_config": {"pdm_tool_id": "pdm", "pdm_approved_folders": ["\\approved"]}},
+    )
     with patch.object(repository, "get_tool_config", AsyncMock(return_value=record)) as get:
         assert await load_stored_pdm_settings({}) is None
         get.assert_not_awaited()
         assert await load_stored_pdm_settings({"id": "id"}) == {
             "allow_write": True,
             "enabled": True,
-            "pdm_tool_id": "pdm",
-            "pdm_approved_folders": ["\\approved"],
+            "pdm_links": [{"pdm_tool_id": "pdm", "allow_write": True, "approved_folders": ["\\approved"]}],
         }
         get.return_value = None
         with pytest.raises(PdmLinkError, match="no_link"):
@@ -148,7 +153,7 @@ async def test_index_search_passes_document_type_and_returns_no_paging(monkeypat
     result = await execute_index_operation({}, link, "pdm.search", {"query": " bolt ", "document_type": "sldprt"})
     search.assert_awaited_once_with("bolt", "index", "SLDPRT", 10)
     assert result["items"] == [{"filename": "A"}]
-    assert result["index"] == {"tool": "tool", "last_indexed_at": None, "document_count": 1}
+    assert result["index"] == {"tool": "tool", "vault": "vault", "last_indexed_at": None, "document_count": 1}
     assert result["note"] == "Indexed snapshot of checked-in vault data; it can lag the vault. Use pdm.file.info for live state."
     assert "next_offset" not in result
 
@@ -275,3 +280,108 @@ async def test_vault_linked_requires_an_enabled_solidworks_pdm_tool():
             assert await vault_linked({"pdm_tool_id": "pdm"}) is expected
     with patch.object(repository, "get_tool_config", AsyncMock(side_effect=RuntimeError("down"))):
         assert await vault_linked({"pdm_tool_id": "pdm"}) is False
+
+
+@run_async
+async def test_resolve_multiple_links_and_index_existence(monkeypatch):
+    tools = {
+        "one": SimpleNamespace(tool_type="solidworks_pdm", enabled=True, name="First", connection_config={"database": "VaultA"}),
+        "two": SimpleNamespace(tool_type="solidworks_pdm", enabled=True, name="Second", connection_config={"database": "VaultB"}),
+    }
+    get = AsyncMock(side_effect=lambda key: tools.get(key))
+    query = AsyncMock(side_effect=[[{"?column?": 1}], []])
+    monkeypatch.setattr(repository, "get_tool_config", get)
+    monkeypatch.setattr("ragtime.solidworks.pdm_link.get_db", AsyncMock(return_value=SimpleNamespace(query_raw=query)))
+    config = {
+        "connection_config": {
+            "pdm_links": [
+                {"pdm_tool_id": "one", "allow_write": True, "approved_folders": ["\\A"]},
+                {"pdm_tool_id": "two"},
+            ]
+        }
+    }
+    links = await resolve_pdm_links(config)
+    assert [link.index_name for link in links] == ["", ""]
+    query.assert_not_awaited()
+    links = await resolve_pdm_links(config, resolve_indexes=True)
+    assert links == [PdmLink("one", "First", "pdm_first", "VaultA", True, ("\\A",)), PdmLink("two", "Second", "pdm_two", "VaultB")]
+    assert all(call.args[0] == "SELECT 1 FROM pdm_embeddings WHERE index_name = $1 LIMIT 1" for call in query.await_args_list)
+    assert select_pdm_link(links, " vaulta ") == links[0]
+    for vault in (None, "First", ""):
+        with pytest.raises(PdmArgumentError) as error:
+            select_pdm_link(links, vault)
+        assert error.value.vaults == ["VaultA", "VaultB"]
+    tools["two"].connection_config["database"] = "vAuLtA"
+    with pytest.raises(PdmLinkError, match="duplicate_vault"):
+        await resolve_pdm_links(config)
+
+
+@run_async
+async def test_resolution_missing_disabled_and_optional(monkeypatch):
+    get = AsyncMock(return_value=None)
+    monkeypatch.setattr(repository, "get_tool_config", get)
+    assert await resolve_pdm_links({}, require_any=False) == []
+    with pytest.raises(PdmLinkError, match="no_link"):
+        await resolve_pdm_links({})
+    config = {"pdm_links": [{"pdm_tool_id": "one"}]}
+    with pytest.raises(PdmLinkError, match="linked_tool_missing"):
+        await resolve_pdm_links(config)
+    get.return_value = SimpleNamespace(tool_type="solidworks_pdm", enabled=False)
+    with pytest.raises(PdmLinkError, match="linked_tool_disabled"):
+        await resolve_pdm_links(config)
+    assert await resolve_pdm_links(config, require_any=False) == []
+
+
+@pytest.mark.parametrize("database", [None, "", "   ", 42, [], {}])
+@run_async
+async def test_invalid_database_does_not_hide_healthy_sibling(monkeypatch, database):
+    tools = {
+        "bad": SimpleNamespace(tool_type="solidworks_pdm", enabled=True, name="Bad", connection_config={"database": database}),
+        "good": SimpleNamespace(tool_type="solidworks_pdm", enabled=True, name="Good", connection_config={"database": "Vault"}),
+    }
+    monkeypatch.setattr(repository, "get_tool_config", AsyncMock(side_effect=lambda key: tools.get(key)))
+    config = {"pdm_links": [{"pdm_tool_id": "bad"}, {"pdm_tool_id": "good"}]}
+    assert [link.vault for link in await resolve_pdm_links(config)] == ["Vault"]
+    config["pdm_links"].pop()
+    with pytest.raises(PdmLinkError, match="linked_vault_invalid"):
+        await resolve_pdm_links(config)
+
+
+@run_async
+async def test_index_resolution_failure_is_isolated_per_vault(monkeypatch):
+    links = [PdmLink("1", "One", "", "A"), PdmLink("2", "Two", "", "B")]
+    query = AsyncMock(side_effect=[RuntimeError("index unavailable"), [{"exists": 1}]])
+    monkeypatch.setattr("ragtime.solidworks.pdm_link.get_db", AsyncMock(return_value=SimpleNamespace(query_raw=query)))
+    monkeypatch.setattr(pdm_service, "search_pdm_documents", AsyncMock(return_value=pdm_service.SearchResult([{"id": 2}], False)))
+    monkeypatch.setattr(pdm_service, "get_pdm_index_summary", AsyncMock(return_value={}))
+    result = await execute_index_operation({}, links, "pdm.search", {"query": "x"})
+    assert result["items"][0]["vault"] == "B"
+    assert result["unavailable"][0]["vault"] == "A"
+
+
+@run_async
+async def test_multi_vault_search_round_robin_and_failure(monkeypatch):
+    links = [PdmLink("1", "One", "i1", "A"), PdmLink("2", "Two", "i2", "B"), PdmLink("3", "Three", "i3", "C")]
+
+    async def search(query, index, document_type, limit):
+        if index == "i3":
+            raise RuntimeError("private details")
+        return pdm_service.SearchResult([{"id": index + str(i)} for i in range(3)], index == "i2")
+
+    monkeypatch.setattr(pdm_service, "search_pdm_documents", search)
+    monkeypatch.setattr(pdm_service, "get_pdm_index_summary", AsyncMock(return_value={"document_count": 3}))
+    result = await execute_index_operation({}, links, "pdm.search", {"query": "x", "limit": 3})
+    assert [item["id"] for item in result["items"]] == ["i10", "i20", "i11"]
+    assert result["items"][1]["vault"] == "B"
+    assert result["items"][1]["tool"] == "Two"
+    assert len(result["indexes"]) == 2
+    assert result["unavailable"] == [{"vault": "C", "tool": "Three", "error": "Search failed for this vault."}]
+    assert result["note"] == SEMANTIC_UNAVAILABLE_NOTE
+    with pytest.raises(PdmArgumentError, match="Specify vault"):
+        await execute_index_operation({}, links, "pdm.lookup", {"document_id": 1})
+
+
+def test_context_uses_per_link_folders_even_when_empty():
+    config = {"connection_config": {"pdm_links": [], "pdm_approved_folders": ["\\legacy"]}}
+    assert build_pdm_context(config, PdmLink("id", "name", "index", "vault"), "user")["approved_folders"] == []
+    assert build_pdm_context(config, PdmLink("id", "name", "index", "vault", True, ("\\new",)), "user")["approved_folders"] == ["\\new"]
