@@ -8,51 +8,69 @@ export interface UsePdmToolsResult {
   loadError: string | null;
   indexStatus: PdmIndexStatusResponse | null;
   statusError: string | null;
+  indexStatuses: Record<string, PdmIndexStatusResponse | null>;
+  statusErrors: Record<string, string | null>;
+  refreshStatuses: (ids?: string[]) => Promise<void>;
   refresh: () => Promise<void>;
   refreshStatus: () => Promise<void>;
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-export function usePdmTools(linkedToolId: string | null): UsePdmToolsResult {
+export function usePdmTools(linkedToolIds: string | string[] | null): UsePdmToolsResult {
+  const idsKey = JSON.stringify([
+    ...new Set(typeof linkedToolIds === 'string' ? [linkedToolIds] : (linkedToolIds ?? [])),
+  ]);
+  const ids = JSON.parse(idsKey) as string[];
+  const firstId = ids[0];
   const [tools, setTools] = useState<ToolConfig[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [indexStatus, setIndexStatus] = useState<PdmIndexStatusResponse | null>(null);
-  const [statusError, setStatusError] = useState<string | null>(null);
+  const [indexStatuses, setIndexStatuses] = useState<Record<string, PdmIndexStatusResponse | null>>(
+    {},
+  );
+  const [statusErrors, setStatusErrors] = useState<Record<string, string | null>>({});
   const [hidden, setHidden] = useState(document.hidden);
   const [statusSettled, setStatusSettled] = useState(0);
   const listGeneration = useRef(0);
-  const statusGeneration = useRef(0);
-  const inFlight = useRef<{ id: string; promise: Promise<void> } | null>(null);
+  const inFlight = useRef(new Map<string, { promise: Promise<void> }>());
+  const previousIds = useRef<string[]>([]);
 
-  const refreshStatus = useCallback((): Promise<void> => {
-    if (linkedToolId && inFlight.current?.id === linkedToolId) return inFlight.current.promise;
-    const generation = ++statusGeneration.current;
-    if (!linkedToolId) {
-      setIndexStatus(null);
-      setStatusError(null);
-      return Promise.resolve();
-    }
-    const promise = (async () => {
-      try {
-        const next = await api.getPdmIndexStatus(linkedToolId);
-        if (generation === statusGeneration.current) {
-          setIndexStatus(next);
-          setStatusError(null);
-        }
-      } catch (error) {
-        if (generation === statusGeneration.current) setStatusError(message(error));
-      } finally {
-        if (generation === statusGeneration.current) {
-          inFlight.current = null;
-          setStatusSettled((previous) => previous + 1);
-        }
-      }
-    })();
-    inFlight.current = { id: linkedToolId, promise };
-    return promise;
-  }, [linkedToolId]);
+  const refreshStatuses = useCallback(
+    async (requestedIds?: string[]): Promise<void> => {
+      const linkedIds = JSON.parse(idsKey) as string[];
+      await Promise.all(
+        [...new Set(requestedIds ?? linkedIds)]
+          .filter((id) => linkedIds.includes(id))
+          .map((id) => {
+            const existing = inFlight.current.get(id);
+            if (existing) return existing.promise;
+            const entry = { promise: Promise.resolve() };
+            entry.promise = (async () => {
+              try {
+                const next = await api.getPdmIndexStatus(id);
+                if (inFlight.current.get(id) === entry) {
+                  setIndexStatuses((previous) => ({ ...previous, [id]: next }));
+                  setStatusErrors((previous) => ({ ...previous, [id]: null }));
+                }
+              } catch (error) {
+                if (inFlight.current.get(id) === entry)
+                  setStatusErrors((previous) => ({ ...previous, [id]: message(error) }));
+              } finally {
+                if (inFlight.current.get(id) === entry) {
+                  inFlight.current.delete(id);
+                  setStatusSettled((previous) => previous + 1);
+                }
+              }
+            })();
+            inFlight.current.set(id, entry);
+            return entry.promise;
+          }),
+      );
+    },
+    [idsKey],
+  );
+  const refreshStatus = useCallback(() => refreshStatuses(), [refreshStatuses]);
 
   const refreshList = useCallback(async () => {
     const generation = ++listGeneration.current;
@@ -81,25 +99,53 @@ export function usePdmTools(linkedToolId: string | null): UsePdmToolsResult {
     };
   }, [refreshList]);
   useEffect(() => {
-    setIndexStatus(null);
-    setStatusError(null);
-    void refreshStatus();
-    return () => {
-      statusGeneration.current += 1;
-      inFlight.current = null;
-    };
-  }, [refreshStatus]);
+    const linkedIds = JSON.parse(idsKey) as string[];
+    const added = linkedIds.filter((id) => !previousIds.current.includes(id));
+    for (const id of previousIds.current) {
+      if (!linkedIds.includes(id)) inFlight.current.delete(id);
+    }
+    previousIds.current = linkedIds;
+    setIndexStatuses((previous) =>
+      Object.fromEntries(Object.entries(previous).filter(([id]) => linkedIds.includes(id))),
+    );
+    setStatusErrors((previous) =>
+      Object.fromEntries(Object.entries(previous).filter(([id]) => linkedIds.includes(id))),
+    );
+    void refreshStatuses(added);
+  }, [idsKey, refreshStatuses]);
+  useEffect(
+    () => () => {
+      inFlight.current.clear();
+      previousIds.current = [];
+    },
+    [],
+  );
   useEffect(() => {
     const onVisibilityChange = () => setHidden(document.hidden);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, []);
   useEffect(() => {
-    const job = indexStatus?.current_job?.status;
-    if (hidden || inFlight.current || (job !== 'pending' && job !== 'indexing')) return;
+    const linkedIds = JSON.parse(idsKey) as string[];
+    const active = linkedIds.some((id) => {
+      const job = indexStatuses[id]?.current_job?.status;
+      return job === 'pending' || job === 'indexing';
+    });
+    if (hidden || inFlight.current.size || !active) return;
     const timer = window.setTimeout(() => void refreshStatus(), 3000);
     return () => window.clearTimeout(timer);
-  }, [hidden, indexStatus, refreshStatus, statusSettled]);
+  }, [hidden, indexStatuses, idsKey, refreshStatus, statusSettled]);
 
-  return { tools, loading, loadError, indexStatus, statusError, refresh, refreshStatus };
+  return {
+    tools,
+    loading,
+    loadError,
+    indexStatus: firstId ? (indexStatuses[firstId] ?? null) : null,
+    statusError: firstId ? (statusErrors[firstId] ?? null) : null,
+    indexStatuses,
+    statusErrors,
+    refresh,
+    refreshStatus,
+    refreshStatuses,
+  };
 }

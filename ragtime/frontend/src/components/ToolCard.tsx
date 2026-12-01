@@ -1,5 +1,5 @@
 import { Children, Fragment, type ReactNode, useEffect, useRef, useState } from 'react';
-import { MoreHorizontal } from 'lucide-react';
+import { AlertTriangle, Circle, MoreHorizontal } from 'lucide-react';
 import type {
   ToolConfig,
   HeartbeatStatus,
@@ -26,9 +26,9 @@ import {
   isPairedWindowsTool,
 } from '@/utils/toolConfigDisplay';
 import {
-  describePdmLinkedNote,
   formatPdmSchedule,
   getPdmLinkRelations,
+  normalizePdmLinks,
 } from '@/utils/solidworksPdmLink';
 import { useIsTruncated } from '@/utils/useIsTruncated';
 import { useFitLineClamp } from '@/utils/useFitLineClamp';
@@ -38,6 +38,7 @@ import { DeleteConfirmButton } from './DeleteConfirmButton';
 import { IndexingPill } from './IndexingPill';
 import { Popover } from './Popover';
 import { MiniLoadingSpinner } from './shared/MiniLoadingSpinner';
+import { InfoPopover } from './shared/InfoPopover';
 
 // Inline field being edited
 type EditingField = 'name' | 'description' | null;
@@ -237,39 +238,33 @@ export function ToolCard({
   );
   const solidworksOptions =
     tool.tool_type === 'solidworks' ? (tool.connection_config as SolidworksConnectionConfig) : null;
-  const linkedPdmTool = tools.find(
-    (candidate) =>
-      candidate.id === solidworksOptions?.pdm_tool_id && candidate.tool_type === 'solidworks_pdm',
-  );
-  const pdmLink = solidworksOptions
-    ? (tool.pdm_link ??
-      (solidworksOptions.pdm_tool_id
-        ? {
-            tool_id: solidworksOptions.pdm_tool_id,
-            tool_name: linkedPdmTool?.name ?? null,
-            enabled: linkedPdmTool?.enabled ?? false,
-            exists: Boolean(linkedPdmTool),
-          }
-        : null))
-    : null;
-  const pdmUnavailable = pdmLink && (!pdmLink.exists || !pdmLink.enabled);
-  const pdmDatabase = (linkedPdmTool?.connection_config as { database?: string } | undefined)
-    ?.database;
+  const pdmLinks = solidworksOptions
+    ? (tool.pdm_links ??
+      normalizePdmLinks(solidworksOptions, tool.allow_write).map((link) => {
+        const linked = tools.find(
+          (candidate) =>
+            candidate.id === link.pdm_tool_id && candidate.tool_type === 'solidworks_pdm',
+        );
+        const legacy = tool.pdm_link?.tool_id === link.pdm_tool_id ? tool.pdm_link : null;
+        return {
+          tool_id: link.pdm_tool_id,
+          tool_name: legacy?.tool_name ?? linked?.name ?? null,
+          exists: legacy?.exists ?? Boolean(linked),
+          enabled: legacy?.enabled ?? linked?.enabled ?? false,
+          database: (linked?.connection_config as { database?: string } | undefined)?.database,
+          allow_write: link.allow_write,
+          approved_folders: link.approved_folders,
+        };
+      }))
+    : [];
+  const writableLinks = pdmLinks.filter((link) => tool.allow_write && link.allow_write);
+  const unavailableLinks = pdmLinks.filter((link) => !link.exists || !link.enabled);
   const hostUpdate = tool.tool_type === 'solidworks' ? tool.solidworks_host_update : null;
   const hostUpdateKind = hostUpdateBadgeKind(hostUpdate);
-  const pdmLinkDescription = pdmLink
-    ? !pdmLink.exists
-      ? 'The linked PDM tool no longer exists.'
-      : !pdmLink.enabled
-        ? `“${pdmLink.tool_name}” is disabled, so the AI cannot search it. Enable it or choose another tool.`
-        : `Linked to SolidWorks PDM tool ${pdmLink.tool_name}, vault ${pdmDatabase ?? 'unknown'}`
-    : '';
-  const approvedFolderCount = solidworksOptions?.pdm_approved_folders?.length ?? 0;
   const linkedFrom =
     tool.tool_type === 'solidworks_pdm'
       ? getPdmLinkRelations(tools).filter((relation) => relation.pdmToolId === tool.id)
       : [];
-  const linkedNote = describePdmLinkedNote(linkedFrom);
 
   // Inline editing state
   const [editingField, setEditingField] = useState<EditingField>(null);
@@ -553,22 +548,46 @@ export function ToolCard({
         {hostUpdate && hostUpdateKind === 'failed' && (
           <HostUpdateBadge update={hostUpdate} kind={hostUpdateKind} />
         )}
-        {pdmLink && pdmUnavailable && (
-          <Popover content={pdmLinkDescription} position="top" style={{ display: 'inline-flex' }}>
-            <span className="tool-badge badge-warning" data-solidworks-pdm-badge>
+        {unavailableLinks.length > 0 && (
+          <Popover
+            content={
+              <ul>
+                {unavailableLinks.map((link) => (
+                  <li key={link.tool_id}>
+                    {link.tool_name ?? link.tool_id}: {link.exists ? 'disabled' : 'missing'}
+                  </li>
+                ))}
+              </ul>
+            }
+            position="top"
+            style={{ display: 'inline-flex' }}
+          >
+            <span className="tool-badge badge-warning" data-solidworks-pdm-unavailable>
               <Icon name="database" size={12} />
               <span className="path-text">PDM unavailable</span>
             </span>
           </Popover>
         )}
-        {tool.allow_write && (tool.tool_type !== 'solidworks' || pdmLink) && (
+        {(writableLinks.length > 0 || (tool.allow_write && !solidworksOptions)) && (
           <Popover
             content={
-              solidworksOptions
-                ? approvedFolderCount
-                  ? `Can add files, check out and check in in ${approvedFolderCount} approved vault folders`
-                  : 'No approved folders: changes are refused'
-                : 'Write access enabled'
+              solidworksOptions ? (
+                <ul>
+                  {writableLinks.map((link) => {
+                    const count = link.approved_folders.length;
+                    return (
+                      <li key={link.tool_id} data-sw-pdm-vault={link.tool_id}>
+                        {link.database || link.tool_name || 'Unknown'}:{' '}
+                        {count
+                          ? `${count} ${count === 1 ? 'folder' : 'folders'}`
+                          : 'no approved folders, changes refused'}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                'Write access enabled'
+              )
             }
             position="top"
             style={{ display: 'inline-flex' }}
@@ -576,9 +595,16 @@ export function ToolCard({
             <span
               className="tool-badge badge-warning"
               data-solidworks-write-badge={solidworksOptions ? true : undefined}
+              data-solidworks-write-count={
+                solidworksOptions ? String(writableLinks.length) : undefined
+              }
             >
               <Icon name="alert-triangle" size={12} />
-              <span className="path-text">Write</span>
+              <span className="path-text">
+                {pdmLinks.length > 1
+                  ? `Write in ${writableLinks.length} of ${pdmLinks.length} vaults`
+                  : 'Write'}
+              </span>
             </span>
           </Popover>
         )}
@@ -652,11 +678,40 @@ export function ToolCard({
             </span>
           </Popover>
         )}
-        {pdmLink && !pdmUnavailable && (
-          <Popover content={pdmLinkDescription} position="top" style={{ display: 'inline-flex' }}>
-            <span className="tool-badge" data-solidworks-pdm-badge>
+        {pdmLinks.length > 0 && (
+          <Popover
+            content={
+              <ul>
+                {pdmLinks.map((link) => {
+                  const count = link.approved_folders.length;
+                  const state =
+                    !tool.allow_write || !link.allow_write
+                      ? 'changes off'
+                      : count
+                        ? `changes on in ${count} ${count === 1 ? 'folder' : 'folders'}`
+                        : 'changes on, no approved folders';
+                  return (
+                    <li key={link.tool_id} data-sw-pdm-vault={link.tool_id}>
+                      {link.database || link.tool_name || 'Unknown'}: {state}
+                    </li>
+                  );
+                })}
+              </ul>
+            }
+            position="top"
+            style={{ display: 'inline-flex' }}
+          >
+            <span
+              className="tool-badge"
+              data-solidworks-pdm-badge
+              data-solidworks-pdm-count={String(pdmLinks.length)}
+            >
               <Icon name="database" size={12} />
-              <span className="path-text">PDM: {pdmLink.tool_name}</span>
+              <span className="path-text">
+                {pdmLinks.length === 1
+                  ? `PDM: ${pdmLinks[0].tool_name ?? 'Unknown'}`
+                  : `PDM: ${pdmLinks.length} vaults`}
+              </span>
             </span>
           </Popover>
         )}
@@ -798,19 +853,33 @@ export function ToolCard({
 
           {linkedFrom.length > 0 && (
             <div className="tool-card-schema-stats" data-testid={`pdm-linked-from-${tool.id}`}>
-              <dt className="schema-stats-label">Used by:</dt>
+              <dt className="schema-stats-label">
+                Used by{' '}
+                <InfoPopover id={`tool-${tool.id}-pdm-used-by-help`} label="About vault changes">
+                  Vault changes from these tools use each machine's Windows PDM login. This SQL
+                  login only builds the search index.
+                </InfoPopover>
+              </dt>
               <dd className="schema-stats-value">
-                {linkedFrom.map((relation) => relation.solidworksToolName).join(', ')}
+                <ul>
+                  {linkedFrom.map((relation) => (
+                    <li key={relation.solidworksToolId}>
+                      {relation.solidworksToolName}{' '}
+                      <span
+                        className="sw-pill"
+                        data-tone={relation.allowWrite ? 'warning' : 'muted'}
+                      >
+                        {relation.allowWrite ? (
+                          <AlertTriangle size={12} aria-hidden="true" />
+                        ) : (
+                          <Circle size={12} aria-hidden="true" />
+                        )}
+                        {relation.allowWrite ? 'Changes on' : 'Read only'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
               </dd>
-              {linkedNote && (
-                <dd
-                  className="schema-stats-memory"
-                  data-pdm-linked-note
-                  id={`tool-${tool.id}-pdm-linked-note`}
-                >
-                  {linkedNote}
-                </dd>
-              )}
             </div>
           )}
         </dl>

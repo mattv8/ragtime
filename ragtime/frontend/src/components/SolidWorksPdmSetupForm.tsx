@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { ToolConfig } from '../types/api';
+import type { SolidworksPdmConnectionConfig, ToolConfig } from '../types/api';
 import { quickSetupPdmConfig } from './pdm/pdmDefaults';
+import { InfoPopover } from './shared/InfoPopover';
+import { PdmMessage } from './shared/PdmMessage';
 
 export interface SolidWorksPdmSetupFormProps {
   onCreated: (tool: ToolConfig) => void;
@@ -9,6 +11,9 @@ export interface SolidWorksPdmSetupFormProps {
   disabled?: boolean;
   onBusyChange?: (busy: boolean) => void;
   onIndexError?: (message: string) => void;
+  linkedDatabases?: string[];
+  existingTools?: ToolConfig[];
+  onLinkExisting?: (tool: ToolConfig) => void;
 }
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -19,6 +24,9 @@ export function SolidWorksPdmSetupForm({
   disabled,
   onBusyChange,
   onIndexError,
+  linkedDatabases = [],
+  existingTools = [],
+  onLinkExisting,
 }: SolidWorksPdmSetupFormProps) {
   const [host, setHost] = useState('');
   const [port, setPort] = useState(1433);
@@ -33,6 +41,7 @@ export function SolidWorksPdmSetupForm({
   const [error, setError] = useState<string | null>(null);
   const [createdWithoutPolicy, setCreatedWithoutPolicy] = useState(false);
   const hostInput = useRef<HTMLInputElement>(null);
+  const formRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     hostInput.current?.focus();
   }, []);
@@ -45,6 +54,25 @@ export function SolidWorksPdmSetupForm({
 
   const portValid = Number.isInteger(port) && port >= 1 && port <= 65535;
   const validConnection = Boolean(host.trim() && user.trim() && password && portValid);
+  const trimmedDatabase = database.trim();
+  const normalizedDatabase = trimmedDatabase.toLowerCase();
+  const alreadyLinked =
+    !!normalizedDatabase &&
+    linkedDatabases.some((name) => name.trim().toLowerCase() === normalizedDatabase);
+  const existingTool =
+    normalizedDatabase && !alreadyLinked
+      ? existingTools.find(
+          (tool) =>
+            (tool.connection_config as SolidworksPdmConnectionConfig).database
+              ?.trim()
+              .toLowerCase() === normalizedDatabase,
+        )
+      : undefined;
+  const duplicateError = alreadyLinked
+    ? `“${trimmedDatabase}” is already linked.`
+    : existingTool
+      ? `A PDM tool for “${trimmedDatabase}” already exists.`
+      : '';
   const errors: Record<string, string> = {
     host: host.trim() ? '' : 'Enter a SQL Server host.',
     port: portValid ? '' : 'Enter a whole number from 1 to 65535.',
@@ -52,7 +80,8 @@ export function SolidWorksPdmSetupForm({
     password: password ? '' : 'Enter a password.',
     database: database.trim() ? '' : 'Enter a database.',
   };
-  const fieldError = (field: string) => touched[field] && errors[field];
+  const fieldError = (field: string) =>
+    field === 'database' && duplicateError ? duplicateError : touched[field] && errors[field];
   const markTouched = (field: string) => setTouched((previous) => ({ ...previous, [field]: true }));
   const clearDiscovery = () => {
     setDatabases(null);
@@ -80,6 +109,7 @@ export function SolidWorksPdmSetupForm({
   };
 
   const submit = async () => {
+    if (alreadyLinked || (existingTool && onLinkExisting)) return;
     setBusy(true);
     setError(null);
     setStatus('Testing the connection…');
@@ -146,106 +176,133 @@ export function SolidWorksPdmSetupForm({
 
   return (
     <div
+      ref={formRef}
       id="solidworks-pdm-setup"
       role="group"
       aria-label="New search index connection"
       aria-busy={busy}
       onKeyDown={(event) => {
-        if (event.key === 'Escape' && !busy) {
+        if (
+          event.key === 'Escape' &&
+          !busy &&
+          !event.defaultPrevented &&
+          !formRef.current?.querySelector('.info-popover-trigger[aria-expanded="true"]')
+        ) {
           event.preventDefault();
           onCancel();
         }
       }}
     >
-      <p id="solidworks-pdm-setup-intro" className="field-help">
-        Ragtime reads the PDM vault database with this SQL login to build the search index. A
-        read-only login is enough. Vault access on this machine uses the PDM user, not this login.
-      </p>
+      <div id="solidworks-pdm-setup-intro-row" className="sw-setup-intro-row">
+        <p id="solidworks-pdm-setup-intro" className="sw-muted">
+          Read-only SQL login for the search index.
+        </p>
+        <InfoPopover id="solidworks-pdm-setup-readonly-help" label="About the SQL login">
+          Ragtime reads vault metadata with this login to build the search index. A read-only login
+          is enough. It is never used to open or change vault files. The SolidWorks agent uses the
+          Windows PDM login for that.
+        </InfoPopover>
+      </div>
       <fieldset className="sw-pdm-controls" disabled={disabled || busy}>
-        <div className="form-group">
-          <label htmlFor="solidworks-pdm-setup-host">SQL Server host</label>
-          <input
-            ref={hostInput}
-            id="solidworks-pdm-setup-host"
-            type="text"
-            required
-            value={host}
-            placeholder="pdm-sql.example.local"
-            onChange={(event) => {
-              setHost(event.target.value);
-              clearDiscovery();
-            }}
-            onBlur={() => markTouched('host')}
-            aria-invalid={!!fieldError('host')}
-            aria-describedby={`solidworks-pdm-setup-host-help${fieldError('host') ? ' solidworks-pdm-setup-host-error' : ''}`}
-          />
-          <p id="solidworks-pdm-setup-host-help" className="field-help">
-            The server that hosts the PDM vault database.
-          </p>
-          {fieldError('host') && <p id="solidworks-pdm-setup-host-error">{errors.host}</p>}
+        <div id="solidworks-pdm-setup-server-row" className="sw-setup-grid">
+          <div className="form-group">
+            <label htmlFor="solidworks-pdm-setup-host">SQL Server host</label>
+            <input
+              ref={hostInput}
+              id="solidworks-pdm-setup-host"
+              type="text"
+              required
+              value={host}
+              placeholder="pdm-sql.example.local"
+              onChange={(event) => {
+                setHost(event.target.value);
+                clearDiscovery();
+              }}
+              onBlur={() => markTouched('host')}
+              aria-invalid={!!fieldError('host')}
+              aria-describedby={fieldError('host') ? 'solidworks-pdm-setup-host-error' : undefined}
+            />
+            {fieldError('host') && (
+              <PdmMessage id="solidworks-pdm-setup-host-error" tone="error">
+                {errors.host}
+              </PdmMessage>
+            )}
+          </div>
+          <div className="form-group">
+            <label htmlFor="solidworks-pdm-setup-port">Port</label>
+            <input
+              id="solidworks-pdm-setup-port"
+              type="number"
+              required
+              min={1}
+              max={65535}
+              step={1}
+              value={port}
+              onChange={(event) => {
+                setPort(Number(event.target.value));
+                clearDiscovery();
+              }}
+              onBlur={() => markTouched('port')}
+              aria-invalid={!!fieldError('port')}
+              aria-describedby={fieldError('port') ? 'solidworks-pdm-setup-port-error' : undefined}
+            />
+            {fieldError('port') && (
+              <PdmMessage id="solidworks-pdm-setup-port-error" tone="error">
+                {errors.port}
+              </PdmMessage>
+            )}
+          </div>
+        </div>
+        <div id="solidworks-pdm-setup-login-row" className="sw-setup-grid">
+          <div className="form-group">
+            <label htmlFor="solidworks-pdm-setup-user">SQL user (read-only)</label>
+            <input
+              id="solidworks-pdm-setup-user"
+              type="text"
+              required
+              value={user}
+              placeholder={'sa or domain\\user'}
+              onChange={(event) => {
+                setUser(event.target.value);
+                clearDiscovery();
+              }}
+              onBlur={() => markTouched('user')}
+              aria-invalid={!!fieldError('user')}
+              aria-describedby={fieldError('user') ? 'solidworks-pdm-setup-user-error' : undefined}
+            />
+            {fieldError('user') && (
+              <PdmMessage id="solidworks-pdm-setup-user-error" tone="error">
+                {errors.user}
+              </PdmMessage>
+            )}
+          </div>
+          <div className="form-group">
+            <label htmlFor="solidworks-pdm-setup-password">SQL password</label>
+            <input
+              id="solidworks-pdm-setup-password"
+              type="password"
+              required
+              autoComplete="off"
+              value={password}
+              onChange={(event) => {
+                setPassword(event.target.value);
+                clearDiscovery();
+              }}
+              onBlur={() => markTouched('password')}
+              aria-invalid={!!fieldError('password')}
+              aria-describedby={
+                fieldError('password') ? 'solidworks-pdm-setup-password-error' : undefined
+              }
+            />
+            {fieldError('password') && (
+              <PdmMessage id="solidworks-pdm-setup-password-error" tone="error">
+                {errors.password}
+              </PdmMessage>
+            )}
+          </div>
         </div>
         <div className="form-group">
-          <label htmlFor="solidworks-pdm-setup-port">Port</label>
-          <input
-            id="solidworks-pdm-setup-port"
-            type="number"
-            required
-            min={1}
-            max={65535}
-            step={1}
-            value={port}
-            onChange={(event) => {
-              setPort(Number(event.target.value));
-              clearDiscovery();
-            }}
-            onBlur={() => markTouched('port')}
-            aria-invalid={!!fieldError('port')}
-            aria-describedby={fieldError('port') ? 'solidworks-pdm-setup-port-error' : undefined}
-          />
-          {fieldError('port') && <p id="solidworks-pdm-setup-port-error">{errors.port}</p>}
-        </div>
-        <div className="form-group">
-          <label htmlFor="solidworks-pdm-setup-user">User</label>
-          <input
-            id="solidworks-pdm-setup-user"
-            type="text"
-            required
-            value={user}
-            placeholder={'sa or domain\\user'}
-            onChange={(event) => {
-              setUser(event.target.value);
-              clearDiscovery();
-            }}
-            onBlur={() => markTouched('user')}
-            aria-invalid={!!fieldError('user')}
-            aria-describedby={fieldError('user') ? 'solidworks-pdm-setup-user-error' : undefined}
-          />
-          {fieldError('user') && <p id="solidworks-pdm-setup-user-error">{errors.user}</p>}
-        </div>
-        <div className="form-group">
-          <label htmlFor="solidworks-pdm-setup-password">Password</label>
-          <input
-            id="solidworks-pdm-setup-password"
-            type="password"
-            required
-            autoComplete="off"
-            value={password}
-            onChange={(event) => {
-              setPassword(event.target.value);
-              clearDiscovery();
-            }}
-            onBlur={() => markTouched('password')}
-            aria-invalid={!!fieldError('password')}
-            aria-describedby={
-              fieldError('password') ? 'solidworks-pdm-setup-password-error' : undefined
-            }
-          />
-          {fieldError('password') && (
-            <p id="solidworks-pdm-setup-password-error">{errors.password}</p>
-          )}
-        </div>
-        <div className="form-group">
-          <label htmlFor="solidworks-pdm-setup-database">Database</label>
+          <label htmlFor="solidworks-pdm-setup-database">Vault database</label>
           <div className="sw-input-with-action">
             {databases === null ? (
               <input
@@ -256,7 +313,9 @@ export function SolidWorksPdmSetupForm({
                 onChange={(event) => setDatabase(event.target.value)}
                 onBlur={() => markTouched('database')}
                 aria-invalid={!!fieldError('database')}
-                aria-describedby={`solidworks-pdm-setup-database-help${fieldError('database') ? ' solidworks-pdm-setup-database-error' : ''}`}
+                aria-describedby={
+                  fieldError('database') ? 'solidworks-pdm-setup-database-error' : undefined
+                }
               />
             ) : (
               <select
@@ -266,7 +325,9 @@ export function SolidWorksPdmSetupForm({
                 onChange={(event) => setDatabase(event.target.value)}
                 onBlur={() => markTouched('database')}
                 aria-invalid={!!fieldError('database')}
-                aria-describedby={`solidworks-pdm-setup-database-help${fieldError('database') ? ' solidworks-pdm-setup-database-error' : ''}`}
+                aria-describedby={
+                  fieldError('database') ? 'solidworks-pdm-setup-database-error' : undefined
+                }
               >
                 <option value="">Choose a database</option>
                 {databases.map((name) => (
@@ -286,11 +347,20 @@ export function SolidWorksPdmSetupForm({
               {status === 'Discovering…' ? 'Discovering…' : 'Discover'}
             </button>
           </div>
-          <p id="solidworks-pdm-setup-database-help" className="field-help">
-            The PDM vault database. It usually has the same name as the vault.
-          </p>
           {fieldError('database') && (
-            <p id="solidworks-pdm-setup-database-error">{errors.database}</p>
+            <PdmMessage id="solidworks-pdm-setup-database-error" tone="error">
+              {fieldError('database')}
+            </PdmMessage>
+          )}
+          {existingTool && (
+            <button
+              id="solidworks-pdm-setup-link-existing"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => onLinkExisting?.(existingTool)}
+            >
+              Link {existingTool.name}
+            </button>
           )}
           {noDatabases && (
             <p className="field-help">
@@ -303,7 +373,13 @@ export function SolidWorksPdmSetupForm({
             id="solidworks-pdm-setup-submit"
             type="button"
             className="btn"
-            disabled={createdWithoutPolicy || !validConnection || !database.trim()}
+            disabled={
+              createdWithoutPolicy ||
+              !validConnection ||
+              !trimmedDatabase ||
+              alreadyLinked ||
+              !!(existingTool && onLinkExisting)
+            }
             onClick={() => void submit()}
           >
             Connect and start indexing
@@ -327,11 +403,16 @@ export function SolidWorksPdmSetupForm({
         </p>
       )}
       <p id="solidworks-pdm-setup-fallback" className="field-help">
-        Need an SSH tunnel, document filters or a schedule?{' '}
-        <a href="?view=tools#tools-connections" target="_blank" rel="noopener noreferrer">
-          Add the PDM tool in Tools
+        Need an SSH tunnel or filters?{' '}
+        <a
+          className="sw-inline-link"
+          href="?view=tools#tools-connections"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Add it in Tools
         </a>{' '}
-        (opens in a new tab), then come back and choose Refresh.
+        (opens in a new tab), then choose Refresh.
       </p>
     </div>
   );

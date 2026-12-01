@@ -198,4 +198,54 @@ describe('usePdmRights', () => {
     await advance();
     expect(api.checkPdmRights).toHaveBeenCalledTimes(1);
   });
+
+  it('serializes requests per tool and prioritizes foreground requests', async () => {
+    const finishes: Array<(value: PdmRightsResponse) => void> = [];
+    api.checkPdmRights.mockImplementation(
+      () => new Promise<PdmRightsResponse>((resolve) => finishes.push(resolve)),
+    );
+    const first = renderHook(() => usePdmRights({ ...initial, pdmToolId: 'first' }));
+    const background = renderHook(() =>
+      usePdmRights({ ...initial, pdmToolId: 'background', priority: false }),
+    );
+    const foreground = renderHook(() => usePdmRights({ ...initial, pdmToolId: 'foreground' }));
+    const other = renderHook(() => usePdmRights({ ...initial, toolId: 'other' }));
+    await advance();
+    expect(api.checkPdmRights.mock.calls.map((call) => call[1].pdm_tool_id)).toEqual([
+      'first',
+      'pdm',
+    ]);
+    await act(async () => finishes[0](response));
+    expect(api.checkPdmRights.mock.calls[2][1].pdm_tool_id).toBe('foreground');
+    await act(async () => finishes[2](response));
+    expect(api.checkPdmRights.mock.calls[3][1].pdm_tool_id).toBe('background');
+    first.unmount();
+    background.unmount();
+    foreground.unmount();
+    other.unmount();
+  });
+
+  it('removes aborted waiters and releases an active slot only once', async () => {
+    const finishes: Array<(value: PdmRightsResponse) => void> = [];
+    api.checkPdmRights.mockImplementation(
+      () => new Promise<PdmRightsResponse>((resolve) => finishes.push(resolve)),
+    );
+    const first = renderHook(() => usePdmRights({ ...initial, pdmToolId: 'first' }));
+    const cancelled = renderHook(() => usePdmRights({ ...initial, pdmToolId: 'cancelled' }));
+    const second = renderHook(() => usePdmRights({ ...initial, pdmToolId: 'second' }));
+    const third = renderHook(() => usePdmRights({ ...initial, pdmToolId: 'third' }));
+    await advance();
+    cancelled.unmount();
+    first.unmount();
+    expect(api.checkPdmRights.mock.calls.map((call) => call[1].pdm_tool_id)).toEqual([
+      'first',
+      'second',
+    ]);
+    await act(async () => finishes[0](response));
+    expect(api.checkPdmRights).toHaveBeenCalledTimes(2);
+    await act(async () => finishes[1](response));
+    expect(api.checkPdmRights.mock.calls[2][1].pdm_tool_id).toBe('third');
+    second.unmount();
+    third.unmount();
+  });
 });

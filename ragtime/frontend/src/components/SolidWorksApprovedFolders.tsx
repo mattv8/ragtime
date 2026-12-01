@@ -20,6 +20,7 @@ import {
   LISTBOX_ID,
   SolidWorksFolderSuggestions,
   describeSuggestion,
+  scopedId,
   suggestionOptionId,
   type FolderSuggestion,
 } from './SolidWorksFolderSuggestions';
@@ -30,6 +31,7 @@ export type FolderSuggestionSource =
   | { unavailableReason: string };
 
 export interface SolidWorksApprovedFoldersProps {
+  idScope?: string;
   folders: string[];
   onChange: (next: string[]) => void;
   vaultRoot: string | null;
@@ -43,7 +45,7 @@ const INPUT_ID = 'solidworks-pdm-folder-input';
 const FEEDBACK_ID = 'solidworks-pdm-folder-feedback';
 const HINT_ID = 'solidworks-pdm-folder-hint';
 const UNAVAILABLE_ID = 'solidworks-pdm-folder-suggest-unavailable';
-const POPUP_SELECTOR = '#solidworks-pdm-folder-suggest';
+const POPUP_SELECTOR = '.sw-suggest';
 const REMOVE_BUTTON_SELECTOR = '[data-sw-action="remove-folder"]';
 const LOADING_DELAY_MS = 200;
 const ANNOUNCE_DELAY_MS = 400;
@@ -78,6 +80,7 @@ function caretAtEnd(input: HTMLInputElement): boolean {
 }
 
 export function SolidWorksApprovedFolders({
+  idScope,
   folders,
   onChange,
   vaultRoot,
@@ -174,7 +177,7 @@ export function SolidWorksApprovedFolders({
       ?.scrollIntoView?.({ block: 'nearest' });
   }, [popupVisible, options.length]);
 
-  const activeOptionId = active ? suggestionOptionId(active.folder.vault_path) : null;
+  const activeOptionId = active ? suggestionOptionId(active.folder.vault_path, idScope) : null;
   useEffect(() => {
     if (activeOptionId === null) return;
     document.getElementById(activeOptionId)?.scrollIntoView?.({ block: 'nearest' });
@@ -370,8 +373,8 @@ export function SolidWorksApprovedFolders({
   };
 
   const hasError = feedback?.tone === 'error';
-  const helpId = available ? HINT_ID : UNAVAILABLE_ID;
-  const describedBy = feedback ? `${helpId} ${FEEDBACK_ID}` : helpId;
+  const helpId = scopedId(available ? HINT_ID : UNAVAILABLE_ID, idScope);
+  const describedBy = feedback ? `${helpId} ${scopedId(FEEDBACK_ID, idScope)}` : helpId;
   const placeholder = !available
     ? `Type a vault folder, like ${EXAMPLE_FOLDER}`
     : folders.length > 0
@@ -380,17 +383,20 @@ export function SolidWorksApprovedFolders({
 
   return (
     <div
-      id="solidworks-pdm-folders"
+      id={scopedId('solidworks-pdm-folders', idScope)}
       role="group"
-      aria-labelledby="solidworks-pdm-folders-label"
+      aria-labelledby={scopedId('solidworks-pdm-folders-label', idScope)}
       data-testid="solidworks-pdm-folders"
       className="form-group"
     >
       <div className="sw-field-label">
-        <span id="solidworks-pdm-folders-label" className="sw-group-label">
+        <span id={scopedId('solidworks-pdm-folders-label', idScope)} className="sw-group-label">
           Approved folders
         </span>
-        <InfoPopover id="solidworks-pdm-folders-help" label="About approved folders">
+        <InfoPopover
+          id={scopedId('solidworks-pdm-folders-help', idScope)}
+          label="About approved folders"
+        >
           Vault folders the AI may change, such as <code>{EXAMPLE_FOLDER}</code>. Each folder
           includes its subfolders. Changes anywhere else in the vault are refused. Click the field,
           press the down arrow or type <code>\</code> to browse folders, then press Enter or click a
@@ -399,14 +405,18 @@ export function SolidWorksApprovedFolders({
           changes there are refused until you grant the rights in the PDM Administration tool.
         </InfoPopover>
       </div>
-      <label htmlFor={INPUT_ID} className="sw-visually-hidden">
+      <label htmlFor={scopedId(INPUT_ID, idScope)} className="sw-visually-hidden">
         Add a vault folder
       </label>
-      <div id="solidworks-pdm-folder-combobox" className="sw-combobox" ref={comboboxRef}>
-        <div id="solidworks-pdm-folder-box" className="sw-chip-input">
+      <div
+        id={scopedId('solidworks-pdm-folder-combobox', idScope)}
+        className="sw-combobox"
+        ref={comboboxRef}
+      >
+        <div id={scopedId('solidworks-pdm-folder-box', idScope)} className="sw-chip-input">
           {folders.length > 0 && (
             <ul
-              id="solidworks-pdm-folder-list"
+              id={scopedId('solidworks-pdm-folder-list', idScope)}
               ref={listRef}
               className="sw-chip-list"
               data-testid="solidworks-pdm-folder-list"
@@ -424,13 +434,14 @@ export function SolidWorksApprovedFolders({
             </ul>
           )}
           <input
-            id={INPUT_ID}
+            id={scopedId(INPUT_ID, idScope)}
+            data-sw-folder-input="true"
             ref={inputRef}
             type="text"
             role={available ? 'combobox' : undefined}
             aria-autocomplete={available ? 'list' : undefined}
             aria-expanded={available ? expanded : undefined}
-            aria-controls={expanded ? LISTBOX_ID : undefined}
+            aria-controls={expanded ? scopedId(LISTBOX_ID, idScope) : undefined}
             aria-activedescendant={activeOptionId ?? undefined}
             autoComplete="off"
             autoCapitalize="off"
@@ -455,7 +466,7 @@ export function SolidWorksApprovedFolders({
             onBlur={closePopup}
           />
           <button
-            id="solidworks-pdm-folder-add"
+            id={scopedId('solidworks-pdm-folder-add', idScope)}
             type="button"
             className="btn btn-secondary btn-sm"
             aria-label="Add folder"
@@ -467,12 +478,13 @@ export function SolidWorksApprovedFolders({
         </div>
         {/* Above the list, which opens below this wrapper and would otherwise cover it. */}
         {feedback && (
-          <PdmMessage id={FEEDBACK_ID} tone={feedback.tone}>
+          <PdmMessage id={scopedId(FEEDBACK_ID, idScope)} tone={feedback.tone}>
             {feedback.text}
           </PdmMessage>
         )}
         {popupVisible && parent !== null && (
           <SolidWorksFolderSuggestions
+            idScope={idScope}
             parent={parent}
             prefix={prefix}
             suggestions={options}
@@ -486,17 +498,17 @@ export function SolidWorksApprovedFolders({
         )}
       </div>
       {vault ? (
-        <p id={HINT_ID} className="field-help">
+        <p id={scopedId(HINT_ID, idScope)} className="field-help">
           Click the field or type <code>\</code> to browse folders. Press Enter to add a typed path.
           Each folder includes its subfolders.
         </p>
       ) : (
-        <p id={UNAVAILABLE_ID} className="field-help">
+        <p id={scopedId(UNAVAILABLE_ID, idScope)} className="field-help">
           {'unavailableReason' in source && source.unavailableReason}
         </p>
       )}
       <p
-        id="solidworks-pdm-folders-status"
+        id={scopedId('solidworks-pdm-folders-status', idScope)}
         role="status"
         aria-live="polite"
         className="sw-visually-hidden"
@@ -504,7 +516,7 @@ export function SolidWorksApprovedFolders({
         <span key={status.revision}>{status.text}</span>
       </p>
       <p
-        id="solidworks-pdm-folder-suggest-status"
+        id={scopedId('solidworks-pdm-folder-suggest-status', idScope)}
         role="status"
         aria-live="polite"
         className="sw-visually-hidden"

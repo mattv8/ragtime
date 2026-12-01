@@ -10,29 +10,25 @@ import type { SolidWorksHostPanelProps } from './SolidWorksHostPanel';
 import type { SolidWorksOptionsPanelProps } from './SolidWorksOptionsPanel';
 import type { SolidWorksTestResultProps } from './SolidWorksTestResult';
 import type { SolidWorksPdmLinkPanelProps } from './SolidWorksPdmLinkPanel';
-import type { RightsState } from '../utils/solidworksPdmRights';
 import { contentProtectionApi } from '../api/contentProtection';
 
 vi.mock('./SolidWorksPdmLinkPanel', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./SolidWorksPdmLinkPanel')>();
   return {
     ...actual,
-    SolidWorksPdmLinkPanel: (
-      props: SolidWorksPdmLinkPanelProps & {
-        toolId: string | null;
-        onRightsChange?: (state: RightsState | null) => void;
-      },
-    ) => (
+    SolidWorksPdmLinkPanel: (props: SolidWorksPdmLinkPanelProps) => (
       <>
         <div data-testid="pdm-wizard-tool-id">{props.toolId}</div>
         <button
           type="button"
           onClick={() =>
-            props.onRightsChange?.({
-              root: 'ok',
-              folders: {},
-              user: 'rights.user',
-              extraWriteInfo: false,
+            props.onRightsMapChange?.({
+              [props.links?.[0]?.pdm_tool_id ?? '']: {
+                root: 'ok',
+                folders: {},
+                user: 'rights.user',
+                extraWriteInfo: false,
+              },
             })
           }
         >
@@ -2279,8 +2275,7 @@ describe('ToolWizard', () => {
           max_instances: 1,
           idle_shutdown_seconds: 900,
           solidworks_version: null,
-          pdm_tool_id: null,
-          pdm_approved_folders: [],
+          pdm_links: [],
         }),
       }),
     );
@@ -2413,6 +2408,35 @@ describe('ToolWizard', () => {
     connection_config: { host: 'sql', user: 'reader', password: '', database: 'PDM' },
   });
   const pdmInput = (id: string) => document.getElementById(id) as HTMLInputElement;
+  const pdmVaultId = 'pdm-vault';
+  const allowChangesInput = (id = pdmVaultId) => pdmInput(`solidworks-allow-changes-${id}`);
+  const folderInput = (id = pdmVaultId) => pdmInput(`solidworks-pdm-folder-input-${id}`);
+  const waitForPdmReady = () =>
+    waitFor(() =>
+      expect(
+        screen.getByTestId('solidworks-pdm-link-panel').getAttribute('data-sw-pdm-state'),
+      ).not.toBe('loading'),
+    );
+  const linkVault = (id: string) => {
+    fireEvent.change(document.getElementById('solidworks-pdm-add-select')!, {
+      target: { value: id },
+    });
+    fireEvent.click(document.getElementById('solidworks-pdm-add-link')!);
+  };
+  const unlinkVault = (id: string) => {
+    fireEvent.click(document.getElementById(`solidworks-pdm-unlink-${id}`)!);
+    const confirm = document.getElementById(`solidworks-pdm-unlink-confirm-${id}`);
+    if (confirm) fireEvent.click(confirm);
+  };
+  const pdmPayload = (allowWrite: boolean, folders: string[] = ['\\13_Ragtime']) =>
+    expect.objectContaining({
+      allow_write: allowWrite,
+      connection_config: expect.objectContaining({
+        pdm_links: [
+          { pdm_tool_id: pdmVaultId, allow_write: allowWrite, approved_folders: folders },
+        ],
+      }),
+    });
   const openSolidworksReview = async () => {
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() =>
@@ -2422,18 +2446,51 @@ describe('ToolWizard', () => {
     await screen.findByRole('button', { name: 'Save Changes' });
   };
 
+  it('saves multiple vault links with their independent write settings', async () => {
+    const other = {
+      ...vaultTool(),
+      id: 'pdm-other',
+      name: 'Other vault',
+      connection_config: { host: 'sql', user: 'reader', password: '', database: 'Other' },
+    };
+    vi.mocked(clientApi.listToolConfigs).mockResolvedValue([vaultTool(), other]);
+    const links = [
+      { pdm_tool_id: 'pdm-vault', allow_write: true, approved_folders: ['\\Engineering'] },
+      { pdm_tool_id: 'pdm-other', allow_write: false, approved_folders: ['\\Reference'] },
+    ];
+    const tool = savedSolidworksTool();
+    tool.allow_write = true;
+    tool.connection_config = {
+      ...(tool.connection_config as SolidworksConnectionConfig),
+      pdm_links: links,
+    };
+    const onSave = vi.fn();
+    await openSolidworksStep(tool, onSave);
+    await waitFor(() =>
+      expect(document.querySelector('[data-sw-vault-detail="pdm-other"]')).toBeTruthy(),
+    );
+    await openSolidworksReview();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith(
+      'existing-sw',
+      expect.objectContaining({
+        allow_write: true,
+        connection_config: expect.objectContaining({ pdm_links: links }),
+      }),
+    );
+  });
+
   it('keeps published rights for Review and passes the SolidWorks tool id', async () => {
     vi.spyOn(clientApi, 'listToolConfigs').mockResolvedValue([vaultTool()]);
     await openSolidworksStep();
     expect(screen.getByTestId('pdm-wizard-tool-id').textContent).toBe('existing-sw');
-    await waitFor(() => expect(document.getElementById('solidworks-pdm-tool')).toBeTruthy());
-    fireEvent.change(document.getElementById('solidworks-pdm-tool')!, {
-      target: { value: 'pdm-vault' },
-    });
+    await waitForPdmReady();
+    linkVault(pdmVaultId);
     fireEvent.click(screen.getByRole('button', { name: 'Publish test rights' }));
     await openSolidworksReview();
-    expect(document.querySelector('[data-sw-review-row="pdm-user"]')?.textContent).toContain(
-      'rights.user',
+    expect(document.querySelector('[data-sw-review-row="vault-access"]')?.textContent).toBe(
+      'Can read',
     );
   });
 
@@ -2441,17 +2498,14 @@ describe('ToolWizard', () => {
     const other = { ...vaultTool(), id: 'pdm-other', name: 'Other vault' };
     vi.spyOn(clientApi, 'listToolConfigs').mockResolvedValue([vaultTool(), other]);
     await openSolidworksStep();
-    await waitFor(() => expect(document.getElementById('solidworks-pdm-tool')).toBeTruthy());
-    fireEvent.change(document.getElementById('solidworks-pdm-tool')!, {
-      target: { value: 'pdm-vault' },
-    });
+    await waitForPdmReady();
+    linkVault(pdmVaultId);
     fireEvent.click(screen.getByRole('button', { name: 'Publish test rights' }));
-    fireEvent.change(document.getElementById('solidworks-pdm-tool')!, {
-      target: { value: 'pdm-other' },
-    });
+    unlinkVault(pdmVaultId);
+    linkVault('pdm-other');
     await openSolidworksReview();
-    expect(document.querySelector('[data-sw-review-row="pdm-user"]')?.textContent).toContain(
-      'not checked',
+    expect(document.querySelector('[data-sw-review-row="vault-access"]')?.textContent).toBe(
+      'Not checked',
     );
   });
 
@@ -2498,7 +2552,7 @@ describe('ToolWizard', () => {
       'existing-sw',
       expect.objectContaining({
         allow_write: false,
-        connection_config: expect.objectContaining({ allow_scripts: true, pdm_tool_id: null }),
+        connection_config: expect.objectContaining({ allow_scripts: true, pdm_links: [] }),
       }),
     );
   });
@@ -2559,14 +2613,12 @@ describe('ToolWizard', () => {
       pdm_approved_folders: ['\\Existing'],
     };
     await openSolidworksStep(tool);
-    await waitFor(() =>
-      expect((document.getElementById('solidworks-pdm-tool') as HTMLSelectElement).value).toBe(
-        'pdm-vault',
-      ),
-    );
-    expect(screen.getByTestId('solidworks-pdm-link-panel')).toBeTruthy();
+    await waitForPdmReady();
+    expect(
+      document.getElementById(`solidworks-pdm-vault-detail-${pdmVaultId}`)?.hasAttribute('hidden'),
+    ).toBe(false);
     expect(screen.getByTestId('solidworks-pdm-folder-list').textContent).toContain('\\Existing');
-    expect(pdmInput('solidworks-allow-changes').checked).toBe(true);
+    expect(allowChangesInput().checked).toBe(true);
     expect(apiMock.updateToolConfig).toHaveBeenCalledWith(
       'existing-sw',
       expect.objectContaining({ allow_write: true }),
@@ -2577,52 +2629,25 @@ describe('ToolWizard', () => {
     vi.mocked(clientApi.listToolConfigs).mockResolvedValue([vaultTool()]);
     const onSave = vi.fn();
     await openSolidworksStep(savedSolidworksTool(), onSave);
-    await waitFor(() =>
-      expect((document.getElementById('solidworks-pdm-tool') as HTMLSelectElement).disabled).toBe(
-        false,
-      ),
-    );
-    fireEvent.change(document.getElementById('solidworks-pdm-tool')!, {
-      target: { value: 'pdm-vault' },
-    });
-    fireEvent.click(pdmInput('solidworks-allow-changes'));
-    fireEvent.change(pdmInput('solidworks-pdm-folder-input'), {
-      target: { value: '\\13_Ragtime' },
-    });
+    await waitForPdmReady();
+    linkVault(pdmVaultId);
+    fireEvent.click(allowChangesInput());
+    fireEvent.change(folderInput(), { target: { value: '\\13_Ragtime' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add folder' }));
-    const payload = expect.objectContaining({
-      allow_write: true,
-      connection_config: expect.objectContaining({
-        pdm_tool_id: 'pdm-vault',
-        pdm_approved_folders: ['\\13_Ragtime'],
-      }),
-    });
+    const payload = pdmPayload(true);
     fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
     await screen.findByTestId('mock-sw-result');
     expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith('existing-sw', payload);
-    fireEvent.click(pdmInput('solidworks-allow-changes'));
+    fireEvent.click(allowChangesInput());
     fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
     await screen.findByTestId('mock-sw-result');
-    expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith(
-      'existing-sw',
-      expect.objectContaining({
-        allow_write: false,
-        connection_config: expect.objectContaining({
-          pdm_tool_id: 'pdm-vault',
-          pdm_approved_folders: ['\\13_Ragtime'],
-        }),
-      }),
-    );
-    fireEvent.click(pdmInput('solidworks-allow-changes'));
+    expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith('existing-sw', pdmPayload(false));
+    fireEvent.click(allowChangesInput());
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await screen.findByTestId('mock-sw-options');
     expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith('existing-sw', payload);
-    await waitFor(() =>
-      expect(
-        screen.getByTestId('solidworks-pdm-link-panel').getAttribute('data-sw-pdm-state'),
-      ).not.toBe('loading'),
-    );
+    await waitForPdmReady();
     await openSolidworksReview();
     expect(screen.getByTestId('solidworks-review-pdm').textContent).toContain('Engineering vault');
     expect(screen.getByTestId('solidworks-review-pdm').textContent).toContain('\\13_Ragtime');
@@ -2642,19 +2667,15 @@ describe('ToolWizard', () => {
       pdm_approved_folders: ['\\Existing'],
     };
     await openSolidworksStep(tool);
-    await waitFor(() =>
-      expect((document.getElementById('solidworks-pdm-tool') as HTMLSelectElement).disabled).toBe(
-        false,
-      ),
-    );
-    fireEvent.change(document.getElementById('solidworks-pdm-tool')!, { target: { value: '' } });
+    await waitForPdmReady();
+    unlinkVault(pdmVaultId);
     fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
     await screen.findByTestId('mock-sw-result');
     expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith(
       'existing-sw',
       expect.objectContaining({
         allow_write: false,
-        connection_config: expect.objectContaining({ pdm_tool_id: null, pdm_approved_folders: [] }),
+        connection_config: expect.objectContaining({ pdm_links: [] }),
       }),
     );
     await openSolidworksReview();
@@ -2697,50 +2718,56 @@ describe('ToolWizard', () => {
     vi.mocked(clientApi.listToolConfigs).mockResolvedValue([vaultTool()]);
     apiMock.testSavedToolConnection.mockResolvedValue({ success: true, message: 'Passed' });
     await openSolidworksStep();
-    await waitFor(() =>
-      expect((document.getElementById('solidworks-pdm-tool') as HTMLSelectElement).disabled).toBe(
-        false,
-      ),
-    );
+    await waitForPdmReady();
     const pass = async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
       expect((await screen.findByTestId('mock-sw-result')).textContent).toBe('Passed');
     };
     await pass();
-    fireEvent.change(document.getElementById('solidworks-pdm-tool')!, {
-      target: { value: 'pdm-vault' },
-    });
+    linkVault(pdmVaultId);
     expect(screen.queryByTestId('mock-sw-result')).toBeNull();
     await pass();
-    fireEvent.click(pdmInput('solidworks-allow-changes'));
+    fireEvent.click(allowChangesInput());
     expect(screen.queryByTestId('mock-sw-result')).toBeNull();
     await pass();
-    fireEvent.change(pdmInput('solidworks-pdm-folder-input'), { target: { value: '\\Approved' } });
+    fireEvent.change(folderInput(), { target: { value: '\\Approved' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add folder' }));
     expect(screen.queryByTestId('mock-sw-result')).toBeNull();
     await pass();
-    fireEvent.click(pdmInput('solidworks-allow-changes'));
+    fireEvent.click(allowChangesInput());
     expect(screen.queryByTestId('mock-sw-result')).toBeNull();
     await pass();
-    fireEvent.change(document.getElementById('solidworks-pdm-tool')!, { target: { value: '' } });
+    unlinkVault(pdmVaultId);
     expect(screen.queryByTestId('mock-sw-result')).toBeNull();
   });
 
-  it('does not call an unresolved existing PDM link deleted on Review', async () => {
+  it('does not drop an unresolved existing PDM link on Review', async () => {
     const tools = createDeferredPromise<ToolConfig[]>();
     vi.mocked(clientApi.listToolConfigs).mockReturnValue(tools.promise);
     const tool = savedSolidworksTool();
     tool.connection_config = {
       ...(tool.connection_config as SolidworksConnectionConfig),
-      pdm_tool_id: 'pdm-vault',
+      pdm_tool_id: pdmVaultId,
     };
-    await openSolidworksStep(tool);
+    const onSave = vi.fn();
+    await openSolidworksStep(tool, onSave);
+    // Continue waits for the existing link to resolve, so Review is never reached while loading.
+    expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(true);
+    await act(async () => tools.resolve([vaultTool()]));
     await openSolidworksReview();
     expect(screen.getByTestId('solidworks-review-pdm').textContent).not.toContain(
       'no longer exists',
     );
-    expect(screen.getByTestId('solidworks-review-pdm').textContent).toMatch(/loading/i);
-    await act(async () => tools.resolve([vaultTool()]));
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalled());
+    expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith(
+      'existing-sw',
+      expect.objectContaining({
+        connection_config: expect.objectContaining({
+          pdm_links: [expect.objectContaining({ pdm_tool_id: pdmVaultId })],
+        }),
+      }),
+    );
   });
 
   it('fails closed when an existing unlinked tool contains stale writes and folders', async () => {
@@ -2756,7 +2783,7 @@ describe('ToolWizard', () => {
       'existing-sw',
       expect.objectContaining({
         allow_write: false,
-        connection_config: expect.objectContaining({ pdm_tool_id: null, pdm_approved_folders: [] }),
+        connection_config: expect.objectContaining({ pdm_links: [] }),
       }),
     );
   });

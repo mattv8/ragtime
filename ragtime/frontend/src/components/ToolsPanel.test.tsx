@@ -125,15 +125,21 @@ describe('ToolsPanel', () => {
   });
 
   it.each([
-    ['healthy', [pdmTool], 'PDM: PDM Tool'],
-    ['missing', [], 'PDM unavailable'],
-    ['disabled', [{ ...pdmTool, enabled: false }], 'PDM unavailable'],
-  ])('derives a %s link from loaded tools without API metadata', async (_state, targets, label) => {
-    apiMock.listToolConfigs.mockResolvedValue([linkedSolidworksTool, ...targets]);
-    render(<ToolsPanel />);
-    await screen.findByRole('heading', { name: 'CAD workstation' });
-    expect(document.querySelector('[data-solidworks-pdm-badge]')?.textContent).toBe(label);
-  });
+    ['healthy', [pdmTool], false],
+    ['missing', [], true],
+    ['disabled', [{ ...pdmTool, enabled: false }], true],
+  ])(
+    'derives a %s link from loaded tools without API metadata',
+    async (_state, targets, unavailable) => {
+      apiMock.listToolConfigs.mockResolvedValue([linkedSolidworksTool, ...targets]);
+      render(<ToolsPanel />);
+      await screen.findByRole('heading', { name: 'CAD workstation' });
+      expect(document.querySelector('[data-solidworks-pdm-count="1"]')).toBeTruthy();
+      expect(Boolean(document.querySelector('[data-solidworks-pdm-unavailable]'))).toBe(
+        unavailable,
+      );
+    },
+  );
 
   it.each([
     [
@@ -163,7 +169,7 @@ describe('ToolsPanel', () => {
       if (content === null) expect(badge).toBeNull();
       else {
         expect(badge?.textContent).toBe('Write');
-        expect(badge?.parentElement?.getAttribute('data-popover-content')).toBe(content);
+        expect(badge?.getAttribute('data-solidworks-write-count')).toBe('1');
       }
     },
   );
@@ -200,10 +206,11 @@ describe('ToolsPanel', () => {
       expect(row).toBeNull();
       return;
     }
-    expect(row?.querySelector('.schema-stats-value')?.textContent).toBe('CAD workstation');
-    expect(document.getElementById(`tool-${pdmTool.id}-pdm-linked-note`)?.textContent).toBe(
-      "Served through “CAD workstation” for callers who can use it. They don't see this tool separately.",
+    expect(row?.querySelector('.schema-stats-value')?.textContent).toBe(
+      'CAD workstation Read only',
     );
+    expect(row?.querySelector('[data-pdm-linked-note]')).toBeNull();
+    expect(within(row!).getByRole('button', { name: 'About vault changes' })).toBeTruthy();
   });
 
   it.each([true, false])(
@@ -211,7 +218,20 @@ describe('ToolsPanel', () => {
     async (allowWrite) => {
       apiMock.getSettings.mockResolvedValue({ settings: { show_tool_card_footer_actions: true } });
       apiMock.listToolConfigs.mockResolvedValue([
-        { ...linkedSolidworksTool, allow_write: allowWrite },
+        {
+          ...linkedSolidworksTool,
+          allow_write: allowWrite,
+          pdm_links: [
+            {
+              tool_id: pdmTool.id,
+              tool_name: pdmTool.name,
+              enabled: true,
+              exists: true,
+              allow_write: allowWrite,
+              approved_folders: ['\\Designs', '\\Parts'],
+            },
+          ],
+        },
         pdmTool,
       ]);
       render(<ToolsPanel />);
@@ -233,7 +253,7 @@ describe('ToolsPanel', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Delete Tool' }));
       await waitFor(() => expect(apiMock.deleteToolConfig).toHaveBeenCalledWith(pdmTool.id));
       expect(apiMock.updateToolConfig).not.toHaveBeenCalled();
-      expect(document.querySelector('[data-solidworks-pdm-badge]')?.textContent).toBe(
+      expect(document.querySelector('[data-solidworks-pdm-unavailable]')?.textContent).toBe(
         'PDM unavailable',
       );
     },
@@ -248,12 +268,11 @@ describe('ToolsPanel', () => {
     render(<ToolsPanel />);
     fireEvent.contextMenu(await screen.findByRole('heading', { name: 'PDM Tool' }));
     const linkedRow = screen.getByTestId(`pdm-linked-from-${pdmTool.id}`);
-    expect(linkedRow.querySelector('.schema-stats-value')?.textContent).toBe(
-      'CAD workstation, Second workstation',
-    );
-    expect(linkedRow.querySelector('[data-pdm-linked-note]')?.textContent).toContain(
-      'for callers who can use either.',
-    );
+    expect([...linkedRow.querySelectorAll('li')].map((item) => item.textContent)).toEqual([
+      'CAD workstation Read only',
+      'Second workstation Changes on',
+    ]);
+    expect(linkedRow.querySelector('[data-pdm-linked-note]')).toBeNull();
     fireEvent.click(
       within(document.querySelector('.userspace-tool-context-menu') as HTMLElement).getByRole(
         'button',
@@ -284,6 +303,16 @@ describe('ToolsPanel', () => {
       {
         ...linkedSolidworksTool,
         pdm_link: { tool_id: pdmTool.id, tool_name: pdmTool.name, enabled: true, exists: true },
+        pdm_links: [
+          {
+            tool_id: pdmTool.id,
+            tool_name: pdmTool.name,
+            enabled: true,
+            exists: true,
+            allow_write: false,
+            approved_folders: [],
+          },
+        ],
       },
       pdmTool,
     ]);
@@ -297,7 +326,7 @@ describe('ToolsPanel', () => {
       ),
     );
     expect(apiMock.toggleToolConfig).toHaveBeenCalledWith(pdmTool.id, false);
-    expect(document.querySelector('[data-solidworks-pdm-badge]')?.textContent).toBe(
+    expect(document.querySelector('[data-solidworks-pdm-unavailable]')?.textContent).toBe(
       'PDM unavailable',
     );
   });

@@ -49,11 +49,12 @@ import { SolidWorksHostPanel } from './SolidWorksHostPanel';
 import { SolidWorksOptionsPanel } from './SolidWorksOptionsPanel';
 import {
   SolidWorksPdmLinkPanel,
-  type PdmLinkValue,
+  type PdmResolution,
   type PdmTarget,
 } from './SolidWorksPdmLinkPanel';
 import { SolidWorksPdmReview } from './SolidWorksPdmReview';
 import type { RightsState } from '../utils/solidworksPdmRights';
+import { normalizePdmLinks } from '../utils/solidworksPdmLink';
 import { SolidWorksScriptsPanel, SolidWorksScriptsReview } from './SolidWorksScriptsPanel';
 import { DEFAULT_PDM_CONNECTION_CONFIG } from './pdm/pdmDefaults';
 import { SolidWorksTestResult } from './SolidWorksTestResult';
@@ -63,6 +64,7 @@ import {
   type SolidworksOptions,
   type SolidworksConnectionConfig,
   type SolidworksHostStatus,
+  type SolidworksPdmLinkConfig,
 } from '@/api/solidworks';
 import type { ToolTestResponse } from '@/types';
 import {
@@ -2414,24 +2416,22 @@ export function ToolWizard({
       (toolType === 'solidworks' ? SOLIDWORKS_DEFAULT_TIMEOUT_SECONDS : 300),
   );
   const [allowWrite, setAllowWrite] = useState(existingTool?.allow_write || false);
-  const [pdmLink, setPdmLink] = useState<PdmLinkValue>(() => {
+  const [pdmLinks, setPdmLinks] = useState<SolidworksPdmLinkConfig[]>(() => {
     const config =
       existingTool?.tool_type === 'solidworks'
         ? (existingTool.connection_config as SolidworksConnectionConfig)
         : null;
-    return {
-      pdm_tool_id: config?.pdm_tool_id ?? null,
-      approved_folders: config?.pdm_approved_folders ?? [],
-    };
+    const links = normalizePdmLinks(config, existingTool?.allow_write ?? false);
+    return existingTool && !existingTool.allow_write
+      ? links.map((link) => ({ ...link, allow_write: false }))
+      : links;
   });
-  const [pdmTarget, setPdmTarget] = useState<PdmTarget | null>(null);
-  const [pdmRights, setPdmRights] = useState<RightsState | null>(null);
-  const [pdmResolution, setPdmResolution] = useState<'loading' | 'failed' | 'missing' | 'ready'>(
-    'loading',
-  );
+  const [pdmTargets, setPdmTargets] = useState<Record<string, PdmTarget>>({});
+  const [pdmRightsMap, setPdmRightsMap] = useState<Record<string, RightsState | null>>({});
+  const [pdmResolutions, setPdmResolutions] = useState<Record<string, PdmResolution>>({});
   const [pdmBusy, setPdmBusy] = useState(false);
   const effectiveAllowWrite =
-    allowWrite && (toolType !== 'solidworks' || pdmLink.pdm_tool_id !== null);
+    toolType === 'solidworks' ? pdmLinks.some((link) => link.allow_write) : allowWrite;
   const [solidworksOptions, setSolidworksOptions] = useState<SolidworksOptions>(() => {
     const config =
       existingTool?.tool_type === 'solidworks'
@@ -3109,14 +3109,19 @@ export function ToolWizard({
       case 'ssh_shell':
       case 'solidworks':
       case 'windows_shell': {
+        const cleanSshConfig = { ...sshConfig } as SSHShellConnectionConfig &
+          Partial<SolidworksConnectionConfig>;
+        if (toolType === 'solidworks') {
+          delete cleanSshConfig.pdm_tool_id;
+          delete cleanSshConfig.pdm_approved_folders;
+        }
         const solidworksConfig = {
           ...solidworksOptions,
-          pdm_tool_id: pdmLink.pdm_tool_id,
-          pdm_approved_folders: pdmLink.pdm_tool_id ? pdmLink.approved_folders : [],
+          pdm_links: pdmLinks,
           shell: 'powershell',
         };
         if (connectionMode === 'quick') {
-          const pairedConfig = { ...sshConfig };
+          const pairedConfig = { ...cleanSshConfig };
           delete pairedConfig.key_path;
           delete pairedConfig.key_content;
           delete pairedConfig.public_key;
@@ -3126,7 +3131,7 @@ export function ToolWizard({
             ? { ...pairedConfig, ...solidworksConfig }
             : pairedConfig;
         }
-        const manualConfig = { ...sshConfig };
+        const manualConfig = { ...cleanSshConfig };
         delete manualConfig.pairing_id;
         delete manualConfig.transport;
         delete manualConfig.host_keys;
@@ -3797,17 +3802,17 @@ export function ToolWizard({
   const handleSolidworksScriptsChange = (allow_scripts: boolean) => {
     handleSolidworksOptionsChange({ ...solidworksOptions, allow_scripts });
   };
-  const handlePdmLinkChange = (next: PdmLinkValue) => {
-    if (next.pdm_tool_id !== pdmLink.pdm_tool_id) {
-      setPdmResolution('loading');
-      setPdmTarget(null);
-      setPdmRights(null);
+  const handlePdmLinksChange = (next: SolidworksPdmLinkConfig[]) => {
+    const previousIds = new Set(pdmLinks.map((link) => link.pdm_tool_id));
+    if (
+      next.length !== previousIds.size ||
+      next.some((link) => !previousIds.has(link.pdm_tool_id))
+    ) {
+      setPdmResolutions(Object.fromEntries(next.map((link) => [link.pdm_tool_id, 'loading'])));
+      setPdmTargets({});
+      setPdmRightsMap({});
     }
-    setPdmLink(next);
-    setTestResult(null);
-  };
-  const handlePdmAllowChangesChange = (next: boolean) => {
-    setAllowWrite(next);
+    setPdmLinks(next);
     setTestResult(null);
   };
   const handleSolidworksTimeoutChange = (seconds: number) => {
@@ -3825,10 +3830,10 @@ export function ToolWizard({
     setSshConfig((current) => ({ ...current, pairing_id: null }));
     setSolidworksManualSaved(false);
     setSolidworksHostStatus(null);
-    setPdmLink({ pdm_tool_id: null, approved_folders: [] });
-    setPdmTarget(null);
-    setPdmRights(null);
-    setPdmResolution('loading');
+    setPdmLinks([]);
+    setPdmTargets({});
+    setPdmRightsMap({});
+    setPdmResolutions({});
     setPdmBusy(false);
     setAllowWrite(false);
     setTestResult(null);
@@ -4126,7 +4131,14 @@ export function ToolWizard({
 
   const canProceed = (): boolean => {
     // A status check blocks Continue too; Back and the options only wait for actions.
-    if (toolType === 'solidworks' && (saving || testing || solidworksHostBusy || pdmBusy))
+    if (
+      toolType === 'solidworks' &&
+      (saving ||
+        testing ||
+        solidworksHostBusy ||
+        pdmBusy ||
+        Object.values(pdmResolutions).includes('loading'))
+    )
       return false;
     if (requiresHttpApiEditHydration && httpApiHydrationStatus !== 'loaded') {
       return false;
@@ -5644,6 +5656,9 @@ export function ToolWizard({
       <div className="wizard-content">
         <p className="wizard-help">
           Connect to a SolidWorks PDM database to index engineering documents.
+        </p>
+        <p className="wizard-help">
+          Read-only SQL login for metadata indexing. Vault file changes use the Windows PDM login.
         </p>
 
         <PdmWebhookSettings
@@ -7689,12 +7704,11 @@ export function ToolWizard({
 
         {toolType === 'solidworks' && (
           <SolidWorksPdmReview
-            link={pdmLink}
-            allowChanges={allowWrite}
-            target={pdmTarget}
+            links={pdmLinks}
+            targets={pdmTargets}
             hostStatus={solidworksHostStatus}
-            resolution={pdmResolution}
-            rights={pdmRights}
+            resolutions={pdmResolutions}
+            rightsMap={pdmRightsMap}
           />
         )}
         <div className="review-section">
@@ -7763,18 +7777,16 @@ export function ToolWizard({
               disabled={saving || testing || solidworksActionBusy}
             />
             <SolidWorksPdmLinkPanel
-              toolId={existingTool?.id ?? createdToolId}
-              value={pdmLink}
-              onChange={handlePdmLinkChange}
-              allowChanges={allowWrite}
-              onAllowChangesChange={handlePdmAllowChangesChange}
+              toolId={createdToolId ?? existingTool?.id ?? null}
+              links={pdmLinks}
+              onLinksChange={handlePdmLinksChange}
               allowScripts={solidworksOptions.allow_scripts === true}
               hostStatus={solidworksHostStatus}
               disabled={saving || testing}
               onBusyChange={setPdmBusy}
-              onTargetChange={setPdmTarget}
-              onResolutionChange={setPdmResolution}
-              onRightsChange={setPdmRights}
+              onTargetsChange={setPdmTargets}
+              onResolutionsChange={setPdmResolutions}
+              onRightsMapChange={setPdmRightsMap}
             />
             <SolidWorksScriptsPanel
               value={solidworksOptions.allow_scripts === true}
@@ -7920,7 +7932,16 @@ export function ToolWizard({
         </button>
 
         {currentStep === 'review' ? (
-          <button type="button" className="btn" onClick={handleSave} disabled={saving}>
+          <button
+            type="button"
+            className="btn"
+            onClick={handleSave}
+            disabled={
+              saving ||
+              (toolType === 'solidworks' &&
+                (pdmBusy || Object.values(pdmResolutions).includes('loading')))
+            }
+          >
             {saving ? 'Saving...' : isEditing ? 'Save Changes' : 'Create Tool'}
           </button>
         ) : (

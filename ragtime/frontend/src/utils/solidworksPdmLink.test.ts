@@ -5,17 +5,107 @@ import {
   addApprovedFolder,
   findMatchingView,
   formatPdmSchedule,
-  describePdmLinkedNote,
   getPdmLinkRelations,
   MAX_APPROVED_FOLDERS,
   normalizeVaultFolder,
+  normalizePdmLinks,
   removeApprovedFolder,
   resolveLinkState,
   resolveMachineState,
+  resolveVaultRowPill,
+  resolveAggregatePill,
   type PdmLinkStateInput,
   type PdmViewFacts,
 } from './solidworksPdmLink';
 import { splitVaultDraft } from './solidworksPdmLink';
+
+describe('vault status pills', () => {
+  const ready: Parameters<typeof resolveVaultRowPill>[0] = {
+    linkState: 'linked_ready',
+    indexStatus: null,
+    machineState: 'ready',
+    rights: { root: 'ok', folders: { '\\a': 'write_ready' }, extraWriteInfo: false, user: null },
+    rightsLoading: false,
+    rightsError: null,
+    allowChanges: true,
+    approvedFolders: ['\\A'],
+  };
+
+  it.each([
+    [{ linkState: 'linked_missing' }, 'Tool not found', 'danger'],
+    [{ linkState: 'linked_disabled' }, 'Tool disabled', 'warning'],
+    [{ linkState: 'index_failed' }, 'Index failed', 'danger'],
+    [{ linkState: 'never_indexed' }, 'Not indexed', 'warning'],
+    [{ linkState: 'index_empty' }, 'Index empty', 'warning'],
+    [{ machineState: 'client_missing' }, 'No PDM client', 'warning'],
+    [{ machineState: 'no_views' }, 'No vault view', 'warning'],
+    [{ machineState: 'vault_mismatch' }, 'Vault mismatch', 'warning'],
+    [{ machineState: 'logged_out' }, 'Not logged in', 'warning'],
+    [{ rights: { ...ready.rights, root: 'no_read' } }, 'Cannot read vault', 'warning'],
+    [
+      { rights: { ...ready.rights, folders: { '\\a': 'missing_write' } } },
+      'Missing write rights',
+      'warning',
+    ],
+    [{ approvedFolders: [] as string[] }, 'No folders approved', 'warning'],
+    [{ linkState: 'indexing' }, 'Indexing…', 'info'],
+    [{ rightsLoading: true }, 'Checking…', 'muted'],
+    [{ rightsError: 'offline' }, 'Not checked', 'muted'],
+    [{}, 'Ready', 'success'],
+  ] as const)('maps %j to %s', (change, label, tone) => {
+    expect(resolveVaultRowPill({ ...ready, ...change })).toMatchObject({ label, tone });
+  });
+
+  it('prioritizes problems over loading and counts aggregate attention', () => {
+    const problem = resolveVaultRowPill({
+      ...ready,
+      linkState: 'linked_missing',
+      rightsLoading: true,
+    });
+    const warning = resolveVaultRowPill({ ...ready, linkState: 'linked_disabled' });
+    const success = resolveVaultRowPill(ready);
+    expect(
+      resolveAggregatePill({
+        loading: false,
+        loadError: null,
+        vaultPills: [success, problem, warning],
+      }),
+    ).toEqual({ label: '2 need attention', tone: 'danger', needsAttention: true });
+    expect(
+      resolveAggregatePill({ loading: false, loadError: null, vaultPills: [success] }).label,
+    ).toBe('1 vault ready');
+    expect(resolveAggregatePill({ loading: false, loadError: null, vaultPills: [] }).label).toBe(
+      'Not linked',
+    );
+    expect(resolveAggregatePill({ loading: true, loadError: 'error', vaultPills: [] }).label).toBe(
+      'Loading…',
+    );
+    expect(resolveAggregatePill({ loading: false, loadError: 'error', vaultPills: [] }).label).toBe(
+      'Load failed',
+    );
+    expect(
+      resolveAggregatePill({
+        loading: false,
+        loadError: null,
+        vaultPills: [resolveVaultRowPill({ ...ready, linkState: 'indexing' })],
+      }).label,
+    ).toBe('Indexing…');
+    const unchecked = resolveVaultRowPill({ ...ready, machineState: 'unknown' });
+    expect(
+      resolveAggregatePill({ loading: false, loadError: null, vaultPills: [unchecked] }),
+    ).toEqual({ label: 'Not checked', tone: 'muted', needsAttention: false });
+    expect(
+      resolveAggregatePill({ loading: false, loadError: null, vaultPills: [unchecked, unchecked] }),
+    ).toEqual({ label: '2 not checked', tone: 'muted', needsAttention: false });
+    expect(
+      resolveAggregatePill({
+        loading: false,
+        loadError: null,
+        vaultPills: [resolveVaultRowPill({ ...ready, rightsLoading: true })],
+      }).spinner,
+    ).toBe(true);
+  });
+});
 
 describe('splitVaultDraft', () => {
   it.each([
@@ -517,6 +607,53 @@ describe('removeApprovedFolder', () => {
 });
 
 describe('getPdmLinkRelations', () => {
+  it('reports every vault and respects the master write switch', () => {
+    const linked = solidworksTool({
+      allow_write: false,
+      connection_config: {
+        pdm_links: [
+          { pdm_tool_id: 'a', allow_write: true, approved_folders: ['\\A'] },
+          { pdm_tool_id: 'b', allow_write: false, approved_folders: [] },
+        ],
+      } as ToolConfig['connection_config'],
+    });
+    expect(
+      getPdmLinkRelations([linked]).map((relation) => [
+        relation.pdmToolId,
+        relation.allowWrite,
+        relation.approvedFolderCount,
+      ]),
+    ).toEqual([
+      ['a', false, 1],
+      ['b', false, 0],
+    ]);
+  });
+
+  it('prefers an empty canonical list to a legacy link', () => {
+    expect(normalizePdmLinks({ pdm_links: [], pdm_tool_id: 'legacy' }, true)).toEqual([]);
+    expect(normalizePdmLinks({ pdm_tool_id: 'legacy' }, true)).toEqual([
+      { pdm_tool_id: 'legacy', allow_write: true, approved_folders: [] },
+    ]);
+  });
+  it('filters empty canonical IDs and preserves individual write permissions', () => {
+    const links = [
+      { pdm_tool_id: '', allow_write: true, approved_folders: [] },
+      { pdm_tool_id: 'a', allow_write: true, approved_folders: ['\\A'] },
+      { pdm_tool_id: 'b', allow_write: false, approved_folders: [] },
+    ];
+    expect(normalizePdmLinks(null)).toEqual([]);
+    expect(normalizePdmLinks({ pdm_links: links, pdm_tool_id: 'legacy' })).toEqual(links.slice(1));
+    const linked = solidworksTool({
+      allow_write: true,
+      connection_config: { pdm_links: links } as ToolConfig['connection_config'],
+    });
+    expect(
+      getPdmLinkRelations([linked]).map(({ pdmToolId, allowWrite }) => [pdmToolId, allowWrite]),
+    ).toEqual([
+      ['a', true],
+      ['b', false],
+    ]);
+  });
   it('lists each SolidWorks tool that links a PDM tool, with its write state and folder count', () => {
     const linked = solidworksTool({
       id: 'sw-2',
@@ -556,41 +693,6 @@ describe('getPdmLinkRelations', () => {
 
   it('ignores PDM tools and SolidWorks tools without a link', () => {
     expect(getPdmLinkRelations([pdmTool, solidworksTool()])).toEqual([]);
-  });
-});
-
-describe('describePdmLinkedNote', () => {
-  const relation = (name: string, solidworksEnabled = true) => ({
-    solidworksToolId: `sw-${name}`,
-    solidworksToolName: name,
-    solidworksEnabled,
-    pdmToolId: 'pdm-1',
-    allowWrite: false,
-    approvedFolderCount: 0,
-  });
-
-  it('omits the note when no SolidWorks tool is enabled', () => {
-    expect(describePdmLinkedNote([])).toBeNull();
-    expect(describePdmLinkedNote([relation('Render PC', false)])).toBeNull();
-  });
-
-  it('names the one enabled SolidWorks tool and skips disabled ones', () => {
-    expect(describePdmLinkedNote([relation('Render PC'), relation('Spare', false)])).toBe(
-      "Served through “Render PC” for callers who can use it. They don't see this tool separately.",
-    );
-  });
-
-  it('lists several enabled tools with a conjunction', () => {
-    expect(describePdmLinkedNote([relation('A'), relation('B')])).toBe(
-      "Served through “A” and “B” for callers who can use either. They don't see this tool separately.",
-    );
-  });
-
-  it('caps the named tools at three and counts the rest', () => {
-    const names = ['A', 'B', 'C', 'D', 'E'].map((name) => relation(name));
-    expect(describePdmLinkedNote(names)).toBe(
-      "Served through “A”, “B”, “C”, and 2 more for callers who can use any of them. They don't see this tool separately.",
-    );
   });
 });
 
