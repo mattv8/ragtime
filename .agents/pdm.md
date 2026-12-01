@@ -17,17 +17,19 @@
   secret is shown only at creation/rotation; do not place it in repository files
   or logs. Route, repository, and service implementations live in
   `ragtime/pdm_automation/`; index behavior is in `ragtime/indexer/pdm_*`.
-- A SolidWorks tool can link one PDM tool (`connection_config.pdm_tool_id`).
-  Its `pdm.search` and `pdm.lookup` read this index in Ragtime
-  (`ragtime/solidworks/pdm_link.py`) and reach both Chat and MCP through the
-  `solidworks_<name>` wrapper, unlike the standalone Chat-only `lookup_{tool}`.
-  The SolidWorks tool sends the PDM tool's
-  `database` to its host as the vault name; deleting or disabling the PDM tool
-  makes the SolidWorks tool answer `pdm_not_linked`. See
-  `.agents/solidworks.md`.
+- A SolidWorks tool links up to 10 PDM tools, one per distinct vault database
+  (`connection_config.pdm_links`). Its `pdm.search` and `pdm.lookup` read each
+  linked index in Ragtime (`ragtime/solidworks/pdm_link.py`) and reach both Chat
+  and MCP through the `solidworks_<name>` wrapper, unlike the standalone
+  Chat-only `lookup_{tool}`. The SolidWorks tool sends each linked PDM tool's
+  `database` to its host as the vault name. Deleting or disabling one PDM tool
+  drops only that vault; with none enabled the SolidWorks tool answers
+  `pdm_not_linked`. Vault writes also need the per-vault `allow_write` and an
+  approved folder (see `.agents/solidworks.md`, "Safety invariants").
 - `pdm.lookup` (`execute_index_operation` in `ragtime/solidworks/pdm_link.py`;
   the page query is `lookup_pdm_document_page` in `ragtime/indexer/pdm_service.py`)
-  needs one of `document_id`, `filename` or `part_number`. Optional arguments:
+  needs one of `document_id`, `filename` or `part_number`, and `vault` when
+  several vaults are linked. Optional arguments:
   `configuration`, `document_type` (`SLDPRT`, `SLDASM` or `SLDDRW`, case-insensitive,
   matched on the file extension), `limit` (1-25, default 10), `offset` (0-1,000)
   and `detail` (`summary`, the default, or `full`). A summary item has the
@@ -51,7 +53,9 @@
   part number, up to 5 (`IDENTIFIER_HIT_LIMIT`) filename-prefix hits come first,
   each with `match: "filename"` and honouring `document_type`. Semantic results
   follow, deduplicated by `document_id`, each with `match: "semantic"`. Both
-  share `max_results`, boost first.
+  share `max_results`, boost first. With several linked vaults and no `vault`,
+  each vault's hits are merged by rank and tagged with `vault` and `tool`; a
+  vault that fails is listed under `unavailable` and the rest still answer.
 - The SQL login reads the vault database for indexing only. Vault reads and
   writes on a SolidWorks machine use that machine's PDM client login, never
   this one.
