@@ -730,9 +730,15 @@ Workspace credentials and native setup profiles remain supported for **OpenCode*
 
 External agents can read seven canonical guidance topics: **Workspace workflow**, **Workspace runtime**, **Live data**, **Persistence**, **Identity**, **User Space UI**, and **Storage**. Read **Workspace workflow** for safe file work and **Workspace runtime** before runtime, preview, or application architecture work. The native profiles package the same canonical guidance; clients without native skill support can retrieve it through bounded MCP readers.
 
+Account OAuth users can download the optional skills-only ZIP from **Connect your account agent > Ragtime skills for CLI agents**. Select OpenCode, Claude Code, or Codex and follow the install instructions for that client. The ZIP contains no MCP configuration or credentials. Workspace credential profiles still install project-level skills. Check the effective installed skill revision against `skills_revision` in workspace context, especially if project-level skills override a user-level copy.
+
+For a smaller context response, call `workspace_development_context` with `compact: true`. Its operation index links you to the same contract reader; the `workspace_development` description also shows short argument signatures. Use `workspace_development_contract` for nested fields, required values, and limits.
+
 Environment guidance and facts intentionally omit values. `has_value` only reports whether an environment variable is set or missing; it never reveals the value.
 
 BYOH context and runtime status use a non-recovering runtime observation. Treat `observation` as current provider-read evidence: it can be `observed`, `not_found`, `unavailable`, or `not_applicable`, with nullable liveness and a warning where applicable. `recorded_last_heartbeat_at`, `recorded_idle_expires_at`, and `recorded_ttl_expires_at` are recorded session metadata, not current liveness proof. Observation does not start, stop, restart, or preview-probe a runtime, and it does not update session or heartbeat records. The runtime manager can still perform its existing lease renewal and expiry maintenance during its own GET handling.
+
+If a file operation returns `runtime_session_stale`, the recorded runtime no longer resolves. Ragtime does not switch to the saved tree, which may lack recent worker edits. An editor with `exec` scope can explicitly call `runtime_start`; after recovery, refresh context and re-read the files you intend to change. Do not automatically replay an unconfirmed mutation or command.
 
 **Chat** and **User Space AI generation** are independently controlled:
 
@@ -762,6 +768,20 @@ The copied setup instructions point to `GET /indexes/userspace/development/works
 The `/mcp` connection exposes compact context, resource discovery, paged instructions/contracts, and development operations. The existing full HTTP `/context` and `/operations` endpoints under the same workspace prefix remain available for downloads and programmatic clients. Credential creation, rotation, and revocation require an owner/admin session; development credentials authorize only their scoped workspace-development HTTP and MCP access.
 
 File writes and patches require the current content hash. Exec jobs have bounded concurrency and output retention. Selected SSH connections are available only through the `workspace_development` wrapper: `ssh_execute` requires both `exec` and `write` credential scopes, while an exec-only credential can download a permitted SSH file with `ssh_transfer` but cannot mutate remote or workspace destinations. Transfer contracts bind `workspace:/` paths to the enclosing workspace; workspace destinations use `expected_content_hash` for create-only or compare-and-swap replacement and never take an inner `workspace_id`. Inline SSH results are capped at 24 KiB serialized UTF-8 JSON without silent truncation; use workspace files for larger text and SSH-to-SSH for larger binary transfers. The `execute_component` operation runs selected SQL and HTTP API tools read-only. Selected Odoo shell tools run server-side through the same operation only for callers with the `exec` scope and workspace editor role, the same requirement as runtime exec jobs; writes additionally need the tool's write setting, the workspace write opt-in, Read/Write tool access for both the workspace owner and the caller, and the `write` scope on development credentials. Odoo read access relies on best-effort code validation, not a sandbox, and each call is limited by the HTTP proxy-safe timeout. The hidden workspace code index is available by default; other indexes require an owner grant and retain backing-tool access checks. Development credentials are rejected from Chat generation, User Space generation, built-in API key management, and other credential-surface operations; they are exclusively scoped to workspace development access.
+
+##### Edit several workspace files
+
+Use `file_read` with `exact: true` to preserve line endings and retain the file's SHA-256. Use `file_patch` for a small change, or `files_manifest` and `files_apply` for a batch of UTF-8 writes, patches, moves, or deletes. Supply each path's base hash; `null` on a write means create only. Batch application stops on failure and reports which paths applied, failed, or were not attempted. If a result requires a fresh manifest, re-read the workspace before trying again.
+
+For local editing, the OpenCode, Claude Code, and Codex skill packs include `ragtime-workspace/scripts/ragtime_mirror.py`. This workflow requires an MCP OAuth grant or a workspace development credential and access to the Ragtime origin from your shell:
+
+1. Call `files_export`, then download the returned relative path from the same Ragtime origin using the returned `X-Ragtime-Transfer-Grant` header. Use the helper's `unpack` command with an empty directory and its canonical local path.
+2. Edit locally. Run `ragtime_mirror.py diff --dir <mirror> --out <changeset.json>` to produce the payload and print its SHA-256 and byte count. For a complete export, pass `--add <relative-path>` for each reviewed new file you want to include.
+3. Pass the hash and byte count to `transfer_stage_create`. Upload the exact JSON bytes to the returned path with `Content-Type: application/json; charset=utf-8` and the returned header. The grant is single-use and expires within five minutes. It only stages the payload.
+4. Call `files_apply` with `staged_id`, save the result and run `ragtime_mirror.py reconcile --dir <mirror> <result.json>`. After a partial or uncertain apply, refresh the authoritative baseline and preserve local edits. Do not retry the same payload blindly.
+5. Validate the workspace and run relevant tests there; `exec_start` and `exec_get` accept an optional `wait_seconds`. If a command is still running, use its original job ID to retrieve results.
+
+Bulk file operations require a runtime manager that supports file-authority fencing. Transfer state requires a private storage root shared by the serving processes, and content-protection policy may lower the file or payload limits. Binary files are outside the mirror workflow.
 
 ### Vector Store Abstraction
 
