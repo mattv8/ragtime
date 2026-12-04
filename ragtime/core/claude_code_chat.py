@@ -19,6 +19,10 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import ConfigDict, Field
 
 from ragtime.core.claude_code import _terminate_process, build_claude_code_subscription_env
+from ragtime.core.claude_code_auth import REQUEST_PATH_WAIT_SECONDS, ensure_claude_code_token_fresh
+from ragtime.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 _SUPPORTED_TOOL_CHOICES = {"auto", "none", "any", "required"}
 _SUPPORTED_REASONING_EFFORTS = {"low", "medium", "high", "max"}
@@ -256,6 +260,12 @@ class ClaudeCodeChatModel(BaseChatModel):
         return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
 
     async def _invoke_cli(self, payload: bytes, system_prompt: str) -> dict[str, Any]:
+        # The CLI refreshes an expiring login itself when it starts a request. A failed
+        # or slow refresh check must not block the request, so the stored token is used.
+        try:
+            await ensure_claude_code_token_fresh(REQUEST_PATH_WAIT_SECONDS)
+        except Exception:
+            logger.warning("Claude Code token refresh check failed; continuing with the stored login", exc_info=True)
         process: asyncio.subprocess.Process | None = None
         process_group = os.name != "nt"
         subprocess_kwargs: dict[str, Any] = {}

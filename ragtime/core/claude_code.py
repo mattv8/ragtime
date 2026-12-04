@@ -5,24 +5,27 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import shutil
 import signal
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import parse_qs, urlparse
 
 CLAUDE_CODE_OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 CLAUDE_CODE_COMMAND = "claude"
+CLAUDE_CODE_LOGIN_EXPIRED_MESSAGE = "Claude Code login has expired. Reconnect Claude Code in Settings."
 CLAUDE_CODE_AUTH_SESSION_TTL_SECONDS = 10 * 60
 _AUTH_URL_RE = re.compile(r"https://claude\.com/cai/oauth/authorize\?\S+")
 _CLAUDE_STATUS_PROCESS_TIMEOUT_SECONDS = 5.0
 _CLAUDE_AUTH_STATUS_PROCESS_TIMEOUT_SECONDS = 10.0
-_PROCESS_TERMINATE_GRACE_SECONDS = 2.0
+# The CLI can wait two seconds for an in-flight refresh after SIGTERM.
+_PROCESS_TERMINATE_GRACE_SECONDS = 5.0
 _MINIMUM_CLAUDE_CODE_VERSION = (2, 1, 290)
 _TIMEOUT_EXCEPTIONS = (TimeoutError, asyncio.TimeoutError)
 _TIMEOUT_OR_CANCEL_EXCEPTIONS = (TimeoutError, asyncio.TimeoutError, asyncio.CancelledError)
@@ -50,6 +53,7 @@ _CLAUDE_CODE_SUBSCRIPTION_ENV_REMOVED = frozenset(
     {
         "CLAUDE_CODE_DEBUG_LOGS_DIR",
         "CLAUDE_CODE_ENABLE_TELEMETRY",
+        "CLAUDE_CODE_SIMPLE",
         "DEBUG",
         "OTEL_LOG_USER_PROMPTS",
     }
@@ -68,7 +72,11 @@ _CLAUDE_CODE_SUBSCRIPTION_ENV_FORCED = {
 ANTHROPIC_API_BASE = "https://api.anthropic.com"
 ANTHROPIC_VERSION = "2023-06-01"
 ANTHROPIC_OAUTH_BETA = "oauth-2025-04-20"
-_CLAUDE_CREDENTIALS_FILE = Path.home() / ".claude" / ".credentials.json"
+CLAUDE_CODE_CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"
+CLAUDE_CODE_SECURE_STORAGE_DIR_ENV = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+_CLAUDE_CREDENTIALS_FILE_NAME = ".credentials.json"
+_EPOCH_MILLISECONDS_THRESHOLD = 10**12
+_ACCESS_TOKEN_EXPIRY_SKEW_SECONDS = 60
 _KEYCHAIN_SERVICE = "Claude Code-credentials"
 _STATUS_IN_FLIGHT: tuple[asyncio.AbstractEventLoop, asyncio.Task["ClaudeCodeStatus"]] | None = None
 
@@ -156,6 +164,9 @@ def build_claude_code_subscription_env(source: Mapping[str, str] | None = None) 
         ):
             environment.pop(key)
     environment.update(_CLAUDE_CODE_SUBSCRIPTION_ENV_FORCED)
+    for key in (CLAUDE_CODE_CONFIG_DIR_ENV, CLAUDE_CODE_SECURE_STORAGE_DIR_ENV):
+        if environment.get(key):
+            environment[key] = os.path.abspath(environment[key])
     return environment
 
 
@@ -279,18 +290,20 @@ async def _probe_claude_code_status() -> ClaudeCodeStatus:
             auth_error = auth_result.error
         else:
             output = auth_result.output
-            if auth_result.returncode in (0, None):
-                try:
-                    payload = json.loads(output) if output else {}
-                except json.JSONDecodeError:
-                    payload = {}
-                if isinstance(payload, dict):
-                    auth_method = str(payload.get("authMethod") or payload.get("auth_method") or "").strip() or None
-                    subscription_type = str(payload.get("subscriptionType") or payload.get("subscription_type") or "").strip() or None
-                    logged_in = payload.get("loggedIn") is True or payload.get("logged_in") is True
-                    has_cli_auth = logged_in and auth_method == "claude.ai"
+            try:
+                payload = json.loads(output) if output else {}
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict):
+                auth_method = str(payload.get("authMethod") or payload.get("auth_method") or "").strip() or None
+                subscription_type = str(payload.get("subscriptionType") or payload.get("subscription_type") or "").strip() or None
+                logged_in = payload.get("loggedIn") is True or payload.get("logged_in") is True
+                has_cli_auth = logged_in and auth_method == "claude.ai"
             elif output:
                 auth_error = output
+
+    if not error and not has_cli_auth and not has_oauth_token and _stored_claude_code_login_has_ended():
+        error = CLAUDE_CODE_LOGIN_EXPIRED_MESSAGE
 
     return ClaudeCodeStatus(
         installed=True,
@@ -305,32 +318,111 @@ async def _probe_claude_code_status() -> ClaudeCodeStatus:
     )
 
 
-def _token_from_credentials_payload(payload: Any) -> str | None:
-    """Extract a non-expired access token from a Claude credentials payload."""
+@dataclass(frozen=True)
+class StoredClaudeCodeLogin:
+    """The Claude Code OAuth login as the CLI saved it. Token values stay out of repr."""
+
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
+    expires_at_ms: int | None
+    refresh_token_expires_at_ms: int | None
+
+    def seconds_until_expiry(self, now: float | None = None) -> float | None:
+        if self.expires_at_ms is None:
+            return None
+        return self.expires_at_ms / 1000.0 - (time.time() if now is None else now)
+
+    def has_ended(self, now: float | None = None) -> bool:
+        """Whether the CLI can no longer renew this login, so the user must sign in again.
+
+        The CLI blanks both tokens when the login is revoked; the refresh token also ends
+        at ``refresh_token_expires_at_ms``. An access token saved without a refresh token
+        stays usable until it expires.
+        """
+        current = time.time() if now is None else now
+        if self.refresh_token:
+            return self.refresh_token_expires_at_ms is not None and self.refresh_token_expires_at_ms / 1000.0 <= current
+        access_expired = self.expires_at_ms is not None and self.expires_at_ms / 1000.0 <= current
+        return not self.access_token or access_expired
+
+
+def _epoch_milliseconds(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0 or value > 2**63 - 1:
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return int(value if value >= _EPOCH_MILLISECONDS_THRESHOLD else value * 1000)
+
+
+def _stored_login_from_payload(payload: Any) -> StoredClaudeCodeLogin | None:
     if not isinstance(payload, dict):
         return None
     oauth = payload.get("claudeAiOauth")
     if not isinstance(oauth, dict):
         return None
-    token = str(oauth.get("accessToken") or "").strip()
-    if not token:
+    return StoredClaudeCodeLogin(
+        access_token=oauth["accessToken"].strip() if isinstance(oauth.get("accessToken"), str) else "",
+        refresh_token=oauth["refreshToken"].strip() if isinstance(oauth.get("refreshToken"), str) else "",
+        expires_at_ms=_epoch_milliseconds(oauth.get("expiresAt")),
+        refresh_token_expires_at_ms=_epoch_milliseconds(oauth.get("refreshTokenExpiresAt")),
+    )
+
+
+def _token_from_credentials_payload(payload: Any) -> str | None:
+    """Extract a non-expired access token from a Claude credentials payload."""
+    login = _stored_login_from_payload(payload)
+    if login is None or not login.access_token:
         return None
-    expires_at = oauth.get("expiresAt")
-    if isinstance(expires_at, (int, float)) and expires_at > 0:
-        # expiresAt is epoch milliseconds; treat as expired with a small skew.
-        if expires_at / 1000.0 <= time.time() + 60:
+    seconds_left = login.seconds_until_expiry()
+    if seconds_left is not None and seconds_left <= _ACCESS_TOKEN_EXPIRY_SKEW_SECONDS:
+        return None
+    return login.access_token
+
+
+def _default_claude_code_dir() -> Path:
+    return Path.home() / ".claude"
+
+
+def claude_code_config_dir() -> Path:
+    """Return the directory where the Claude Code CLI keeps its settings and login state."""
+    configured = os.getenv(CLAUDE_CODE_CONFIG_DIR_ENV, "").strip()
+    return Path(configured) if configured else _default_claude_code_dir()
+
+
+def claude_code_credentials_dir() -> Path:
+    """Return the directory of the CLI's credentials file, resolved the way the CLI resolves it."""
+    secure_storage_dir = os.getenv(CLAUDE_CODE_SECURE_STORAGE_DIR_ENV)
+    if secure_storage_dir is not None:
+        return Path(secure_storage_dir) if secure_storage_dir.strip() else _default_claude_code_dir()
+    return claude_code_config_dir()
+
+
+def claude_code_credentials_file() -> Path:
+    return claude_code_credentials_dir() / _CLAUDE_CREDENTIALS_FILE_NAME
+
+
+def _read_credentials_payload() -> Any:
+    credentials_file = claude_code_credentials_file()
+    try:
+        if not credentials_file.is_file():
             return None
-    return token
+        return json.loads(credentials_file.read_text())
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def read_stored_claude_code_login() -> StoredClaudeCodeLogin | None:
+    """Read the login saved in the CLI's credentials file, or None when there is none."""
+    return _stored_login_from_payload(_read_credentials_payload())
+
+
+def _stored_claude_code_login_has_ended() -> bool:
+    login = read_stored_claude_code_login()
+    return login is not None and login.has_ended()
 
 
 def _read_credentials_file_token() -> str | None:
-    try:
-        if not _CLAUDE_CREDENTIALS_FILE.is_file():
-            return None
-        payload = json.loads(_CLAUDE_CREDENTIALS_FILE.read_text())
-    except (OSError, ValueError):
-        return None
-    return _token_from_credentials_payload(payload)
+    return _token_from_credentials_payload(_read_credentials_payload())
 
 
 async def _read_keychain_token() -> str | None:

@@ -66,6 +66,7 @@ from ragtime.core.auth import (
     issue_authenticated_session,
     validate_session_and_fetch_user,
 )
+from ragtime.core.claude_code_auth import run_claude_code_token_keeper
 from ragtime.core.database import connect_db, disconnect_db, get_db
 from ragtime.core.faiss_concurrency import faiss_search_coordinator
 from ragtime.core.logging import get_logger, redact_agent_access_path, setup_logging
@@ -377,6 +378,7 @@ async def lifespan(app: FastAPI):
     # independent of startup success and always cancelled before DB teardown.
     auth_cleanup_task = asyncio.create_task(_auth_cleanup_loop(), name="auth-expiry-cleanup")
     remote_draft_gc_task = asyncio.create_task(_remote_draft_gc_loop(), name="remote-draft-gc")
+    claude_code_token_keeper_task = asyncio.create_task(run_claude_code_token_keeper(), name="claude-code-token-keeper")
     # Start MCP session manager (enable/disable checked at request time)
     try:
         async with mcp_lifespan_manager():
@@ -384,12 +386,17 @@ async def lifespan(app: FastAPI):
     finally:
         auth_cleanup_task.cancel()
         remote_draft_gc_task.cancel()
+        claude_code_token_keeper_task.cancel()
         try:
             await auth_cleanup_task
         except asyncio.CancelledError:
             pass
         try:
             await remote_draft_gc_task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await claude_code_token_keeper_task
         except asyncio.CancelledError:
             pass
 

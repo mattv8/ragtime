@@ -10,10 +10,20 @@ from unittest import IsolatedAsyncioTestCase, mock
 from langchain_core.callbacks.manager import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage
 
+from ragtime.core.claude_code_auth import REQUEST_PATH_WAIT_SECONDS, ClaudeCodeTokenState
 from ragtime.core.claude_code_chat import ClaudeCodeChatModel
 
 
 class ClaudeCodeChatModelTests(IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        # Chat calls use a fake CLI process; keep the token refresh check from touching the host CLI.
+        ensure_patch = mock.patch(
+            "ragtime.core.claude_code_chat.ensure_claude_code_token_fresh",
+            new=mock.AsyncMock(return_value=ClaudeCodeTokenState.NOT_APPLICABLE),
+        )
+        self.ensure = ensure_patch.start()
+        self.addCleanup(ensure_patch.stop)
+
     def _process(self, output: dict[str, object], returncode: int = 0) -> mock.AsyncMock:
         process = mock.AsyncMock()
         process.communicate.return_value = (
@@ -28,6 +38,46 @@ class ClaudeCodeChatModelTests(IsolatedAsyncioTestCase):
         )
         process.returncode = returncode
         return process
+
+    async def test_invoke_cli_refreshes_the_login_before_spawning(self) -> None:
+        process = self._process({"result": "Hello"})
+        events: list[str] = []
+
+        async def refresh(_wait_timeout: float | None = None) -> ClaudeCodeTokenState:
+            events.append("refresh")
+            return ClaudeCodeTokenState.OK
+
+        def spawn(*_args: object, **_kwargs: object) -> mock.AsyncMock:
+            events.append("spawn")
+            return process
+
+        self.ensure.side_effect = refresh
+        with mock.patch("ragtime.core.claude_code_chat.asyncio.create_subprocess_exec", side_effect=spawn):
+            response = await ClaudeCodeChatModel("claude-opus-4-6").ainvoke([HumanMessage(content="Hi")])
+
+        self.assertEqual(response.content, "Hello")
+        self.assertEqual(events, ["refresh", "spawn"])
+        self.ensure.assert_awaited_once_with(REQUEST_PATH_WAIT_SECONDS)
+
+    async def test_invoke_cli_still_runs_when_the_refresh_check_fails_or_times_out(self) -> None:
+        for failure in (RuntimeError("refresh failed"), asyncio.TimeoutError()):
+            with self.subTest(failure=type(failure).__name__):
+                process = self._process({"result": "Hello"})
+                self.ensure.side_effect = failure
+                with mock.patch("ragtime.core.claude_code_chat.asyncio.create_subprocess_exec", return_value=process) as create:
+                    response = await ClaudeCodeChatModel("claude-opus-4-6").ainvoke([HumanMessage(content="Hi")])
+                self.assertEqual(response.content, "Hello")
+                create.assert_called_once()
+                self.ensure.side_effect = None
+
+    async def test_invoke_cli_still_runs_when_the_refresh_is_transient(self) -> None:
+        process = self._process({"result": "Hello"})
+        self.ensure.return_value = ClaudeCodeTokenState.TRANSIENT
+        with mock.patch("ragtime.core.claude_code_chat.asyncio.create_subprocess_exec", return_value=process) as create:
+            response = await ClaudeCodeChatModel("claude-opus-4-6").ainvoke([HumanMessage(content="Hi")])
+
+        self.assertEqual(response.content, "Hello")
+        create.assert_called_once()
 
     def test_sync_hooks_accept_positional_callback_manager(self) -> None:
         process = self._process({"result": "Hello"})
