@@ -6,6 +6,7 @@ import {
   type OAuthCodingAgentClientId,
 } from './CodingAgentOAuthConnection';
 import { CopyableSnippet } from './CodingAgentSetupPrimitives';
+import { AccountCodingAgentSkillPack } from './AccountCodingAgentSkillPack';
 import './CodingAgentSetup.css';
 
 interface AccountCodingAgentConnectModalProps {
@@ -94,6 +95,7 @@ function AccountCodingAgentConnectDialog({
             <h4>Verify account access</h4>
             <CopyableSnippet value={DISCOVERY_PROMPT} label="Copy read-only discovery prompt" />
           </section>
+          <AccountCodingAgentSkillPack />
         </div>
       </div>
     </div>
