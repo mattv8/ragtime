@@ -408,6 +408,7 @@ namespace Ragtime.SolidWorks.Core.Tests
         [InlineData("ViewMissing", "view_missing")]
         [InlineData("LoginFailed", "login_failed")]
         [InlineData("Busy", "busy")]
+        [InlineData("Timeout", "timeout")]
         public async Task StatusReportsAnUnavailableVaultWithoutFailing(string kind, string reason)
         {
             var h = new Harness();
@@ -421,11 +422,15 @@ namespace Ragtime.SolidWorks.Core.Tests
         }
 
         [Fact]
-        public async Task StatusPropagatesATimeoutAsOperationTimeout()
+        public async Task StatusReportsTimeoutWhenDeadlineExpiresBeforeLogin()
         {
             var h = new Harness();
-            h.Pdm.RunFailure = new PdmGatewayException(PdmFailureKind.Timeout, "Too slow.");
-            AssertError(await h.CallAsync("pdm.status", null, TestData.LinkedContext()), "operation_timeout");
+            h.Pdm.OnGetClientFacts = () => h.Clock.Advance(TimeSpan.FromMinutes(10));
+            var linked = (JObject)Result(await h.CallAsync("pdm.status", null, TestData.LinkedContext()))["linked"]!;
+            Assert.Equal("timeout", (string?)linked["problem"]);
+            Assert.False((bool)linked["logged_in"]!);
+            Assert.Equal(@"C:\PDM", (string?)linked["root"]);
+            Assert.Equal(0, h.Pdm.RunCount);
         }
 
         [Fact]

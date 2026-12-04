@@ -160,10 +160,15 @@ namespace Ragtime.SolidWorks.Core
                     view.User = session.User;
                 }
             }
-            catch (PdmGatewayException error) when (UnavailableReason(error.Kind) != null)
+            catch (PdmGatewayException error) when (error.Kind == PdmFailureKind.Timeout || UnavailableReason(error.Kind) != null)
             {
-                linked.Root = FactsOf(_gateway).Views.FirstOrDefault(view => SameVault(view.Vault, link.Vault))?.Root;
-                linked.Problem = UnavailableReason(error.Kind);
+                linked.Root = ViewRootOf(link);
+                linked.Problem = error.Kind == PdmFailureKind.Timeout ? "timeout" : UnavailableReason(error.Kind);
+            }
+            catch (HostErrorException error) when (error.Code == ErrorCodes.OperationTimeout)
+            {
+                linked.Root = ViewRootOf(link);
+                linked.Problem = "timeout";
             }
 
             return linked;

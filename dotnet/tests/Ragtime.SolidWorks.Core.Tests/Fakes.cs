@@ -909,7 +909,13 @@ namespace Ragtime.SolidWorks.Core.Tests
             set => _isBusy = value;
         }
 
-        public PdmClientFacts GetClientFacts() => Facts;
+        public Action? OnGetClientFacts { get; set; }
+
+        public PdmClientFacts GetClientFacts()
+        {
+            OnGetClientFacts?.Invoke();
+            return Facts;
+        }
 
         public Task<T> RunAsync<T>(string vault, Func<IPdmVault, T> work, Deadline deadline, CancellationToken cancellationToken)
         {

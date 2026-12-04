@@ -25,7 +25,7 @@ namespace Ragtime.SolidWorks.Pdm
         private Task? _refresh;
 
         /// <summary>Creates the gateway. No COM object and no thread exist until a request needs them.</summary>
-        /// <param name="log">Receives one line per PDM write call that reached PDM. Never file contents or data-card values.</param>
+        /// <param name="log">Receives PDM login, abandoned-call, late-completion and write-call lines. Never file contents or data-card values.</param>
         public PdmGateway(Action<string>? log = null)
         {
             _log = log ?? NoLog;
@@ -63,7 +63,13 @@ namespace Ragtime.SolidWorks.Pdm
                 return await item.Task.ConfigureAwait(false);
             }
 
-            switch (item.Abandon())
+            var outcome = item.Abandon();
+            if (outcome == PdmAbandonOutcome.Stuck)
+            {
+                var reason = cancellationToken.IsCancellationRequested ? "cancelled" : "timeout";
+                _log($"{DateTime.UtcNow:O} op={JsonConvert.ToString(work.Method.Name)} vault={JsonConvert.ToString(vault)} abandoned outcome={JsonConvert.ToString(reason)}");
+            }
+            switch (outcome)
             {
                 case PdmAbandonOutcome.Done:
                     return await item.Task.ConfigureAwait(false);
