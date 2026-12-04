@@ -15,6 +15,21 @@ export interface SolidworksPdmLinkConfig {
   approved_folders: string[];
 }
 
+export type PdmVaultProblem =
+  | 'login_failed'
+  | 'view_missing'
+  | 'client_missing'
+  | 'busy'
+  | 'timeout'
+  | 'not_checked'
+  | 'error';
+
+export interface PdmApiError {
+  code: string;
+  message: string;
+  reason?: string | null;
+}
+
 export interface SolidworksPdmLinkedVaultStatus {
   pdm_tool_id?: string | null;
   tool_name?: string | null;
@@ -24,7 +39,9 @@ export interface SolidworksPdmLinkedVaultStatus {
   user: string | null;
   writes_enabled: boolean;
   approved_folders: string[];
-  problem: string | null;
+  problem: PdmVaultProblem | null;
+  /** True when Ragtime skipped this vault because its login failed recently. */
+  backoff?: boolean;
 }
 
 export type SolidworksConnectionConfig = SSHShellConnectionConfig &
@@ -100,7 +117,7 @@ export interface PdmRightsResponse {
   user: string | null;
   root: PdmRightsItem | null;
   folders: PdmRightsItem[];
-  error: { code: string; message: string } | null;
+  error: PdmApiError | null;
 }
 
 export interface PdmFolderChild {
@@ -116,7 +133,7 @@ export interface PdmFoldersResponse {
   next_offset: number | null;
   total: number;
   snapshot: string | null;
-  error: { code: string; message: string } | null;
+  error: PdmApiError | null;
 }
 
 export interface PdmSandboxRequest {

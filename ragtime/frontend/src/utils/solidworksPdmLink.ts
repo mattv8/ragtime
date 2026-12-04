@@ -2,9 +2,12 @@ import type {
   SolidworksConnectionConfig,
   SolidworksHostStatus,
   SolidworksPdmLinkConfig,
+  SolidworksPdmLinkedVaultStatus,
+  PdmApiError,
 } from '../api/solidworks';
 import type { PdmIndexStatus, PdmIndexStatusResponse, ToolConfig } from '../types/api';
 import type { RightsState } from './solidworksPdmRights';
+import type { WriteCheckState } from './solidworksPdmAccess';
 
 export const MAX_APPROVED_FOLDERS = 25;
 export const MAX_PDM_LINKS = 10;
@@ -40,6 +43,9 @@ export type PdmMachineState =
   | 'no_views'
   | 'vault_mismatch'
   | 'logged_out'
+  | 'login_failed'
+  | 'pdm_busy'
+  | 'pdm_timeout'
   | 'ready';
 
 export type VaultPillTone = 'success' | 'warning' | 'info' | 'danger' | 'muted';
@@ -59,6 +65,7 @@ export function resolveVaultRowPill(input: {
   rightsError: string | null;
   allowChanges: boolean;
   approvedFolders: string[];
+  writeCheck?: WriteCheckState;
 }): VaultStatusPill {
   const problem = (label: string, tone: VaultPillTone = 'warning'): VaultStatusPill => ({
     label,
@@ -77,8 +84,12 @@ export function resolveVaultRowPill(input: {
   if (input.machineState === 'client_missing') return problem('No PDM client');
   if (input.machineState === 'no_views') return problem('No vault view');
   if (input.machineState === 'vault_mismatch') return problem('Vault mismatch');
-  if (input.machineState === 'logged_out') return problem('Not logged in');
+  if (input.machineState === 'logged_out' || input.machineState === 'login_failed')
+    return problem('Not logged in');
+  if (input.machineState === 'pdm_busy') return problem('PDM busy');
+  if (input.machineState === 'pdm_timeout') return problem('PDM timed out');
   if (input.rights.root === 'no_read') return problem('Cannot read vault');
+  if (input.allowChanges && input.writeCheck?.status === 'none') return problem('No write rights');
   if (
     input.allowChanges &&
     Object.values(input.rights.folders).some(
@@ -369,9 +380,22 @@ export function findMatchingView(
   return views.find((view) => vaultFolderKey(view.vault) === key) ?? null;
 }
 
+export function findLinkedVaultStatus(
+  hostStatus: SolidworksHostStatus | null,
+  pdmToolId: string | null | undefined,
+): SolidworksPdmLinkedVaultStatus | null {
+  if (!pdmToolId) return null;
+  const pdm = hostStatus?.pdm;
+  return (
+    pdm?.linked_vaults?.find((entry) => entry.pdm_tool_id === pdmToolId) ??
+    (pdm?.linked?.pdm_tool_id === pdmToolId ? pdm.linked : null)
+  );
+}
+
 export function resolveMachineState(
   hostStatus: SolidworksHostStatus | null,
   database: string | null | undefined,
+  pdmToolId?: string | null,
 ): PdmMachineState {
   const pdm = hostStatus?.running ? hostStatus.pdm : null;
   if (!pdm || !database) return 'unknown';
@@ -379,7 +403,45 @@ export function resolveMachineState(
   if (pdm.views.length === 0) return 'no_views';
   const view = findMatchingView(pdm.views, database);
   if (view === null) return 'vault_mismatch';
-  return view.logged_in ? 'ready' : 'logged_out';
+  const entry = findLinkedVaultStatus(hostStatus, pdmToolId);
+  if (view.logged_in || entry?.logged_in) return 'ready';
+  switch (entry?.problem) {
+    case 'login_failed':
+      return 'login_failed';
+    case 'busy':
+      return 'pdm_busy';
+    case 'timeout':
+      return 'pdm_timeout';
+    case 'view_missing':
+      return 'vault_mismatch';
+    case 'client_missing':
+      return 'client_missing';
+    default:
+      return 'logged_out';
+  }
+}
+
+export function machineStateFromError(
+  error: PdmApiError | null | undefined,
+): PdmMachineState | null {
+  if (error?.code === 'operation_timeout') return 'pdm_timeout';
+  if (error?.code !== 'pdm_unavailable') return null;
+  switch (error.reason) {
+    case 'login_failed':
+      return 'login_failed';
+    case 'busy':
+      return 'pdm_busy';
+    case 'view_missing':
+      return 'vault_mismatch';
+    case 'client_missing':
+      return 'client_missing';
+    default:
+      return null;
+  }
+}
+
+export function isLoginProblem(state: PdmMachineState): boolean {
+  return ['logged_out', 'login_failed', 'pdm_busy', 'pdm_timeout'].includes(state);
 }
 
 export function getPdmLinkRelations(tools: ToolConfig[]): PdmLinkRelation[] {

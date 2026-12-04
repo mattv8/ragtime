@@ -18,13 +18,21 @@ import {
   type PdmViewFacts,
 } from './solidworksPdmLink';
 import { splitVaultDraft } from './solidworksPdmLink';
+import { IDLE_WRITE_CHECK } from './solidworksPdmAccess';
 
 describe('vault status pills', () => {
   const ready: Parameters<typeof resolveVaultRowPill>[0] = {
     linkState: 'linked_ready',
     indexStatus: null,
     machineState: 'ready',
-    rights: { root: 'ok', folders: { '\\a': 'write_ready' }, extraWriteInfo: false, user: null },
+    rights: {
+      root: 'ok',
+      folders: { '\\a': 'write_ready' },
+      extraWriteInfo: false,
+      user: null,
+      rootWriteReady: false,
+      addFolders: {},
+    },
     rightsLoading: false,
     rightsError: null,
     allowChanges: true,
@@ -41,6 +49,10 @@ describe('vault status pills', () => {
     [{ machineState: 'no_views' }, 'No vault view', 'warning'],
     [{ machineState: 'vault_mismatch' }, 'Vault mismatch', 'warning'],
     [{ machineState: 'logged_out' }, 'Not logged in', 'warning'],
+    [{ machineState: 'login_failed' }, 'Not logged in', 'warning'],
+    [{ machineState: 'pdm_busy' }, 'PDM busy', 'warning'],
+    [{ machineState: 'pdm_timeout' }, 'PDM timed out', 'warning'],
+    [{ writeCheck: { ...IDLE_WRITE_CHECK, status: 'none' } }, 'No write rights', 'warning'],
     [{ rights: { ...ready.rights, root: 'no_read' } }, 'Cannot read vault', 'warning'],
     [
       { rights: { ...ready.rights, folders: { '\\a': 'missing_write' } } },
@@ -138,6 +150,8 @@ describe('splitVaultDraft', () => {
   });
 });
 
+import { findLinkedVaultStatus, isLoginProblem, machineStateFromError } from './solidworksPdmLink';
+
 const VAULT_ROOT = 'C:\\PDM';
 const EMPTY_MESSAGE = 'Enter a vault folder, for example \\13_Ragtime.';
 const NON_ASCII_MESSAGE = 'Use plain ASCII characters in approved folder paths.';
@@ -234,6 +248,66 @@ function hostStatus(overrides: Partial<SolidworksHostStatus> = {}): SolidworksHo
     ...overrides,
   };
 }
+
+describe('linked vault login problems', () => {
+  it.each([
+    ['login_failed', 'login_failed'],
+    ['busy', 'pdm_busy'],
+    ['timeout', 'pdm_timeout'],
+    ['view_missing', 'vault_mismatch'],
+    ['client_missing', 'client_missing'],
+    ['not_checked', 'logged_out'],
+    ['error', 'logged_out'],
+  ] as const)('maps %s for the matching tool only', (problem, expected) => {
+    const base = hostStatus();
+    const entry = {
+      pdm_tool_id: 'other',
+      vault: 'PDM',
+      root: null,
+      logged_in: false,
+      user: null,
+      writes_enabled: false,
+      approved_folders: [],
+      problem,
+    };
+    const host = {
+      ...base,
+      pdm: {
+        ...base.pdm!,
+        views: [{ vault: 'PDM', root: '', logged_in: false, user: null }],
+        linked_vaults: [entry],
+      },
+    };
+    expect(findLinkedVaultStatus(host, 'wanted')).toBeNull();
+    expect(resolveMachineState(host, 'PDM', 'wanted')).toBe('logged_out');
+    expect(resolveMachineState(host, 'PDM', 'other')).toBe(expected);
+    expect(
+      resolveMachineState(
+        { ...host, pdm: { ...host.pdm, views: [{ ...host.pdm.views[0], logged_in: true }] } },
+        'PDM',
+        'other',
+      ),
+    ).toBe('ready');
+  });
+  it.each([
+    ['pdm_unavailable', 'login_failed', 'login_failed'],
+    ['pdm_unavailable', 'busy', 'pdm_busy'],
+    ['pdm_unavailable', 'view_missing', 'vault_mismatch'],
+    ['pdm_unavailable', 'client_missing', 'client_missing'],
+    ['operation_timeout', null, 'pdm_timeout'],
+    ['other', 'busy', null],
+  ] as const)('maps error %s %s', (code, reason, expected) => {
+    expect(machineStateFromError({ code, reason, message: '' })).toBe(expected);
+  });
+  it('identifies login problems', () => {
+    expect(
+      ['logged_out', 'login_failed', 'pdm_busy', 'pdm_timeout'].every((state) =>
+        isLoginProblem(state as Parameters<typeof isLoginProblem>[0]),
+      ),
+    ).toBe(true);
+    expect(isLoginProblem('ready')).toBe(false);
+  });
+});
 
 const view = (overrides: Partial<PdmViewFacts> = {}): PdmViewFacts => ({
   vault: 'PDM',

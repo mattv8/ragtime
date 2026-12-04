@@ -31,6 +31,8 @@ const unchecked: RightsState = {
   root: 'not_checked',
   folders: {},
   extraWriteInfo: false,
+  rootWriteReady: false,
+  addFolders: {},
   user: null,
 };
 const icons = {
@@ -52,6 +54,9 @@ const machineLabels = {
   no_views: 'No vault view',
   vault_mismatch: 'Vault mismatch',
   logged_out: 'Not logged in',
+  login_failed: 'Not logged in',
+  pdm_busy: 'PDM busy',
+  pdm_timeout: 'PDM timed out',
   ready: 'Logged in',
 };
 
@@ -86,7 +91,7 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
     const database = target
       ? (target.tool.connection_config as SolidworksPdmConnectionConfig).database
       : null;
-    const machineState = resolveMachineState(props.hostStatus, database);
+    const machineState = resolveMachineState(props.hostStatus, database, id);
     const linkState = resolveLinkState({
       loading: !target && resolution !== 'missing' && resolution !== 'failed',
       loadError: !target && resolution === 'failed' ? 'Load failed' : null,

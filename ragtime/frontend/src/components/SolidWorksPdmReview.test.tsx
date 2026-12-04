@@ -33,7 +33,14 @@ const links = [
   { pdm_tool_id: 'b', allow_write: true, approved_folders: ['\\Parts'] },
 ];
 const targets = { a: { tool: tool('a', 'Alpha'), status }, b: { tool: tool('b', 'Beta'), status } };
-const rights = { root: 'ok' as const, folders: {}, user: 'windows.user', extraWriteInfo: false };
+const rights = {
+  root: 'ok' as const,
+  folders: {},
+  user: 'windows.user',
+  extraWriteInfo: false,
+  rootWriteReady: false,
+  addFolders: {},
+};
 const show = (props: Partial<SolidWorksPdmReviewProps> = {}) =>
   render(<SolidWorksPdmReview hostStatus={host} {...props} />);
 

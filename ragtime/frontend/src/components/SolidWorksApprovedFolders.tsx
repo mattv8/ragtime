@@ -216,6 +216,10 @@ export function SolidWorksApprovedFolders({
 
   /** Adds `input` to the list. `suggestion` is the listed folder it came from, if any. */
   function add(input: string, suggestion?: PdmFolderChild) {
+    if (!input.trim() && folders.length > 0) {
+      setFeedback(null);
+      return;
+    }
     const result = addApprovedFolder(folders, input, vaultRoot);
     if (!result.ok) {
       setFeedback({ text: result.error, tone: result.info ? 'info' : 'error' });
@@ -499,8 +503,7 @@ export function SolidWorksApprovedFolders({
       </div>
       {vault ? (
         <p id={scopedId(HINT_ID, idScope)} className="field-help">
-          Click the field or type <code>\</code> to browse folders. Press Enter to add a typed path.
-          Each folder includes its subfolders.
+          Type a vault path and press Enter, or pick a suggestion.
         </p>
       ) : (
         <p id={scopedId(UNAVAILABLE_ID, idScope)} className="field-help">

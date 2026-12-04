@@ -227,6 +227,15 @@ describe('SolidWorksApprovedFolders', () => {
     expect(feedback()?.getAttribute('data-tone')).toBe('error');
   });
 
+  it('does not report an empty draft on blur or Enter when folders are approved', () => {
+    render(<Harness initial={['\\Alpha']} />);
+    fireEvent.focus(input());
+    fireEvent.blur(input());
+    press('Enter');
+    expect(feedback()).toBeNull();
+    expect(input().getAttribute('aria-invalid')).not.toBe('true');
+  });
+
   it('marks an invalid entry, links the error, keeps the value, and adds nothing', () => {
     const onFoldersChange = vi.fn();
     render(<Harness onFoldersChange={onFoldersChange} />);
@@ -385,6 +394,9 @@ describe('SolidWorksApprovedFolders vault suggestions', () => {
     render(<Harness suggestions />);
     expect(input().getAttribute('role')).toBe('combobox');
     expect(input().getAttribute('aria-describedby')).toBe('solidworks-pdm-folder-hint');
+    expect(document.getElementById('solidworks-pdm-folder-hint')?.textContent).toBe(
+      'Type a vault path and press Enter, or pick a suggestion.',
+    );
     await openRoot();
     expect(listChildren).toHaveBeenCalledWith('sw-a', 'pdm-a', '\\', expect.any(AbortSignal));
     expect(input().getAttribute('aria-expanded')).toBe('true');

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUp, ArrowDown, Search } from 'lucide-react';
 import { api } from '@/api';
 import { formatElapsedTime } from '@/utils';
+import { indexProgress } from '@/utils/solidworksPdmAccess';
 import type {
   IndexJob,
   IndexJobPhase,
@@ -331,13 +332,13 @@ function toUnifiedPdmJob(job: PdmIndexJob): UnifiedJob {
   if (commonPhase) {
     ({ phase, progress } = commonPhase);
   } else if (job.status === 'indexing') {
-    if (job.total_documents === 0) {
+    const index = indexProgress(job);
+    if (index.counting) {
       phase = 'Counting documents...';
       progress = 5;
     } else {
-      const processed = job.processed_documents + job.skipped_documents;
-      progress = Math.round((processed / job.total_documents) * 100);
-      phase = `Indexing: ${processed}/${job.total_documents} documents`;
+      progress = index.percent;
+      phase = `Indexing: ${index.done}/${index.total} documents`;
       if (job.skipped_documents > 0) {
         phase += ` (${job.skipped_documents} unchanged)`;
       }

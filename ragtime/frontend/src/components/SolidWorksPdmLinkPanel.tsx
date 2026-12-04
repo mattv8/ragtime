@@ -13,6 +13,7 @@ import type {
   ToolConfig,
 } from '../types/api';
 import {
+  MAX_PDM_LINKS,
   findMatchingView,
   isWithinFolder,
   resolveAggregatePill,
@@ -22,6 +23,7 @@ import {
   vaultFolderKey,
 } from '../utils/solidworksPdmLink';
 import type { RightsState } from '../utils/solidworksPdmRights';
+import { describeAgentNotice } from '../utils/solidworksPdmAccess';
 import { SolidWorksPdmSetupForm } from './SolidWorksPdmSetupForm';
 import { SolidWorksPdmVaultDetail, type VaultRightsReport } from './SolidWorksPdmVaultDetail';
 import { InfoPopover } from './shared/InfoPopover';
@@ -56,11 +58,6 @@ export interface SolidWorksPdmLinkPanelProps {
   onBusyChange?: (busy: boolean) => void;
 }
 
-export function formatLastIndexed(status: PdmIndexStatusResponse | null): string {
-  if (!status) return 'Unknown';
-  return status.last_indexed ? new Date(status.last_indexed).toLocaleString() : 'Never';
-}
-
 const databaseOf = (tool: ToolConfig) =>
   (tool.connection_config as SolidworksPdmConnectionConfig).database || '';
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -68,9 +65,10 @@ const uncheckedRights: RightsState = {
   root: 'not_checked',
   folders: {},
   extraWriteInfo: false,
+  rootWriteReady: false,
+  addFolders: {},
   user: null,
 };
-const MAX_PDM_LINKS = 10;
 
 function PillIcon({
   tone,
@@ -90,7 +88,7 @@ function PillIcon({
           : tone === 'danger'
             ? XCircle
             : Circle;
-  return <Icon size={12} aria-hidden="true" />;
+  return <Icon size={14} aria-hidden="true" />;
 }
 
 export function SolidWorksPdmLinkPanel(props: SolidWorksPdmLinkPanelProps) {
@@ -164,13 +162,18 @@ export function SolidWorksPdmLinkPanel(props: SolidWorksPdmLinkPanelProps) {
       linkedToolId: link.pdm_tool_id,
       indexStatus: status,
     });
-    const machineState = resolveMachineState(hostStatus, tool ? databaseOf(tool) : null);
+    const machineState = resolveMachineState(
+      hostStatus,
+      tool ? databaseOf(tool) : null,
+      link.pdm_tool_id,
+    );
     const pill = resolveVaultRowPill({
       linkState,
       indexStatus: status,
-      machineState,
+      machineState: report?.access && report.access !== 'checking' ? report.access : machineState,
       rights: report?.state ?? uncheckedRights,
-      rightsLoading: report?.loading ?? false,
+      rightsLoading: report?.access === 'checking' || (report?.loading ?? false),
+      writeCheck: report?.writeCheck,
       rightsError: report?.error ?? statusErrors[link.pdm_tool_id] ?? null,
       allowChanges: link.allow_write,
       approvedFolders: link.approved_folders,
@@ -231,7 +234,7 @@ export function SolidWorksPdmLinkPanel(props: SolidWorksPdmLinkPanelProps) {
         document.getElementById('solidworks-pdm-setup-open')
       )?.focus();
     else if (activeLinks.length >= 2)
-      document.getElementById(`solidworks-pdm-vault-select-${id}`)?.focus();
+      document.getElementById(`solidworks-pdm-vault-tab-${id}`)?.focus();
     else headings.current[id]?.focus();
   });
   const reportRights = useCallback((id: string, report: VaultRightsReport) => {
@@ -372,13 +375,31 @@ export function SolidWorksPdmLinkPanel(props: SolidWorksPdmLinkPanelProps) {
           {error || loadError}
         </PdmMessage>
       )}
-      {activeLinks.length > 0 && machineWideState !== 'ready' && (
-        <PdmMessage tone="warning">
-          {machineWideState === 'client_missing'
-            ? 'The PDM client is not installed on this machine.'
-            : 'Start the SolidWorks agent to check vault access on this machine.'}
-        </PdmMessage>
+      {activeLinks.length > 0 && machineWideState === 'client_missing' && (
+        <PdmMessage tone="warning">The PDM client is not installed on this machine.</PdmMessage>
       )}
+      {activeLinks.length > 0 &&
+        (() => {
+          const agentNotice = describeAgentNotice(hostStatus);
+          return (
+            agentNotice && (
+              <PdmMessage tone={agentNotice.tone}>
+                {agentNotice.text}
+                {agentNotice.popover && (
+                  <>
+                    {' '}
+                    <InfoPopover
+                      id="solidworks-pdm-agent-notice-help"
+                      label="About the agent computer"
+                    >
+                      {agentNotice.popover}
+                    </InfoPopover>
+                  </>
+                )}
+              </PdmMessage>
+            )
+          );
+        })()}
       {formOpen ? (
         <div id="solidworks-pdm-setup-container">
           <SolidWorksPdmSetupForm
@@ -498,50 +519,58 @@ export function SolidWorksPdmLinkPanel(props: SolidWorksPdmLinkPanelProps) {
                 )}
                 {activeLinks.length >= 2 && (
                   <div
-                    id="solidworks-pdm-vault-list"
-                    role="radiogroup"
+                    id="solidworks-pdm-vault-tabs"
+                    role="tablist"
                     aria-label={`Linked vaults (${activeLinks.length})`}
-                    className={`sw-vault-list${activeLinks.length >= 6 ? ' sw-vault-list--capped' : ''}`}
+                    className="sw-vault-tabs"
                   >
                     {rows.map(({ link, tool, pill }) => {
                       const db = tool ? databaseOf(tool) : '';
                       const isSelected = link.pdm_tool_id === selected;
                       return (
-                        <label
+                        <button
                           key={link.pdm_tool_id}
-                          id={`solidworks-pdm-vault-row-${link.pdm_tool_id}`}
-                          className="sw-vault-row"
+                          id={`solidworks-pdm-vault-tab-${link.pdm_tool_id}`}
+                          type="button"
+                          role="tab"
+                          aria-selected={isSelected}
+                          aria-controls={`solidworks-pdm-vault-detail-${link.pdm_tool_id}`}
+                          tabIndex={isSelected ? 0 : -1}
+                          className="sw-vault-tab"
                           data-sw-vault={link.pdm_tool_id}
-                          data-sw-selected={String(isSelected)}
                           data-tone={pill.tone}
+                          onClick={() => selectVault(link.pdm_tool_id)}
+                          onFocus={() => selectVault(link.pdm_tool_id)}
+                          onKeyDown={(event) => {
+                            const index = rows.findIndex(
+                              (row) => row.link.pdm_tool_id === link.pdm_tool_id,
+                            );
+                            const next =
+                              event.key === 'Home'
+                                ? 0
+                                : event.key === 'End'
+                                  ? rows.length - 1
+                                  : event.key === 'ArrowRight'
+                                    ? (index + 1) % rows.length
+                                    : event.key === 'ArrowLeft'
+                                      ? (index + rows.length - 1) % rows.length
+                                      : -1;
+                            if (next < 0) return;
+                            event.preventDefault();
+                            document
+                              .getElementById(
+                                `solidworks-pdm-vault-tab-${rows[next].link.pdm_tool_id}`,
+                              )
+                              ?.focus();
+                          }}
                         >
-                          <input
-                            id={`solidworks-pdm-vault-select-${link.pdm_tool_id}`}
-                            type="radio"
-                            className="sw-visually-hidden"
-                            name="solidworks-pdm-selected-vault"
-                            checked={isSelected}
-                            onChange={() => selectVault(link.pdm_tool_id)}
-                          />
+                          <PillIcon tone={pill.tone} spinner={pill.spinner} />
                           <strong>{db || tool?.name || 'Missing PDM tool'}</strong>
-                          {tool && db && tool.name !== db && tool.name !== `PDM ${db}` && (
-                            <span className="sw-muted">{tool.name}</span>
-                          )}
-                          <span className="sw-vault-row-pills">
-                            <span className="sw-pill" data-sw-pill="state" data-tone={pill.tone}>
-                              <PillIcon tone={pill.tone} spinner={pill.spinner} />
-                              {pill.label}
-                            </span>
-                            <span
-                              className="sw-pill"
-                              data-sw-pill="changes"
-                              data-tone={link.allow_write ? 'warning' : 'muted'}
-                            >
-                              <PillIcon tone={link.allow_write ? 'warning' : 'muted'} />
-                              {link.allow_write ? 'Changes on' : 'Changes off'}
-                            </span>
+                          <span className="sw-visually-hidden">
+                            , {pill.needsAttention ? 'needs attention: ' : ''}
+                            {pill.label}
                           </span>
-                        </label>
+                        </button>
                       );
                     })}
                   </div>

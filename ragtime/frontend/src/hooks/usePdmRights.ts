@@ -1,73 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { solidworksApi, type PdmRightsResponse } from '../api/solidworks';
+import { solidworksApi, type PdmApiError, type PdmRightsResponse } from '../api/solidworks';
 import { vaultFolderKey } from '../utils/solidworksPdmLink';
 import { resolveRightsState, type RightsState } from '../utils/solidworksPdmRights';
+import { enqueuePdmCall } from './pdmCallQueue';
 
 const DEBOUNCE_MS = 400;
-
-interface RightsRequest {
-  priority: boolean;
-  signal: AbortSignal;
-  run: () => Promise<PdmRightsResponse>;
-  resolve: (response: PdmRightsResponse) => void;
-  reject: (error: unknown) => void;
-}
-
-const queues = new Map<string, { running: boolean; waiting: RightsRequest[] }>();
-
-function drainRightsQueue(toolId: string) {
-  const queue = queues.get(toolId);
-  if (!queue || queue.running) return;
-  const request = queue.waiting.shift();
-  if (!request) {
-    queues.delete(toolId);
-    return;
-  }
-  queue.running = true;
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    request.signal.removeEventListener('abort', release);
-    queue.running = false;
-    drainRightsQueue(toolId);
-  };
-  request.signal.addEventListener('abort', release, { once: true });
-  void request.run().then(request.resolve, request.reject).finally(release);
-}
-
-function enqueueRights(
-  toolId: string,
-  request: Omit<RightsRequest, 'resolve' | 'reject'>,
-): Promise<PdmRightsResponse> {
-  return new Promise((resolve, reject) => {
-    if (request.signal.aborted) {
-      reject(new DOMException('Aborted', 'AbortError'));
-      return;
-    }
-    const queue = queues.get(toolId) ?? { running: false, waiting: [] };
-    queues.set(toolId, queue);
-    const entry: RightsRequest = { ...request, resolve, reject };
-    const onAbort = () => {
-      const index = queue.waiting.indexOf(entry);
-      if (index >= 0) {
-        queue.waiting.splice(index, 1);
-        reject(new DOMException('Aborted', 'AbortError'));
-        drainRightsQueue(toolId);
-      }
-    };
-    request.signal.addEventListener('abort', onAbort, { once: true });
-    const originalRun = entry.run;
-    entry.run = () => {
-      request.signal.removeEventListener('abort', onAbort);
-      return originalRun();
-    };
-    const firstBackground = queue.waiting.findIndex((item) => !item.priority);
-    if (entry.priority && firstBackground >= 0) queue.waiting.splice(firstBackground, 0, entry);
-    else queue.waiting.push(entry);
-    drainRightsQueue(toolId);
-  });
-}
 
 interface UsePdmRightsInput {
   toolId: string | null;
@@ -75,6 +12,7 @@ interface UsePdmRightsInput {
   folders: string[];
   allowChanges: boolean;
   enabled: boolean;
+  manual?: boolean;
   priority?: boolean;
 }
 
@@ -82,30 +20,41 @@ interface UsePdmRightsResult {
   state: RightsState;
   loading: boolean;
   error: string | null;
+  errorInfo: PdmApiError | null;
+  ok: boolean;
+  user: string | null;
   recheck: () => void;
 }
 
 export function usePdmRights(input: UsePdmRightsInput): UsePdmRightsResult {
   const { toolId, pdmToolId, folders, allowChanges, enabled } = input;
-  const active = Boolean(enabled && toolId && pdmToolId);
   const key = JSON.stringify([toolId, pdmToolId, allowChanges, folders.map(vaultFolderKey).sort()]);
-  const current = useRef({ input, key, active });
-  current.current = { input, key, active };
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const controller = useRef<AbortController | null>(null);
-  const identity = active ? JSON.stringify([toolId, pdmToolId]) : null;
+  const identity = toolId && pdmToolId ? JSON.stringify([toolId, pdmToolId]) : null;
   const carried = useRef<{
     identity: string | null;
     response: PdmRightsResponse | null;
+    ok: boolean;
     generation: number;
   }>({
     identity,
     response: null,
+    ok: false,
     generation: 0,
   });
   if (carried.current.identity !== identity) {
-    carried.current = { identity, response: null, generation: carried.current.generation + 1 };
+    carried.current = {
+      identity,
+      response: null,
+      ok: false,
+      generation: carried.current.generation + 1,
+    };
   }
+  const active = Boolean((enabled || (input.manual && carried.current.ok)) && identity);
+  const permitted = Boolean((enabled || input.manual) && identity);
+  const current = useRef({ input, key, permitted });
+  current.current = { input, key, permitted };
   const [result, setResult] = useState<{
     key: string;
     generation: number;
@@ -113,12 +62,14 @@ export function usePdmRights(input: UsePdmRightsInput): UsePdmRightsResult {
     error: string | null;
     loading: boolean;
   } | null>(null);
+  const latestResult = useRef(result);
+  latestResult.current = result;
 
   const recheck = useCallback(() => {
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = null;
     controller.current?.abort();
-    const { input: options, key: requestKey, active: canRequest } = current.current;
+    const { input: options, key: requestKey, permitted: canRequest } = current.current;
     if (!canRequest || !options.toolId || !options.pdmToolId) return;
     const abort = new AbortController();
     const generation = carried.current.generation;
@@ -126,7 +77,7 @@ export function usePdmRights(input: UsePdmRightsInput): UsePdmRightsResult {
     setResult({ key: requestKey, generation, response: null, error: null, loading: true });
     const requestToolId = options.toolId;
     const requestPdmId = options.pdmToolId;
-    void enqueueRights(requestToolId, {
+    void enqueuePdmCall(requestToolId, {
       priority: options.priority ?? true,
       signal: abort.signal,
       run: () =>
@@ -139,11 +90,13 @@ export function usePdmRights(input: UsePdmRightsInput): UsePdmRightsResult {
       .then((response) => {
         if (
           !abort.signal.aborted &&
-          current.current.active &&
+          controller.current === abort &&
+          current.current.permitted &&
           current.current.key === requestKey &&
           carried.current.generation === generation
         ) {
-          if (!response.error) carried.current.response = response;
+          carried.current.ok = Boolean(!response.error && response.root?.checked);
+          carried.current.response = carried.current.ok ? response : null;
           setResult({
             key: requestKey,
             generation,
@@ -156,10 +109,13 @@ export function usePdmRights(input: UsePdmRightsInput): UsePdmRightsResult {
       .catch((error: unknown) => {
         if (abort.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return;
         if (
-          current.current.active &&
+          current.current.permitted &&
+          controller.current === abort &&
           current.current.key === requestKey &&
           carried.current.generation === generation
         ) {
+          carried.current.ok = false;
+          carried.current.response = null;
           setResult({
             key: requestKey,
             generation,
@@ -173,9 +129,18 @@ export function usePdmRights(input: UsePdmRightsInput): UsePdmRightsResult {
 
   useEffect(() => {
     if (!active) {
-      setResult(null);
+      if (latestResult.current?.loading) setResult(null);
       return;
     }
+    const result = latestResult.current;
+    if (
+      result?.key === key &&
+      result.generation === carried.current.generation &&
+      !result.loading &&
+      !result.error &&
+      result.response?.root?.checked
+    )
+      return;
     timer.current = setTimeout(recheck, DEBOUNCE_MS);
     return () => {
       if (timer.current !== null) clearTimeout(timer.current);
@@ -185,19 +150,31 @@ export function usePdmRights(input: UsePdmRightsInput): UsePdmRightsResult {
     };
   }, [active, key, recheck]);
 
+  useEffect(
+    () => () => {
+      if (timer.current !== null) clearTimeout(timer.current);
+      controller.current?.abort();
+    },
+    [key],
+  );
+
   const fresh =
-    active && result?.key === key && result.generation === carried.current.generation
+    permitted && result?.key === key && result.generation === carried.current.generation
       ? result
       : null;
   return {
     state: resolveRightsState({
       response:
-        fresh?.response ?? (active && (!fresh || fresh.loading) ? carried.current.response : null),
+        fresh?.response ??
+        (permitted && (!fresh || fresh.loading) ? carried.current.response : null),
       allowChanges,
       folders,
     }),
-    loading: active && (fresh?.loading ?? true),
+    loading: fresh?.loading ?? active,
     error: fresh?.error ?? null,
+    errorInfo: fresh?.response?.error ?? null,
+    ok: carried.current.ok,
+    user: carried.current.ok ? (carried.current.response?.user ?? null) : null,
     recheck,
   };
 }

@@ -80,8 +80,20 @@ describe('resolveRightsState', () => {
     expect(resolveRightsState({ response: null, allowChanges: true, folders: ['\\A'] })).toEqual({
       root: 'not_checked',
       folders: { '\\a': 'not_checked' },
+      rootWriteReady: false,
+      addFolders: { '\\a': null },
       extraWriteInfo: false,
       user: null,
     });
+  });
+
+  it('reports root readiness and add-folder rights for checked folders', () => {
+    const state = resolveRightsState({
+      response: response(item(), [item(), item({ path: '\\Other', checked: false })]),
+      allowChanges: true,
+      folders: ['\\FOLDER', '\\Other'],
+    });
+    expect(state.rootWriteReady).toBe(true);
+    expect(state.addFolders).toEqual({ '\\folder': false, '\\other': null });
   });
 });

@@ -21,13 +21,6 @@ const solidworksApi = vi.hoisted(() => ({
   listPdmFolders: vi.fn(),
 }));
 vi.mock('../api/solidworks', () => ({ solidworksApi }));
-vi.mock('./SolidWorksPdmFolderBrowser', () => ({
-  SolidWorksPdmFolderBrowser: ({ onPick }: { onPick: (path: string) => void }) => (
-    <button type="button" onClick={() => onPick('\\Parent')}>
-      Pick parent
-    </button>
-  ),
-}));
 
 function tool(id: string, database = id): ToolConfig {
   return {
@@ -47,14 +40,16 @@ const readyStatus = { document_count: 1, last_indexed: '2026-01-01', current_job
 function Harness({
   initial = [],
   hostStatus = null,
+  toolId = 'sw',
 }: {
   initial?: SolidworksPdmLinkConfig[];
   hostStatus?: import('../api/solidworks').SolidworksHostStatus | null;
+  toolId?: string | null;
 }) {
   const [links, setLinks] = useState(initial);
   return (
     <SolidWorksPdmLinkPanel
-      toolId="sw"
+      toolId={toolId}
       hostStatus={hostStatus}
       links={links}
       onLinksChange={setLinks}
@@ -110,7 +105,14 @@ beforeEach(() => {
       write_ready: false,
     })),
   }));
-  solidworksApi.listPdmFolders.mockResolvedValue({ folders: [], total: 0 });
+  solidworksApi.listPdmFolders.mockResolvedValue({
+    items: [],
+    offset: 0,
+    next_offset: null,
+    total: 0,
+    snapshot: null,
+    error: null,
+  });
 });
 
 describe('multi-vault panel integration', () => {
@@ -135,7 +137,7 @@ describe('multi-vault panel integration', () => {
     api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
     render(<Harness initial={[link('a')]} hostStatus={host} />);
     await screen.findByRole('heading', { name: 'Alpha' });
-    expect(screen.queryByRole('radiogroup')).toBeNull();
+    expect(screen.queryByRole('tablist')).toBeNull();
     const detail = element('solidworks-pdm-vault-detail-a');
     expect(detail.querySelector('[data-sw-pill="state"]')).toBeTruthy();
     expect(detail.querySelector('[data-sw-pill="changes"]')?.textContent).toBe('Changes off');
@@ -144,8 +146,8 @@ describe('multi-vault panel integration', () => {
     }
     expect(detail.textContent).toContain('Read-only SQL');
     expect(detail.textContent).toContain('SQL user');
-    expect(detail.textContent).toContain('Windows PDM login');
-    await waitFor(() => expect(detail.textContent).toContain('Can read the vault'));
+    expect(detail.textContent).toContain('Windows account');
+    await waitFor(() => expect(detail.textContent).toContain('Logged in as windows.user'));
     expect(detail.textContent).toContain('Logged in as windows.user');
   });
 
@@ -158,8 +160,8 @@ describe('multi-vault panel integration', () => {
     render(
       <Harness initial={[{ ...link('a'), allow_write: true }, link('b')]} hostStatus={host} />,
     );
-    const list = await screen.findByRole('radiogroup');
-    expect(within(list).getAllByRole('radio')).toHaveLength(2);
+    const list = await screen.findByRole('tablist');
+    expect(within(list).getAllByRole('tab')).toHaveLength(2);
     const first = element('solidworks-pdm-vault-detail-a');
     const input = element('solidworks-pdm-folder-input-a') as HTMLInputElement;
     fireEvent.change(input, { target: { value: '\\Draft' } });
@@ -170,26 +172,208 @@ describe('multi-vault panel integration', () => {
         }) as HTMLOptionElement
       ).disabled,
     ).toBe(true);
-    fireEvent.click(element('solidworks-pdm-vault-select-b'));
+    fireEvent.click(element('solidworks-pdm-vault-tab-b'));
     expect(first.hasAttribute('hidden')).toBe(true);
     expect(element('solidworks-pdm-vault-detail-b').hasAttribute('hidden')).toBe(false);
-    fireEvent.click(element('solidworks-pdm-vault-select-a'));
+    fireEvent.click(element('solidworks-pdm-vault-tab-a'));
     expect(input.value).toBe('\\Draft');
     await waitFor(() =>
       expect(element('solidworks-pdm-link-panel').textContent).toContain('1 needs attention'),
     );
   });
 
-  it('caps six rows and immediately unlinks a read-only vault', async () => {
+  it('uses roving keyboard navigation with automatic activation', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha'), tool('b', 'Beta')]);
+    render(<Harness initial={[link('a'), link('b')]} hostStatus={host} />);
+    await screen.findByRole('tablist');
+    const a = element('solidworks-pdm-vault-tab-a');
+    const b = element('solidworks-pdm-vault-tab-b');
+    a.focus();
+    fireEvent.keyDown(a, { key: 'ArrowLeft' });
+    expect(document.activeElement).toBe(b);
+    expect(b.getAttribute('aria-selected')).toBe('true');
+    expect(a.tabIndex).toBe(-1);
+    fireEvent.keyDown(b, { key: 'Home' });
+    expect(document.activeElement).toBe(a);
+    fireEvent.keyDown(a, { key: 'End' });
+    expect(document.activeElement).toBe(b);
+  });
+
+  it.each([
+    ['login_failed', 'Not logged in to Alpha'],
+    ['busy', 'PDM may be waiting for a login'],
+    ['timeout', "PDM didn't answer in time"],
+  ] as const)('shows %s for the matching linked vault and can recheck', async (problem, text) => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha'), tool('b', 'Beta')]);
+    const offline = {
+      ...host,
+      pdm: {
+        ...host.pdm!,
+        views: host.pdm!.views.map((view) => ({ ...view, logged_in: false })),
+        linked_vaults: [
+          {
+            pdm_tool_id: 'a',
+            vault: 'Alpha',
+            root: 'C:\\Alpha',
+            logged_in: false,
+            user: null,
+            writes_enabled: false,
+            approved_folders: [],
+            problem,
+          },
+        ],
+      },
+    };
+    render(<Harness initial={[link('a'), link('b')]} hostStatus={offline} />);
+    await screen.findByText(text);
+    expect(element('solidworks-pdm-access-guide-a').getAttribute('data-sw-access-state')).toBe(
+      problem === 'busy' ? 'pdm_busy' : problem === 'timeout' ? 'pdm_timeout' : problem,
+    );
+    expect(element('solidworks-pdm-vault-detail-b').textContent).not.toContain(text);
+    expect(document.body.textContent).not.toContain('Start the SolidWorks agent and log in');
+    expect(solidworksApi.checkPdmRights).not.toHaveBeenCalled();
+    expect(solidworksApi.listPdmFolders).not.toHaveBeenCalled();
+    fireEvent.click(element('solidworks-pdm-rights-recheck-a'));
+    await waitFor(() =>
+      expect(element('solidworks-pdm-vault-detail-a').textContent).toContain(
+        'Logged in as windows.user',
+      ),
+    );
+  });
+
+  it('reports indexing progress including unchanged documents', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    api.getPdmIndexStatus.mockResolvedValue({
+      ...readyStatus,
+      current_job: {
+        status: 'indexing',
+        total_documents: 100,
+        processed_documents: 20,
+        skipped_documents: 10,
+      },
+    });
+    render(<Harness initial={[link('a')]} hostStatus={host} />);
+    const bar = await screen.findByRole('progressbar');
+    expect(bar.getAttribute('aria-valuenow')).toBe('30');
+    expect(bar.getAttribute('aria-valuemax')).toBe('100');
+    expect(element('solidworks-pdm-index-progress-a').textContent).toContain('10 unchanged');
+    expect(
+      element('solidworks-pdm-index-box-a').querySelector('[data-sw-check="index"]'),
+    ).toBeNull();
+  });
+
+  it('keeps a manually promoted login ready when approved folders change', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    solidworksApi.checkPdmRights.mockImplementation(
+      async (_id, request: { folders: string[] }) => ({
+        checked: true,
+        user: 'windows.user',
+        error: null,
+        root: {
+          path: '\\',
+          checked: true,
+          exists: true,
+          rights: { read: true, add_files: true, check_out: true, add_folders: true },
+          write_ready: true,
+        },
+        folders: request.folders.map((path) => ({
+          path,
+          checked: true,
+          exists: true,
+          rights: { read: true, add_files: true, check_out: true, add_folders: true },
+          write_ready: true,
+        })),
+      }),
+    );
+    const offline = {
+      ...host,
+      pdm: {
+        ...host.pdm!,
+        views: host.pdm!.views.map((view) => ({ ...view, logged_in: false })),
+        linked_vaults: [
+          {
+            pdm_tool_id: 'a',
+            vault: 'Alpha',
+            root: 'C:\\Alpha',
+            logged_in: false,
+            user: null,
+            writes_enabled: false,
+            approved_folders: [],
+            problem: 'login_failed' as const,
+          },
+        ],
+      },
+    };
+    render(<Harness initial={[{ ...link('a'), allow_write: true }]} hostStatus={offline} />);
+    await screen.findByText('Not logged in to Alpha');
+    fireEvent.click(element('solidworks-pdm-rights-recheck-a'));
+    await screen.findByText('Logged in as windows.user');
+    fireEvent.change(element('solidworks-pdm-folder-input-a'), { target: { value: '\\Work' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add folder' }));
+    expect(await screen.findByRole('button', { name: 'Create sandbox folder…' })).toBeTruthy();
+    expect(element('solidworks-pdm-vault-detail-a').textContent).toContain(
+      'Logged in as windows.user',
+    );
+    await waitFor(() => expect(solidworksApi.checkPdmRights.mock.calls.length).toBeGreaterThan(1));
+    expect(element('solidworks-pdm-vault-detail-a').textContent).toContain(
+      'Logged in as windows.user',
+    );
+    expect(screen.getByRole('button', { name: 'Create sandbox folder…' })).toBeTruthy();
+  });
+
+  it('requires saving the connection before allowing changes', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    render(<Harness initial={[link('a')]} hostStatus={host} toolId={null} />);
+    await screen.findByText('Save the connection first to check write access.');
+    const input = element('solidworks-allow-changes-a') as HTMLInputElement;
+    expect(input.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(input);
+    expect(input.checked).toBe(false);
+  });
+
+  it('waits for rights before showing login or probing write access', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    let finish!: (value: unknown) => void;
+    solidworksApi.checkPdmRights.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(<Harness initial={[link('a')]} hostStatus={host} />);
+    await waitFor(() => expect(solidworksApi.checkPdmRights).toHaveBeenCalled());
+    expect(element('solidworks-pdm-vault-detail-a').textContent).toContain(
+      'Checking login to Alpha',
+    );
+    expect(element('solidworks-pdm-vault-detail-a').textContent).not.toContain('Logged in as');
+    expect(solidworksApi.listPdmFolders).not.toHaveBeenCalled();
+    finish({
+      checked: true,
+      user: 'windows.user',
+      error: null,
+      root: {
+        path: '\\',
+        checked: true,
+        exists: true,
+        rights: { read: true, add_files: true, check_out: true, add_folders: true },
+        write_ready: true,
+      },
+      folders: [],
+    });
+    await screen.findByText('Logged in as windows.user');
+    expect(solidworksApi.listPdmFolders).not.toHaveBeenCalled();
+  });
+
+  it('renders six tabs and immediately unlinks a read-only vault', async () => {
     const tools = Array.from({ length: 6 }, (_, index) => tool(String(index)));
     api.listToolConfigs.mockResolvedValue(tools);
     render(<Harness initial={tools.map((item) => link(item.id))} />);
-    expect((await screen.findByRole('radiogroup')).className).toContain('sw-vault-list--capped');
+    expect((await screen.findByRole('tablist')).className).toContain('sw-vault-tabs');
     fireEvent.click(element('solidworks-pdm-unlink-0'));
     await waitFor(() =>
       expect(document.getElementById('solidworks-pdm-vault-detail-0')).toBeNull(),
     );
-    expect((element('solidworks-pdm-vault-select-1') as HTMLInputElement).checked).toBe(true);
+    expect(element('solidworks-pdm-vault-tab-1').getAttribute('aria-selected')).toBe('true');
   });
 
   it.each([
@@ -208,18 +392,16 @@ describe('multi-vault panel integration', () => {
     expect(document.getElementById('solidworks-pdm-vault-detail-a')).toBeNull();
   });
 
-  it('isolates write settings and warns about missing rights without blocking rechecks', async () => {
+  it('blocks enabling changes without verified write access and allows disabling', async () => {
     api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha'), tool('b', 'Beta')]);
     render(
       <Harness
-        initial={[link('a'), { ...link('b'), approved_folders: ['\\Work'] }]}
+        initial={[link('a'), { ...link('b'), allow_write: true, approved_folders: ['\\Work'] }]}
         hostStatus={host}
       />,
     );
-    await screen.findByRole('radiogroup');
-    fireEvent.click(element('solidworks-pdm-vault-select-b'));
-    fireEvent.click(element('solidworks-allow-changes-b'));
-    expect((element('solidworks-allow-changes-a') as HTMLInputElement).checked).toBe(false);
+    await screen.findByRole('tablist');
+    fireEvent.click(element('solidworks-pdm-vault-tab-b'));
     await waitFor(() =>
       expect(element('solidworks-pdm-rights-missing-write-b').textContent).toContain(
         'windows.user',
@@ -228,16 +410,23 @@ describe('multi-vault panel integration', () => {
     const count = solidworksApi.checkPdmRights.mock.calls.length;
     fireEvent.click(
       within(element('solidworks-pdm-vault-detail-b')).getByRole('button', {
-        name: 'Check access again',
+        name: 'Check again',
       }),
     );
     await waitFor(() =>
       expect(solidworksApi.checkPdmRights.mock.calls.length).toBeGreaterThan(count),
     );
     expect((element('solidworks-allow-changes-b') as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(element('solidworks-allow-changes-b'));
+    await waitFor(() =>
+      expect(element('solidworks-allow-changes-b').getAttribute('aria-disabled')).toBe('true'),
+    );
+    fireEvent.click(element('solidworks-allow-changes-b'));
+    expect((element('solidworks-allow-changes-b') as HTMLInputElement).checked).toBe(false);
+    expect(element('solidworks-allow-changes-reason-b').textContent).toContain('Available');
   });
 
-  it('merges a sandbox only into the selected vault', async () => {
+  it('hides the sandbox until changes, a folder and write access are available', async () => {
     api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha'), tool('b', 'Beta')]);
     solidworksApi.createPdmSandbox.mockResolvedValue({
       folder: '\\Parent\\Sandbox',
@@ -246,18 +435,64 @@ describe('multi-vault panel integration', () => {
       allow_write: true,
       scripts_enabled: false,
     });
-    render(<Harness initial={[link('a'), link('b')]} hostStatus={host} />);
-    await screen.findByRole('radiogroup');
-    fireEvent.click(element('solidworks-pdm-vault-select-b'));
-    fireEvent.click(element('solidworks-pdm-sandbox-open-b'));
-    fireEvent.click(screen.getByRole('button', { name: 'Pick parent' }));
-    fireEvent.click(element('solidworks-pdm-sandbox-create-b'));
-    await waitFor(() =>
-      expect((element('solidworks-allow-changes-b') as HTMLInputElement).checked).toBe(true),
+    render(
+      <Harness
+        initial={[link('a'), { ...link('b'), allow_write: true, approved_folders: ['\\Parent'] }]}
+        hostStatus={host}
+      />,
     );
-    expect(element('solidworks-pdm-vault-detail-b').textContent).toContain('\\Parent\\Sandbox');
-    expect((element('solidworks-allow-changes-a') as HTMLInputElement).checked).toBe(false);
-    expect(element('solidworks-pdm-vault-detail-a').textContent).not.toContain('\\Parent\\Sandbox');
+    await screen.findByRole('tablist');
+    expect(document.getElementById('solidworks-pdm-sandbox-open-a')).toBeNull();
+    expect(document.getElementById('solidworks-pdm-sandbox-open-b')).toBeNull();
+  });
+
+  it('offers approved folders as sandbox parents after write verification', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    solidworksApi.checkPdmRights.mockImplementation(
+      async (_id, request: { folders: string[] }) => ({
+        checked: true,
+        user: 'windows.user',
+        error: null,
+        root: {
+          path: '\\',
+          checked: true,
+          exists: true,
+          rights: { read: true, add_files: true, check_out: true, add_folders: true },
+          write_ready: true,
+        },
+        folders: request.folders.map((path) => ({
+          path,
+          checked: true,
+          exists: true,
+          rights: { read: true, add_files: true, check_out: true, add_folders: true },
+          write_ready: true,
+        })),
+      }),
+    );
+    render(
+      <Harness
+        initial={[{ ...link('a'), allow_write: true, approved_folders: ['\\Parts', '\\Projects'] }]}
+        hostStatus={host}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Create sandbox folder…' }));
+    expect(element('solidworks-pdm-sandbox-parents-a').textContent).toContain('\\Parts');
+    expect(element('solidworks-pdm-sandbox-parents-a').textContent).toContain('\\Projects');
+  });
+
+  it('shows an agent notice only once across vaults', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha'), tool('b', 'Beta')]);
+    render(
+      <Harness
+        initial={[link('a'), link('b')]}
+        hostStatus={{ ...host, running: false, error: { code: 'host_not_running', message: '' } }}
+      />,
+    );
+    expect(
+      await screen.findAllByText(
+        "The SolidWorks agent isn't running. Start it in the agent panel above.",
+      ),
+    ).toHaveLength(1);
   });
 
   it('guards a linked database and links an existing unlinked tool from the real setup form', async () => {
@@ -273,8 +508,8 @@ describe('multi-vault panel integration', () => {
     ).toBe(true);
     fireEvent.change(database, { target: { value: 'Beta' } });
     fireEvent.click(screen.getByRole('button', { name: 'Link PDM Beta' }));
-    expect(await screen.findByRole('radiogroup')).toBeTruthy();
-    expect((element('solidworks-pdm-vault-select-b') as HTMLInputElement).checked).toBe(true);
+    expect(await screen.findByRole('tablist')).toBeTruthy();
+    expect(element('solidworks-pdm-vault-tab-b').getAttribute('aria-selected')).toBe('true');
   });
 
   it('creates and selects a new tool through the real setup form', async () => {
@@ -297,9 +532,9 @@ describe('multi-vault panel integration', () => {
       fireEvent.change(screen.getByLabelText(label), { target: { value } });
     }
     fireEvent.click(screen.getByRole('button', { name: 'Connect and start indexing' }));
-    await screen.findByRole('radiogroup');
+    await screen.findByRole('tablist');
     await waitFor(() =>
-      expect((element('solidworks-pdm-vault-select-b') as HTMLInputElement).checked).toBe(true),
+      expect(element('solidworks-pdm-vault-tab-b').getAttribute('aria-selected')).toBe('true'),
     );
   });
 
@@ -326,7 +561,7 @@ describe('multi-vault panel integration', () => {
     expect((await screen.findByRole('alert')).textContent).toContain(
       'Could not start indexing: index offline',
     );
-    expect(await screen.findByRole('radiogroup')).toBeTruthy();
+    expect(await screen.findByRole('tablist')).toBeTruthy();
   });
 
   it('keeps a vault draft mounted while setup is open', async () => {
@@ -349,7 +584,7 @@ describe('multi-vault panel integration', () => {
     const { container } = render(
       <Harness initial={linked.map((item) => link(item.id))} hostStatus={host} />,
     );
-    await screen.findByRole('radiogroup');
+    await screen.findByRole('tablist');
     expect((element('solidworks-pdm-add-select') as HTMLSelectElement).disabled).toBe(true);
     expect(element('solidworks-pdm-add-select').textContent).toContain('Maximum 10 vaults linked');
     for (const id of [
@@ -359,9 +594,7 @@ describe('multi-vault panel integration', () => {
     ]) {
       expect((element(id) as HTMLButtonElement).disabled).toBe(true);
     }
-    for (const pill of container.querySelectorAll(
-      '.sw-panel-header > .sw-pill, .sw-vault-row .sw-pill',
-    )) {
+    for (const pill of container.querySelectorAll('.sw-panel-header > .sw-pill')) {
       expect(pill.querySelector('svg, .rc-polling-indicator')).toBeTruthy();
     }
   });
@@ -386,7 +619,7 @@ describe('multi-vault panel integration', () => {
   it('keeps unique ids, unboxed messages and concise visible status copy', async () => {
     api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha'), tool('b', 'Beta')]);
     const { container } = render(<Harness initial={[link('a'), link('b')]} hostStatus={host} />);
-    await screen.findByRole('radiogroup');
+    await screen.findByRole('tablist');
     const ids = [...container.querySelectorAll('[id]')].map((node) => node.id);
     expect(new Set(ids).size).toBe(ids.length);
     const panel = element('solidworks-pdm-link-panel');
