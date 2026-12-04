@@ -34,6 +34,7 @@ from prisma.enums import FilesystemIndexStatus as PrismaFilesystemIndexStatus
 from prisma.errors import TableNotFoundError
 
 from ragtime.core.app_settings import get_app_settings
+from ragtime.core.claude_code import claude_code_config_dir, claude_code_credentials_dir
 from ragtime.core.database import get_db
 from ragtime.core.datetimes import utc_now
 from ragtime.core.file_constants import (
@@ -99,6 +100,14 @@ logger = get_logger(__name__)
 
 _ANALYSIS_RETENTION_SECONDS = 1800
 _ANALYSIS_MAX_RECORDS = 200
+
+
+def _claude_code_scan_exclusions(base_path: Path) -> set[Path] | None:
+    base = base_path.resolve()
+    login_dirs = (claude_code_config_dir().resolve(), claude_code_credentials_dir().resolve())
+    if any(base.is_relative_to(directory) for directory in login_dirs):
+        return None
+    return {directory.relative_to(base) for directory in login_dirs if directory.is_relative_to(base)}
 
 
 @dataclass
@@ -578,6 +587,9 @@ class FilesystemIndexerService:
         """
         base_path = Path(config.base_path)
         matching_files: List[Path] = []
+        login_paths = _claude_code_scan_exclusions(base_path)
+        if login_paths is None:
+            return matching_files
         max_size_bytes = config.max_file_size_mb * 1024 * 1024
         dirs_scanned = 0
 
@@ -590,6 +602,8 @@ class FilesystemIndexerService:
         for dirpath, dirnames, filenames in walker:
             dirs_scanned += 1
             current_dir = Path(dirpath)
+            relative_dir = current_dir.relative_to(base_path)
+            dirnames[:] = [name for name in dirnames if relative_dir / name not in login_paths]
 
             # Check for cancellation between directories
             if cancel_check and cancel_check():
@@ -2278,11 +2292,16 @@ class FilesystemIndexerService:
                     nonlocal total_files, total_size, skipped_size
                     nonlocal skipped_excluded, dirs_processed
 
+                    login_paths = _claude_code_scan_exclusions(base_path)
+                    if login_paths is None:
+                        return
                     walker = os.walk(base_path, followlinks=False) if config.recursive else [(str(base_path), [], os.listdir(base_path))]
 
                     for dirpath, dirnames, filenames in walker:
                         current_dir = Path(dirpath)
                         dirnames[:] = [dirname for dirname in dirnames if not (current_dir / dirname).is_symlink()]
+                        relative_dir = current_dir.relative_to(base_path)
+                        dirnames[:] = [dirname for dirname in dirnames if relative_dir / dirname not in login_paths]
                         dirnames[:] = [
                             dirname
                             for dirname in dirnames
