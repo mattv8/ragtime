@@ -39,10 +39,38 @@ export interface AccessCopy extends CheckCopy {
   recheck: 'enabled' | 'disabled' | 'hidden';
 }
 
+type GuidancePlace = 'detail' | 'review';
+
+function guidanceForPlace(text: string, place: GuidancePlace): string {
+  return place === 'review'
+    ? text.replace(
+        ', then check again.',
+        ', then go back to the SolidWorks step and use Check again.',
+      )
+    : text;
+}
+
 export function describeVaultAccess(
   state: VaultAccessState,
-  ctx: { vault: string; root: string | null; account: string | null; pdmUser: string | null },
+  ctx: {
+    vault: string;
+    root: string | null;
+    account: string | null;
+    pdmUser: string | null;
+    backoff?: boolean;
+  },
+  place: GuidancePlace = 'detail',
 ): AccessCopy {
+  const backoff = ctx.backoff
+    ? {
+        popover:
+          "After a failed login, Ragtime stops trying this vault for 10 minutes so PDM isn't asked again and again. Refresh doesn't end the pause. " +
+          (place === 'review'
+            ? 'Go back to the SolidWorks step and use Check again to try right away.'
+            : 'Check again tries right away.'),
+        suffix: ' Automatic checks are paused for up to 10 minutes.',
+      }
+    : { popover: null, suffix: '' };
   const base: AccessCopy = {
     tone: 'muted',
     text: 'Login not checked',
@@ -66,9 +94,14 @@ export function describeVaultAccess(
         ...base,
         tone: 'warning',
         text: `Not logged in to ${ctx.vault}`,
-        guidance: ctx.root
-          ? `Log in to ${ctx.root} once in File Explorer as ${ctx.account ?? "the agent's Windows account"} on the agent computer.`
-          : `Open the vault view once in File Explorer as ${ctx.account ?? "the agent's Windows account"} on the agent computer.`,
+        guidance:
+          guidanceForPlace(
+            ctx.root
+              ? `Log in to ${ctx.root} once in File Explorer as ${ctx.account ?? "the agent's Windows account"} on the agent computer, then check again.`
+              : `Open the vault view once in File Explorer as ${ctx.account ?? "the agent's Windows account"} on the agent computer, then check again.`,
+            place,
+          ) + backoff.suffix,
+        popover: backoff.popover,
         recheck: 'enabled',
       };
     case 'pdm_busy':
@@ -76,8 +109,10 @@ export function describeVaultAccess(
         ...base,
         tone: 'warning',
         text: 'PDM may be waiting for a login',
-        guidance:
+        guidance: guidanceForPlace(
           "Check the agent computer's screen for a PDM login window. Answer it, then check again.",
+          place,
+        ),
         recheck: 'enabled',
       };
     case 'pdm_timeout':
@@ -86,9 +121,33 @@ export function describeVaultAccess(
         tone: 'warning',
         text: "PDM didn't answer in time",
         guidance:
-          "It may be waiting for a login. Check the agent computer's screen, then check again.",
+          guidanceForPlace(
+            "It may be waiting for a login. Check the agent computer's screen, then check again.",
+            place,
+          ) + backoff.suffix,
+        popover: backoff.popover,
         recheck: 'enabled',
       };
+    case 'not_checked':
+      return {
+        ...base,
+        text: 'Login not checked yet',
+        recheck: 'enabled',
+        popover:
+          "Ragtime checks linked vaults one at a time and stopped when another vault was busy or didn't answer. Check again to check this vault now.",
+      };
+    case 'check_failed':
+      return {
+        ...base,
+        tone: 'warning',
+        text: "Couldn't check the login",
+        recheck: 'enabled',
+        popover:
+          'Check again. If it keeps failing, check the SolidWorks agent in the agent panel above.',
+      };
+    case 'vault_mismatch':
+    case 'no_views':
+      return { ...base, recheck: 'enabled' };
     default:
       return base;
   }
@@ -97,14 +156,18 @@ export function describeVaultAccess(
 export function describeAgentColumn(
   state: PdmMachineState,
   ctx: { vault: string; database: string; clientVersion: string | null },
-): { client: CheckCopy; view: CheckCopy } {
+  place: GuidancePlace = 'detail',
+): { client: CheckCopy; view: CheckCopy & { guidance: string | null } } {
   const muted = (text: string): CheckCopy => ({ tone: 'muted', text, popover: null });
   if (state === 'unknown')
-    return { client: muted('PDM client not checked'), view: muted('Not checked') };
+    return {
+      client: muted('PDM client not checked'),
+      view: { ...muted('Not checked'), guidance: null },
+    };
   if (state === 'client_missing')
     return {
       client: { tone: 'warning', text: 'PDM client not installed', popover: null },
-      view: muted('Not checked'),
+      view: { ...muted('Not checked'), guidance: null },
     };
   const client: CheckCopy = {
     tone: 'success',
@@ -112,7 +175,18 @@ export function describeAgentColumn(
     popover: null,
   };
   if (state === 'no_views')
-    return { client, view: { tone: 'warning', text: 'No vault view', popover: null } };
+    return {
+      client,
+      view: {
+        tone: 'warning',
+        text: 'No vault view',
+        popover: null,
+        guidance: guidanceForPlace(
+          'Create a vault view with PDM View Setup on the agent computer, then check again.',
+          place,
+        ),
+      },
+    };
   if (state === 'vault_mismatch')
     return {
       client,
@@ -120,9 +194,16 @@ export function describeAgentColumn(
         tone: 'warning',
         text: `No vault view for ${ctx.vault}`,
         popover: `Ragtime looks for a vault view whose vault name matches the database ${ctx.database}.`,
+        guidance: guidanceForPlace(
+          'Create one with PDM View Setup on the agent computer, then check again.',
+          place,
+        ),
       },
     };
-  return { client, view: { tone: 'success', text: `Vault view ${ctx.vault}`, popover: null } };
+  return {
+    client,
+    view: { tone: 'success', text: `Vault view ${ctx.vault}`, popover: null, guidance: null },
+  };
 }
 
 export interface AgentNotice {
@@ -133,14 +214,30 @@ export interface AgentNotice {
 }
 
 export function describeAgentNotice(hostStatus: SolidworksHostStatus | null): AgentNotice | null {
-  if (!hostStatus || hostStatus.running) return null;
+  if (!hostStatus) return null;
+  if (hostStatus.running)
+    return hostStatus.pdm?.client_installed === false
+      ? {
+          code: 'client_missing',
+          tone: 'warning',
+          text: "The PDM client isn't installed on the agent computer.",
+          popover: null,
+        }
+      : null;
   const code = hostStatus.error?.code ?? 'host_not_running';
-  if (code === 'ssh_unreachable' || code === 'ssh_auth_failed')
+  if (code === 'ssh_unreachable')
     return {
       code,
       tone: 'error',
       text: "Ragtime can't reach the agent computer.",
       popover: 'Check that the computer is on and reachable over SSH from Ragtime.',
+    };
+  if (code === 'ssh_auth_failed')
+    return {
+      code,
+      tone: 'error',
+      text: "Ragtime can't sign in to the agent computer over SSH.",
+      popover: 'Check the SSH credentials in the agent panel above.',
     };
   if (code === 'host_not_running')
     return {
@@ -155,7 +252,7 @@ export function describeAgentNotice(hostStatus: SolidworksHostStatus | null): Ag
       tone: 'warning',
       text: 'No one is signed in to Windows on the agent computer.',
       popover:
-        "PDM needs a signed-in desktop session. Sign in as the agent's Windows account, then check again.",
+        "PDM needs a signed-in Windows desktop. Sign in as the agent's Windows account, then refresh the agent panel above.",
     };
   return {
     code,
@@ -165,9 +262,25 @@ export function describeAgentNotice(hostStatus: SolidworksHostStatus | null): Ag
   };
 }
 
+export function describeReadFailure(
+  pdmUser: string | null,
+  place: GuidancePlace = 'detail',
+): CheckCopy & { guidance: string } {
+  return {
+    tone: 'warning',
+    text: 'Cannot read the vault',
+    popover: null,
+    guidance: guidanceForPlace(
+      `Grant Read file contents to ${pdmUser ?? 'the PDM user'} in PDM Administration, then check again.`,
+      place,
+    ),
+  };
+}
+
 export function describeWriteCheck(
   write: WriteCheckState,
   pdmUser: string | null,
+  place: GuidancePlace = 'detail',
 ): CheckCopy & { guidance: string | null } {
   const base = { tone: 'muted' as const, text: '', popover: null, guidance: null };
   if (write.status === 'idle') return base;
@@ -176,15 +289,18 @@ export function describeWriteCheck(
     return {
       ...base,
       tone: 'warning',
-      text: 'No folder with add and check-out rights found',
-      guidance: `Grant Add file and Check out to ${pdmUser ?? 'the PDM user'} in PDM Administration, then check again.`,
+      text: 'No folder with add and check-out rights',
+      guidance: guidanceForPlace(
+        `Grant Add file and Check out to ${pdmUser ?? 'the PDM user'} in PDM Administration, then check again.`,
+        place,
+      ),
     };
   if (write.status === 'error')
     return { ...base, tone: 'warning', text: "Couldn't check write access", popover: write.error };
   const text = write.rootReady
     ? 'Can add and check out in the vault root'
     : write.total === 0
-      ? `Can add and check out in ${write.readyCount} approved folders`
+      ? `Can add and check out in ${write.readyCount} approved ${write.readyCount === 1 ? 'folder' : 'folders'}`
       : write.partial
         ? `Can add and check out in ${write.readyCount} of the first 50 top\u2011level folders`
         : `Can add and check out in ${write.readyCount} of ${write.total} top\u2011level folders`;
@@ -193,8 +309,12 @@ export function describeWriteCheck(
   return { ...base, tone: 'success', text, popover: folders.length ? folders.join('\n') : null };
 }
 
-export function isWriteVerified(access: VaultAccessState, write: WriteCheckState): boolean {
-  return access === 'ready' && write.status === 'verified';
+export function isWriteVerified(
+  access: VaultAccessState,
+  write: WriteCheckState,
+  readable = true,
+): boolean {
+  return readable && access === 'ready' && write.status === 'verified';
 }
 
 export function allowChangesBlockReason(input: {
@@ -203,10 +323,13 @@ export function allowChangesBlockReason(input: {
   access: VaultAccessState;
   write: WriteCheckState;
   pdmUser: string | null;
+  readable?: boolean;
 }): string | null {
   if (input.allowWrite) return null;
-  if (!input.saved) return 'Save the connection first to check write access.';
-  if (isWriteVerified(input.access, input.write)) return null;
+  if (!input.saved) return 'Available after you save the connection.';
+  if (input.readable === false)
+    return `Available when ${input.pdmUser ?? 'the PDM user'} can read the vault.`;
+  if (isWriteVerified(input.access, input.write, input.readable)) return null;
   if (input.access !== 'ready') return 'Available after Ragtime confirms the vault login.';
   if (input.write.status === 'idle' || input.write.status === 'checking')
     return 'Available after the write check finishes.';

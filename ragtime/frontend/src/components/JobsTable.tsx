@@ -338,9 +338,9 @@ function toUnifiedPdmJob(job: PdmIndexJob): UnifiedJob {
       progress = 5;
     } else {
       progress = index.percent;
-      phase = `Indexing: ${index.done}/${index.total} documents`;
-      if (job.skipped_documents > 0) {
-        phase += ` (${job.skipped_documents} unchanged)`;
+      phase = `Indexing: ${index.done.toLocaleString()} of ${index.total.toLocaleString()} documents`;
+      if (index.unchanged > 0) {
+        phase += ` (${index.unchanged.toLocaleString()} unchanged)`;
       }
     }
   }

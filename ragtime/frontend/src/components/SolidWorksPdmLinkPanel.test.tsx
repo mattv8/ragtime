@@ -41,10 +41,12 @@ function Harness({
   initial = [],
   hostStatus = null,
   toolId = 'sw',
+  onAccessMapChange,
 }: {
   initial?: SolidworksPdmLinkConfig[];
   hostStatus?: import('../api/solidworks').SolidworksHostStatus | null;
   toolId?: string | null;
+  onAccessMapChange?: import('./SolidWorksPdmLinkPanel').SolidWorksPdmLinkPanelProps['onAccessMapChange'];
 }) {
   const [links, setLinks] = useState(initial);
   return (
@@ -53,6 +55,7 @@ function Harness({
       hostStatus={hostStatus}
       links={links}
       onLinksChange={setLinks}
+      onAccessMapChange={onAccessMapChange}
     />
   );
 }
@@ -116,9 +119,296 @@ beforeEach(() => {
 });
 
 describe('multi-vault panel integration', () => {
+  it('lets a newer login failure supersede a successful rights result and blocks Refresh', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    const { rerender } = render(<Harness initial={[link('a')]} hostStatus={host} />);
+    await screen.findByText('Logged in as windows.user');
+    const newer = {
+      ...host,
+      pdm: {
+        ...host.pdm!,
+        views: host.pdm!.views.map((view) =>
+          view.vault === 'Alpha' ? { ...view, logged_in: false } : view,
+        ),
+        linked_vaults: [
+          {
+            pdm_tool_id: 'a',
+            vault: 'Alpha',
+            root: 'C:\\Alpha',
+            logged_in: false,
+            user: null,
+            writes_enabled: false,
+            approved_folders: [],
+            problem: 'login_failed' as const,
+          },
+        ],
+      },
+    };
+    rerender(<Harness initial={[link('a')]} hostStatus={newer} />);
+    await screen.findByText('Not logged in to Alpha');
+    solidworksApi.checkPdmRights.mockClear();
+    solidworksApi.listPdmFolders.mockClear();
+    fireEvent.click(element('solidworks-pdm-refresh'));
+    await waitFor(() => expect(api.listToolConfigs).toHaveBeenCalledTimes(2));
+    expect(solidworksApi.checkPdmRights).not.toHaveBeenCalled();
+    expect(solidworksApi.listPdmFolders).not.toHaveBeenCalled();
+    fireEvent.click(element('solidworks-pdm-rights-recheck-a'));
+    await screen.findByText('Logged in as windows.user');
+  });
+
+  it('refreshes ready, unchecked and failed vaults with the selected vault first', async () => {
+    api.listToolConfigs.mockResolvedValue([
+      tool('a', 'Alpha'),
+      tool('b', 'Beta'),
+      tool('c', 'Gamma'),
+    ]);
+    const state = {
+      ...host,
+      pdm: {
+        ...host.pdm!,
+        views: host.pdm!.views.map((view) =>
+          ['Alpha', 'Gamma'].includes(view.vault) ? { ...view, logged_in: false } : view,
+        ),
+        linked_vaults: [
+          {
+            pdm_tool_id: 'a',
+            vault: 'Alpha',
+            root: 'C:\\Alpha',
+            logged_in: false,
+            user: null,
+            writes_enabled: false,
+            approved_folders: [],
+            problem: 'not_checked' as const,
+          },
+          {
+            pdm_tool_id: 'c',
+            vault: 'Gamma',
+            root: 'C:\\Gamma',
+            logged_in: false,
+            user: null,
+            writes_enabled: false,
+            approved_folders: [],
+            problem: 'error' as const,
+          },
+        ],
+      },
+    };
+    render(<Harness initial={[link('a'), link('b'), link('c')]} hostStatus={state} />);
+    await screen.findByRole('tablist');
+    fireEvent.click(element('solidworks-pdm-vault-tab-b'));
+    await screen.findByText('Logged in as windows.user');
+    await waitFor(() => expect(solidworksApi.listPdmFolders).toHaveBeenCalled());
+    solidworksApi.checkPdmRights.mockClear();
+    solidworksApi.listPdmFolders.mockClear();
+    fireEvent.click(element('solidworks-pdm-refresh'));
+    await waitFor(() =>
+      expect(solidworksApi.checkPdmRights.mock.calls.map((call) => call[1].pdm_tool_id)).toEqual([
+        'b',
+        'a',
+        'c',
+      ]),
+    );
+    await waitFor(() =>
+      expect(solidworksApi.listPdmFolders.mock.calls.map((call) => call[1].pdm_tool_id)).toEqual(
+        expect.arrayContaining(['a', 'b', 'c']),
+      ),
+    );
+    expect(solidworksApi.listPdmFolders.mock.calls[0][1].pdm_tool_id).toBe('b');
+  });
+  it('emits access maps keyed by linked vault', async () => {
+    const onAccessMapChange = vi.fn();
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    render(
+      <Harness initial={[link('a')]} hostStatus={host} onAccessMapChange={onAccessMapChange} />,
+    );
+    await waitFor(() =>
+      expect(onAccessMapChange).toHaveBeenCalledWith(
+        expect.objectContaining({
+          a: expect.objectContaining({ access: 'ready', writeCheck: expect.any(Object) }),
+        }),
+      ),
+    );
+    fireEvent.click(element('solidworks-pdm-unlink-a'));
+    await waitFor(() => expect(onAccessMapChange).toHaveBeenLastCalledWith({}));
+  });
+
+  it.each([
+    ['not_checked', 'Login not checked yet', 'Not checked'],
+    ['error', "Couldn't check the login", 'Check failed'],
+  ] as const)('shows %s status and offers a manual check', async (problem, text, label) => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha'), tool('b', 'Beta')]);
+    const offline = {
+      ...host,
+      pdm: {
+        ...host.pdm!,
+        views: host.pdm!.views.map((view) => ({ ...view, logged_in: false })),
+        linked_vaults: [
+          {
+            pdm_tool_id: 'a',
+            vault: 'Alpha',
+            root: 'C:\\Alpha',
+            logged_in: false,
+            user: null,
+            writes_enabled: false,
+            approved_folders: [],
+            problem,
+          },
+        ],
+      },
+    };
+    render(<Harness initial={[link('a'), link('b')]} hostStatus={offline} />);
+    await waitFor(() => expect(element('solidworks-pdm-login-box-a').textContent).toContain(text));
+    expect(element('solidworks-pdm-vault-tab-a').textContent).toContain(label);
+    if (problem === 'not_checked')
+      expect(element('solidworks-pdm-vault-tab-a').getAttribute('data-tone')).toBe('muted');
+    expect(element('solidworks-pdm-rights-recheck-a')).toBeTruthy();
+  });
+
+  it('shows backoff guidance and does not retry login failures on Refresh', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha'), tool('b', 'Beta')]);
+    const offline = {
+      ...host,
+      pdm: {
+        ...host.pdm!,
+        views: host.pdm!.views.map((view) =>
+          view.vault === 'Alpha' ? { ...view, logged_in: false } : view,
+        ),
+        linked_vaults: [
+          {
+            pdm_tool_id: 'a',
+            vault: 'Alpha',
+            root: 'C:\\Alpha',
+            logged_in: false,
+            user: null,
+            writes_enabled: false,
+            approved_folders: [],
+            problem: 'login_failed' as const,
+            backoff: true,
+          },
+        ],
+      },
+    };
+    render(<Harness initial={[link('a'), link('b')]} hostStatus={offline} />);
+    await screen.findByText(/Automatic checks are paused/);
+    expect(screen.getByRole('button', { name: 'About vault login' })).toBeTruthy();
+    await waitFor(() => expect(solidworksApi.checkPdmRights).toHaveBeenCalled());
+    solidworksApi.checkPdmRights.mockClear();
+    fireEvent.click(element('solidworks-pdm-refresh'));
+    await waitFor(() => expect(solidworksApi.checkPdmRights).toHaveBeenCalled());
+    expect(
+      solidworksApi.checkPdmRights.mock.calls.every((call) => call[1].pdm_tool_id !== 'a'),
+    ).toBe(true);
+  });
+
+  it('keeps Check again focused while the manual request is pending', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    solidworksApi.checkPdmRights.mockImplementation(() => new Promise(() => {}));
+    const offline = {
+      ...host,
+      pdm: { ...host.pdm!, views: host.pdm!.views.map((view) => ({ ...view, logged_in: false })) },
+    };
+    render(<Harness initial={[link('a')]} hostStatus={offline} />);
+    await screen.findByText('Not logged in to Alpha');
+    const button = element('solidworks-pdm-rights-recheck-a');
+    button.focus();
+    fireEvent.click(button);
+    await waitFor(() => expect(button.getAttribute('aria-disabled')).toBe('true'));
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    expect(solidworksApi.checkPdmRights).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows read failure before write access and blocks enabling changes', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    solidworksApi.checkPdmRights.mockResolvedValue({
+      checked: true,
+      user: 'windows.user',
+      error: null,
+      root: {
+        path: '\\',
+        checked: true,
+        exists: true,
+        rights: { read: false, add_files: true, check_out: true, add_folders: true },
+        write_ready: false,
+      },
+      folders: [],
+    });
+    render(<Harness initial={[link('a')]} hostStatus={host} />);
+    await screen.findByText('Cannot read the vault');
+    const checks = element('solidworks-pdm-login-box-a').querySelectorAll('[data-sw-check]');
+    expect(Array.from(checks).map((item) => item.getAttribute('data-sw-check'))).toEqual([
+      'login',
+      'vault-rights',
+    ]);
+    expect(element('solidworks-pdm-read-guide-a').textContent).toContain(
+      'Grant Read file contents',
+    );
+    expect(document.getElementById('solidworks-pdm-write-guide-a')).toBeNull();
+    expect(element('solidworks-allow-changes-reason-a').textContent).toContain(
+      'can read the vault',
+    );
+  });
+
+  it('uses one identified agent notice and renders its popover without nesting warnings', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    const unreachable = {
+      ...host,
+      running: false,
+      error: { code: 'ssh_unreachable', message: 'offline' },
+    };
+    const { rerender } = render(<Harness initial={[link('a')]} hostStatus={unreachable} />);
+    await screen.findByText("Ragtime can't reach the agent computer.");
+    expect(element('solidworks-pdm-agent-notice').getAttribute('data-sw-agent-notice')).toBe(
+      'ssh_unreachable',
+    );
+    expect(
+      element('solidworks-pdm-link-panel').querySelector('.sw-panel-header .sw-pill')?.textContent,
+    ).toContain('Agent unreachable');
+    expect(consoleError.mock.calls.flat().join(' ')).not.toContain('validateDOMNesting');
+    rerender(
+      <Harness
+        initial={[link('a')]}
+        hostStatus={{ ...host, pdm: { ...host.pdm!, client_installed: false } }}
+      />,
+    );
+    expect(element('solidworks-pdm-agent-notice').getAttribute('data-sw-agent-notice')).toBe(
+      'client_missing',
+    );
+    expect(
+      element('solidworks-pdm-link-panel').querySelector('.sw-panel-header .sw-pill')?.textContent,
+    ).not.toContain('Agent unavailable');
+    consoleError.mockRestore();
+  });
+
+  it.each([
+    ['ssh_auth_failed', 'Agent unreachable'],
+    ['host_not_running', 'Agent not running'],
+    ['no_interactive_session', 'No Windows session'],
+    ['unexpected', 'Agent unavailable'],
+  ])('uses the aggregate label for %s', async (code, label) => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    render(
+      <Harness
+        initial={[link('a')]}
+        hostStatus={{ ...host, running: false, error: { code, message: 'error' } }}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        element('solidworks-pdm-link-panel').querySelector('.sw-panel-header .sw-pill')
+          ?.textContent,
+      ).toContain(label),
+    );
+  });
+
   it('offers setup without an add bar when no tools exist', async () => {
     render(<Harness />);
-    expect(await screen.findByText('No PDM tools yet. Linking one is optional.')).toBeTruthy();
+    await waitFor(() =>
+      expect(element('solidworks-pdm-empty').textContent).toContain(
+        'No PDM tools yet. Linking one is optional.',
+      ),
+    );
     expect(screen.getByRole('button', { name: 'Set up a search index' })).toBeTruthy();
     expect(document.getElementById('solidworks-pdm-add-bar')).toBeNull();
   });
@@ -324,8 +614,11 @@ describe('multi-vault panel integration', () => {
   it('requires saving the connection before allowing changes', async () => {
     api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
     render(<Harness initial={[link('a')]} hostStatus={host} toolId={null} />);
-    await screen.findByText('Save the connection first to check write access.');
+    await screen.findByText('Available after you save the connection.');
+    expect(element('solidworks-pdm-login-box-a').textContent).toContain('Login not checked');
+    expect(document.getElementById('solidworks-pdm-rights-recheck-a')).toBeNull();
     const input = element('solidworks-allow-changes-a') as HTMLInputElement;
+    expect(document.getElementById('solidworks-pdm-write-check-a')).toBeNull();
     expect(input.getAttribute('aria-disabled')).toBe('true');
     fireEvent.click(input);
     expect(input.checked).toBe(false);
@@ -385,6 +678,10 @@ describe('multi-vault panel integration', () => {
     await screen.findByRole('heading', { name: 'Alpha' });
     fireEvent.click(element('solidworks-pdm-unlink-a'));
     expect(document.activeElement).toBe(element('solidworks-pdm-unlink-cancel-a'));
+    expect(element('solidworks-pdm-unlink-confirm-a').className).toContain('btn-danger');
+    expect(
+      screen.getByRole('group', { name: 'Unlink Alpha? Its approved folders are cleared.' }),
+    ).toBeTruthy();
     fireEvent.keyDown(element('solidworks-pdm-unlink-cancel-a'), { key: 'Escape' });
     expect(document.getElementById('solidworks-pdm-unlink-confirm-a')).toBeNull();
     fireEvent.click(element('solidworks-pdm-unlink-a'));
@@ -611,7 +908,7 @@ describe('multi-vault panel integration', () => {
     await waitFor(() => expect(detail.textContent).toContain('not found'));
     expect(within(detail).getByRole('button', { name: /Unlink/ })).toBeTruthy();
     expect(detail.querySelector('[data-sw-box]')).toBeNull();
-    const messages = screen.getAllByText('The PDM client is not installed on this machine.');
+    const messages = screen.getAllByText("The PDM client isn't installed on the agent computer.");
     expect(messages).toHaveLength(1);
     expect(messages[0].hasAttribute('data-boxed')).toBe(false);
   });

@@ -56,7 +56,33 @@ describe('JobsTable', () => {
     expect(container.querySelector('.progress-fill')?.getAttribute('style')).toContain(
       `width: ${progress.percent}%`,
     );
-    expect(screen.getByText('Indexing: 2/3 documents (1 unchanged)')).toBeTruthy();
+    expect(screen.getByText('Indexing: 2 of 3 documents (1 unchanged)')).toBeTruthy();
+  });
+
+  it('formats PDM document and unchanged counts with locale separators', () => {
+    const job: PdmIndexJob = {
+      id: 'pdm-large',
+      tool_config_id: 'pdm',
+      status: 'indexing',
+      index_name: 'Vault',
+      progress_percent: 0,
+      total_documents: 5000,
+      processed_documents: 1500,
+      skipped_documents: 1000,
+      total_chunks: 0,
+      processed_chunks: 0,
+      error_message: null,
+      cancel_requested: false,
+      created_at: '2026-07-15T12:00:00Z',
+      started_at: null,
+      completed_at: null,
+    };
+    render(<JobsTable jobs={[]} pdmJobs={[job]} loading={false} error={null} />);
+    expect(
+      screen.getByText(
+        `Indexing: ${(2500).toLocaleString()} of ${(5000).toLocaleString()} documents (${(1000).toLocaleString()} unchanged)`,
+      ),
+    ).toBeTruthy();
   });
   it('uses the persisted chunking phase with document-unit stats for document jobs', () => {
     const job: IndexJob = {

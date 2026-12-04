@@ -14,6 +14,7 @@ import type {
 } from '../types/api';
 import {
   findMatchingView,
+  findLinkedVaultStatus,
   formatLastIndexed,
   isLoginProblem,
   machineStateFromError,
@@ -25,6 +26,7 @@ import {
 import {
   allowChangesBlockReason,
   describeAgentColumn,
+  describeReadFailure,
   describeVaultAccess,
   describeWriteCheck,
   indexProgress,
@@ -38,6 +40,7 @@ import {
   type FolderSuggestionSource,
 } from './SolidWorksApprovedFolders';
 import { SolidWorksPdmSandboxSetup } from './SolidWorksPdmSandboxSetup';
+import { PdmPillIcon } from './shared/PdmPillIcon';
 import { InfoPopover } from './shared/InfoPopover';
 import { PdmMessage } from './shared/PdmMessage';
 
@@ -59,6 +62,7 @@ export interface SolidWorksPdmVaultDetailProps {
   toolsLoadError: string | null;
   hostStatus: SolidworksHostStatus | null;
   selected: boolean;
+  refreshNonce: number;
   singleVault: boolean;
   allowScripts: boolean;
   disabled?: boolean;
@@ -85,7 +89,7 @@ function Check({
   loading,
 }: {
   name: string;
-  tone: 'success' | 'warning' | 'muted' | 'info';
+  tone: 'success' | 'warning' | 'muted' | 'info' | 'error';
   children: ReactNode;
   popover?: ReactNode;
   id?: string;
@@ -98,7 +102,9 @@ function Check({
         ? AlertTriangle
         : tone === 'info'
           ? Info
-          : Circle;
+          : tone === 'error'
+            ? XCircle
+            : Circle;
   return (
     <li id={id} className="sw-check" data-sw-check={name} data-tone={tone}>
       {loading ? (
@@ -135,6 +141,7 @@ export function SolidWorksPdmVaultDetail({
   toolsLoadError,
   hostStatus,
   selected,
+  refreshNonce,
   singleVault,
   allowScripts,
   disabled,
@@ -171,15 +178,35 @@ export function SolidWorksPdmVaultDetail({
     folders: link.approved_folders,
     allowChanges: link.allow_write,
     enabled: Boolean(pdmTool) && machineState === 'ready',
-    manual: isLoginProblem(machineState) || machineState === 'ready',
+    manual:
+      isLoginProblem(machineState) ||
+      ['ready', 'not_checked', 'check_failed', 'vault_mismatch', 'no_views'].includes(machineState),
     priority: selected,
   });
+  const success = useRef<{
+    hostStatus: SolidworksHostStatus | null;
+    ok: boolean;
+    loading: boolean;
+  }>({
+    hostStatus,
+    ok: false,
+    loading: false,
+  });
+  if (rights.ok && !rights.loading && (!success.current.ok || success.current.loading)) {
+    success.current.hostStatus = hostStatus;
+  }
+  success.current.ok = rights.ok;
+  success.current.loading = rights.loading;
+  const hostSupersedesRights =
+    rights.ok && hostStatus !== success.current.hostStatus && isLoginProblem(machineState);
   const access: VaultAccessState =
     rights.loading && !rights.ok
       ? 'checking'
-      : rights.ok
-        ? 'ready'
-        : (machineStateFromError(rights.errorInfo) ?? machineState);
+      : hostSupersedesRights
+        ? machineState
+        : rights.ok
+          ? 'ready'
+          : (machineStateFromError(rights.errorInfo) ?? machineState);
   const write = usePdmWriteCapability({
     toolId,
     pdmToolId: id,
@@ -190,6 +217,28 @@ export function SolidWorksPdmVaultDetail({
       (path) => rights.state.folders[vaultFolderKey(path)] === 'write_ready',
     ),
   });
+  const refreshState = useRef({ access, machineState, selected, rights, write });
+  refreshState.current = { access, machineState, selected, rights, write };
+  const lastRefresh = useRef(refreshNonce);
+  useEffect(() => {
+    if (lastRefresh.current === refreshNonce) return;
+    lastRefresh.current = refreshNonce;
+    const current = refreshState.current;
+    if (
+      isLoginProblem(current.machineState) ||
+      !['ready', 'not_checked', 'check_failed'].includes(current.access)
+    )
+      return;
+    const run = () => {
+      current.rights.recheck();
+      current.write.recheck();
+    };
+    if (current.selected) run();
+    else {
+      const timer = setTimeout(run, 0);
+      return () => clearTimeout(timer);
+    }
+  }, [refreshNonce]);
   const report = JSON.stringify({
     state: rights.state,
     loading: rights.loading,
@@ -222,11 +271,12 @@ export function SolidWorksPdmVaultDetail({
   };
   const locked = Boolean(disabled || busy || sandboxBusy || pendingAction !== null);
   const user = rights.user ?? rights.state.user ?? view?.user ?? null;
-  const accessCopy = describeVaultAccess(access, {
+  const accessCopy = describeVaultAccess(toolId ? access : 'unknown', {
     vault: displayName,
     root: vaultRoot,
     account: hostStatus?.account?.name ?? null,
     pdmUser: user,
+    backoff: findLinkedVaultStatus(hostStatus, id)?.backoff,
   });
   const agentCopy = describeAgentColumn(machineState, {
     vault: displayName,
@@ -234,12 +284,15 @@ export function SolidWorksPdmVaultDetail({
     clientVersion: hostStatus?.pdm?.client_version ?? null,
   });
   const writeCopy = describeWriteCheck(write, user);
+  const readable = rights.state.root !== 'no_read';
+  const readCopy = describeReadFailure(user);
   const blockReason = allowChangesBlockReason({
     saved: Boolean(toolId),
     allowWrite: link.allow_write,
     access,
     write,
     pdmUser: user,
+    readable,
   });
   const missingWrite = Object.values(rights.state.folders).filter(
     (item) => item === 'missing_write' || item === 'not_found',
@@ -247,7 +300,7 @@ export function SolidWorksPdmVaultDetail({
   const pill = resolveVaultRowPill({
     linkState,
     indexStatus,
-    machineState: access === 'checking' ? machineState : access,
+    machineState: access === 'checking' ? 'unknown' : access,
     rights: rights.state,
     rightsLoading: rights.loading || access === 'checking',
     writeCheck: write,
@@ -255,16 +308,6 @@ export function SolidWorksPdmVaultDetail({
     allowChanges: link.allow_write,
     approvedFolders: link.approved_folders,
   });
-  const PillIcon =
-    pill.tone === 'success'
-      ? CheckCircle
-      : pill.tone === 'warning'
-        ? AlertTriangle
-        : pill.tone === 'info'
-          ? Info
-          : pill.tone === 'danger'
-            ? XCircle
-            : Circle;
   const folderSuggestions: FolderSuggestionSource =
     access === 'ready' && toolId && !toolsLoading
       ? { toolId, pdmToolId: id }
@@ -321,11 +364,7 @@ export function SolidWorksPdmVaultDetail({
           <span className="sw-muted">via {pdmTool.name}</span>
         )}
         <span className="sw-pill" data-sw-pill="state" data-tone={pill.tone}>
-          {pill.spinner ? (
-            <span className="rc-polling-indicator" aria-hidden="true" />
-          ) : (
-            <PillIcon size={12} aria-hidden="true" />
-          )}
+          <PdmPillIcon tone={pill.tone} spinner={pill.spinner} size={12} />
           {pill.label}
         </span>
         <span
@@ -342,14 +381,18 @@ export function SolidWorksPdmVaultDetail({
         </span>
         <div className="sw-detail-actions">
           {confirming ? (
-            <>
-              <span className="sw-message">
+            <div
+              role="group"
+              aria-labelledby={`solidworks-pdm-unlink-question-${id}`}
+              className="sw-unlink-confirm"
+            >
+              <span id={`solidworks-pdm-unlink-question-${id}`} className="sw-message">
                 Unlink {displayName}? Its approved folders are cleared.
               </span>
               <button
                 id={`solidworks-pdm-unlink-confirm-${id}`}
                 type="button"
-                className="btn btn-sm"
+                className="btn btn-sm btn-danger"
                 disabled={locked}
                 onClick={() => onUnlink(id)}
               >
@@ -364,7 +407,7 @@ export function SolidWorksPdmVaultDetail({
               >
                 Keep
               </button>
-            </>
+            </div>
           ) : (
             <>
               {pdmTool && (
@@ -425,11 +468,13 @@ export function SolidWorksPdmVaultDetail({
                     <Check
                       name="index"
                       tone={
-                        linkState === 'linked_ready' && !statusError
-                          ? 'success'
-                          : linkState === 'loading'
-                            ? 'muted'
-                            : 'warning'
+                        linkState === 'index_failed' && !indexStatus?.document_count
+                          ? 'error'
+                          : linkState === 'linked_ready' && !statusError
+                            ? 'success'
+                            : linkState === 'loading'
+                              ? 'muted'
+                              : 'warning'
                       }
                       popover={
                         (statusError ||
@@ -465,7 +510,9 @@ export function SolidWorksPdmVaultDetail({
                       >
                         <div className="sw-index-progress-head">
                           <span>Indexing</span>
-                          <span className="sw-muted">{progress.percent}%</span>
+                          {!progress.counting && (
+                            <span className="sw-muted">{progress.percent}%</span>
+                          )}
                         </div>
                         <div
                           className="progress-bar"
@@ -577,9 +624,9 @@ export function SolidWorksPdmVaultDetail({
                     {agentCopy.view.text}
                   </Check>
                 </ul>
-                {machineState === 'vault_mismatch' && (
-                  <p className="sw-access-guide">
-                    Create one with PDM View Setup on the agent computer, then check again.
+                {agentCopy.view.guidance && (
+                  <p id={`solidworks-pdm-view-guide-${id}`} className="sw-access-guide">
+                    {agentCopy.view.guidance}
                   </p>
                 )}
                 <dl className="sw-facts">
@@ -590,7 +637,13 @@ export function SolidWorksPdmVaultDetail({
                   <div>
                     <dt>Vault view root</dt>
                     <dd data-sw-fact="view-root">
-                      {vaultRoot ? <code>{vaultRoot}</code> : 'Unknown'}
+                      {vaultRoot ? (
+                        <code>{vaultRoot}</code>
+                      ) : ['vault_mismatch', 'no_views'].includes(machineState) ? (
+                        'None'
+                      ) : (
+                        'Unknown'
+                      )}
                     </dd>
                   </div>
                 </dl>
@@ -611,7 +664,7 @@ export function SolidWorksPdmVaultDetail({
                     screen. While that prompt is open, PDM calls for every vault wait.
                   </InfoPopover>
                 </div>
-                <ul className="sw-checks">
+                <ul className="sw-checks" aria-live="polite">
                   <Check
                     name="login"
                     tone={accessCopy.tone}
@@ -629,7 +682,12 @@ export function SolidWorksPdmVaultDetail({
                   >
                     {accessCopy.text}
                   </Check>
-                  {access === 'ready' && (
+                  {access === 'ready' && !readable && (
+                    <Check name="vault-rights" tone={readCopy.tone}>
+                      {readCopy.text}
+                    </Check>
+                  )}
+                  {access === 'ready' && readable && writeCopy.text && (
                     <Check
                       id={`solidworks-pdm-write-check-${id}`}
                       name="write"
@@ -649,11 +707,6 @@ export function SolidWorksPdmVaultDetail({
                       {writeCopy.text}
                     </Check>
                   )}
-                  {access === 'ready' && rights.state.root === 'no_read' && (
-                    <Check name="vault-rights" tone="warning">
-                      Cannot read the vault
-                    </Check>
-                  )}
                 </ul>
                 {accessCopy.guidance && (
                   <p
@@ -664,8 +717,15 @@ export function SolidWorksPdmVaultDetail({
                     {accessCopy.guidance}
                   </p>
                 )}
-                {access === 'ready' && writeCopy.guidance && (
-                  <p className="sw-access-guide">{writeCopy.guidance}</p>
+                {access === 'ready' && readable && writeCopy.guidance && (
+                  <p id={`solidworks-pdm-write-guide-${id}`} className="sw-access-guide">
+                    {writeCopy.guidance}
+                  </p>
+                )}
+                {access === 'ready' && !readable && (
+                  <p id={`solidworks-pdm-read-guide-${id}`} className="sw-access-guide">
+                    {readCopy.guidance}
+                  </p>
                 )}
                 {accessCopy.recheck !== 'hidden' && (
                   <div className="sw-actions">
@@ -673,8 +733,34 @@ export function SolidWorksPdmVaultDetail({
                       id={`solidworks-pdm-rights-recheck-${id}`}
                       type="button"
                       className="btn btn-secondary btn-sm"
-                      disabled={locked || accessCopy.recheck === 'disabled'}
+                      disabled={locked}
+                      aria-disabled={
+                        rights.loading ||
+                        write.status === 'checking' ||
+                        accessCopy.recheck === 'disabled'
+                          ? 'true'
+                          : undefined
+                      }
+                      aria-describedby={
+                        [
+                          accessCopy.guidance && `solidworks-pdm-access-guide-${id}`,
+                          agentCopy.view.guidance && `solidworks-pdm-view-guide-${id}`,
+                          access === 'ready' &&
+                            readable &&
+                            writeCopy.guidance &&
+                            `solidworks-pdm-write-guide-${id}`,
+                          access === 'ready' && !readable && `solidworks-pdm-read-guide-${id}`,
+                        ]
+                          .filter(Boolean)
+                          .join(' ') || undefined
+                      }
                       onClick={() => {
+                        if (
+                          rights.loading ||
+                          write.status === 'checking' ||
+                          accessCopy.recheck === 'disabled'
+                        )
+                          return;
                         rights.recheck();
                         write.recheck();
                       }}
@@ -731,14 +817,17 @@ export function SolidWorksPdmVaultDetail({
               {link.allow_write && (
                 <div className="sw-subsection" id={`solidworks-pdm-changes-detail-${id}`}>
                   <div>
-                    Changes appear in PDM as {user || 'the vault view user'}{' '}
-                    <InfoPopover
-                      id={`solidworks-pdm-identity-help-${id}`}
-                      label="About the PDM user"
-                    >
-                      Changes use the PDM user logged in to the vault view. A file's workflow state
-                      can still refuse check-out or check-in even when the folder allows it.
-                    </InfoPopover>
+                    Changes appear in PDM as{' '}
+                    <span className="sw-nowrap">
+                      {user || 'the PDM user'}{' '}
+                      <InfoPopover
+                        id={`solidworks-pdm-identity-help-${id}`}
+                        label="About the PDM user"
+                      >
+                        Changes use the PDM user logged in to the vault view. A file's workflow
+                        state can still refuse check-out or check-in even when the folder allows it.
+                      </InfoPopover>
+                    </span>
                   </div>
                   {link.approved_folders.length === 0 && (
                     <PdmMessage tone="warning">
@@ -754,15 +843,18 @@ export function SolidWorksPdmVaultDetail({
                       <AlertTriangle className="sw-message-icon" size={14} aria-hidden="true" />
                       <span>
                         {missingWrite} approved {missingWrite === 1 ? 'folder' : 'folders'} can't be
-                        changed by {user || 'this PDM user'}.{' '}
-                        <InfoPopover
-                          id={`solidworks-pdm-rights-caveat-help-${id}`}
-                          label="About PDM rights"
-                        >
-                          Grant add and check-out rights in the PDM Administration tool or remove
-                          the affected folders. A file's workflow state can still refuse check-out
-                          or check-in even when the folder allows it.
-                        </InfoPopover>
+                        changed by{' '}
+                        <span className="sw-nowrap">
+                          {user || 'the PDM user'}.{' '}
+                          <InfoPopover
+                            id={`solidworks-pdm-rights-caveat-help-${id}`}
+                            label="About PDM rights"
+                          >
+                            Grant add and check-out rights in the PDM Administration tool or remove
+                            the affected folders. A file's workflow state can still refuse check-out
+                            or check-in even when the folder allows it.
+                          </InfoPopover>
+                        </span>
                       </span>
                     </div>
                   )}
@@ -779,7 +871,7 @@ export function SolidWorksPdmVaultDetail({
               )}
               {link.allow_write &&
                 link.approved_folders.length > 0 &&
-                isWriteVerified(access, write) &&
+                isWriteVerified(access, write, readable) &&
                 toolId &&
                 database &&
                 pdmTool.enabled && (

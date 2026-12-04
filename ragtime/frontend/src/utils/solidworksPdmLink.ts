@@ -46,6 +46,8 @@ export type PdmMachineState =
   | 'login_failed'
   | 'pdm_busy'
   | 'pdm_timeout'
+  | 'not_checked'
+  | 'check_failed'
   | 'ready';
 
 export type VaultPillTone = 'success' | 'warning' | 'info' | 'danger' | 'muted';
@@ -88,6 +90,9 @@ export function resolveVaultRowPill(input: {
     return problem('Not logged in');
   if (input.machineState === 'pdm_busy') return problem('PDM busy');
   if (input.machineState === 'pdm_timeout') return problem('PDM timed out');
+  if (input.machineState === 'not_checked')
+    return { label: 'Not checked', tone: 'muted', needsAttention: false };
+  if (input.machineState === 'check_failed') return problem('Check failed');
   if (input.rights.root === 'no_read') return problem('Cannot read vault');
   if (input.allowChanges && input.writeCheck?.status === 'none') return problem('No write rights');
   if (
@@ -416,6 +421,10 @@ export function resolveMachineState(
       return 'vault_mismatch';
     case 'client_missing':
       return 'client_missing';
+    case 'not_checked':
+      return 'not_checked';
+    case 'error':
+      return 'check_failed';
     default:
       return 'logged_out';
   }

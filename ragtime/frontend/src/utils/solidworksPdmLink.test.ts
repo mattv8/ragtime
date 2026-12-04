@@ -52,6 +52,7 @@ describe('vault status pills', () => {
     [{ machineState: 'login_failed' }, 'Not logged in', 'warning'],
     [{ machineState: 'pdm_busy' }, 'PDM busy', 'warning'],
     [{ machineState: 'pdm_timeout' }, 'PDM timed out', 'warning'],
+    [{ machineState: 'check_failed' }, 'Check failed', 'warning'],
     [{ writeCheck: { ...IDLE_WRITE_CHECK, status: 'none' } }, 'No write rights', 'warning'],
     [{ rights: { ...ready.rights, root: 'no_read' } }, 'Cannot read vault', 'warning'],
     [
@@ -66,6 +67,16 @@ describe('vault status pills', () => {
     [{}, 'Ready', 'success'],
   ] as const)('maps %j to %s', (change, label, tone) => {
     expect(resolveVaultRowPill({ ...ready, ...change })).toMatchObject({ label, tone });
+  });
+  it('marks an unchecked vault as muted without attention', () => {
+    expect(resolveVaultRowPill({ ...ready, machineState: 'not_checked' })).toEqual({
+      label: 'Not checked',
+      tone: 'muted',
+      needsAttention: false,
+    });
+    expect(resolveVaultRowPill({ ...ready, machineState: 'check_failed' }).needsAttention).toBe(
+      true,
+    );
   });
 
   it('prioritizes problems over loading and counts aggregate attention', () => {
@@ -256,8 +267,8 @@ describe('linked vault login problems', () => {
     ['timeout', 'pdm_timeout'],
     ['view_missing', 'vault_mismatch'],
     ['client_missing', 'client_missing'],
-    ['not_checked', 'logged_out'],
-    ['error', 'logged_out'],
+    ['not_checked', 'not_checked'],
+    ['error', 'check_failed'],
   ] as const)('maps %s for the matching tool only', (problem, expected) => {
     const base = hostStatus();
     const entry = {
