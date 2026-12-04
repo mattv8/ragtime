@@ -25,8 +25,8 @@ MAX_FILE_BYTES = 1024 * 1024
 MAX_PATH_DEPTH = 16
 MAX_CODE_LENGTH = 64
 CHECKPOINT_MESSAGE = "Changeset checkpoint"
-_METADATA_FIELDS = ("artifact_type", "live_data_requested", "live_data_connections", "live_data_checks")
-_METADATA_DEFAULTS: dict[str, Any] = {"artifact_type": None, "live_data_requested": False, "live_data_connections": None, "live_data_checks": None}
+_METADATA_FIELDS = ("artifact_type", "live_data_connections", "live_data_checks")
+_METADATA_DEFAULTS: dict[str, Any] = {"artifact_type": None, "live_data_connections": None, "live_data_checks": None}
 _TYPED_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 Hash = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
@@ -110,7 +110,6 @@ def parse_changeset(payload: dict, limits: ChangesetLimits = INLINE_LIMITS, *, e
         raise HTTPException(status_code=422, detail="Invalid changeset") from exc
     if len(result.changes) > limits.changes:
         raise HTTPException(status_code=422, detail="Invalid changeset")
-    paths: set[str] = set()
     for change in result.changes:
         for path in (change.path, change.to) if isinstance(change, Move) else (change.path,):
             # Trimmed and non-canonical spellings are aliases of other paths, never new files.
@@ -124,10 +123,6 @@ def parse_changeset(payload: dict, limits: ChangesetLimits = INLINE_LIMITS, *, e
                 or path.startswith("../")
             ):
                 raise HTTPException(status_code=422, detail="Changeset paths must be canonical workspace-relative paths")
-            folded = path.casefold()
-            if any(folded == other or folded.startswith(other + "/") or other.startswith(folded + "/") for other in paths):
-                raise HTTPException(status_code=422, detail="Changeset paths overlap")
-            paths.add(folded)
     return result
 
 
@@ -192,7 +187,7 @@ def _existing_metadata(existing: Any, name: str) -> Any:
 
 def _upsert_request(content: str, change: Any, existing: Any) -> UpsertWorkspaceFileRequest:
     """Explicit metadata wins; omitted metadata keeps the current file's values."""
-    payload: dict[str, Any] = {"content": content}
+    payload: dict[str, Any] = {"content": content, "live_data_requested": change.live_data_requested}
     for name in _METADATA_FIELDS:
         payload[name] = getattr(change, name) if name in change.model_fields_set else _existing_metadata(existing, name)
     return UpsertWorkspaceFileRequest(**payload)
@@ -229,11 +224,13 @@ class _ChangesetRun:
         self.mount_prefixes: list[str] = []
         self.root_mounted = False
         self.inventory: dict[str, str] = {}
+        self.batch_prefixes: dict[str, str] = {}
         self.checkpoint_id: str | None = None
         self.checkpoint_skipped: str | None = None
         self.authority_failed = False
         self.refresh_required = False
         self.recovery: dict[str, str] | None = None
+        self.saved_authority = False
 
     async def execute(self) -> None:
         async with AsyncExitStack() as locks:
@@ -258,6 +255,12 @@ class _ChangesetRun:
             }
             if "read" in self.principal.scopes:
                 self.recovery["next_operation"] = "runtime_status"
+        elif isinstance(exc, HTTPException) and isinstance(exc.detail, dict) and exc.detail.get("code") == "file_authority_changed":
+            code = "file_authority_changed"
+            detail = cast(dict[str, Any], exc.detail)
+            self.recovery = {key: detail[key] for key in ("code", "message", "hint") if isinstance(detail.get(key), str)}
+            if "read" in self.principal.scopes:
+                self.recovery["next_operation"] = "files_manifest"
         for plan in self.plans:
             if plan.status == "not_attempted" and plan.code is None:
                 plan.code = code
@@ -267,7 +270,7 @@ class _ChangesetRun:
         result: dict[str, Any] = {
             "workspace_id": self.workspace_id,
             "results": [self._result_entry(plan) for plan in self.plans],
-            "touched": [item for plan in self.plans for item in plan.touched],
+            "touched": list({item["path"]: item for plan in self.plans for item in plan.touched}.values()),
             "requires_manifest_refresh": not clean,
         }
         if self.checkpoint_id is not None:
@@ -296,6 +299,7 @@ class _ChangesetRun:
             await self._acquire_locks(locks)
             await self._load_guards()
             self._reject_policy()
+            self._reject_path_collisions()
             await self._observe_paths()
             for plan in self.plans:
                 if plan.code is None:
@@ -303,7 +307,9 @@ class _ChangesetRun:
             self._reject_entrypoint_overlap()
         except RuntimeSessionStale:
             raise
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) and exc.detail.get("code") == "file_authority_changed":
+                raise
             for plan in self.plans:
                 if plan.status == "not_attempted" and plan.code is None:
                     plan.fail("rejected", "preflight_failed")
@@ -329,20 +335,50 @@ class _ChangesetRun:
             prefix = workspace_mount_target_repo_relative_path(target)
             if prefix:
                 self.mount_prefixes.append(prefix)
-        if any(plan.op == "move" or (plan.op == "write" and plan.change.base_hash is None) for plan in self.plans):
-            entries = await userspace_service.list_workspace_files(
-                self.workspace_id,
-                self.principal.user_id,
-                is_admin=self.principal.is_admin,
-                initialize_git=False,
-            )
-            self.inventory = {entry.path.casefold(): entry.path for entry in entries}
+        entries = await userspace_service.list_workspace_files(
+            self.workspace_id,
+            self.principal.user_id,
+            is_admin=self.principal.is_admin,
+            include_dirs=True,
+            initialize_git=False,
+        )
+        for entry in entries:
+            parts = entry.path.split("/")
+            for index in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:index])
+                self.inventory.setdefault(prefix.casefold(), prefix)
+
+    def _reject_path_collisions(self) -> None:
+        prefixes = self.batch_prefixes
+        files: set[str] = set()
+        descendants: set[str] = set()
+        for plan in self.plans:
+            if plan.code is not None:
+                continue
+            for path in plan.paths():
+                parts = path.split("/")
+                folded = path.casefold()
+                for index in range(1, len(parts) + 1):
+                    prefix = "/".join(parts[:index])
+                    key = prefix.casefold()
+                    existing = prefixes.setdefault(key, prefix)
+                    if existing != prefix:
+                        plan.fail("rejected", "path_alias")
+                    if index < len(parts):
+                        if key in files:
+                            plan.fail("rejected", "path_overlap")
+                        descendants.add(key)
+                if folded in files or folded in descendants:
+                    plan.fail("rejected", "path_overlap")
+                files.add(folded)
 
     def _reject_policy(self) -> None:
         """Reject reserved, mounted and over-deep paths before any read, including the generated entrypoint."""
         entry_code = self._path_code(_USERSPACE_PREVIEW_ENTRY_PATH) if self.guard_entrypoint else None
         for plan in self.plans:
             code = next((item for item in (self._path_code(path) for path in plan.paths()) if item is not None), None)
+            if code is None and any(self._is_alias(path) for path in plan.paths()):
+                code = "path_alias"
             if code is None and entry_code is not None and plan.op in {"write", "patch"} and _requires_entrypoint_wiring(plan.path, "module_ts"):
                 code = entry_code
             if code is not None:
@@ -357,7 +393,9 @@ class _ChangesetRun:
                 self.observed[path] = await self._observe(path)
             except RuntimeSessionStale:
                 raise
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) and exc.detail.get("code") == "file_authority_changed":
+                    raise
                 self.observed[path] = None
 
     async def _observe(self, path: str) -> _Observed:
@@ -391,8 +429,13 @@ class _ChangesetRun:
         return None
 
     def _is_alias(self, path: str) -> bool:
-        existing = self.inventory.get(path.casefold())
-        return existing is not None and existing != path
+        parts = path.split("/")
+        for index in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:index])
+            existing = self.inventory.get(prefix.casefold())
+            if existing is not None and existing != prefix:
+                return True
+        return False
 
     @staticmethod
     def _hash_conflict(current: _Observed | None, expected: str) -> str | None:
@@ -407,7 +450,8 @@ class _ChangesetRun:
             plan.fail("rejected", "observe_failed")
             return
         if any(observed.directory for path in plan.paths() if (observed := self.observed[path]) is not None):
-            plan.fail("rejected", "directory_target")
+            plan.fail("unknown", "directory_target")
+            self.refresh_required = True
             return
         if plan.op == "write":
             self._evaluate_write(plan)
@@ -426,8 +470,6 @@ class _ChangesetRun:
         if plan.change.base_hash is None:
             if current.present:
                 plan.fail("conflict", "already_exists")
-            elif self._is_alias(plan.path):
-                plan.fail("rejected", "path_alias")
             else:
                 self._generate(plan, plan.change.content, None)
             return
@@ -466,8 +508,6 @@ class _ChangesetRun:
             plan.fail("conflict", conflict)
         elif destination.present:
             plan.fail("conflict", "already_exists")
-        elif self._is_alias(target):
-            plan.fail("rejected", "path_alias")
 
     def _generate(self, plan: _Plan, content: str, existing: Any) -> None:
         if len(content.encode("utf-8")) > MAX_FILE_BYTES:
@@ -490,6 +530,19 @@ class _ChangesetRun:
     def _reject_entrypoint_overlap(self) -> None:
         explicit = [plan for plan in self.plans if _USERSPACE_PREVIEW_ENTRY_PATH in plan.paths()]
         rewiring = [plan for plan in self.plans if plan.wires_entrypoint and plan.path != _USERSPACE_PREVIEW_ENTRY_PATH]
+        parts = _USERSPACE_PREVIEW_ENTRY_PATH.split("/")
+        aliases = bool(rewiring) and (
+            self._is_alias(_USERSPACE_PREVIEW_ENTRY_PATH)
+            or any(
+                (existing := self.batch_prefixes.get(prefix.casefold())) is not None and existing != prefix
+                for index in range(1, len(parts) + 1)
+                for prefix in ["/".join(parts[:index])]
+            )
+        )
+        if aliases:
+            for plan in rewiring:
+                if plan.code is None:
+                    plan.fail("rejected", "path_alias")
         if explicit and rewiring:
             for plan in explicit + rewiring:
                 if plan.code is None:
@@ -508,7 +561,11 @@ class _ChangesetRun:
                 CHECKPOINT_MESSAGE,
                 auto_sync_to_scm=False,
             )
-        except Exception:
+        except RuntimeSessionStale:
+            raise
+        except Exception as exc:
+            if isinstance(exc, HTTPException) and isinstance(exc.detail, dict) and exc.detail.get("code") == "file_authority_changed":
+                raise
             self.checkpoint_skipped = "checkpoint_failed"
             for plan in self.plans:
                 plan.fail("not_attempted", "checkpoint_failed")
@@ -517,18 +574,23 @@ class _ChangesetRun:
         return True
 
     async def _write_serially(self) -> None:
+        rewiring: _Plan | None = None
         for plan in self.plans:
+            if plan.wires_entrypoint and rewiring is None:
+                rewiring = plan
             try:
                 await self._mutate(plan)
             except Exception as exc:
                 status, code = _failure_outcome(exc)
                 plan.fail(status, code)
-                if isinstance(exc, RuntimeSessionStale):
+                if isinstance(exc, RuntimeSessionStale) or code == "file_authority_changed":
                     self.mark_authority_failure(exc)
                 # Re-read whenever the outcome is uncertain or a rewired entrypoint may have changed (e.g. live-data rejection).
                 if status == "unknown" or plan.wires_entrypoint:
                     await self._observe_after_failure(plan)
-                return
+                break
+        if rewiring is not None:
+            await self._note_entrypoint(rewiring)
 
     async def _mutate(self, plan: _Plan) -> None:
         workspace_id, user_id, change = self.workspace_id, self.principal.user_id, plan.change
@@ -544,8 +606,6 @@ class _ChangesetRun:
                 mutation_lock_held=True,
             )
             plan.touched.append({"path": plan.path, "content_hash": plan.generated_hash})
-            if plan.wires_entrypoint:
-                await self._note_entrypoint(plan)
         elif plan.op == "delete":
             await userspace_service.delete_workspace_file(
                 workspace_id,
@@ -573,7 +633,14 @@ class _ChangesetRun:
         """Report a rewired entrypoint only when its observed bytes changed."""
         try:
             observed = await self._observe(_USERSPACE_PREVIEW_ENTRY_PATH)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, RuntimeSessionStale) or _failure_outcome(exc)[1] == "file_authority_changed":
+                self.mark_authority_failure(exc)
+            self.refresh_required = True
+            return
+        if observed.directory or (not observed.present and not self.saved_authority):
+            if plan.status == "applied":
+                plan.fail("unknown", "outcome_unknown")
             self.refresh_required = True
             return
         if observed.content_hash != plan.entrypoint_before:
@@ -581,11 +648,18 @@ class _ChangesetRun:
 
     async def _observe_after_failure(self, plan: _Plan) -> None:
         """Re-read authoritative state after an uncertain or entrypoint-affecting outcome; report only what changed."""
-        paths = plan.paths() + ([_USERSPACE_PREVIEW_ENTRY_PATH] if plan.wires_entrypoint else [])
+        paths = plan.paths()
         for path in dict.fromkeys(paths):
             try:
                 now = await self._observe(path)
-            except Exception:
+            except Exception as exc:
+                if isinstance(exc, RuntimeSessionStale) or _failure_outcome(exc)[1] == "file_authority_changed":
+                    self.mark_authority_failure(exc)
+                self.refresh_required = True
+                continue
+            if now.directory or (not now.present and not self.saved_authority):
+                if plan.status == "applied":
+                    plan.fail("unknown", "outcome_unknown")
                 self.refresh_required = True
                 continue
             before = self.observed.get(path)
@@ -610,7 +684,8 @@ async def apply_changeset(
     try:
         from ragtime.userspace.runtime_service import userspace_runtime_service  # inline-import: keep
 
-        async with userspace_runtime_service.workspace_file_authority(workspace_id):
+        async with userspace_runtime_service.workspace_file_authority(workspace_id) as authority:
+            run.saved_authority = authority.is_saved
             await run.execute()
     except Exception as exc:
         run.mark_authority_failure(exc)

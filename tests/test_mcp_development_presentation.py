@@ -74,10 +74,34 @@ def test_signatures_are_bounded_and_include_optional_fields():
     assert len(signatures.encode()) <= 6 * 1024
     assert "truncated" in signatures
     assert server._operation_signatures([{"input_schema": {}}, {"name": "safe", "input_schema": {"required": None}}]) == "safe()"
+    signatures = server._operation_signatures(server.development_service.list_operations())
+    assert "files_apply(" in signatures
+    assert len(signatures.encode()) <= 6 * 1024
 
 
 def test_exact_conflict_and_unknown_error_hints():
     asyncio.run(_check_error_hints())
+
+
+def test_authority_and_missing_job_recovery():
+    asyncio.run(_check_authority_and_missing_job_recovery())
+
+
+async def _check_authority_and_missing_job_recovery():
+    principal = mock.Mock(scopes={"read", "exec"})
+    operations = [{"name": name, "scope": "read", "input_schema": {}} for name in ("context", "files_manifest", "exec_list")]
+    with (
+        server.development_principal_context(principal),
+        mock.patch.object(server.development_service, "list_operations", return_value=operations),
+        mock.patch.object(server.development_service, "execute", new=mock.AsyncMock()) as execute,
+    ):
+        for code, expected in (("file_authority_changed", "files_manifest"), ("exec_job_not_found", "exec_list")):
+            execute.side_effect = HTTPException(status_code=409, detail={"code": code})
+            result = await server._execute_development_tool("workspace_development_context", {"workspace_id": "w"})
+            assert isinstance(result.content[0], TextContent)
+            error = json.loads(result.content[0].text)["error"]
+            assert error["next_operation"] == expected
+            assert error["hint"]
 
 
 async def _check_error_hints():

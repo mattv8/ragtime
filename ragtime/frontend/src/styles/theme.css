@@ -20,12 +20,12 @@
   --color-text-muted: #64748b;
   --color-text-inverse: #0f172a;
 
-  --color-primary: #6366f1;
-  --color-primary-hover: #4f46e5;
-  --color-primary-light: rgba(99, 102, 241, 0.15);
-  --color-primary-soft: rgba(99, 102, 241, 0.2);
-  --color-primary-border: rgba(99, 102, 241, 0.3);
-  --color-primary-text: #ffffff;
+  --color-primary: #777af3;
+  --color-primary-hover: #8588f4;
+  --color-primary-light: rgba(119, 122, 243, 0.15);
+  --color-primary-soft: rgba(119, 122, 243, 0.2);
+  --color-primary-border: rgba(119, 122, 243, 0.3);
+  --color-primary-text: #0f172a;
 
   --color-accent: #0ea5e9;
   --color-accent-hover: #0284c7;
@@ -91,6 +91,7 @@
 
   --color-border: rgba(255, 255, 255, 0.1);
   --color-border-strong: rgba(255, 255, 255, 0.2);
+  --color-control-border: var(--color-text-secondary);
 
   --color-input-bg: rgba(0, 0, 0, 0.25);
   --color-input-border: rgba(255, 255, 255, 0.12);

@@ -6,6 +6,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from ragtime.config.settings import settings
 from ragtime.content_protection.models import ContentProtectionError
 from ragtime.userspace.development_access import DevelopmentPrincipal, resolve_development_principal
 from ragtime.userspace.development_bootstrap import build_user_skill_pack, skills_revision
@@ -21,6 +22,16 @@ def client():
     with mock.patch("ragtime.content_protection.external.service.authorize_content", new_callable=mock.AsyncMock):
         yield TestClient(app)
     app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize("suffix", ["", "/manifest"])
+def test_skill_pack_requires_https_when_enabled(client, monkeypatch, suffix):
+    monkeypatch.setattr(settings, "enable_https", True)
+    path = "/indexes/userspace/development/skill-pack" + suffix
+    response = client.get(path, params={"client": "codex"})
+    assert response.status_code == 403
+    assert response.json()["detail"] == {"code": "https_required"}
+    assert client.get(path, params={"client": "codex"}, headers={"x-forwarded-proto": "https"}).status_code == 200
 
 
 @pytest.mark.parametrize("profile", ["opencode", "claude-code", "codex"])

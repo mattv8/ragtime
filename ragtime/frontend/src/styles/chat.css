@@ -5026,7 +5026,11 @@ button.tool-call-userspace-write-path-link:hover {
 .datatable-container .dt-paging-button.current {
   background: var(--color-primary);
   border-color: var(--color-primary);
-  color: white;
+  color: var(--color-text-inverse);
+}
+
+[data-theme-pack='modern'] .datatable-container .dt-paging-button.current {
+  color: var(--color-primary-text);
 }
 .datatable-container .dt-paging-button.disabled {
   opacity: 0.4;

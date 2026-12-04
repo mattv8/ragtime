@@ -119,6 +119,14 @@ For larger edits with access to a local shell, use the `ragtime-workspace/script
 4. Reconcile the returned result with `ragtime_mirror.py reconcile`. After a partial or ambiguous outcome, get a fresh export and preserve local edits; do not resubmit blindly.
 
 Keep one integration owner. Validate and test in the actual workspace; `exec_start` and `exec_get` can wait briefly and still return a job ID. Only snapshot if authorized. A normal snapshot can trigger a configured SCM push, so check the workspace's SCM settings first. Installed skills are optional. Check the effective skill revision against context, and when stale or unknown, read the authorized guidance documents instead.
+
+## Transport, recovery, and coordination
+
+Use HTTPS for remote clients. When the instance runs HTTPS, transfer and skill-pack routes refuse plaintext with `https_required`, and a grant sent in plaintext is revoked; re-export or re-stage over HTTPS. A credential or token sent over plaintext should be treated as exposed and rotated; proxies that terminate TLS must overwrite `X-Forwarded-Proto`. Do not follow redirects or send the transfer grant header to any other host. `files_export`, `transfer_stage_create`, and staged `files_apply` exist only on `/mcp`; the HTTP adapter offers inline `files_apply` only. Expired grants and staged payloads are refused: re-stage or re-export.
+
+Recovery: `file_authority_changed` means refresh with `files_manifest` before writing. `exec_job_not_found` means the job is unknown and does not require a runtime restart. `workspace_busy` means retry later. `already_exists` means re-read before creating. `path_alias` and `path_overlap` reject only the affected changes: give each path one spelling and avoid file/descendant overlap, then resubmit them. If an exec wait returns `observation_unavailable`, keep the job ID and retrieve it with `exec_get`; never resubmit the command. After a 504 on `exec_start` (outcome unknown), do not resubmit: call `exec_list` first.
+
+Coordination: saved-tree writes are coordinated across server processes. Gitignore maintenance, bootstrap, manager-side Git, archive and SCM import, snapshot restore, and writers outside Ragtime are not coordinated across server processes; do not run them while editing the same workspace. `context` is observational and unpinned; use `files_manifest` for write hashes.
 """,
         "runtime": USERSPACE_ENTRYPOINT_SETUP_PROMPT
         + "\n\n"

@@ -20,10 +20,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from fastapi import HTTPException
+
 from ragtime.config.settings import settings
 from ragtime.content_protection.external import authorize_external_content
 from ragtime.userspace.development_access import DevelopmentPrincipal
 from ragtime.userspace.development_transfer_identity import (
+    DevelopmentTransferIdentityError,
     development_transfer_binding_reference,
     resolve_transfer_principal,
 )
@@ -57,6 +60,14 @@ class TransferRejected(Exception):
         self.message = message
 
 
+class TransferBackendFailure(TransferError):
+    """An unexpected identity or role backend failure with a fixed category."""
+
+    def __init__(self, category: str) -> None:
+        super().__init__("transfer unavailable")
+        self.category = category
+
+
 @dataclass(frozen=True)
 class IssuedGrant:
     """A one-time bearer for one resource. The path is relative: no origin or host."""
@@ -82,6 +93,9 @@ class TransferService:
 
     async def cleanup_expired(self) -> None:
         await asyncio.to_thread(self._store.cleanup_expired)
+
+    async def revoke_bearers(self, bearers: list[str]) -> None:
+        await asyncio.to_thread(self._store.revoke_bearers, bearers)
 
     async def issue_upload(self, principal: DevelopmentPrincipal, *, workspace_id: str, sha256: str, size: int, surface: str, route: str) -> IssuedGrant:
         binding = await self._issuance_binding(principal, workspace_id, UPLOAD_SCOPE, surface, route)
@@ -131,20 +145,11 @@ class TransferService:
         await _authorize_content(_parse_json(data), "outbound", principal, transfer.binding, EXPORT_TOOL, "transfer_download")
         return data
 
-    async def read_staged(self, resource_id: str, principal: DevelopmentPrincipal, *, workspace_id: str, surface: str, route: str) -> bytes:
-        binding = await self._issuance_binding(principal, workspace_id, UPLOAD_SCOPE, surface, route)
-        return await self._authorized_staged(resource_id, binding, consume=False)
-
     async def take_staged(self, resource_id: str, principal: DevelopmentPrincipal, *, workspace_id: str, surface: str, route: str) -> bytes:
         binding = await self._issuance_binding(principal, workspace_id, UPLOAD_SCOPE, surface, route)
-        return await self._authorized_staged(resource_id, binding, consume=True)
-
-    async def _authorized_staged(self, resource_id: str, binding: Binding, *, consume: bool) -> bytes:
         read = await asyncio.to_thread(self._store.read_staged, resource_id, binding)
         principal = await _live_principal(binding, UPLOAD_SCOPE)
         await _authorize_content(_parse_json(read), "inbound", principal, binding, STAGED_TOOL, "files_apply")
-        if not consume:
-            return read
         taken = await asyncio.to_thread(self._store.take_staged, resource_id, binding)
         if taken != read:
             raise TransferError("transfer unavailable")
@@ -192,22 +197,28 @@ async def _enforce_role(workspace_id: str, principal: DevelopmentPrincipal, scop
             is_admin=bool(principal.is_admin),
             sync_runtime_bootstrap=False,
         )
-    except Exception:
+    except HTTPException:
         raise TransferError("transfer unavailable") from None
+    except Exception:
+        raise TransferBackendFailure("role") from None
 
 
 def _call_identity(function: Callable[..., Any], *args: Any) -> Any:
     try:
         return function(*args)
-    except Exception:
+    except DevelopmentTransferIdentityError:
         raise TransferError("transfer unavailable") from None
+    except Exception:
+        raise TransferBackendFailure("identity") from None
 
 
 async def _call_identity_async(function: Callable[..., Awaitable[DevelopmentPrincipal]], *args: Any) -> DevelopmentPrincipal:
     try:
         return await function(*args)
-    except Exception:
+    except DevelopmentTransferIdentityError:
         raise TransferError("transfer unavailable") from None
+    except Exception:
+        raise TransferBackendFailure("identity") from None
 
 
 async def _authorize_content(

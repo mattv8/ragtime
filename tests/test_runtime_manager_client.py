@@ -55,7 +55,6 @@ class RuntimeManagerClientTests(unittest.IsolatedAsyncioTestCase):
             (404, {"detail": "Worker session not found"}, "/sessions/abc/fs/a", True),
             (404, {"detail": {"code": "runtime_worker_session_not_found"}}, "/sessions/abc/exec-jobs/x", True),
             (404, {"detail": "Worker session not found"}, "/sessions/abc/exec-jobs/x?cursor=0&limit=10", True),
-            (404, {"detail": "Execution job not found"}, "/sessions/abc/exec-jobs/x", False),
             (404, {"detail": "Not Found"}, "/sessions/abc", False),
             (404, {"detail": "Runtime session not found"}, "/workspaces/abc/files", False),
             (503, {"detail": "Runtime session not found (404)"}, "/sessions/abc", False),
@@ -70,13 +69,45 @@ class RuntimeManagerClientTests(unittest.IsolatedAsyncioTestCase):
                     mock.patch.object(runtime_manager_client.httpx, "AsyncClient", return_value=client),
                 ):
                     with self.assertRaises(HTTPException) as raised:
-                        await runtime_manager_client.runtime_manager_request("GET", path, classify_session_stale=True)
+                        await runtime_manager_client.runtime_manager_request("GET", path, classify_session_and_job_misses=True)
                 self.assertEqual(raised.exception.status_code, 409 if stale else 502)
                 if stale:
                     detail = cast(object, raised.exception.detail)
                     assert isinstance(detail, dict)
                     self.assertEqual(detail["code"], "runtime_session_stale")
                     self.assertFalse(hasattr(raised.exception, "public_detail"))
+
+    async def test_missing_exec_job_is_exec_job_not_found(self) -> None:
+        client = _FakeClient([httpx.Response(404, json={"detail": "Execution job not found"})])
+        with (
+            mock.patch.object(runtime_manager_client, "settings", _settings()),
+            mock.patch.object(runtime_manager_client.httpx, "AsyncClient", return_value=client),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await runtime_manager_client.runtime_manager_request("GET", "/sessions/abc/exec-jobs/x", classify_session_and_job_misses=True)
+        self.assertEqual(raised.exception.status_code, 404)
+        detail = cast(object, raised.exception.detail)
+        assert isinstance(detail, dict)
+        self.assertEqual(detail["code"], "exec_job_not_found")
+        self.assertNotIn("hint", detail)
+        self.assertNotIn("next_operation", detail)
+
+    async def test_job_miss_classification_requires_exact_status_route_and_detail(self) -> None:
+        for status, body, path in (
+            (404, {"detail": "Not Found"}, "/sessions/abc/exec-jobs/x"),
+            (503, {"detail": "Execution job not found"}, "/sessions/abc/exec-jobs/x"),
+            (404, {"detail": "Execution job not found"}, "/sessions/abc/fs/a"),
+        ):
+            with self.subTest(status=status, path=path):
+                await runtime_manager_client.close_runtime_manager_client()
+                client = _FakeClient([httpx.Response(status, json=body)])
+                with (
+                    mock.patch.object(runtime_manager_client, "settings", _settings(userspace_runtime_manager_retry_attempts=1)),
+                    mock.patch.object(runtime_manager_client.httpx, "AsyncClient", return_value=client),
+                    self.assertRaises(runtime_manager_client.RuntimeManagerFailure) as raised,
+                ):
+                    await runtime_manager_client.runtime_manager_request("GET", path, classify_session_and_job_misses=True)
+                self.assertEqual(raised.exception.status_code, 502)
 
     async def test_start_missing_is_not_stale_or_retried(self) -> None:
         client = _FakeClient([httpx.Response(404, json={"detail": "Runtime session not found"})])
@@ -85,7 +116,7 @@ class RuntimeManagerClientTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(runtime_manager_client.httpx, "AsyncClient", return_value=client),
         ):
             with self.assertRaises(HTTPException) as raised:
-                await runtime_manager_client.runtime_manager_request("POST", "/sessions/start", retry_safe=False, classify_session_stale=True)
+                await runtime_manager_client.runtime_manager_request("POST", "/sessions/start", retry_safe=False, classify_session_and_job_misses=True)
         self.assertNotIsInstance(raised.exception, runtime_manager_client.RuntimeSessionStale)
         self.assertEqual(raised.exception.status_code, 502)
         self.assertEqual(len(client.requests), 1)

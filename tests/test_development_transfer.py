@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
 import json
+import logging
+import re
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import mock
@@ -9,7 +11,9 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 
+from ragtime.config.settings import settings
 from ragtime.userspace import development_transfer
 from ragtime.userspace import development_transfer_routes as routes
 from ragtime.userspace.development_access import DevelopmentPrincipal
@@ -137,6 +141,188 @@ def test_upload_rejects_post_and_cross_origin(env):
     assert env.client.put(grant.path, content=UPLOAD_BODY, headers={**headers, "origin": "http://testserver"}).status_code == 200
 
 
+@pytest.mark.parametrize("setting", ["enable_https", "session_cookie_secure"])
+def test_https_policy_refuses_and_revokes_grant(env, monkeypatch, setting):
+    monkeypatch.setattr(settings, setting, True)
+    grant = issue_upload(env)
+    response = put_upload(env.client, grant)
+    assert response.status_code == 403
+    assert response.json()["detail"] == {"code": "https_required"}
+    assert put_upload(env.client, grant, extra={"x-forwarded-proto": "https, http"}).status_code == 404
+    replacement = issue_upload(env)
+    assert put_upload(env.client, replacement, extra={"x-forwarded-proto": "https, http", "origin": "https://testserver"}).status_code == 200
+
+
+def test_export_https_refusal_revokes_grant_and_direct_https_succeeds(env, monkeypatch):
+    monkeypatch.setattr(settings, "enable_https", True)
+    grant = issue_export(env)
+    assert get_export(env.client, grant).json()["detail"] == {"code": "https_required"}
+    with TestClient(env.client.app, base_url="https://testserver") as client:
+        assert get_export(client, grant).status_code == 404
+        assert get_export(client, issue_export(env)).content == EXPORT_BODY
+
+
+def test_insecure_request_revokes_bearer_independently_of_path(env, monkeypatch):
+    monkeypatch.setattr(settings, "session_cookie_secure", True)
+    grant = issue_export(env)
+    response = env.client.get("/indexes/userspace/development/transfers/" + "0" * 32, headers={GRANT_HEADER: grant.bearer})
+    assert response.status_code == 403
+    assert get_export(env.client, grant, headers={"x-forwarded-proto": "https"}).status_code == 404
+
+
+def test_forwarded_https_origin_must_match_effective_scheme(env, monkeypatch):
+    monkeypatch.setattr(settings, "enable_https", True)
+    grant = issue_upload(env)
+    assert put_upload(env.client, grant, extra={"x-forwarded-proto": "https", "origin": "http://testserver"}).status_code == 403
+    assert put_upload(env.client, grant, extra={"x-forwarded-proto": "https", "origin": "https://testserver"}).status_code == 200
+
+
+def test_insecure_multiple_grant_headers_revoke_each(env, monkeypatch):
+    monkeypatch.setattr(settings, "enable_https", True)
+    first, second = issue_export(env), issue_export(env)
+    response = env.client.get(first.path, headers=[(GRANT_HEADER, first.bearer), (GRANT_HEADER, second.bearer)])
+    assert response.status_code == 403
+    for grant in (first, second):
+        assert get_export(env.client, grant, headers={"x-forwarded-proto": "https"}).status_code == 404
+
+
+def test_revocation_failure_does_not_log_bearer(env, monkeypatch, caplog):
+    monkeypatch.setattr(settings, "enable_https", True)
+    grant = issue_export(env)
+    monkeypatch.setattr(env.store, "_write_state", mock.Mock(side_effect=RuntimeError(grant.bearer)))
+    with caplog.at_level(logging.ERROR):
+        response = get_export(env.client, grant)
+    assert response.status_code == 403
+    assert EXPORT_BODY not in response.content
+    assert "category=revocation" in caplog.text
+    assert grant.bearer not in caplog.text
+    assert TransferStore(env.store._base).lookup(grant.resource_id, grant.bearer).resource_id == grant.resource_id
+
+
+@pytest.mark.parametrize("failure", ["state", "payload"])
+def test_storage_integrity_failure_has_safe_diagnostic(env, caplog, failure):
+    grant = issue_export(env)
+    root = env.store._base / "development-transfers"
+    if failure == "state":
+        (root / "state.json").write_text("[]")
+    else:
+        (root / f"{grant.resource_id}.payload").write_bytes(b"secret-tampered-payload")
+    with caplog.at_level(logging.ERROR):
+        response = get_export(env.client, grant)
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "transfer_unavailable"
+    assert re.search(r"transfer_failure category=storage correlation_id=[0-9a-f]{32}", caplog.text)
+    assert grant.bearer not in caplog.text
+    assert "secret-tampered-payload" not in caplog.text
+
+
+def test_download_admission_released_if_redemption_cancelled(env, monkeypatch):
+    grant = issue_export(env)
+
+    async def exercise():
+        pending = asyncio.Event()
+
+        async def blocked(*args):
+            pending.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(env.service, "redeem_download", blocked)
+        request = httpx.AsyncClient(transport=httpx.ASGITransport(app=env.client.app), base_url="http://testserver")
+        async with request:
+            task = asyncio.create_task(request.get(grant.path, headers={GRANT_HEADER: grant.bearer}))
+            await asyncio.wait_for(pending.wait(), 5)
+            assert routes._active_requests == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert routes._active_requests == 0
+
+    run(exercise())
+
+
+@pytest.mark.parametrize("outcome", ["complete", "disconnect", "cancel", "error", "legacy_disconnect"])
+def test_download_admission_lasts_through_asgi_send(env, outcome):
+    grant = issue_export(env)
+
+    async def exercise():
+        pending = asyncio.Event()
+        proceed = asyncio.Event()
+        disconnect = asyncio.Event()
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.0" if outcome == "legacy_disconnect" else "2.4"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": grant.path,
+            "raw_path": grant.path.encode(),
+            "query_string": b"",
+            "headers": [(GRANT_HEADER.lower().encode(), grant.bearer.encode()), (b"host", b"testserver")],
+            "server": ("testserver", 80),
+            "client": ("testclient", 1),
+        }
+
+        async def receive():
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.body" and message.get("body"):
+                pending.set()
+                await proceed.wait()
+                if outcome == "disconnect":
+                    raise OSError("disconnected")
+                if outcome == "error":
+                    raise ValueError("send failed")
+
+        task = asyncio.create_task(env.client.app(scope, receive, send))
+        await asyncio.wait_for(pending.wait(), 5)
+        assert routes._active_requests == 1
+        if outcome == "cancel":
+            task.cancel()
+        elif outcome == "legacy_disconnect":
+            disconnect.set()
+        else:
+            proceed.set()
+        if outcome in ("complete", "legacy_disconnect"):
+            await task
+        else:
+            error = {"cancel": asyncio.CancelledError, "disconnect": ClientDisconnect, "error": ValueError}[outcome]
+            with pytest.raises(error):
+                await task
+        assert routes._active_requests == 0
+
+    run(exercise())
+
+
+@pytest.mark.parametrize("failure", ["storage", "identity", "role"])
+def test_unexpected_failures_log_only_category_and_random_id(env, monkeypatch, caplog, failure):
+    grant = issue_export(env)
+    secret = f"secret-body-header-{grant.bearer}"
+    if failure == "storage":
+        monkeypatch.setattr(env.store, "lookup", mock.Mock(side_effect=RuntimeError(secret)))
+    elif failure == "identity":
+        monkeypatch.setattr(development_transfer, "resolve_transfer_principal", mock.AsyncMock(side_effect=RuntimeError(secret)))
+    else:
+        monkeypatch.setattr(development_transfer.userspace_service, "enforce_workspace_role", mock.AsyncMock(side_effect=RuntimeError(secret)))
+    with caplog.at_level(logging.ERROR):
+        response = get_export(env.client, grant, headers={"x-private-test": secret})
+    assert response.status_code in (404, 503)
+    records = [record.getMessage() for record in caplog.records if "transfer_failure" in record.getMessage()]
+    assert len(records) == 1
+    assert re.fullmatch(r"transfer_failure category=(transfer|identity|role) correlation_id=[0-9a-f]{32}", records[0])
+    assert secret not in caplog.text
+    assert grant.bearer not in caplog.text
+
+
+def test_expected_identity_denial_is_not_logged(env, monkeypatch, caplog):
+    grant = issue_export(env)
+    monkeypatch.setattr(development_transfer, "resolve_transfer_principal", mock.AsyncMock(side_effect=DevelopmentTransferIdentityError("denied")))
+    with caplog.at_level(logging.ERROR):
+        assert get_export(env.client, grant).status_code == 404
+    assert not [record for record in caplog.records if "transfer_failure" in record.getMessage()]
+
+
 def test_transfer_admission_refuses_without_service_work(env, monkeypatch):
     grant = issue_upload(env)
     monkeypatch.setattr(routes, "_active_requests", routes.MAX_CONCURRENT_REQUESTS)
@@ -227,11 +413,6 @@ def test_transfer_protection_error_statuses(code, status):
     assert _public_failure(ProtectionFailure()).status_code == status
 
 
-def read_staged(env, principal=None):
-    principal = principal or credential_principal()
-    return run(env.service.read_staged(env.staged_resource, principal, **staged_args()))
-
-
 def take_staged(env, principal=None):
     principal = principal or credential_principal()
     return run(env.service.take_staged(env.staged_resource, principal, **staged_args()))
@@ -255,7 +436,7 @@ def test_credential_upload_stages_bytes_and_take_consumes_once(env):
     assert response.status_code == 200
     assert grant.bearer not in response.text
     env.staged_resource = grant.resource_id
-    assert read_staged(env) == UPLOAD_BODY
+    assert not hasattr(env.service, "read_staged")
     assert take_staged(env) == UPLOAD_BODY
     with pytest.raises(TransferError):
         take_staged(env)
@@ -282,7 +463,7 @@ def test_oauth_account_principal_without_workspace_uploads_and_exports(env):
     grant = issue_upload(env, principal=account)
     assert put_upload(env.client, grant).status_code == 200
     env.staged_resource = grant.resource_id
-    assert read_staged(env, principal=account) == UPLOAD_BODY
+    assert take_staged(env, principal=account) == UPLOAD_BODY
 
     export = issue_export(env, principal=account)
     response = get_export(env.client, export)
@@ -433,7 +614,7 @@ def test_denied_inbound_content_is_fixed_error_and_never_staged(env):
     assert response.json()["detail"] == {"code": "content_denied", "message": "Denied."}
     env.staged_resource = grant.resource_id
     with pytest.raises(TransferError):
-        read_staged(env)
+        take_staged(env)
 
 
 def test_denied_staged_take_leaves_payload_unconsumed(env, staged):

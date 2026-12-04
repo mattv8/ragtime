@@ -1957,6 +1957,15 @@ describe('public content-protection error details', () => {
     ).rejects.toMatchObject({ message: 'Request failed', publicDetail: undefined });
   });
 
+  it('formats a public error containing only a code and message', () => {
+    expect(
+      formatPublicErrorDetail(
+        { code: 'restore_recovery_required', message: 'Choose Abort.' },
+        'Request failed',
+      ),
+    ).toBe('Choose Abort.');
+  });
+
   it('formats SSE classifier fields for plain-text UI display without exposing unused markup', () => {
     expect(
       formatPublicErrorDetail(

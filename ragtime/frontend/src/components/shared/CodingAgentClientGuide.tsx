@@ -303,6 +303,11 @@ function StandardGuide({
 }) {
   const isClaudeCode = clientId === 'claude-code';
   const isCursor = clientId === 'cursor';
+  const skillDirs = {
+    opencode: ['.opencode/skills', '~/.config/opencode/skills'],
+    'claude-code': ['.claude/skills', '~/.claude/skills'],
+    codex: ['.agents/skills', '~/.agents/skills'],
+  } as const;
   const locations =
     clientId === 'cline'
       ? [{ label: 'UI opener', path: 'MCP Servers → Configure → Configure MCP Servers' }]
@@ -478,10 +483,18 @@ function StandardGuide({
         </p>
       </Alternative>
       {nativeProfiles.has(clientId) && (
-        <GuideNote>
-          Native assisted setup is also available for {clientLabel}; it preserves unrelated local
-          settings.
-        </GuideNote>
+        <div data-guide-note="skill-install-scope" data-guide-note-tone="info">
+          <GuideNote>
+            <strong>Copy setup instructions</strong> in Development credentials has {clientLabel}{' '}
+            install Ragtime skills for this project in{' '}
+            <code>{skillDirs[clientId as keyof typeof skillDirs][0]}</code>, along with the MCP
+            settings, and keeps your other local settings. To get skills in every project, use{' '}
+            <strong>Connect account agent → Optional: Ragtime skills for CLI agents</strong>; they
+            go in <code>{skillDirs[clientId as keyof typeof skillDirs][1]}</code>. If both copies
+            exist, {clientLabel} may load the project copy first, so keep them on the same revision
+            or remove one.
+          </GuideNote>
+        </div>
       )}
       <Docs href={docs} />
     </>

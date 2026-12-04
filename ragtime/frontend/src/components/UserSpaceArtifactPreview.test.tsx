@@ -27,6 +27,18 @@ describe('UserSpaceArtifactPreview', () => {
     vi.clearAllMocks();
   });
 
+  it('shows a neutral preview when there is no workspace context', () => {
+    render(
+      <UserSpaceArtifactPreview
+        entryPath="dashboard/main.ts"
+        workspaceFiles={{}}
+        runtimeAuthorizationPending
+      />,
+    );
+    expect(document.querySelector('#userspace-preview-no-workspace')).not.toBeNull();
+    expect(screen.queryByText('Loading preview')).toBeNull();
+  });
+
   it('surfaces execution errors through callbacks without rendering legacy preview banners', async () => {
     const onLiveDataWarningChange = vi.fn();
     const onLiveDataTimeout = vi.fn();

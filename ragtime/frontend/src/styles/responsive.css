@@ -66,6 +66,26 @@
   }
 }
 
+@media (pointer: coarse) {
+  .userspace-toolbar .userspace-toolbar-group > .btn.btn-sm,
+  .userspace-toolbar .btn.btn-sm.userspace-toolbar-action-btn,
+  .modal-header .modal-close,
+  .modal-tabs .modal-tab,
+  .userspace-connect-agent details > summary,
+  .userspace-connect-agent .userspace-connect-agent-copy,
+  .userspace-connect-agent .coding-agent-setup-endpoint .btn,
+  .userspace-connect-agent .coding-agent-copyable-snippet .btn,
+  .userspace-connect-agent [data-guide-section='official-docs'] a {
+    min-height: 2.75rem;
+    min-width: 2.75rem;
+  }
+
+  .userspace-connect-agent [data-guide-section='official-docs'] a {
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
 /* Narrow desktop breakpoint (1250px and below) — collapse user-menu to avatar only */
 @media (max-width: 1250px) {
   .user-menu-name,

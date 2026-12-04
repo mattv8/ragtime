@@ -41,7 +41,7 @@ def _open_root(root: Path) -> int:
         raise SecureFileError("Workspace file root is unavailable or unsafe") from exc
 
 
-def _open_parent(root_fd: int, parts: list[str], *, create: bool) -> tuple[int, str]:
+def _open_parent(root_fd: int, parts: list[str], *, create: bool, mode: int = 0o755) -> tuple[int, str]:
     current_fd = os.dup(root_fd)
     try:
         for component in parts[:-1]:
@@ -51,9 +51,13 @@ def _open_parent(root_fd: int, parts: list[str], *, create: bool) -> tuple[int, 
                 if not create:
                     raise
                 try:
-                    os.mkdir(component, mode=0o755, dir_fd=current_fd)
+                    os.mkdir(component, mode=mode, dir_fd=current_fd)
                 except FileExistsError:
                     pass
+                else:
+                    # The new entry lives in current_fd; make it durable before
+                    # callers rely on the directory chain surviving a crash.
+                    os.fsync(current_fd)
                 next_fd = os.open(component, _flags(directory=True), dir_fd=current_fd)
             except OSError as exc:
                 raise SecureFileError("Workspace file path contains an unsafe directory") from exc
@@ -227,7 +231,7 @@ def delete_file(root: Path, relative_path: str) -> bool:
 
 
 @contextmanager
-def open_directory(root: Path, relative_path: str, *, create: bool = False) -> Iterator[int]:
+def open_directory(root: Path, relative_path: str, *, create: bool = False, mode: int = 0o755) -> Iterator[int]:
     """Yield a pinned directory below ``root`` without following components.
 
     The returned descriptor, rather than a subsequently reopened pathname, is
@@ -236,7 +240,7 @@ def open_directory(root: Path, relative_path: str, *, create: bool = False) -> I
     parts = _components(relative_path)
     root_fd = _open_root(root)
     try:
-        parent_fd, leaf = _open_parent(root_fd, [*parts, ".placeholder"], create=create)
+        parent_fd, leaf = _open_parent(root_fd, [*parts, ".placeholder"], create=create, mode=mode)
         try:
             # _open_parent opens every actual directory component above its
             # final leaf; using a harmless synthetic leaf lets it return the
@@ -250,10 +254,16 @@ def open_directory(root: Path, relative_path: str, *, create: bool = False) -> I
         os.close(root_fd)
 
 
-def ensure_directory(root: Path, relative_path: str) -> None:
+def ensure_directory(root: Path, relative_path: str, *, mode: int = 0o755) -> None:
     """Create a directory chain through no-follow descriptors if needed."""
-    with open_directory(root, relative_path, create=True):
+    with open_directory(root, relative_path, create=True, mode=mode):
         pass
+
+
+def fsync_directory(root: Path, relative_path: str) -> None:
+    """Flush an existing directory's entries through a no-follow descriptor."""
+    with open_directory(root, relative_path) as directory_fd:
+        os.fsync(directory_fd)
 
 
 def publish_regular_file(

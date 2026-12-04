@@ -7,26 +7,33 @@ refused, and error bodies use fixed codes without candidate or grant data.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import secrets
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import AsyncContextManager
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from starlette.middleware.cors import CORSMiddleware
+from starlette.types import Receive, Scope, Send
 
 from ragtime.content_protection.external import public_error_detail
 from ragtime.userspace.development_transfer import (
     TRANSFER_PATH_PREFIX,
+    TransferBackendFailure,
     TransferRejected,
     TransferService,
     get_transfer_service,
 )
-from ragtime.userspace.development_transfer_store import TransferError
+from ragtime.userspace.development_transfer_store import TransferError, TransferStorageError
+from ragtime.userspace.development_transport import effective_scheme, require_secure_transport
 
 router = APIRouter(prefix=TRANSFER_PATH_PREFIX, tags=["User Space Development"])
+logger = logging.getLogger(__name__)
 GRANT_HEADER = "X-Ragtime-Transfer-Grant"
 STREAM_CHUNK_BYTES = 64 * 1024
 MAX_CONCURRENT_REQUESTS = 8
@@ -64,6 +71,7 @@ def _grant(request: Request, resource_id: str) -> str:
         try:
             origin = urlsplit(origins[0])
             expected = urlsplit(str(request.base_url))
+            scheme = effective_scheme(request)
             same_origin = (
                 len(origins) == 1
                 and origin.scheme in {"http", "https"}
@@ -73,7 +81,7 @@ def _grant(request: Request, resource_id: str) -> str:
                 and not origin.query
                 and not origin.fragment
                 and (origin.scheme, origin.hostname, origin.port or (443 if origin.scheme == "https" else 80))
-                == (expected.scheme, expected.hostname, expected.port or (443 if expected.scheme == "https" else 80))
+                == (scheme, expected.hostname, expected.port or (443 if scheme == "https" else 80))
             )
         except ValueError:
             same_origin = False
@@ -109,6 +117,18 @@ async def _admit():
             _active_requests -= 1
 
 
+class _AdmittedStreamingResponse(StreamingResponse):
+    def __init__(self, data: bytes, admission: AsyncContextManager[None]) -> None:
+        super().__init__(_stream(data), media_type="application/json", headers={**_NO_STORE, "Content-Length": str(len(data))})
+        self._admission = admission
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._admission.__aexit__(None, None, None)
+
+
 async def _timed_chunks(request: Request) -> AsyncIterator[bytes]:
     try:
         async with asyncio.timeout(UPLOAD_TIMEOUT_SECONDS):
@@ -116,6 +136,19 @@ async def _timed_chunks(request: Request) -> AsyncIterator[bytes]:
                 yield chunk
     except TimeoutError:
         raise TransferRejected(408, "upload_timeout", "Upload timed out.") from None
+
+
+async def _guard_transport(request: Request, service: TransferService) -> None:
+    try:
+        require_secure_transport(request)
+    except HTTPException:
+        bearers = [value for value in request.headers.getlist(GRANT_HEADER) if _BEARER.fullmatch(value)]
+        try:
+            await service.revoke_bearers(bearers)
+        except Exception:
+            # A revocation that cannot be persisted leaves the grant valid until its at-most-300-second expiry.
+            logger.error("transfer_failure category=revocation correlation_id=%s", secrets.token_hex(16))
+        raise
 
 
 def _public_failure(exc: Exception) -> HTTPException:
@@ -128,8 +161,15 @@ def _public_failure(exc: Exception) -> HTTPException:
             detail.get("code") or "", 503
         )
         return HTTPException(status_code=status, detail=detail)
+    if isinstance(exc, TransferBackendFailure):
+        logger.error("transfer_failure category=%s correlation_id=%s", exc.category, secrets.token_hex(16))
+        return HTTPException(status_code=404, detail=_UNAVAILABLE)
+    if isinstance(exc, TransferStorageError):
+        logger.error("transfer_failure category=storage correlation_id=%s", secrets.token_hex(16))
+        return HTTPException(status_code=404, detail=_UNAVAILABLE)
     if isinstance(exc, TransferError):
         return HTTPException(status_code=404, detail=_UNAVAILABLE)
+    logger.error("transfer_failure category=transfer correlation_id=%s", secrets.token_hex(16))
     return HTTPException(status_code=503, detail={"code": "transfer_failed", "message": "Transfer could not be completed."})
 
 
@@ -139,6 +179,7 @@ async def upload_transfer(
     request: Request,
     service: TransferService = Depends(get_transfer_service),
 ) -> dict[str, str]:
+    await _guard_transport(request, service)
     grant = _grant(request, resource_id)
     declared_length = _content_length(request)
     try:
@@ -164,19 +205,21 @@ async def download_transfer(
     request: Request,
     service: TransferService = Depends(get_transfer_service),
 ) -> StreamingResponse:
+    await _guard_transport(request, service)
     grant = _grant(request, resource_id)
+    admission = _admit()
     try:
-        async with _admit():
+        await admission.__aenter__()
+        try:
             data = await service.redeem_download(resource_id, grant)
+            return _AdmittedStreamingResponse(data, admission)
+        except BaseException:
+            await admission.__aexit__(None, None, None)
+            raise
     except HTTPException:
         raise
     except Exception as exc:
         raise _public_failure(exc) from None
-    return StreamingResponse(
-        _stream(data),
-        media_type="application/json",
-        headers={**_NO_STORE, "Content-Length": str(len(data))},
-    )
 
 
 def _content_length(request: Request) -> int | None:

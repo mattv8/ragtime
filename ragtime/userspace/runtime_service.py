@@ -1976,7 +1976,7 @@ class UserSpaceRuntimeService:
             retry_safe=retry_safe,
             allow_list_response=allow_list_response,
             surface_error_status=surface_error_status,
-            classify_session_stale=True,
+            classify_session_and_job_misses=True,
         )
 
     async def _runtime_provider_start_session(
@@ -2214,10 +2214,8 @@ class UserSpaceRuntimeService:
         expected_content_hash: str | None,
         require_content_hash: bool,
         artifact_metadata: dict[str, Any] | None,
-        authority: FileAuthority | None = None,
     ) -> dict[str, Any] | None:
-        if authority is None:
-            authority = current_file_authority(workspace_id)
+        authority = current_file_authority(workspace_id)
         if authority is not None:
             # A pinned saved authority means the durable tree is the target; None is that fallback.
             if authority.is_saved:
@@ -2253,10 +2251,8 @@ class UserSpaceRuntimeService:
         *,
         expected_content_hash: str | None = None,
         require_content_hash: bool = False,
-        authority: FileAuthority | None = None,
     ) -> bool:
-        if authority is None:
-            authority = current_file_authority(workspace_id)
+        authority = current_file_authority(workspace_id)
         if authority is not None:
             await self._require_pinned_file_authority(authority)
             if authority.is_saved:
@@ -2289,10 +2285,8 @@ class UserSpaceRuntimeService:
         *,
         expected_content_hash: str | None = None,
         require_content_hash: bool = False,
-        authority: FileAuthority | None = None,
     ) -> bool:
-        if authority is None:
-            authority = current_file_authority(workspace_id)
+        authority = current_file_authority(workspace_id)
         if authority is None:
             if require_content_hash:
                 raise HTTPException(status_code=409, detail="Active runtime move authority is unavailable")
@@ -2488,18 +2482,21 @@ class UserSpaceRuntimeService:
         args: list[str],
         env: dict[str, str] | None = None,
         file_authority: str | None = None,
+        legacy_maintenance_lease_id: str | None = None,
     ) -> dict[str, Any]:
         self._require_runtime_manager()
         payload: dict[str, Any] = {"args": args}
         if env is not None:
             payload["env"] = env
+        if legacy_maintenance_lease_id is not None:
+            payload["legacy_maintenance_lease_id"] = legacy_maintenance_lease_id
         query = f"?{urlencode({'file_authority': file_authority})}" if file_authority is not None else ""
         sender = self._scoped_manager_request if file_authority is not None else self._runtime_manager_request
         return await sender(
             "POST",
             f"/workspaces/{workspace_id}/git{query}",
             json_payload=payload,
-            retry_safe=file_authority is None,
+            retry_safe=file_authority is None and legacy_maintenance_lease_id is None,
         )
 
     async def _runtime_workspace_scm_status(
@@ -2538,8 +2535,6 @@ class UserSpaceRuntimeService:
     async def workspace_file_authority(
         self,
         workspace_id: str,
-        *,
-        manager_required: bool = False,
     ) -> AsyncIterator[FileAuthority]:
         """Hold the lifecycle lock and yield the pinned live or saved file authority.
 
@@ -2549,17 +2544,14 @@ class UserSpaceRuntimeService:
         nested = current_file_authority(workspace_id)
         if nested is not None:
             # Same-workspace nested work reuses the outer pin; it must not re-acquire the lock.
-            if manager_required and nested.is_saved:
-                self._require_runtime_manager()
-                require_manager_capability(await self._runtime_manager_request("GET", "/health"))
             yield nested
             return
         async with workspace_lifecycle_lock(workspace_id, data_root=self._file_authority_root()):
-            authority = await self._capture_file_authority(workspace_id, manager_required=manager_required)
+            authority = await self._capture_file_authority(workspace_id)
             with pinned_file_authority(authority):
                 yield authority
 
-    async def _capture_file_authority(self, workspace_id: str, *, manager_required: bool) -> FileAuthority:
+    async def _capture_file_authority(self, workspace_id: str) -> FileAuthority:
         active = await self._get_active_session_row(workspace_id)
         if active is None:
             latest = await self._get_latest_session_row(workspace_id)
@@ -2570,9 +2562,6 @@ class UserSpaceRuntimeService:
                 last_error = getattr(latest, "lastError", None)
                 if last_error and last_error != _INVALIDATED_RUNTIME_STATE_REASON:
                     raise HTTPException(status_code=409, detail=file_authority_changed_detail())
-            if manager_required:
-                self._require_runtime_manager()
-                require_manager_capability(await self._runtime_manager_request("GET", "/health"))
             return saved_file_authority(workspace_id)
         session = self._to_runtime_session(active)
         if session.runtime_provider != self._runtime_provider_name() or not session.provider_session_id:
@@ -2650,12 +2639,12 @@ class UserSpaceRuntimeService:
         active = await self._get_active_session_row(authority.workspace_id)
         if authority.is_saved:
             if active is not None:
-                raise HTTPException(status_code=409, detail="Runtime session became active; retry shortly")
+                raise HTTPException(status_code=409, detail=file_authority_changed_detail())
             return None
         if active is None or str(getattr(active, "id", "")) != authority.row_id:
-            raise RuntimeSessionStale("manager")
-        if getattr(active, "providerSessionId", None) != authority.provider_session_id:
-            raise RuntimeSessionStale("manager")
+            raise HTTPException(status_code=409, detail=file_authority_changed_detail())
+        if getattr(active, "providerSessionId", None) != authority.provider_session_id or getattr(active, "state", None) != "running":
+            raise HTTPException(status_code=409, detail=file_authority_changed_detail())
         return active
 
     async def _ensure_session_row_unfenced(
@@ -2857,12 +2846,14 @@ class UserSpaceRuntimeService:
         *,
         args: list[str],
         env: dict[str, str] | None = None,
+        legacy_maintenance_lease_id: str | None = None,
     ) -> tuple[int, bytes, bytes]:
         payload = await self._runtime_workspace_git_command(
             workspace_id,
             args=args,
             env=env,
             file_authority=await self._manager_file_authority_query(workspace_id),
+            legacy_maintenance_lease_id=legacy_maintenance_lease_id,
         )
         try:
             raw_rc = payload.get("returncode")

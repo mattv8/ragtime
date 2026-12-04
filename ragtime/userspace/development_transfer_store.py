@@ -9,6 +9,7 @@ import re
 import secrets
 import time
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Iterator
@@ -24,6 +25,10 @@ _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 
 class TransferError(Exception):
     """A transfer is invalid, unavailable, expired, or over quota."""
+
+
+class TransferStorageError(TransferError):
+    """Private storage state or payload integrity is invalid."""
 
 
 @dataclass(frozen=True)
@@ -57,14 +62,14 @@ class TransferStore:
         self._clock = clock
 
     @contextmanager
-    def _locked(self, *, write: bool = True) -> Iterator[dict]:
+    def _locked(self, *, write: bool = True, write_if_changed: bool = False) -> Iterator[dict]:
         # The configured base must be trusted and outside every workspace.
         self._base.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self._base.is_symlink() or not self._base.is_dir():
-            raise TransferError("invalid storage base")
+            raise TransferStorageError("invalid storage base")
         self._root.mkdir(mode=0o700, exist_ok=True)
         if self._root.is_symlink() or not self._root.is_dir():
-            raise TransferError("invalid storage directory")
+            raise TransferStorageError("invalid storage directory")
         os.chmod(self._root, 0o700)
         fd = os.open(self._root / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
@@ -74,15 +79,16 @@ class TransferStore:
                 with state_path.open("r", encoding="utf-8") as source:
                     state = json.load(source)
                 if not isinstance(state, dict) or len(state) > MAX_RECORDS:
-                    raise TransferError("invalid transfer state")
+                    raise TransferStorageError("invalid transfer state")
             else:
                 state = {}
             now = self._clock()
             for resource, record in list(state.items()):
-                if record["expires"] <= now or (record["state"] in ("issued", "claimed") and record["grant_expires"] <= now):
+                if record["expires"] <= now or (record["state"] in ("issued", "claimed", "revoked") and record["grant_expires"] <= now):
                     del state[resource]
+            original = deepcopy(state) if write_if_changed else None
             yield state
-            if write:
+            if write and (not write_if_changed or state != original):
                 self._write_state(state)
         finally:
             os.close(fd)
@@ -97,9 +103,7 @@ class TransferStore:
     def _sweep_orphans(self, state: dict) -> None:
         # The private directory may contain leftovers from a killed writer.
         with os.scandir(self._root) as entries:
-            for count, entry in enumerate(entries, 1):
-                if count > MAX_RECORDS * 2 + 128:
-                    raise TransferError("storage directory too large")
+            for entry in entries:
                 if not entry.name.endswith(".payload"):
                     continue
                 resource = entry.name[:-8]
@@ -144,6 +148,7 @@ class TransferStore:
         if type(size) is not int or not 0 <= size <= MAX_BYTES:
             raise TransferError("invalid size")
         with self._locked() as state:
+            self._sweep_orphans(state)
             owner = (binding.workspace_id, binding.user_id)
             if sum((r["binding"]["workspace_id"], r["binding"]["user_id"]) == owner for r in state.values()) >= 3:
                 raise TransferError("transfer quota exceeded")
@@ -179,6 +184,16 @@ class TransferStore:
     def lookup(self, resource: str, bearer: str) -> Transfer:
         with self._locked(write=False) as state:
             return self._transfer(resource, self._grant(state, resource, bearer))
+
+    def revoke_bearers(self, bearers: list[str]) -> None:
+        hashes = {hashlib.sha256(bearer.encode("ascii")).hexdigest() for bearer in bearers}
+        if not hashes:
+            return
+        with self._locked(write_if_changed=True) as state:
+            for record in state.values():
+                if record["state"] == "issued" and record.get("bearer_hash") in hashes:
+                    record["state"] = "revoked"
+                    record.pop("bearer_hash")
 
     def claim(self, resource: str, bearer: str) -> Transfer:
         with self._locked() as state:
@@ -229,7 +244,7 @@ class TransferStore:
         with os.fdopen(fd, "rb") as source:
             data = source.read(MAX_BYTES + 1)
         if len(data) != record["bytes"] or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), record["sha256"]):
-            raise TransferError("payload mismatch")
+            raise TransferStorageError("payload mismatch")
         return data
 
     def read_staged(self, resource: str, binding: Binding) -> bytes:

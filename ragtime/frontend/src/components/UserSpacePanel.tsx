@@ -987,6 +987,11 @@ export function UserSpacePanel({
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [workspaceListError, setWorkspaceListError] = useState<string | null>(null);
+  const [focusAfterWorkspaceRetry, setFocusAfterWorkspaceRetry] = useState(false);
+  useEffect(() => {
+    if (workspaces.length > 0) setWorkspaceListError(null);
+  }, [workspaces.length]);
   const [previewLaunchError, setPreviewLaunchError] = useState<string | null>(null);
   const [_success, setSuccess] = useState<string | null>(null);
   const [dismissedLiveDataWarningSignature, setDismissedLiveDataWarningSignature] = useState<
@@ -2701,9 +2706,15 @@ export function UserSpacePanel({
           }
         }
         setWorkspacesTotal(page.total);
+        setWorkspaceListError(null);
         setError(null);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load User Space workspaces');
+        const message = err instanceof Error ? err.message : 'Failed to load User Space workspaces';
+        if (!append && workspaces.length === 0) {
+          setWorkspaceListError(message);
+        } else {
+          setError(message);
+        }
       } finally {
         setLoading(false);
         setLoadingMore(false);
@@ -2711,6 +2722,17 @@ export function UserSpacePanel({
     },
     [activeWorkspaceId, lastWorkspaceCookieName, selectActiveWorkspace, workspaces.length],
   );
+
+  useEffect(() => {
+    if (!focusAfterWorkspaceRetry || loading) return;
+    const target = workspaceListError
+      ? '#userspace-workspace-list-retry'
+      : workspaces.length
+        ? '.userspace-workspace-trigger'
+        : '#userspace-account-agent-connect-empty-state-cta';
+    document.querySelector<HTMLButtonElement>(target)?.focus();
+    setFocusAfterWorkspaceRetry(false);
+  }, [focusAfterWorkspaceRetry, loading, workspaceListError, workspaces.length]);
 
   useEffect(() => {
     if (!activeWorkspaceId) return;
@@ -4218,6 +4240,7 @@ export function UserSpacePanel({
         }
 
         if (terminalTaskIds.size > 0) {
+          if (completedTasks.length > 0) setWorkspaceListError(null);
           try {
             await loadWorkspaces();
           } catch (error) {
@@ -6649,6 +6672,9 @@ export function UserSpacePanel({
         }
 
         if (terminalWorkspaceIds.size > 0) {
+          if (results.some((result) => result.status?.phase === 'completed')) {
+            setWorkspaceListError(null);
+          }
           try {
             await loadWorkspaces();
           } catch {
@@ -9324,8 +9350,9 @@ export function UserSpacePanel({
             </button>
           )}
           <button
-            className="btn btn-primary btn-sm"
+            className={`btn btn-${workspaces.length === 0 ? 'secondary' : 'primary'} btn-sm`}
             onClick={handleCreateWorkspace}
+            aria-label="New workspace"
             title={
               creatingWorkspace
                 ? creatingWorkspaceStatus || 'Creating workspaces...'
@@ -9344,6 +9371,8 @@ export function UserSpacePanel({
               type="button"
               className="btn btn-secondary btn-sm"
               id="userspace-account-agent-connect-toolbar"
+              title="Account-wide: connect Claude, ChatGPT, or OpenCode to every workspace you can access"
+              aria-haspopup="dialog"
               onClick={(event) => handleOpenAccountCodingAgentConnectModal(event.currentTarget)}
             >
               Connect account agent
@@ -9366,7 +9395,7 @@ export function UserSpacePanel({
             <AgentAccessButton
               ref={agentAccessButtonRef}
               onClick={() => void handleOpenAgentAccessModal()}
-              title="Manage cross-workspace agent access"
+              title="Agent access and coding agent setup"
             />
           )}
           {isOwner && (
@@ -9695,20 +9724,64 @@ export function UserSpacePanel({
         </div>
       </div>
 
-      {workspaces.length === 0 && !loading && !error && (
+      {workspaces.length === 0 && (!loading || workspaceListError) && (
         <section
           id="userspace-account-agent-connect-empty-state"
-          aria-label="Connect your account agent"
+          className="userspace-empty-state"
+          aria-labelledby="userspace-empty-state-title"
         >
-          <p>Connect your account agent before you create your first workspace.</p>
-          <button
-            id="userspace-account-agent-connect-empty-state-cta"
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={(event) => handleOpenAccountCodingAgentConnectModal(event.currentTarget)}
-          >
-            Connect account agent
-          </button>
+          <div className="userspace-empty-state-copy">
+            <h3 id="userspace-empty-state-title" className="userspace-empty-state-title">
+              {workspaceListError ? "Couldn't load workspaces" : 'No workspaces yet'}
+            </h3>
+            <p>
+              {workspaceListError
+                ? 'Account agent setup still works while the list is unavailable.'
+                : 'Connect your account agent to create and edit workspaces from Claude, ChatGPT, or OpenCode. You can also create one here.'}
+            </p>
+          </div>
+          <div className="userspace-empty-state-actions">
+            <button
+              id="userspace-account-agent-connect-empty-state-cta"
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={(event) => handleOpenAccountCodingAgentConnectModal(event.currentTarget)}
+            >
+              Connect account agent
+            </button>
+            {!workspaceListError && (
+              <button
+                id="userspace-empty-state-new-workspace"
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleCreateWorkspace}
+                disabled={creatingWorkspace}
+              >
+                {creatingWorkspace ? 'Creating workspace…' : 'New workspace'}
+              </button>
+            )}
+          </div>
+          {workspaceListError && (
+            <div
+              id="userspace-workspace-list-error"
+              className="userspace-empty-state-error"
+              role="alert"
+            >
+              <span>{workspaceListError}</span>
+              <button
+                id="userspace-workspace-list-retry"
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={loading}
+                onClick={() => {
+                  setFocusAfterWorkspaceRetry(true);
+                  void loadWorkspaces();
+                }}
+              >
+                {loading ? 'Retrying…' : 'Retry'}
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -12596,6 +12669,7 @@ export function UserSpacePanel({
             setRuntimeStatus(null);
           }}
           onWorkspaceDeleted={(wsId) => {
+            setWorkspaceListError(null);
             setWorkspaces((prev) => prev.filter((w) => w.id !== wsId));
             setWorkspacesTotal((prev) => Math.max(0, prev - 1));
             if (activeWorkspaceId === wsId) {

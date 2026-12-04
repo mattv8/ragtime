@@ -57,21 +57,31 @@ def test_scoped_snapshot_staging_excludes_default_dirs_and_mounts(tmp_path, auth
     assert ignore.read_text() == ignore_content if ignore_content is not None else not ignore.exists()
 
 
-@pytest.mark.parametrize("authority", [saved_file_authority("w"), FileAuthority("w", "worker")])
-def test_scoped_git_initializes_without_refreshing_gitignore(tmp_path, authority):
+@pytest.mark.parametrize(
+    "authority,initialized", [(saved_file_authority("w"), True), (saved_file_authority("w"), False), (FileAuthority("w", "worker"), False)]
+)
+def test_scoped_git_initializes_without_refreshing_gitignore(tmp_path, authority, initialized):
     async def check():
         result = SimpleNamespace(returncode=1)
+        git_dir = tmp_path / "saved" / ".git"
+        if initialized:
+            git_dir.mkdir(parents=True)
         with (
             pinned_file_authority(authority),
             mock.patch.object(userspace_service, "_workspace_files_dir", return_value=tmp_path / "saved"),
+            mock.patch.object(userspace_service, "_workspace_git_dir", return_value=git_dir),
             mock.patch.object(userspace_service, "_run_git", new=mock.AsyncMock(return_value=result)) as git,
             mock.patch.object(userspace_service, "_ensure_workspace_git_identity", new=mock.AsyncMock()) as identity,
             mock.patch.object(userspace_service, "_ensure_active_workspace_gitignore", new=mock.AsyncMock()) as active_ignore,
             mock.patch.object(userspace_service, "_ensure_workspace_gitignore") as saved_ignore,
         ):
             await userspace_service._ensure_workspace_git_repo("w")
-            git.assert_any_await("w", ["init"])
-            identity.assert_awaited_once_with("w")
+            if initialized:
+                git.assert_not_awaited()
+                identity.assert_awaited_once_with("w")
+            else:
+                git.assert_any_await("w", ["init"])
+                identity.assert_awaited_once_with("w")
             active_ignore.assert_not_awaited()
             saved_ignore.assert_not_called()
             assert (tmp_path / "saved").exists() == authority.is_saved
@@ -137,13 +147,14 @@ async def _check_saved_move(tmp_path):
     (tmp_path / "source.txt.artifact.json").write_text("{}")
 
     async def resolve(_workspace, path):
-        return tmp_path / path
+        return tmp_path / path, False
 
     with (
         mock.patch.object(userspace_service, "_enforce_workspace_access", new=mock.AsyncMock()),
         mock.patch.object(userspace_service, "_ensure_workspace_git_repo", new=mock.AsyncMock()),
         mock.patch.object(userspace_service, "ensure_workspace_path_not_in_disabled_mount", new=mock.AsyncMock(side_effect=lambda _w, p: p)),
-        mock.patch.object(userspace_service, "_resolve_workspace_tree_file_path", new=mock.AsyncMock(side_effect=resolve)),
+        mock.patch.object(userspace_service, "_workspace_files_dir", return_value=tmp_path),
+        mock.patch.object(userspace_service, "_resolve_workspace_tree_file_path_with_provenance", new=mock.AsyncMock(side_effect=resolve)),
         mock.patch.object(userspace_service, "clear_workspace_changed_file_acknowledgements_for_paths_for_all_users", new=mock.AsyncMock()),
         mock.patch.object(userspace_service, "_touch_workspace", new=mock.AsyncMock()),
         mock.patch.object(userspace_service, "_mark_workspace_code_index_dirty", new=mock.AsyncMock()),
@@ -180,7 +191,7 @@ def test_active_move_cas_passes_hash_to_runtime():
             mock.patch.object(userspace_service, "clear_workspace_changed_file_acknowledgements_for_paths_for_all_users", new=mock.AsyncMock()),
             mock.patch.object(userspace_service, "_touch_workspace", new=mock.AsyncMock()),
             mock.patch.object(userspace_service, "_mark_workspace_code_index_dirty", new=mock.AsyncMock()),
-            mock.patch.object(userspace_service, "_resolve_workspace_tree_file_path", new=mock.AsyncMock()) as resolve,
+            mock.patch.object(userspace_service, "_resolve_workspace_tree_file_path_with_provenance", new=mock.AsyncMock()) as resolve,
         ):
             await userspace_service.move_workspace_file("w", "a", "b", "u", expected_content_hash="hash", require_content_hash=True)
             move.assert_awaited_once_with("w", "a", "b", expected_content_hash="hash", require_content_hash=True)
@@ -235,7 +246,9 @@ def test_durable_mutation_cas_uses_raw_bytes(tmp_path, operation):
             mock.patch.object(userspace_service, "_enforce_workspace_access", new=mock.AsyncMock()),
             mock.patch.object(userspace_service, "_ensure_workspace_git_repo", new=mock.AsyncMock()),
             mock.patch.object(userspace_service, "ensure_workspace_path_not_in_disabled_mount", new=mock.AsyncMock(side_effect=lambda _w, p: p)),
-            mock.patch.object(userspace_service, "_resolve_workspace_tree_file_path", new=mock.AsyncMock(return_value=source)),
+            mock.patch.object(userspace_service, "_workspace_files_dir", return_value=tmp_path),
+            mock.patch.object(userspace_service, "_workspace_dir", return_value=tmp_path.parent),
+            mock.patch.object(userspace_service, "_resolve_workspace_tree_file_path_with_provenance", new=mock.AsyncMock(return_value=(source, False))),
             mock.patch.object(userspace_service, "_resolve_effective_workspace_tool_ids", new=mock.AsyncMock(return_value=[])),
             mock.patch.object(userspace_service, "clear_workspace_changed_file_acknowledgements_for_paths_for_all_users", new=mock.AsyncMock()),
             mock.patch.object(userspace_service, "_touch_workspace", new=mock.AsyncMock()),
@@ -273,14 +286,15 @@ def test_move_waits_for_destination_lock(tmp_path):
         async def resolve(_workspace, path):
             if path == "b.txt":
                 resolved.set()
-            return tmp_path / path
+            return tmp_path / path, False
 
         destination_lock = await userspace_service._get_workspace_file_mutation_lock("lock-test", "b.txt")
         with (
             mock.patch.object(userspace_service, "_enforce_workspace_access", new=mock.AsyncMock()),
             mock.patch.object(userspace_service, "_ensure_workspace_git_repo", new=mock.AsyncMock()),
             mock.patch.object(userspace_service, "ensure_workspace_path_not_in_disabled_mount", new=mock.AsyncMock(side_effect=lambda _w, p: p)),
-            mock.patch.object(userspace_service, "_resolve_workspace_tree_file_path", new=mock.AsyncMock(side_effect=resolve)),
+            mock.patch.object(userspace_service, "_workspace_files_dir", return_value=tmp_path),
+            mock.patch.object(userspace_service, "_resolve_workspace_tree_file_path_with_provenance", new=mock.AsyncMock(side_effect=resolve)),
             mock.patch.object(userspace_service, "clear_workspace_changed_file_acknowledgements_for_paths_for_all_users", new=mock.AsyncMock()),
             mock.patch.object(userspace_service, "_touch_workspace", new=mock.AsyncMock()),
             mock.patch.object(userspace_service, "_mark_workspace_code_index_dirty", new=mock.AsyncMock()),

@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.test_development_changesets import FakeWorkspace, _apply
+
 SCRIPT = Path(__file__).resolve().parents[1] / "ragtime/userspace/templates/ragtime_mirror.py"
 
 
@@ -89,6 +91,29 @@ class MirrorTests(unittest.TestCase):
         out = self.root / "after.json"
         self.run_cli("diff", "--dir", self.mirror, "--out", out)
         self.assertEqual(json.loads(out.read_bytes())["changes"], [])
+
+    def test_reconcile_accepts_one_final_entrypoint_for_two_modules(self):
+        self.unpack([("dashboard/main.ts", "old"), ("dashboard/a.tsx", "a"), ("dashboard/b.tsx", "b")])
+        for name in ("a", "b"):
+            (self.mirror / f"dashboard/{name}.tsx").write_text(name + "2")
+        self.run_cli("diff", "--dir", self.mirror, "--out", self.root / "changes.json")
+        (self.mirror / "dashboard/main.ts").write_text("rewired")
+
+        class RewiringWorkspace(FakeWorkspace):
+            async def upsert_workspace_file(self, workspace_id, path, request, user_id, **kwargs):
+                await super().upsert_workspace_file(workspace_id, path, request, user_id, **kwargs)
+                self.files["dashboard/main.ts"] = "rewired"
+
+        fake = RewiringWorkspace({"dashboard/main.ts": "old", "dashboard/a.tsx": "a", "dashboard/b.tsx": "b"})
+        payload = json.loads((self.root / "changes.json").read_bytes())
+        for change in payload["changes"]:
+            change["artifact_type"] = "module_ts"
+        result, _ = _apply(payload, fake, workspace_id="w")
+        receipt = self.root / "result.json"
+        receipt.write_text(json.dumps(result))
+        self.run_cli("reconcile", "--dir", self.mirror, receipt)
+        self.run_cli("diff", "--dir", self.mirror, "--out", self.root / "after.json")
+        self.assertEqual(json.loads((self.root / "after.json").read_bytes())["changes"], [])
 
     def test_aliases_and_symlinks_rejected(self):
         self.unpack([("A.txt", "x"), ("a.txt", "y")], success=False)

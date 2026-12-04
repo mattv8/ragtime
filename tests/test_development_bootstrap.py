@@ -175,6 +175,15 @@ class DevelopmentBootstrapTests(unittest.TestCase):
         self.assertIn("guidance hashes", core)
         self.assertIn("`ssh_execute` requires both credential `exec` and `write` scopes", core)
         self.assertIn("`expected_content_hash`", core)
+        self.assertIn("from offset 0 without a revision", core)
+        self.assertIn("returned sha256 as `revision` for continuation offsets", core)
+
+    def test_reader_protocol_starts_without_revision_then_pins_continuations(self) -> None:
+        protocol = self.manifest["reader_protocol"]
+
+        self.assertIn("from offset 0 without a revision", protocol)
+        self.assertIn("returned sha256 as the revision for every continuation", protocol)
+        self.assertIn("until next_offset is null", protocol)
 
     def test_canonical_workspace_guidance_explains_bounded_ssh_transfer_contract(self) -> None:
         from ragtime.userspace.instruction_content import build_external_guidance_documents

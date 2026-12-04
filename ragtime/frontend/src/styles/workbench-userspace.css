@@ -1,3 +1,12 @@
+[data-theme-pack='modern'] .userspace-empty-state {
+  margin: 0;
+  padding: var(--workbench-padding);
+  border: var(--workbench-container-border);
+  border-radius: var(--workbench-surface-radius);
+  background: var(--color-panel);
+  box-shadow: none;
+}
+
 [data-theme-pack='modern'] .userspace-layout {
   display: flex;
   flex-direction: column;

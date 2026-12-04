@@ -104,6 +104,7 @@ class RuntimeASGITests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(userspace_runtime_service, "_get_active_session_row", mock.AsyncMock(return_value=object())),
                 mock.patch.object(userspace_runtime_service, "_to_runtime_session", return_value=active),
                 mock.patch.object(userspace_runtime_service, "_require_runtime_manager"),
+                mock.patch("ragtime.userspace.runtime_service.require_manager_capability"),
                 mock.patch("ragtime.userspace.service.userspace_service._run_git", new=mock.AsyncMock()) as git,
                 mock.patch("ragtime.userspace.service.userspace_service._enforce_workspace_access", new=mock.AsyncMock()),
                 mock.patch("ragtime.userspace.service.userspace_service._workspace_files_dir") as durable,
@@ -129,7 +130,20 @@ class RuntimeASGITests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(HTTPException) as job_error:
                     await dev._exec(principal, "workspace", "exec_get", {"job_id": "missing"})
                 self.assertNotIsInstance(job_error.exception, RuntimeSessionStale)
-                self.assertEqual(job_error.exception.status_code, 502)
+                self.assertEqual(job_error.exception.status_code, 404)
+                detail = cast(object, job_error.exception.detail)
+                assert isinstance(detail, dict)
+                self.assertEqual(detail["code"], "exec_job_not_found")
+                self.assertNotIn("hint", detail)
+                self.assertNotIn("next_operation", detail)
+                with self.assertRaises(HTTPException) as cancel_error:
+                    await userspace_runtime_service._runtime_manager_request("POST", "/sessions/provider/exec-jobs/missing/cancel", retry_safe=False)
+                self.assertEqual(cancel_error.exception.status_code, 404)
+                cancel_detail = cast(object, cancel_error.exception.detail)
+                assert isinstance(cancel_detail, dict)
+                self.assertEqual(cancel_detail["code"], "exec_job_not_found")
+                self.assertNotIn("hint", cancel_detail)
+                self.assertNotIn("next_operation", cancel_detail)
                 git.assert_not_awaited()
                 durable.assert_not_called()
                 start_session.assert_not_awaited()

@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -9,7 +10,7 @@ from fastapi import HTTPException
 
 from ragtime.core.runtime_manager_client import RuntimeSessionStale
 from ragtime.userspace.development_access import DevelopmentPrincipal
-from ragtime.userspace.development_changesets import count_matches, parse_changeset
+from ragtime.userspace.development_changesets import Write, _ChangesetRun, _upsert_request, count_matches, parse_changeset
 from ragtime.userspace.development_service import development_service
 
 
@@ -130,10 +131,10 @@ def test_file_absence_does_not_include_runtime_session_missing():
     assert not development_service._is_file_not_found(HTTPException(status_code=404, detail={"code": "runtime_session_stale"}))
 
 
-def test_patch_preserves_explicitly_available_live_data_requested():
-    current = SimpleNamespace(artifact_type=None, live_data_requested=True, live_data_connections=None, live_data_checks=None)
+def test_patch_defaults_request_only_live_data_requested():
+    current = SimpleNamespace(artifact_type=None, live_data_connections=None, live_data_checks=None)
     result = development_service._build_file_write_request(content="x", arguments={}, existing_file=current)
-    assert result.live_data_requested is True
+    assert result.live_data_requested is False
 
 
 # ---- files_apply executor -------------------------------------------------
@@ -154,8 +155,9 @@ def _sha(text: str) -> str:
 
 
 class FakeAuthority:
-    def __init__(self, *, enter_error: Exception | None = None) -> None:
+    def __init__(self, *, enter_error: Exception | None = None, is_saved: bool = False) -> None:
         self.enter_error = enter_error
+        self.is_saved = is_saved
         self.entered = 0
         self.exited = 0
 
@@ -196,7 +198,6 @@ class FakeWorkspace:
             content=self.files[path],
             updated_at=None,
             artifact_type=self.metadata.get(path),
-            live_data_requested=False,
             live_data_connections=None,
             live_data_checks=None,
         )
@@ -250,14 +251,14 @@ class FakeWorkspace:
         self.files[new] = self.files.pop(old)
 
 
-def _apply(payload, fake: FakeWorkspace, *, authority: FakeAuthority | None = None):
+def _apply(payload, fake: FakeWorkspace, *, authority: FakeAuthority | None = None, workspace_id="workspace", principal=PRINCIPAL):
     authority = authority or FakeAuthority()
     runtime = SimpleNamespace(workspace_file_authority=lambda workspace_id: authority)
     with (
         patch("ragtime.userspace.development_changesets.userspace_service", fake),
         patch("ragtime.userspace.runtime_service.userspace_runtime_service", runtime),
     ):
-        result = asyncio.run(apply_changeset(PRINCIPAL, "workspace", payload))
+        result = asyncio.run(apply_changeset(principal, workspace_id, payload))
     return result, authority
 
 
@@ -415,7 +416,7 @@ def test_dashboard_rewiring_locks_the_entrypoint_in_sorted_order():
 
 
 def test_patch_preserves_existing_artifact_metadata_when_omitted():
-    fake = FakeWorkspace({"dashboard/widgets.tsx": "old"}, metadata={"dashboard/widgets.tsx": "module_ts"})
+    fake = FakeWorkspace({"dashboard/widgets.tsx": "old", "dashboard/main.ts": "entry"}, metadata={"dashboard/widgets.tsx": "module_ts"})
     payload = {"changes": [{"op": "patch", "path": "dashboard/widgets.tsx", "base_hash": _sha("old"), "edits": [{"old": "old", "new": "new"}]}]}
     result, _ = _apply(payload, fake)
     assert _statuses(result) == [("dashboard/widgets.tsx", "applied", None)]
@@ -434,6 +435,220 @@ def test_case_fold_alias_of_an_existing_file_is_rejected_on_create():
     result, _ = _apply({"changes": [{"op": "write", "path": "README.md", "base_hash": None, "content": "x"}]}, fake)
     assert _statuses(result) == [("README.md", "rejected", "path_alias")]
     assert fake.mutations == []
+
+
+def test_case_fold_alias_of_existing_directory_is_rejected():
+    fake = FakeWorkspace({"Dir/existing.txt": "x"})
+    result, _ = _apply({"changes": [{"op": "write", "path": "dir/new.txt", "base_hash": None, "content": "x"}]}, fake)
+    assert _statuses(result) == [("dir/new.txt", "rejected", "path_alias")]
+
+
+def test_case_fold_parent_alias_in_batch_is_rejected():
+    fake = FakeWorkspace()
+    changes = [{"op": "write", "path": path, "base_hash": None, "content": "x"} for path in ("Dir/a", "dir/b")]
+    result, _ = _apply({"changes": changes}, fake)
+    assert any(code == "path_alias" for _, _, code in _statuses(result))
+    assert not fake.mutations
+
+
+def test_checkpoint_stale_retains_recovery():
+    fake = FakeWorkspace()
+    fake.create_snapshot = AsyncMock(side_effect=RuntimeSessionStale("worker"))
+    result, _ = _apply({"checkpoint": True, "changes": [{"op": "write", "path": "x", "base_hash": None, "content": "x"}]}, fake)
+    assert _statuses(result) == [("x", "not_attempted", "runtime_session_stale")]
+    assert result["recovery"]["code"] == "runtime_session_stale"
+    assert result["recovery"]["hint"]
+    assert "next_operation" not in result["recovery"]
+    assert not fake.mutations
+    readable = replace(PRINCIPAL, scopes=frozenset({"read", "write"}))
+    result, _ = _apply({"checkpoint": True, "changes": [{"op": "write", "path": "x", "base_hash": None, "content": "x"}]}, fake, principal=readable)
+    assert result["recovery"]["next_operation"] == "runtime_status"
+    assert not fake.mutations
+
+
+def test_create_already_exists_refusal_is_a_conflict():
+    fake = FakeWorkspace()
+    fake.raise_on["x"] = HTTPException(status_code=409, detail={"code": "already_exists"})
+    result, _ = _apply({"changes": [{"op": "write", "path": "x", "base_hash": None, "content": "x"}]}, fake)
+    assert _statuses(result) == [("x", "conflict", "already_exists")]
+    assert not fake.mutations
+
+
+def test_rewired_entrypoint_is_reported_once_with_final_hash():
+    class RewiringWorkspace(RecordingWorkspace):
+        async def upsert_workspace_file(self, workspace_id, path, request, user_id, **kwargs):
+            await super().upsert_workspace_file(workspace_id, path, request, user_id, **kwargs)
+            self.files["dashboard/main.ts"] = path
+
+    fake = RewiringWorkspace({"dashboard/main.ts": "initial"})
+    changes = [
+        {"op": "write", "path": path, "base_hash": None, "content": "x", "artifact_type": "module_ts"} for path in ("dashboard/a.tsx", "dashboard/b.tsx")
+    ]
+    result, _ = _apply({"changes": changes}, fake)
+    assert result["touched"] == [
+        {"path": "dashboard/a.tsx", "content_hash": _sha("x")},
+        {"path": "dashboard/main.ts", "content_hash": _sha("dashboard/b.tsx")},
+        {"path": "dashboard/b.tsx", "content_hash": _sha("x")},
+    ]
+    assert sum(path == "dashboard/main.ts" for path, _ in fake.reads) == 2
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_directory_after_uncertain_write_is_not_reported_as_deleted(saved):
+    class DirectoryWorkspace(FakeWorkspace):
+        async def upsert_workspace_file(self, *args, **kwargs):
+            self.read_failures.add("x")
+            raise RuntimeError("uncertain")
+
+        async def get_workspace_file(self, workspace_id, path, user_id, **kwargs):
+            if path in self.read_failures:
+                raise HTTPException(status_code=400, detail="Workspace path is not a regular file")
+            return await super().get_workspace_file(workspace_id, path, user_id, **kwargs)
+
+    result, _ = _apply(
+        {"changes": [{"op": "write", "path": "x", "base_hash": None, "content": "x"}]}, DirectoryWorkspace(), authority=FakeAuthority(is_saved=saved)
+    )
+    assert _statuses(result) == [("x", "unknown", "outcome_unknown")]
+    assert result["touched"] == []
+    assert result["requires_manifest_refresh"]
+
+
+def test_live_data_requested_defaults_false_even_if_read_object_has_field():
+    change = Write(op="write", path="x", base_hash=None, content="x")
+    request = _upsert_request("x", change, SimpleNamespace(live_data_requested=True))
+    assert request.live_data_requested is False
+
+
+@pytest.mark.parametrize("existing,other", [({"dashboard/Main.ts": "x"}, None), ({}, "dashboard/Main.ts"), ({}, "Dashboard/other.ts")])
+def test_implicit_entrypoint_alias_rejected(existing, other):
+    fake = FakeWorkspace(existing)
+    changes = [{"op": "write", "path": "dashboard/widget.tsx", "base_hash": None, "content": "x", "artifact_type": "module_ts"}]
+    if other:
+        changes.append({"op": "write", "path": other, "base_hash": None, "content": "y"})
+    result, _ = _apply({"changes": changes}, fake)
+    assert any(code == "path_alias" for _, _, code in _statuses(result))
+    assert not fake.mutations
+
+
+def test_overdeep_path_is_not_scanned_for_collisions():
+    path = "/".join(["x"] * 1000)
+    fake = FakeWorkspace()
+    with patch.object(_ChangesetRun, "_is_alias", side_effect=AssertionError("overdeep path scanned")):
+        result, _ = _apply({"changes": [{"op": "write", "path": path, "base_hash": None, "content": "x"}]}, fake)
+    assert _statuses(result) == [(path, "rejected", "path_too_deep")]
+    run = _ChangesetRun(PRINCIPAL, "workspace", parse_changeset({"changes": [{"op": "write", "path": path, "base_hash": None, "content": "x"}]}))
+    run.plans[0].fail("rejected", "path_too_deep")
+
+    class RejectScan(dict):
+        def setdefault(self, key, default=None):
+            raise AssertionError("rejected path traversed")
+
+    run.batch_prefixes = RejectScan()
+    run._reject_path_collisions()
+    assert run.plans[0].code == "path_too_deep"
+
+
+@pytest.mark.parametrize("entrypoint", [False, True])
+def test_live_absence_after_mutation_is_indeterminate(entrypoint):
+    class LiveWorkspace(FakeWorkspace):
+        async def upsert_workspace_file(self, workspace_id, path, request, user_id, **kwargs):
+            if entrypoint:
+                await super().upsert_workspace_file(workspace_id, path, request, user_id, **kwargs)
+                self.files.pop("dashboard/main.ts")
+            else:
+                self.files.pop(path)
+                raise RuntimeError("uncertain")
+
+    path = "dashboard/widget.tsx" if entrypoint else "file"
+    fake = LiveWorkspace({"dashboard/main.ts": "old"} if entrypoint else {"file": "old"})
+    change = {"op": "write", "path": path, "base_hash": None if entrypoint else _sha("old"), "content": "x"}
+    if entrypoint:
+        change["artifact_type"] = "module_ts"
+    result, _ = _apply({"changes": [change]}, fake)
+    assert result["results"][0]["status"] == "unknown"
+    assert all(item["content_hash"] is not None for item in result["touched"])
+    assert result["requires_manifest_refresh"]
+
+
+@pytest.mark.parametrize("entrypoint", [False, True])
+@pytest.mark.parametrize("saved", [False, True])
+def test_reobserved_missing_file_depends_on_authority(entrypoint, saved):
+    class MissingWorkspace(FakeWorkspace):
+        async def upsert_workspace_file(self, workspace_id, path, request, user_id, **kwargs):
+            self.files.pop("dashboard/main.ts" if entrypoint else path)
+            raise RuntimeError("uncertain")
+
+    path = "dashboard/widget.tsx" if entrypoint else "file"
+    missing_path = "dashboard/main.ts" if entrypoint else path
+    fake = MissingWorkspace({missing_path: "old"})
+    change = {"op": "write", "path": path, "base_hash": None if entrypoint else _sha("old"), "content": "x"}
+    if entrypoint:
+        change["artifact_type"] = "module_ts"
+    result, _ = _apply({"changes": [change]}, fake, authority=FakeAuthority(is_saved=saved))
+    assert result["results"][0]["status"] == "unknown"
+    assert result["touched"] == ([{"path": missing_path, "content_hash": None}] if saved else [])
+    assert result["requires_manifest_refresh"]
+
+
+@pytest.mark.parametrize("entrypoint", [False, True])
+@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("read_scope", [False, True])
+def test_reobservation_retains_typed_recovery(entrypoint, stale, read_scope):
+    error = RuntimeSessionStale("worker") if stale else HTTPException(status_code=409, detail={"code": "file_authority_changed", "hint": "refresh"})
+
+    class LostWorkspace(FakeWorkspace):
+        async def upsert_workspace_file(self, workspace_id, path, request, user_id, **kwargs):
+            self.read_failures.add("dashboard/main.ts" if entrypoint else path)
+            raise RuntimeError("uncertain")
+
+        async def get_workspace_file(self, workspace_id, path, user_id, **kwargs):
+            if path in self.read_failures:
+                raise error
+            return await super().get_workspace_file(workspace_id, path, user_id, **kwargs)
+
+    path = "dashboard/widget.tsx" if entrypoint else "file"
+    change = {"op": "write", "path": path, "base_hash": None, "content": "x"}
+    if entrypoint:
+        change["artifact_type"] = "module_ts"
+    principal = replace(PRINCIPAL, scopes=frozenset({"write", "read"} if read_scope else {"write"}))
+    result, _ = _apply({"changes": [change, {"op": "write", "path": "later", "base_hash": None, "content": "y"}]}, LostWorkspace(), principal=principal)
+    assert _statuses(result)[0] == (path, "unknown", "outcome_unknown")
+    assert result["recovery"]["code"] == ("runtime_session_stale" if stale else "file_authority_changed")
+    assert result["recovery"]["hint"]
+    if read_scope:
+        assert result["recovery"]["next_operation"] == ("runtime_status" if stale else "files_manifest")
+    else:
+        assert "next_operation" not in result["recovery"]
+    assert result["results"][1]["status"] == "not_attempted"
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_reobservation_recovery_next_operation_requires_read_scope(stale):
+    error = RuntimeSessionStale("worker") if stale else HTTPException(status_code=409, detail={"code": "file_authority_changed", "hint": "refresh"})
+    run = _ChangesetRun(
+        SimpleNamespace(scopes={"read"}), "workspace", parse_changeset({"changes": [{"op": "write", "path": "x", "base_hash": None, "content": "x"}]})
+    )
+    run.mark_authority_failure(error)
+    assert run.recovery and run.recovery["next_operation"] == ("runtime_status" if stale else "files_manifest")
+
+
+def test_partial_rewiring_receipt_has_final_ordered_entrypoint():
+    class PartialWorkspace(FakeWorkspace):
+        async def upsert_workspace_file(self, workspace_id, path, request, user_id, **kwargs):
+            if path.endswith("b.tsx"):
+                self.files["dashboard/main.ts"] = "after failure"
+                raise RuntimeError("uncertain")
+            await super().upsert_workspace_file(workspace_id, path, request, user_id, **kwargs)
+            self.files["dashboard/main.ts"] = "after first"
+
+    fake = PartialWorkspace({"dashboard/main.ts": "initial"})
+    changes = [{"op": "write", "path": f"dashboard/{name}.tsx", "base_hash": None, "content": "x", "artifact_type": "module_ts"} for name in ("a", "b")]
+    result, _ = _apply({"changes": changes}, fake)
+    assert result["touched"] == [
+        {"path": "dashboard/a.tsx", "content_hash": _sha("x")},
+        {"path": "dashboard/main.ts", "content_hash": _sha("after failure")},
+    ]
+    assert result["requires_manifest_refresh"]
 
 
 def test_checkpoint_is_local_only_and_skipped_for_connected_scm_or_no_changes():
@@ -485,8 +700,27 @@ def test_directory_target_is_rejected_before_any_write():
 
     fake.get_workspace_file = observe_directory
     result, _ = _apply({"changes": [{"op": "patch", "path": "docs", "base_hash": _sha("x"), "edits": [{"old": "a", "new": "b"}]}]}, fake)
-    assert _statuses(result) == [("docs", "rejected", "directory_target")]
+    assert _statuses(result) == [("docs", "unknown", "directory_target")]
+    assert result["requires_manifest_refresh"]
     assert fake.mutations == []
+
+
+@pytest.mark.parametrize("paths", [("a", "a/b"), ("a/b", "a"), ("a", "a")])
+def test_batch_overlap_is_rejected_without_mutation(paths):
+    changes = [{"op": "write", "path": path, "base_hash": None, "content": "x"} for path in paths]
+    fake = FakeWorkspace()
+    result, _ = _apply({"changes": changes}, fake)
+    assert any(code == "path_overlap" for _, _, code in _statuses(result))
+    assert not fake.mutations
+
+
+def test_authority_changed_during_preflight_preserves_code():
+    fake = FakeWorkspace()
+    fake.get_workspace_file = AsyncMock(
+        side_effect=HTTPException(status_code=409, detail={"code": "file_authority_changed", "message": "changed", "hint": "refresh"})
+    )
+    result, _ = _apply({"changes": [{"op": "write", "path": "x", "base_hash": None, "content": "x"}]}, fake)
+    assert _statuses(result) == [("x", "not_attempted", "file_authority_changed")]
 
 
 def test_dispatch_routes_files_apply_through_the_executor_under_normal_policy():

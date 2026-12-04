@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import cast
 from unittest import mock
 
-from ragtime.userspace import sqlite_inspector
+from ragtime.userspace import sqlite_inspector, sqlite_runtime
 from ragtime.userspace.service import UserSpaceService
 
 
@@ -25,7 +25,11 @@ class _RestoreService:
 class GuardedRestoreTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.files = Path(self.temp.name) / "files"
+        self.files = Path(self.temp.name) / "_userspace" / "workspaces" / "workspace" / "files"
+        self.settings_patch = mock.patch.object(sqlite_runtime.settings, "index_data_path", self.temp.name)
+        self.runtime_patch = mock.patch.object(sqlite_runtime, "runtime_manager_enabled", return_value=False)
+        self.settings_patch.start()
+        self.runtime_patch.start()
         self.db = self.files / ".ragtime" / "db" / "app.sqlite3"
         self.db.parent.mkdir(parents=True)
         with sqlite3.connect(self.db) as connection:
@@ -34,11 +38,14 @@ class GuardedRestoreTests(unittest.IsolatedAsyncioTestCase):
         self.service = _RestoreService(self.files)
 
     async def asyncTearDown(self) -> None:
+        self.runtime_patch.stop()
+        self.settings_patch.stop()
         self.temp.cleanup()
 
     def _history(self):
         return mock.Mock(
             runtime_history_active=mock.AsyncMock(return_value=False),
+            runtime_history_cutover_in_progress=mock.AsyncMock(return_value=False),
             capture_workspace_databases=mock.AsyncMock(return_value=[]),
         )
 
@@ -48,7 +55,8 @@ class GuardedRestoreTests(unittest.IsolatedAsyncioTestCase):
         @asynccontextmanager
         async def access(workspace_id: str, *, maintenance: bool = False):
             nonlocal released
-            yield self.files
+            async with sqlite_runtime.sqlite_workspace_access(workspace_id, maintenance=maintenance) as files:
+                yield files
             released = True
 
         with (
@@ -71,8 +79,9 @@ class GuardedRestoreTests(unittest.IsolatedAsyncioTestCase):
         async def access(workspace_id: str, *, maintenance: bool = False):
             nonlocal released
             try:
-                yield self.files
-            except OSError:
+                async with sqlite_runtime.sqlite_workspace_access(workspace_id, maintenance=maintenance) as files:
+                    yield files
+            except sqlite_runtime.LegacyRestoreReceiptError:
                 raise
             else:
                 released = True
@@ -80,9 +89,9 @@ class GuardedRestoreTests(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch("ragtime.userspace.service.sqlite_workspace_access", access),
             mock.patch("ragtime.userspace.sqlite_history.get_sqlite_history_service", return_value=self._history()),
-            mock.patch("runtime.core.secure_files.publish_regular_file", side_effect=OSError("publish failed")),
+            mock.patch("ragtime.userspace.sqlite_runtime.publish_regular_file", side_effect=OSError("publish failed")),
         ):
-            with self.assertRaisesRegex(OSError, "publish failed"):
+            with self.assertRaises(sqlite_runtime.LegacyRestoreReceiptError):
                 async with UserSpaceService._guarded_code_restore(cast(UserSpaceService, self.service), "workspace"):
                     pass
         self.assertFalse(released)
@@ -104,7 +113,8 @@ class GuardedRestoreTests(unittest.IsolatedAsyncioTestCase):
 
         @asynccontextmanager
         async def access(workspace_id: str, *, maintenance: bool = False):
-            yield self.files
+            async with sqlite_runtime.sqlite_workspace_access(workspace_id, maintenance=maintenance) as files:
+                yield files
 
         with (
             mock.patch("ragtime.userspace.service.sqlite_workspace_access", access),

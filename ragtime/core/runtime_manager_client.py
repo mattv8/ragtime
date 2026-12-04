@@ -213,7 +213,7 @@ async def runtime_manager_request(
     retry_safe: bool = True,
     allow_list_response: bool = False,
     surface_error_status: bool = False,
-    classify_session_stale: bool = False,
+    classify_session_and_job_misses: bool = False,
     unavailable_detail_prefix: str = "Runtime manager unavailable",
     request_failed_detail_prefix: str = "Runtime manager request failed",
 ) -> Any:
@@ -259,8 +259,23 @@ async def runtime_manager_request(
 
         if response.status_code >= 400:
             origin = _missing_session_origin(response)
-            if classify_session_stale and origin is not None and _is_session_operation(method, path):
+            if classify_session_and_job_misses and origin is not None and _is_session_operation(method, path):
                 raise RuntimeSessionStale(origin)
+            job_path = urlsplit(path).path
+            if (
+                classify_session_and_job_misses
+                and response.status_code == 404
+                and (
+                    (method.upper() == "GET" and re.fullmatch(r"/sessions/[^/]+/exec-jobs/[^/]+", job_path))
+                    or (method.upper() == "POST" and re.fullmatch(r"/sessions/[^/]+/exec-jobs/[^/]+/cancel", job_path))
+                )
+            ):
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = None
+                if isinstance(body, dict) and body.get("detail") == "Execution job not found":
+                    raise HTTPException(status_code=404, detail={"code": "exec_job_not_found", "message": "Execution job not found"})
             body_preview = response.text[:256]
             if surface_error_status and 400 <= response.status_code < 500:
                 raise HTTPException(status_code=response.status_code, detail=body_preview or "Runtime manager request rejected")

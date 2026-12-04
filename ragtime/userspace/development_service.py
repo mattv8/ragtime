@@ -12,7 +12,9 @@ import hashlib
 import json
 import posixpath
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from fastapi import HTTPException
@@ -33,7 +35,7 @@ from ragtime.rag.components import RAGComponents, rag
 from ragtime.tools.filesystem_indexer import search_filesystem_index
 from ragtime.userspace.agent_read_service import agent_read_service
 from ragtime.userspace.development_access import DevelopmentPrincipal
-from ragtime.userspace.development_changesets import MAX_STAGED_BYTES, STAGED_LIMITS, apply_changeset, count_matches
+from ragtime.userspace.development_changesets import INLINE_LIMITS, MAX_STAGED_BYTES, STAGED_LIMITS, Changeset, apply_changeset, count_matches
 from ragtime.userspace.development_management import MANAGEMENT_OPERATIONS, execute_management_operation, management_operation_visible
 from ragtime.userspace.development_transfer import TransferError, TransferRejected, get_transfer_service
 from ragtime.userspace.instruction_bundle import build_instruction_bundle
@@ -42,9 +44,11 @@ from ragtime.userspace.models import ExecuteComponentRequest, UpsertWorkspaceFil
 from ragtime.userspace.planning_service import planning_service
 from ragtime.userspace.service import (
     _DEVELOPMENT_SERVER_LANE_TIMEOUT_MARGIN_SECONDS,
+    _USERSPACE_PREVIEW_ENTRY_PATH,
     _USPACE_DEVELOPMENT_SERVER_LANE_TOOL_TYPES,
     _USPACE_EXEC_BROWSER_SUPPORTED_TOOL_TYPES,
     _USPACE_RUNTIME_BRIDGE_SUPPORTED_TOOL_TYPES,
+    _requires_entrypoint_wiring,
     userspace_service,
 )
 from ragtime.userspace.templates.ragtime_mirror import is_excluded as mirror_excludes_path
@@ -56,6 +60,32 @@ def _schema(properties: dict[str, Any], required: list[str] | None = None) -> di
     if required:
         result["required"] = required
     return result
+
+
+def _changeset_schema() -> dict[str, Any]:
+    model = Changeset.model_json_schema()
+    definitions = model["$defs"]
+    variants = model["properties"]["changes"]["items"]["oneOf"]
+    items = {"type": "object", "oneOf": [definitions[variant["$ref"].rsplit("/", 1)[-1]] for variant in variants]}
+    return _schema(
+        {
+            "changes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": INLINE_LIMITS.changes,
+                "items": items,
+                "description": f"Inline changes, at most {INLINE_LIMITS.changes} and {INLINE_LIMITS.bytes} bytes.",
+            },
+            "staged_id": {
+                "type": "string",
+                "description": f"Staged changeset from transfer_stage_create, at most {STAGED_LIMITS.changes} changes and {STAGED_LIMITS.bytes} bytes.",
+            },
+            "checkpoint": {"type": "boolean"},
+        }
+    ) | {
+        "$defs": definitions,
+        "oneOf": [{"required": ["changes"], "not": {"required": ["staged_id"]}}, {"required": ["staged_id"], "not": {"required": ["changes"]}}],
+    }
 
 
 def _file_schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -124,11 +154,35 @@ def _observation_unavailable(acknowledged: Any) -> Any:
     return {**acknowledged, "observation_code": "observation_unavailable"} if isinstance(acknowledged, dict) else acknowledged
 
 
+PATH_LOCK_TIMEOUT_SECONDS = 10.0
+EXEC_RESPONSE_MARGIN_SECONDS = 0.25
+_exec_deadline: ContextVar[float | None] = ContextVar("development_exec_deadline", default=None)
+
+
+@asynccontextmanager
+async def _file_mutation_locks(workspace_id: str, paths: list[str]) -> AsyncIterator[None]:
+    async with AsyncExitStack() as stack:
+        deadline = asyncio.get_running_loop().time() + PATH_LOCK_TIMEOUT_SECONDS
+        try:
+            locks = await asyncio.wait_for(
+                userspace_service._get_workspace_file_mutation_locks(workspace_id, sorted(set(paths))),
+                timeout=max(0, deadline - asyncio.get_running_loop().time()),
+            )
+            for lock in locks:
+                async with asyncio.timeout(max(0, deadline - asyncio.get_running_loop().time())):
+                    await lock.acquire()
+                stack.callback(lock.release)
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=503, detail={"code": "workspace_busy"}) from None
+        yield
+
+
 async def _with_file_authority(workspace_id: str, call: Callable[[], Awaitable[Any]]) -> Any:
-    """Read under the workspace file authority; never nest it around a mutation."""
+    """Execute under the workspace file authority."""
     from ragtime.userspace.runtime_service import userspace_runtime_service  # inline-import: keep
 
     async with userspace_runtime_service.workspace_file_authority(workspace_id):
+        # Tasks spawned here inherit the authority context and must not outlive the pin.
         return await call()
 
 
@@ -205,25 +259,16 @@ _OPERATIONS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
         "files_apply",
         "Apply a strict batch of file writes, patches, deletes and moves; each carries its base_hash and results are reported per path. Pass inline changes or a staged_id from transfer_stage_create, never both.",
         "write",
-        _schema(
-            {
-                "changes": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 200,
-                    "items": {"type": "object"},
-                    "description": "Inline changes, at most 200 and 5 MiB.",
-                },
-                "staged_id": {"type": "string", "description": "Staged changeset from transfer_stage_create, at most 1000 changes and 25 MiB."},
-                "checkpoint": {"type": "boolean"},
-            },
-        ),
+        _changeset_schema(),
     ),
     (
         "transfer_stage_create",
         "Create a single-use upload ticket for one changeset JSON body of the given sha256 and byte size. PUT the exact bytes to the relative path with the grant header, then pass staged_id to files_apply.",
         "write",
-        _schema({"sha256": {"type": "string"}, "bytes": {"type": "integer"}}, ["sha256", "bytes"]),
+        _schema(
+            {"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "bytes": {"type": "integer", "minimum": 1, "maximum": MAX_STAGED_BYTES}},
+            ["sha256", "bytes"],
+        ),
     ),
     (
         "files_export",
@@ -239,7 +284,12 @@ _OPERATIONS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
             {"query": {"type": "string"}, "mode": {"type": "string", "enum": ["semantic", "symbols", "hybrid"]}, "max_results": {"type": "integer"}}, ["query"]
         ),
     ),
-    ("snapshot_create", "Create a workspace snapshot.", "write", _schema({"message": {"type": "string"}})),
+    (
+        "snapshot_create",
+        "Create a workspace snapshot; returns 503 busy when the authority fence is unavailable.",
+        "write",
+        _schema({"message": {"type": "string"}}),
+    ),
     ("snapshots_list", "List workspace snapshots.", "read", _schema({})),
     ("snapshot_restore", "Restore a snapshot.", "write", _schema({"snapshot_id": {"type": "string"}}, ["snapshot_id"])),
     ("validate", "Validate current workspace file and entrypoint state.", "read", _schema({})),
@@ -625,6 +675,8 @@ class DevelopmentService:
             except UnicodeEncodeError:
                 skipped.append({"path": entry.path, "reason": "binary"})
                 continue
+            if len(raw) > EXPORT_FILE_MAX_BYTES:
+                raise HTTPException(status_code=413, detail="Export file exceeds effective per-file limit")
             if b"\0" in raw:
                 skipped.append({"path": entry.path, "reason": "binary"})
                 continue
@@ -1011,7 +1063,18 @@ class DevelopmentService:
     async def _exec(self, principal: DevelopmentPrincipal, workspace_id: str, action: str, args: dict[str, Any]) -> Any:
         from ragtime.userspace.runtime_service import userspace_runtime_service
 
-        session = await userspace_runtime_service.get_runtime_session(workspace_id, principal.user_id)
+        started = asyncio.get_running_loop().time()
+        try:
+            deadline = _exec_deadline.get()
+            if deadline is None:
+                proxy_timeout = await asyncio.wait_for(get_http_proxy_safe_timeout_seconds(), timeout=0.25)
+                deadline = started + max(0, int(proxy_timeout) - 5)
+            session = await asyncio.wait_for(
+                userspace_runtime_service.get_runtime_session(workspace_id, principal.user_id),
+                timeout=max(0, deadline - asyncio.get_running_loop().time()),
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="Exec setup timed out") from None
         active = session.session
         if not active:
             raise HTTPException(status_code=404, detail={"code": "runtime_not_running", "message": "No active runtime session"})
@@ -1019,17 +1082,18 @@ class DevelopmentService:
         wait = args.get("wait_seconds", 0)
         if not isinstance(wait, int) or isinstance(wait, bool) or wait < 0 or wait > 55:
             raise HTTPException(status_code=422, detail="wait_seconds must be between 0 and 55")
-        if wait:
-            wait = min(wait, max(0, int(await get_http_proxy_safe_timeout_seconds()) - 5))
         if action == "exec_start":
             from ragtime.core.app_settings import get_app_settings
             from ragtime.core.userspace_limits import resolve_userspace_exec_timeout
 
             try:
-                timeout_seconds = resolve_userspace_exec_timeout(await get_app_settings(), args.get("timeout_seconds"))
+                app_settings = await asyncio.wait_for(get_app_settings(), timeout=max(0, deadline - asyncio.get_running_loop().time()))
+                timeout_seconds = resolve_userspace_exec_timeout(app_settings, args.get("timeout_seconds"))
+            except asyncio.TimeoutError:
+                raise HTTPException(status_code=504, detail="Exec setup timed out") from None
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-            created = await userspace_runtime_service._runtime_manager_request(
+            create_request = userspace_runtime_service._runtime_manager_request(
                 "POST",
                 f"/sessions/{provider}/exec-jobs",
                 json_payload={
@@ -1042,22 +1106,42 @@ class DevelopmentService:
                 },
                 retry_safe=False,
             )
+            try:
+                created = await asyncio.wait_for(create_request, timeout=max(0, deadline - EXEC_RESPONSE_MARGIN_SECONDS - asyncio.get_running_loop().time()))
+            except asyncio.TimeoutError:
+                raise HTTPException(status_code=504, detail="Exec job creation timed out; its outcome is unknown") from None
             if not wait or created.get("status") not in {"running", "pending", "queued"}:
                 return created
-            return await self._wait_for_exec(userspace_runtime_service, provider, created["id"], 0, 16384, wait, initial=created)
+            remaining = min(wait, max(0, deadline - EXEC_RESPONSE_MARGIN_SECONDS - asyncio.get_running_loop().time()))
+            return await self._wait_for_exec(userspace_runtime_service, provider, created["id"], 0, 16384, remaining, initial=created)
         suffix = "exec-jobs" if action == "exec_list" else f"exec-jobs/{args['job_id']}"
         if action == "exec_cancel":
-            return await userspace_runtime_service._runtime_manager_request("POST", f"/sessions/{provider}/{suffix}/cancel", retry_safe=False)
+            try:
+                return await asyncio.wait_for(
+                    userspace_runtime_service._runtime_manager_request("POST", f"/sessions/{provider}/{suffix}/cancel", retry_safe=False),
+                    timeout=max(0, deadline - asyncio.get_running_loop().time()),
+                )
+            except asyncio.TimeoutError:
+                raise HTTPException(status_code=504, detail="Exec cancellation timed out; its outcome is unknown") from None
         if action == "exec_get":
             cursor = int(args.get("cursor", 0))
             limit = int(args.get("limit", 16384))
             if wait:
-                return await self._wait_for_exec(userspace_runtime_service, provider, args["job_id"], cursor, limit, wait)
+                remaining = min(wait, max(0, deadline - asyncio.get_running_loop().time()))
+                if not remaining:
+                    raise HTTPException(status_code=504, detail="Exec job read timed out")
+                return await self._wait_for_exec(userspace_runtime_service, provider, args["job_id"], cursor, limit, remaining)
             suffix += f"?cursor={cursor}&limit={limit}"
-        return await userspace_runtime_service._runtime_manager_request("GET", f"/sessions/{provider}/{suffix}", allow_list_response=action == "exec_list")
+        try:
+            return await asyncio.wait_for(
+                userspace_runtime_service._runtime_manager_request("GET", f"/sessions/{provider}/{suffix}", allow_list_response=action == "exec_list"),
+                timeout=max(0, deadline - asyncio.get_running_loop().time()),
+            )
+        except asyncio.TimeoutError:
+            raise HTTPException(status_code=504, detail="Exec job read timed out") from None
 
     @staticmethod
-    async def _wait_for_exec(runtime: Any, provider: str | None, job_id: str, cursor: int, limit: int, wait: int, *, initial: Any = None) -> Any:
+    async def _wait_for_exec(runtime: Any, provider: str | None, job_id: str, cursor: int, limit: int, wait: float, *, initial: Any = None) -> Any:
         deadline = asyncio.get_running_loop().time() + wait
         result = initial
         path = f"/sessions/{provider}/exec-jobs/{job_id}?cursor={cursor}&limit={limit}"
@@ -1082,6 +1166,24 @@ class DevelopmentService:
 
     async def execute(self, principal: DevelopmentPrincipal, workspace_id: str, operation: str, arguments: dict[str, Any] | None = None) -> Any:
         """Guard development inputs before side effects and outputs before release."""
+        if operation.startswith("exec_"):
+            started = asyncio.get_running_loop().time()
+            try:
+                timeout = await asyncio.wait_for(get_http_proxy_safe_timeout_seconds(), timeout=0.25)
+                deadline = started + max(0, int(timeout) - 5)
+                token = _exec_deadline.set(deadline)
+                try:
+                    return await asyncio.wait_for(
+                        self._execute_with_protection(principal, workspace_id, operation, arguments),
+                        timeout=max(0, deadline - asyncio.get_running_loop().time()),
+                    )
+                finally:
+                    _exec_deadline.reset(token)
+            except asyncio.TimeoutError:
+                raise HTTPException(status_code=504, detail="Exec operation timed out; its outcome may be unknown") from None
+        return await self._execute_with_protection(principal, workspace_id, operation, arguments)
+
+    async def _execute_with_protection(self, principal: DevelopmentPrincipal, workspace_id: str, operation: str, arguments: dict[str, Any] | None) -> Any:
         # HTTP calls have no pre-bound context. MCP dispatch does, and must
         # retain its trusted route identity rather than replacing it.
         if content_protection_service.current_context() is None:
@@ -1179,13 +1281,16 @@ class DevelopmentService:
                 raise HTTPException(status_code=404, detail="Operation is not authorized")
             return contract
         if operation == "files_list":
-            return await planning_service.list_files(
+            return await _with_file_authority(
                 workspace_id,
-                principal.user_id,
-                prefix=str(args.get("prefix", "")),
-                offset=int(args.get("offset", 0)),
-                limit=int(args.get("limit", 200)),
-                developer_full_inventory=True,
+                lambda: planning_service.list_files(
+                    workspace_id,
+                    principal.user_id,
+                    prefix=str(args.get("prefix", "")),
+                    offset=int(args.get("offset", 0)),
+                    limit=int(args.get("limit", 200)),
+                    developer_full_inventory=True,
+                ),
             )
         if operation == "files_manifest":
             return await _with_file_authority(workspace_id, lambda: self._files_manifest(principal, workspace_id, args))
@@ -1205,13 +1310,22 @@ class DevelopmentService:
         if operation == "files_apply":
             return await self._files_apply(principal, workspace_id, args)
         if operation in {"file_write", "file_patch", "file_delete"}:
+            from ragtime.userspace.runtime_service import userspace_runtime_service
+
             normalized_path = userspace_service._normalize_workspace_relative_path(args["path"])
-            lock = await userspace_service._get_workspace_file_mutation_lock(workspace_id, normalized_path)
-            async with lock:
+            paths = [normalized_path]
+            if operation != "file_delete" and _requires_entrypoint_wiring(normalized_path, "module_ts"):
+                paths.append(_USERSPACE_PREVIEW_ENTRY_PATH)
+            async with (
+                userspace_runtime_service.workspace_file_authority(workspace_id),
+                _file_mutation_locks(workspace_id, paths),
+            ):
                 current_content: str | None = None
                 existing_file = None
                 try:
-                    current_file = await userspace_service.get_workspace_file(workspace_id, args["path"], principal.user_id, is_admin=principal.is_admin)
+                    current_file = await userspace_service.get_workspace_file(
+                        workspace_id, args["path"], principal.user_id, is_admin=principal.is_admin, initialize_git=False
+                    )
                     current_content = current_file.content
                     existing_file = current_file
                 except HTTPException as exc:
@@ -1257,7 +1371,10 @@ class DevelopmentService:
                 max_chars_per_result=1200,
             )
         if operation == "snapshot_create":
-            return (await userspace_service.create_snapshot(workspace_id, principal.user_id, str(args.get("message") or "Snapshot"))).model_dump()
+            snapshot = await _with_file_authority(
+                workspace_id, lambda: userspace_service.create_snapshot(workspace_id, principal.user_id, str(args.get("message") or "Snapshot"))
+            )
+            return snapshot.model_dump()
         if operation == "snapshots_list":
             return {"snapshots": [item.model_dump() for item in await userspace_service.list_snapshots(workspace_id, principal.user_id)]}
         if operation == "snapshot_restore":

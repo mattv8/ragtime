@@ -338,6 +338,15 @@ export function UserSpaceArtifactPreview({
     [sandboxFlags],
   );
 
+  if (!workspaceId && !shareToken && !(ownerUsername && shareSlug)) {
+    return (
+      <div id="userspace-preview-no-workspace" className="userspace-preview-card">
+        <h4>No workspace selected</h4>
+        <p>Select or create a workspace to see its preview here.</p>
+      </div>
+    );
+  }
+
   if (runtimeAuthorizationPending) {
     return (
       <div className="userspace-preview-card">

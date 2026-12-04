@@ -136,7 +136,20 @@
 .userspace-connect-agent .coding-agent-setup-client-picker [aria-pressed='true'] {
   border-color: var(--color-primary);
   background: var(--color-primary-light);
-  color: var(--color-primary);
+}
+
+:root:not([data-theme-pack='modern'])
+  .userspace-connect-agent
+  .coding-agent-setup-client-picker
+  [aria-pressed='true'] {
+  color: var(--color-text-primary);
+  font-weight: 600;
+}
+
+[data-theme-pack='modern']
+  .userspace-connect-agent
+  .coding-agent-client-btn:not([aria-pressed='true']) {
+  border: 1px solid var(--color-control-border);
 }
 
 .userspace-connect-agent .coding-agent-setup-guide-copy,
@@ -161,6 +174,11 @@
   border-radius: var(--radius-sm);
   background: var(--color-warning-light);
   color: var(--color-text-primary);
+}
+
+.userspace-connect-agent [data-guide-note-tone='info'] .coding-agent-guide-note {
+  border-color: var(--color-info-border);
+  background: var(--color-info-light);
 }
 
 .userspace-connect-agent .coding-agent-guide-section {
@@ -315,8 +333,17 @@
 }
 
 @media (pointer: coarse) {
-  .userspace-connect-agent .coding-agent-client-btn {
+  .userspace-connect-agent
+    :is(
+      .coding-agent-client-btn,
+      .btn,
+      .coding-agent-skill-pack-toggle,
+      .coding-agent-guide-alternative > summary
+    ) {
     min-height: 2.75rem;
+  }
+  .userspace-connect-agent .btn.btn-icon {
+    min-width: 2.75rem;
   }
 }
 
@@ -364,6 +391,10 @@
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
 }
+.userspace-connect-agent .coding-agent-skill-pack-heading {
+  margin: 0;
+  font: inherit;
+}
 .userspace-connect-agent .coding-agent-skill-pack-toggle {
   display: flex;
   flex-wrap: wrap;
@@ -401,68 +432,8 @@
   background: var(--color-surface-hover);
 }
 
-:root:not([data-theme-pack='modern'])
-  .userspace-connect-agent
-  .coding-agent-skill-pack
-  .coding-agent-client-btn[aria-pressed='true'] {
-  color: var(--color-text-primary);
-}
-
 :root:not([data-theme-pack]) .userspace-connect-agent .coding-agent-skill-pack .badge-muted {
   color: var(--color-text-primary);
-}
-
-:root:not([data-theme-pack])[data-theme='dark']
-  .userspace-connect-agent
-  .coding-agent-skill-pack-action
-  .btn-primary,
-[data-theme-pack='serif'][data-theme='light']
-  .userspace-connect-agent
-  .coding-agent-skill-pack-action
-  .btn-primary {
-  --skill-pack-button-dark: var(--color-text-primary);
-  background: color-mix(
-    in srgb,
-    var(--color-primary) var(--skill-pack-button-mix, 75%),
-    var(--skill-pack-button-dark)
-  );
-}
-
-:root:not([data-theme-pack])[data-theme='dark']
-  .userspace-connect-agent
-  .coding-agent-skill-pack-action
-  .btn-primary {
-  --skill-pack-button-dark: var(--color-bg-primary);
-  color: var(--color-primary-text);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme-pack]):not([data-theme='light'])
-    .userspace-connect-agent
-    .coding-agent-skill-pack-action
-    .btn-primary {
-    --skill-pack-button-dark: var(--color-bg-primary);
-    color: var(--color-primary-text);
-    background: color-mix(
-      in srgb,
-      var(--color-primary) var(--skill-pack-button-mix, 75%),
-      var(--skill-pack-button-dark)
-    );
-  }
-}
-
-@media (prefers-color-scheme: light) {
-  [data-theme-pack='serif']:not([data-theme='dark'])
-    .userspace-connect-agent
-    .coding-agent-skill-pack-action
-    .btn-primary {
-    --skill-pack-button-dark: var(--color-text-primary);
-    background: color-mix(
-      in srgb,
-      var(--color-primary) var(--skill-pack-button-mix, 75%),
-      var(--skill-pack-button-dark)
-    );
-  }
 }
 
 .userspace-connect-agent .coding-agent-skill-pack .btn[aria-disabled='true'] {
@@ -470,11 +441,11 @@
   border-style: dashed;
 }
 
-.userspace-connect-agent
-  .coding-agent-skill-pack-action
-  .btn-primary:hover:not([aria-disabled='true']) {
-  --skill-pack-button-mix: 65%;
+.userspace-connect-agent .coding-agent-skill-pack .coding-agent-client-btn[aria-disabled='true'] {
+  cursor: not-allowed;
+  border-style: solid;
 }
+
 .userspace-connect-agent .coding-agent-skill-pack-hint {
   color: var(--color-text-secondary);
   font-size: var(--text-xs);
@@ -492,6 +463,9 @@
 .userspace-connect-agent .coding-agent-skill-pack-body p {
   margin: 0;
   overflow-wrap: anywhere;
+}
+.userspace-connect-agent .coding-agent-skill-pack-body[data-skill-pack-open='false'] {
+  padding-block: 0;
 }
 .userspace-connect-agent .coding-agent-skill-pack-profile {
   display: grid;
@@ -530,6 +504,22 @@
   gap: var(--space-sm);
   min-width: 0;
 }
+.userspace-connect-agent .coding-agent-skill-pack-action .btn {
+  display: inline-flex;
+  gap: var(--space-xs);
+}
+.userspace-connect-agent
+  .coding-agent-skill-pack-action
+  .btn-primary
+  .userspace-toolbar-live-spinner {
+  border-color: color-mix(in srgb, currentColor 35%, transparent);
+  border-top-color: currentColor;
+}
+@media (prefers-reduced-motion: reduce) {
+  .userspace-connect-agent .coding-agent-skill-pack-action .userspace-toolbar-live-spinner {
+    animation: none;
+  }
+}
 .userspace-connect-agent .coding-agent-skill-pack-filename {
   min-width: 0;
   color: var(--color-text-secondary);
@@ -543,19 +533,13 @@
   gap: var(--space-xs);
   color: var(--color-text-primary);
   font-size: var(--text-xs);
+  margin: 0;
 }
 .userspace-connect-agent .coding-agent-skill-pack-status:empty {
   margin-block-end: calc(var(--space-sm) * -1);
 }
 .userspace-connect-agent .coding-agent-skill-pack-status-icon {
   color: var(--color-success);
-  font-weight: 700;
-}
-.userspace-connect-agent .coding-agent-skill-pack-loading {
-  display: flex;
-  align-items: center;
-  gap: var(--space-sm);
-  font-size: var(--text-xs);
 }
 .userspace-connect-agent .coding-agent-skill-pack-error {
   display: grid;
@@ -595,12 +579,6 @@
   }
   .userspace-connect-agent .coding-agent-skill-pack-action .btn {
     width: 100%;
-  }
-}
-@media (pointer: coarse) {
-  .userspace-connect-agent .coding-agent-skill-pack-toggle,
-  .userspace-connect-agent .coding-agent-skill-pack .btn {
-    min-height: 2.75rem;
   }
 }
 [data-theme-pack='modern'] .userspace-connect-agent .coding-agent-skill-pack {

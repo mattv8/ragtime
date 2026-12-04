@@ -4,6 +4,7 @@ import { api } from '@/api';
 import type { WorkspaceDevelopmentCredential } from '@/types';
 import { DeleteConfirmButton } from '../DeleteConfirmButton';
 import { InlineCopyButton } from './InlineCopyButton';
+import { MiniLoadingSpinner } from './MiniLoadingSpinner';
 import {
   CODING_AGENT_CLIENTS,
   type CodingAgentClientId,
@@ -20,6 +21,7 @@ interface ConnectYourAgentPanelProps {
 }
 
 type SetupStep = 'create' | 'connect' | 'start';
+const PREVIEW_TOKEN_PLACEHOLDER = '‹credential included when you copy›';
 
 function getErrorMessage(reason: unknown, fallback: string): string {
   return reason instanceof Error ? reason.message : fallback;
@@ -204,6 +206,10 @@ export function ConnectYourAgentPanel({
   const [scopes, setScopes] = useState<string[]>(['read', 'write', 'exec']);
   const [expiration, setExpiration] = useState<CredentialExpirationValue>('none');
   const [loading, setLoading] = useState(false);
+  const [listState, setListState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [listError, setListError] = useState('');
+  const listRequestRef = useRef(0);
+  const credentialsHeadingRef = useRef<HTMLHeadingElement>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedClientId, setSelectedClientId] = useState<CodingAgentClientId>('opencode');
@@ -241,8 +247,25 @@ export function ConnectYourAgentPanel({
     [isCurrentContext, workspaceId],
   );
 
+  const loadCredentials = useCallback(() => {
+    const request = ++listRequestRef.current;
+    setListState('loading');
+    void api
+      .listWorkspaceDevelopmentCredentials(workspaceId)
+      .then((items) => {
+        if (request !== listRequestRef.current || !isCurrentContext(workspaceId)) return;
+        setCredentials(items);
+        setShowCreateForm(items.length === 0);
+        setListState('ready');
+      })
+      .catch((reason) => {
+        if (request !== listRequestRef.current || !isCurrentContext(workspaceId)) return;
+        setListError(getErrorMessage(reason, 'Failed to load credentials'));
+        setListState('error');
+      });
+  }, [workspaceId, isCurrentContext]);
+
   useEffect(() => {
-    let cancelled = false;
     setCredentials([]);
     setToken(null);
     setTokenCredentialId(null);
@@ -256,27 +279,12 @@ export function ConnectYourAgentPanel({
     setExpiration('none');
     if (!canManage) return;
 
-    setLoading(true);
-    void api
-      .listWorkspaceDevelopmentCredentials(workspaceId)
-      .then((items) => {
-        if (!cancelled && isCurrentContext(workspaceId)) {
-          setCredentials(items);
-          setShowCreateForm(items.length === 0);
-        }
-      })
-      .catch((reason) => {
-        if (!cancelled && isCurrentContext(workspaceId)) {
-          setError(getErrorMessage(reason, 'Failed to load credentials'));
-        }
-      })
-      .finally(() => {
-        if (!cancelled && isCurrentContext(workspaceId)) setLoading(false);
-      });
+    loadCredentials();
+    const listRequests = listRequestRef;
     return () => {
-      cancelled = true;
+      listRequests.current++;
     };
-  }, [canManage, isCurrentContext, workspaceId]);
+  }, [canManage, loadCredentials, workspaceId]);
 
   useEffect(() => {
     const workspaceChanged = selectedWorkspaceRef.current !== workspaceId;
@@ -448,11 +456,15 @@ export function ConnectYourAgentPanel({
             isOptional={selectedClientId === 'claude-desktop' || selectedClientId === 'chatgpt'}
           >
             <section
+              id={`workspace-agent-credentials-${workspaceId}`}
               className="userspace-connect-agent-section"
               aria-label="Development credentials"
+              aria-busy={listState === 'loading'}
             >
               <div className="userspace-connect-agent-section-header">
-                <h4>Development credentials</h4>
+                <h4 ref={credentialsHeadingRef} tabIndex={-1}>
+                  Development credentials
+                </h4>
                 {!showCreateForm && (
                   <button
                     type="button"
@@ -470,6 +482,34 @@ export function ConnectYourAgentPanel({
                 )}
               </div>
 
+              {listState === 'loading' && (
+                <p
+                  id={`workspace-agent-credentials-status-${workspaceId}`}
+                  className="userspace-connect-agent-status"
+                  role="status"
+                >
+                  <MiniLoadingSpinner ariaHidden /> Loading credentials…
+                </p>
+              )}
+              {listState === 'error' && (
+                <div
+                  id={`workspace-agent-credentials-error-${workspaceId}`}
+                  className="error-message"
+                  role="alert"
+                >
+                  Couldn't load credentials. {listError}{' '}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      credentialsHeadingRef.current?.focus();
+                      loadCredentials();
+                    }}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
               {showCreateForm && (
                 <div
                   id={`workspace-agent-create-${workspaceId}`}
@@ -506,7 +546,7 @@ export function ConnectYourAgentPanel({
                       id={`workspace-agent-name-${workspaceId}`}
                       type="text"
                       value={name}
-                      disabled={loading}
+                      disabled={loading || listState === 'loading'}
                       onChange={(event) => setName(event.target.value)}
                     />
                   </div>
@@ -527,7 +567,7 @@ export function ConnectYourAgentPanel({
                             type="button"
                             className="btn btn-secondary btn-sm"
                             aria-pressed={scopes.join(',') === preset.scopes.join(',')}
-                            disabled={loading}
+                            disabled={loading || listState === 'loading'}
                             onClick={() => setScopes([...preset.scopes])}
                           >
                             {preset.label}
@@ -544,7 +584,7 @@ export function ConnectYourAgentPanel({
                         id={`workspace-agent-expiration-${workspaceId}`}
                         className="userspace-credential-expiration"
                         value={expiration}
-                        disabled={loading}
+                        disabled={loading || listState === 'loading'}
                         onChange={(event) => {
                           if (isCredentialExpirationValue(event.target.value)) {
                             setExpiration(event.target.value);
@@ -563,12 +603,25 @@ export function ConnectYourAgentPanel({
                     <button
                       type="button"
                       className="btn btn-primary"
-                      disabled={loading}
+                      disabled={loading || listState !== 'ready'}
+                      aria-describedby={
+                        listState !== 'ready'
+                          ? `workspace-agent-create-reason-${workspaceId}`
+                          : undefined
+                      }
                       onClick={createCredential}
                     >
                       {isCreating ? 'Creating credential…' : 'Create credential and continue'}
                     </button>
                   </footer>
+                  {listState !== 'ready' && (
+                    <p
+                      id={`workspace-agent-create-reason-${workspaceId}`}
+                      className="userspace-connect-agent-hint"
+                    >
+                      Load your existing credentials before creating a new one.
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -601,10 +654,10 @@ export function ConnectYourAgentPanel({
                                 {status}
                               </span>
                             </div>
-                            <span className="userspace-connect-agent-card-meta userspace-muted">
+                            <span className="userspace-connect-agent-card-meta">
                               {getScopeDescription(credential)}
                             </span>
-                            <span className="userspace-connect-agent-card-meta userspace-muted">
+                            <span className="userspace-connect-agent-card-meta">
                               {getExpiryDescription(credential)}
                             </span>
                           </div>
@@ -733,7 +786,7 @@ export function ConnectYourAgentPanel({
                                         {buildSetupInstructions(
                                           bootstrapManifestUrl,
                                           workspaceId,
-                                          token,
+                                          PREVIEW_TOKEN_PLACEHOLDER,
                                           credential.name,
                                           credential.scopes,
                                           selectedClientId,
@@ -852,7 +905,7 @@ export function ConnectYourAgentPanel({
                                 </p>
                                 <div
                                   id={`workspace-agent-first-request-${credential.id}`}
-                                  className="userspace-connect-agent-endpoint"
+                                  className="userspace-connect-agent-endpoint userspace-connect-agent-first-request"
                                   data-userspace-action="first-request"
                                 >
                                   <code>{buildFirstRequest(workspaceId)}</code>

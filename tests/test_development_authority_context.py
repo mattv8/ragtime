@@ -17,6 +17,7 @@ from ragtime.core.runtime_manager_client import RuntimeSessionStale
 from ragtime.userspace import development_file_authority as authority_module
 from ragtime.userspace.development_file_authority import (
     acquire_lifecycle_lock,
+    file_authority_changed_detail,
     lifecycle_lock_path,
     release_lifecycle_lock,
     workspace_lifecycle_lock,
@@ -256,11 +257,11 @@ class FileAuthorityContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(503, caught.exception.status_code)
         stop.assert_not_awaited()
 
-    async def test_manager_required_saved_scope_rejects_unsupported_manager(self) -> None:
+    async def test_saved_scope_manager_query_rejects_unsupported_manager(self) -> None:
         self.request.return_value = {"metadata": {"runtime_capabilities": {}}}
         with self.assertRaises(HTTPException) as caught:
-            async with self.service.workspace_file_authority(WORKSPACE, manager_required=True):
-                pass
+            async with self.service.workspace_file_authority(WORKSPACE):
+                await self.service._manager_file_authority_query(WORKSPACE)
         self.assertEqual(409, caught.exception.status_code)
         self.status.assert_not_awaited()
 
@@ -305,7 +306,7 @@ class FileAuthorityContextTests(unittest.IsolatedAsyncioTestCase):
                     pass
             self.assertEqual(409, caught.exception.status_code)
 
-    async def test_missing_captured_session_raises_stale_not_saved_fallback(self) -> None:
+    async def test_upstream_missing_session_still_reports_stale(self) -> None:
         self._health_true()
         self._active(_row())
         self.status.return_value = None
@@ -316,37 +317,42 @@ class FileAuthorityContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_move_sends_pinned_worker_even_if_status_later_names_another_worker(self) -> None:
         self._health_true()
         self._active(_row())
-        async with self.service.workspace_file_authority(WORKSPACE) as authority:
+        async with self.service.workspace_file_authority(WORKSPACE):
             self.status.return_value = {"state": "running", "file_authority": "worker-8"}
             self.request.side_effect = None
             self.request.reset_mock()
             self.request.return_value = {}
-            await self.service.move_active_workspace_file_internal(WORKSPACE, "a.txt", "b.txt", authority=authority)
+            await self.service.move_active_workspace_file_internal(WORKSPACE, "a.txt", "b.txt")
         assert self.request.await_args is not None
         path = self.request.await_args.args[1]
         self.assertEqual("/sessions/pid/fs/move?file_authority=worker-7", path)
 
-    async def test_move_rejects_replaced_row_identity_without_post(self) -> None:
+    async def test_pinned_row_replacement_reports_file_authority_changed(self) -> None:
         self._health_true()
-        self._active(_row())
-        async with self.service.workspace_file_authority(WORKSPACE) as authority:
-            self.request.reset_mock()
-            self._active(_row(row_id="row-2"))
-            with self.assertRaises(RuntimeSessionStale):
-                await self.service.move_active_workspace_file_internal(WORKSPACE, "a.txt", "b.txt", authority=authority)
-        self.request.assert_not_awaited()
+        for replacement in (_row(row_id="row-2"), _row(provider_session_id="other"), _row(state="starting"), None):
+            with self.subTest(replacement=replacement):
+                self._active(_row())
+                async with self.service.workspace_file_authority(WORKSPACE):
+                    self.request.reset_mock()
+                    self.active_row.return_value = replacement
+                    with self.assertRaises(HTTPException) as caught:
+                        await self.service.move_active_workspace_file_internal(WORKSPACE, "a.txt", "b.txt")
+                    self.assertEqual(caught.exception.status_code, 409)
+                    self.assertEqual(caught.exception.detail, file_authority_changed_detail())
+                self.request.assert_not_awaited()
 
     async def test_saved_authority_rejects_active_row_on_move(self) -> None:
-        async with self.service.workspace_file_authority(WORKSPACE) as authority:
+        async with self.service.workspace_file_authority(WORKSPACE):
             self._active(_row())
             with self.assertRaises(HTTPException) as caught:
-                await self.service.move_active_workspace_file_internal(WORKSPACE, "a.txt", "b.txt", authority=authority)
+                await self.service.move_active_workspace_file_internal(WORKSPACE, "a.txt", "b.txt")
         self.assertEqual(409, caught.exception.status_code)
+        self.assertEqual(caught.exception.detail, file_authority_changed_detail())
         self.request.assert_not_awaited()
 
     async def test_saved_move_returns_false_for_saved_tree(self) -> None:
-        async with self.service.workspace_file_authority(WORKSPACE) as authority:
-            self.assertFalse(await self.service.move_active_workspace_file_internal(WORKSPACE, "a.txt", "b.txt", authority=authority))
+        async with self.service.workspace_file_authority(WORKSPACE):
+            self.assertFalse(await self.service.move_active_workspace_file_internal(WORKSPACE, "a.txt", "b.txt"))
         self.request.assert_not_awaited()
 
     async def test_legacy_move_keeps_defaults_without_query_or_flags(self) -> None:
@@ -374,7 +380,7 @@ class FileAuthorityContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_cas_move_with_authority_passes_hash_flags_and_worker(self) -> None:
         self._health_true()
         self._active(_row())
-        async with self.service.workspace_file_authority(WORKSPACE) as authority:
+        async with self.service.workspace_file_authority(WORKSPACE):
             self.request.reset_mock()
             self.request.side_effect = None
             self.request.return_value = {}
@@ -384,7 +390,6 @@ class FileAuthorityContextTests(unittest.IsolatedAsyncioTestCase):
                 "b.txt",
                 expected_content_hash="abc",
                 require_content_hash=True,
-                authority=authority,
             )
         assert self.request.await_args is not None
         self.assertEqual("/sessions/pid/fs/move?file_authority=worker-7", self.request.await_args.args[1])
@@ -396,7 +401,7 @@ class FileAuthorityContextTests(unittest.IsolatedAsyncioTestCase):
     async def test_write_with_authority_sends_worker_query(self) -> None:
         self._health_true()
         self._active(_row())
-        async with self.service.workspace_file_authority(WORKSPACE) as authority:
+        async with self.service.workspace_file_authority(WORKSPACE):
             self.request.reset_mock()
             self.request.side_effect = None
             self.request.return_value = {}
@@ -407,7 +412,6 @@ class FileAuthorityContextTests(unittest.IsolatedAsyncioTestCase):
                 expected_content_hash=None,
                 require_content_hash=False,
                 artifact_metadata=None,
-                authority=authority,
             )
         assert self.request.await_args is not None
         self.assertIn("?file_authority=worker-7", self.request.await_args.args[1])

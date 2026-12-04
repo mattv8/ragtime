@@ -736,9 +736,11 @@ For a smaller context response, call `workspace_development_context` with `compa
 
 Environment guidance and facts intentionally omit values. `has_value` only reports whether an environment variable is set or missing; it never reveals the value.
 
-BYOH context and runtime status use a non-recovering runtime observation. Treat `observation` as current provider-read evidence: it can be `observed`, `not_found`, `unavailable`, or `not_applicable`, with nullable liveness and a warning where applicable. `recorded_last_heartbeat_at`, `recorded_idle_expires_at`, and `recorded_ttl_expires_at` are recorded session metadata, not current liveness proof. Observation does not start, stop, restart, or preview-probe a runtime, and it does not update session or heartbeat records. The runtime manager can still perform its existing lease renewal and expiry maintenance during its own GET handling.
+BYOH context and runtime status use a non-recovering runtime observation. Treat `observation` as current provider-read evidence: it can be `observed`, `not_found`, `unavailable`, or `not_applicable`, with nullable liveness and a warning where applicable. `recorded_last_heartbeat_at`, `recorded_idle_expires_at`, and `recorded_ttl_expires_at` are recorded session metadata, not current liveness proof. Observation does not start, stop, restart, or preview-probe a runtime, and it does not update session or heartbeat records. The runtime manager can still perform its existing lease renewal and expiry maintenance during its own GET handling. `context` is observational and unpinned: it does not fence the file operations that follow, so use `files_manifest` for write base hashes.
 
 If a file operation returns `runtime_session_stale`, the recorded runtime no longer resolves. Ragtime does not switch to the saved tree, which may lack recent worker edits. An editor with `exec` scope can explicitly call `runtime_start`; after recovery, refresh context and re-read the files you intend to change. Do not automatically replay an unconfirmed mutation or command.
+
+Other recovery codes are additive to the existing responses. `file_authority_changed` (HTTP 409) means a file operation pinned to a workspace authority saw its runtime row or mount set change; refresh with `files_manifest` (MCP `next_operation`) before writing again. `exec_job_not_found` (404) means the runtime does not know the job ID; it is not a reason to restart the runtime. `workspace_busy` (503) means a saved-tree lock was not acquired within about ten seconds; retry later. `already_exists` (409) means a create-only write found an existing file; re-read it before choosing another path or base hash. `path_alias` and `path_overlap` reject only the affected changes, not the whole batch: a change that names one file through two spellings, or places a file and one of its descendants in the same batch, is rejected; resubmit it with one spelling per path and no overlap. `https_required` (403) is explained in [Transport, transfer, and coordination limits](#transport-transfer-and-coordination-limits).
 
 **Chat** and **User Space AI generation** are independently controlled:
 
@@ -773,7 +775,7 @@ File writes and patches require the current content hash. Exec jobs have bounded
 
 Use `file_read` with `exact: true` to preserve line endings and retain the file's SHA-256. Use `file_patch` for a small change, or `files_manifest` and `files_apply` for a batch of UTF-8 writes, patches, moves, or deletes. Supply each path's base hash; `null` on a write means create only. Batch application stops on failure and reports which paths applied, failed, or were not attempted. If a result requires a fresh manifest, re-read the workspace before trying again.
 
-For local editing, the OpenCode, Claude Code, and Codex skill packs include `ragtime-workspace/scripts/ragtime_mirror.py`. This workflow requires an MCP OAuth grant or a workspace development credential and access to the Ragtime origin from your shell:
+For local editing, the OpenCode, Claude Code, and Codex skill packs include `ragtime-workspace/scripts/ragtime_mirror.py`. This workflow runs over `/mcp` and requires an MCP OAuth grant or a workspace development credential, plus access to the Ragtime origin from your shell:
 
 1. Call `files_export`, then download the returned relative path from the same Ragtime origin using the returned `X-Ragtime-Transfer-Grant` header. Use the helper's `unpack` command with an empty directory and its canonical local path.
 2. Edit locally. Run `ragtime_mirror.py diff --dir <mirror> --out <changeset.json>` to produce the payload and print its SHA-256 and byte count. For a complete export, pass `--add <relative-path>` for each reviewed new file you want to include.
@@ -782,6 +784,22 @@ For local editing, the OpenCode, Claude Code, and Codex skill packs include `rag
 5. Validate the workspace and run relevant tests there; `exec_start` and `exec_get` accept an optional `wait_seconds`. If a command is still running, use its original job ID to retrieve results.
 
 Bulk file operations require a runtime manager that supports file-authority fencing. Transfer state requires a private storage root shared by the serving processes, and content-protection policy may lower the file or payload limits. Binary files are outside the mirror workflow.
+
+##### Transport, transfer, and coordination limits
+
+TLS is required for remote use. Serve remote clients over HTTPS; plaintext HTTP is for local or loopback development only. When the instance runs HTTPS (`ENABLE_HTTPS` or `SESSION_COOKIE_SECURE` is true), the transfer and skill-pack routes refuse any request whose scheme is not https, judged by the request scheme or the first `X-Forwarded-Proto` value, with 403 `https_required`. This is a misconfiguration guard, not proof of TLS, because a client can send the header. The check runs before any grant is parsed. On the transfer routes, a grant presented on a refused plaintext request is revoked, so it cannot be redeemed later over HTTPS; revocation is best-effort if the transfer store fails, and such a grant still expires within five minutes. Skill-pack refusals revoke nothing, so a development credential or bearer token sent over plaintext should be treated as exposed and rotated. Proxies that terminate TLS must overwrite `X-Forwarded-Proto` with the observed scheme, not append to or pass through a client-supplied value.
+
+Clients must not follow redirects on transfer or skill-pack downloads, and must not send the `X-Ragtime-Transfer-Grant` header to any host other than the Ragtime origin that issued it.
+
+Transfer operations are MCP-only. `files_export`, `transfer_stage_create`, and staged `files_apply` (`staged_id`) are advertised and accepted only on `/mcp`. The HTTP development adapter offers inline `files_apply` (`changes`) only and refuses the transfer operations with `operation_not_allowed`.
+
+Transfer state and the saved-tree lock files must be shared by every serving process, on a single host or a shared POSIX volume. A grant expires after five minutes and a staged payload after fifteen. An expired or consumed grant or payload is refused. Re-stage with `transfer_stage_create` or re-export with `files_export`, and do not reuse the old identifiers.
+
+Saved-tree writes from file tools, changesets, and `files_apply` are coordinated across server processes. Upsert, delete, and move take cross-process locks on the paths they touch, plus `dashboard/main.ts` when the write rewires the entrypoint. Lock files live under `$INDEX_DATA_PATH/_userspace/file-locks/`, outside the workspace tree. Lock files are never removed, including when a workspace is deleted, so each deleted workspace can leave up to 64 empty files behind. Gitignore maintenance, bootstrap, manager-side Git operations (such as reset, clean, or checkout), archive and SCM import, snapshot restore, and writers outside Ragtime are not coordinated across server processes. Do not run them while agents edit the same workspace. After one runs, refresh with `files_manifest` before writing.
+
+A pinned file operation over a saved tree refuses with `file_authority_changed` when a mount becomes active after the pin's first resolution, and it writes nothing to the mount source. Single-file writes (`file_write`, `file_patch`, `file_delete`) into a mount that was already active keep working. `files_apply` rejects mounted paths with `mounted_path` instead. `context` is unpinned, as described above.
+
+`exec_start` and `exec_get` share one deadline for job creation and the optional wait, which is capped at 55 seconds. A job that was acknowledged but can no longer be observed returns its job ID with `observation_code: observation_unavailable`; retrieve it with `exec_get`. A start request that timed out is never replayed. If `exec_start` returns 504 with an unknown outcome, do not resubmit: call `exec_list` first to see whether the job exists.
 
 ### Vector Store Abstraction
 

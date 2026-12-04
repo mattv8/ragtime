@@ -998,6 +998,9 @@ class SessionManager:
                 if not leases:
                     self._workspace_sqlite_maintenance.pop(workspace_id, None)
 
+    async def close_legacy_maintenance_git(self, workspace_id: str, lease_id: str, container_instance: str | None = None) -> dict[str, bool]:
+        return await self._worker_service.close_legacy_maintenance_git(workspace_id, lease_id, container_instance)
+
     async def start_exec_job(
         self,
         provider_session_id: str,
@@ -1133,6 +1136,7 @@ class SessionManager:
         args: list[str],
         env: dict[str, str] | None = None,
         sqlite_history_operation_id: str | None = None,
+        legacy_maintenance_lease_id: str | None = None,
         file_authority: str | None = None,
     ) -> RuntimeWorkspaceGitCommandResponse:
         return await self._worker_service.run_workspace_git_command(
@@ -1140,6 +1144,7 @@ class SessionManager:
             args=args,
             env=env,
             sqlite_history_operation_id=sqlite_history_operation_id,
+            legacy_maintenance_lease_id=legacy_maintenance_lease_id,
             file_authority=file_authority,
         )
 

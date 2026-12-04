@@ -593,6 +593,10 @@ class RuntimeWorkspaceGitCommandRequest(BaseModel):
         default=None,
         description="Trusted guarded SQLite-history restore operation authorizing this Git command",
     )
+    legacy_maintenance_lease_id: str | None = Field(
+        default=None,
+        description="Trusted legacy SQLite maintenance lease authorizing this Git command",
+    )
 
 
 class RuntimeWorkspaceGitCommandResponse(BaseModel):
@@ -677,6 +681,16 @@ class RuntimeWorkspaceMaintenanceResponse(BaseModel):
     authoritative_root: str = Field(description="Pinned authoritative workspace files root")
     sandbox_mode: str = Field(description="bind or chroot")
     maintenance: bool = Field(description="Whether the lease drains and blocks the workspace")
+    container_instance: str | None = Field(default=None, description="Runtime container generation, when available")
+
+
+class RuntimeLegacyGitDrainRequest(BaseModel):
+    container_instance: str | None = None
+
+
+class RuntimeLegacyGitDrainResponse(BaseModel):
+    drained: bool
+    lease_known: bool
 
 
 class WorkerHealthResponse(BaseModel):

@@ -557,6 +557,14 @@ async def _execute_development_tool(name: str, arguments: dict[str, Any]) -> Cal
             hint = "Check runtime status and context. An editor with exec scope can explicitly start the runtime; otherwise ask the workspace owner. Afterward review authoritative files and job state."
             if "runtime_status" in allowed_names:
                 next_operation = "runtime_status"
+        elif code == "file_authority_changed":
+            hint = "Refresh the authoritative file manifest before preparing new changes."
+            if "files_manifest" in allowed_names:
+                next_operation = "files_manifest"
+        elif code == "exec_job_not_found":
+            hint = "Check the available exec jobs; the requested job is no longer available."
+            if "exec_list" in allowed_names:
+                next_operation = "exec_list"
         elif code == "content_hash_conflict":
             hint = "Re-read the authoritative file and its hash before preparing a new change."
             if "file_read" in allowed_names:

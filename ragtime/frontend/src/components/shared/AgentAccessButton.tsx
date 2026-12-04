@@ -25,6 +25,7 @@ export const AgentAccessButton = forwardRef<HTMLButtonElement, AgentAccessButton
       onClick={onClick}
       title={title}
       aria-label={title}
+      aria-haspopup="dialog"
       disabled={disabled}
     >
       <ArrowLeftRight size={14} />

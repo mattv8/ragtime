@@ -17,7 +17,7 @@ import stat
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -113,6 +113,11 @@ async def workspace_lifecycle_lock(
         release_lifecycle_lock(fd)
 
 
+@dataclass
+class _SavedMountSnapshot:
+    mounts: frozenset[tuple[str, Path]] | None = None
+
+
 @dataclass(frozen=True)
 class FileAuthority:
     """Immutable identity captured while the lifecycle lock was held."""
@@ -121,6 +126,7 @@ class FileAuthority:
     worker_session_id: str
     row_id: str | None = None
     provider_session_id: str | None = None
+    saved_mounts: _SavedMountSnapshot = field(default_factory=_SavedMountSnapshot, init=False, compare=False, repr=False)
 
     @property
     def is_saved(self) -> bool:

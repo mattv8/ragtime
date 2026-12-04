@@ -384,7 +384,22 @@ class _ExecJob:
     output_decoder: Any = field(default_factory=lambda: codecs.getincrementaldecoder("utf-8")(errors="replace"))
 
 
+def _runtime_container_instance() -> str | None:
+    if sys.platform != "linux":
+        return None
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        stat_fields = Path("/proc/1/stat").read_text().rsplit(")", 1)[1].split()
+        start_time = stat_fields[19]
+        if not boot_id or not start_time.isdigit():
+            return None
+        return hashlib.sha256(f"{boot_id}:{start_time}".encode()).hexdigest()
+    except (OSError, IndexError):
+        return None
+
+
 class WorkerService:
+    _LEGACY_GIT_DRAIN_TIMEOUT_SECONDS = 10.0
     _EXEC_JOB_MAX_OUTPUT_BYTES: int = 1024 * 1024
     _EXEC_JOB_MAX_FINISHED_PER_WORKSPACE = 100
     _EXEC_JOB_MAX_RUNNING_PER_WORKSPACE = 2
@@ -393,6 +408,7 @@ class WorkerService:
     _EXEC_JOB_READ_LIMIT_MAX = 64 * 1024
 
     def __init__(self) -> None:
+        self._container_instance = _runtime_container_instance()
         self._sessions: dict[str, WorkerSession] = {}
         self._provider_to_session: dict[str, str] = {}
         self._lock = asyncio.Lock()
@@ -418,6 +434,7 @@ class WorkerService:
         self._workspace_file_locks: dict[str, asyncio.Lock] = {}
         self._workspace_cleanup_tasks: dict[str, asyncio.Task[None]] = {}
         self._workspace_maintenance: dict[str, dict[str, tuple[bool, SandboxSpec]]] = {}
+        self._closed_legacy_git: set[tuple[str, str]] = set()
         self._background_cleanup_tasks: set[asyncio.Task[None]] = set()
         self._operation_monotonic_starts: dict[tuple[str, str], float] = {}
         self._startup_semaphore = asyncio.Semaphore(
@@ -631,8 +648,11 @@ class WorkerService:
         args: list[str],
         env: dict[str, str] | None = None,
         sqlite_history_operation_id: str | None = None,
+        legacy_maintenance_lease_id: str | None = None,
         file_authority: str | None = None,
     ) -> RuntimeWorkspaceGitCommandResponse:
+        if sqlite_history_operation_id and legacy_maintenance_lease_id is not None:
+            raise HTTPException(status_code=423, detail="Conflicting SQLite maintenance authorities")
         if sqlite_history_operation_id:
             async with self.sqlite_history_coordinator().guarded_git_operation(workspace_id, sqlite_history_operation_id):
                 # Snapshot and SCM commands operate on the active tree and cannot race
@@ -649,20 +669,38 @@ class WorkerService:
                     git = asyncio.create_task(
                         self._run_git_in_workspace_raw(workspace_id, args=args, env=env, **({"tree_root": tree_root} if tree_root is not None else {}))
                     )
-                    try:
-                        returncode, stdout_bytes, stderr_bytes = await asyncio.shield(git)
-                    except asyncio.CancelledError:
-                        while not git.done():
-                            try:
-                                await asyncio.shield(git)
-                            except asyncio.CancelledError:
-                                continue
-                            except Exception:
-                                break
-                        if git.done() and not git.cancelled():
-                            with contextlib.suppress(Exception):
-                                git.result()
-                        raise
+                    returncode, stdout_bytes, stderr_bytes = await self._drain_guarded_git(git)
+        elif legacy_maintenance_lease_id is not None:
+            from runtime.core.sqlite_workspace_state import SqliteWorkspaceStateError, read_marker
+
+            workspace_id = self._validate_workspace_id(workspace_id)
+            async with self._workspace_file_lock(workspace_id):
+                _, workspace_files_path, _ = self._resolve_workspace_root(workspace_id)
+                async with self._lock:
+                    lease = self._workspace_maintenance.get(workspace_id, {}).get(legacy_maintenance_lease_id)
+                    if not lease or not lease[0] or (workspace_id, legacy_maintenance_lease_id) in self._closed_legacy_git:
+                        raise HTTPException(status_code=423, detail="Workspace SQLite maintenance lease is unavailable")
+                marker_path = self._root / "workspaces" / workspace_id / "sqlite_backups" / "sqlite-maintenance-intent.json"
+                try:
+                    marker = read_marker(marker_path)
+                except (SqliteWorkspaceStateError, OSError) as exc:
+                    raise HTTPException(status_code=423, detail="Workspace SQLite maintenance marker is unsafe") from exc
+                if not marker or any(
+                    marker.get(key) != value
+                    for key, value in {
+                        "workspace_id": workspace_id,
+                        "lease_id": legacy_maintenance_lease_id,
+                        "state": "active",
+                        "origin": "online",
+                    }.items()
+                ):
+                    raise HTTPException(status_code=423, detail="Workspace SQLite maintenance marker does not match")
+                if file_authority is not None:
+                    scoped_root = await self._scoped_git_file_root(workspace_id, workspace_files_path, file_authority, args)
+                    if scoped_root != workspace_files_path:
+                        raise HTTPException(status_code=409, detail=file_authority_changed_detail())
+                git = asyncio.create_task(self._run_git_in_workspace_raw(workspace_id, args=args, env=env, tree_root=workspace_files_path))
+                returncode, stdout_bytes, stderr_bytes = await self._drain_guarded_git(git)
         else:
             # Snapshot and SCM commands operate on the active tree and cannot race
             # another filesystem API mutation or a root transition.
@@ -671,6 +709,9 @@ class WorkerService:
                 tree_root = await self._scoped_git_file_root(workspace_id, workspace_files_path, file_authority, args) if file_authority is not None else None
                 if self._has_durable_sqlite_maintenance_marker(workspace_id):
                     raise HTTPException(status_code=423, detail="Workspace SQLite maintenance is active")
+                async with self._lock:
+                    if any(maintenance for maintenance, _ in self._workspace_maintenance.get(workspace_id, {}).values()):
+                        raise HTTPException(status_code=423, detail="Workspace SQLite maintenance is active")
                 returncode, stdout_bytes, stderr_bytes = await self._run_git_in_workspace_raw(
                     workspace_id,
                     args=args,
@@ -682,6 +723,23 @@ class WorkerService:
             stdout_b64=base64.b64encode(stdout_bytes).decode("ascii"),
             stderr_b64=base64.b64encode(stderr_bytes).decode("ascii"),
         )
+
+    @staticmethod
+    async def _drain_guarded_git(git: asyncio.Task[tuple[int, bytes, bytes]]) -> tuple[int, bytes, bytes]:
+        try:
+            return await asyncio.shield(git)
+        except asyncio.CancelledError:
+            while not git.done():
+                try:
+                    await asyncio.shield(git)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if git.done() and not git.cancelled():
+                with contextlib.suppress(Exception):
+                    git.result()
+            raise
 
     async def get_workspace_scm_status(
         self,
@@ -1175,7 +1233,7 @@ class WorkerService:
             raise HTTPException(status_code=400, detail="Invalid workspace ID")
         return value
 
-    async def acquire_sqlite_workspace_access(self, workspace_id: str, lease_id: str, *, maintenance: bool) -> dict[str, str | bool]:
+    async def acquire_sqlite_workspace_access(self, workspace_id: str, lease_id: str, *, maintenance: bool) -> dict[str, str | bool | None]:
         """Fence a workspace and return the only safe SQLite source path."""
         workspace_id = self._validate_workspace_id(workspace_id)
         if not lease_id or len(lease_id) > 128:
@@ -1259,6 +1317,7 @@ class WorkerService:
             "authoritative_root": str(authoritative),
             "sandbox_mode": caps.mode,
             "maintenance": maintenance,
+            "container_instance": self._container_instance,
         }
 
     async def release_sqlite_workspace_access(self, workspace_id: str, lease_id: str) -> None:
@@ -1281,6 +1340,15 @@ class WorkerService:
                     caps = detect_capabilities()
                     if workspace_mirror_required(spec, caps):
                         await asyncio.to_thread(archive_workspace_mirror, spec)
+                    async with self._lock:
+                        leases = self._workspace_maintenance.get(workspace_id, {})
+                        if lease_id not in leases:
+                            raise HTTPException(status_code=409, detail="Workspace SQLite maintenance lease owner mismatch")
+                        leases.pop(lease_id)
+                        self._closed_legacy_git.discard((workspace_id, lease_id))
+                        if not leases:
+                            self._workspace_maintenance.pop(workspace_id, None)
+                    return
         async with self._lock:
             leases = self._workspace_maintenance.get(workspace_id, {})
             if lease_id not in leases:
@@ -1288,6 +1356,27 @@ class WorkerService:
             leases.pop(lease_id)
             if not leases:
                 self._workspace_maintenance.pop(workspace_id, None)
+
+    async def close_legacy_maintenance_git(self, workspace_id: str, lease_id: str, container_instance: str | None = None) -> dict[str, bool]:
+        workspace_id = self._validate_workspace_id(workspace_id)
+        async with self._lock:
+            lease = self._workspace_maintenance.get(workspace_id, {}).get(lease_id)
+            known = bool(lease and lease[0])
+            self._closed_legacy_git.add((workspace_id, lease_id))
+        if not known and (not container_instance or not self._container_instance or container_instance == self._container_instance):
+            return {"drained": False, "lease_known": False}
+        try:
+            await asyncio.wait_for(self._workspace_file_lock(workspace_id).acquire(), timeout=self._LEGACY_GIT_DRAIN_TIMEOUT_SECONDS)
+        except TimeoutError:
+            return {"drained": False, "lease_known": known}
+        try:
+            async with self._lock:
+                lease = self._workspace_maintenance.get(workspace_id, {}).get(lease_id)
+                if known:
+                    return {"drained": bool(lease and lease[0]), "lease_known": True}
+                return {"drained": not bool(self._workspace_maintenance.get(workspace_id)), "lease_known": False}
+        finally:
+            self._workspace_file_lock(workspace_id).release()
 
     async def assert_pty_available(self, worker_session_id: str) -> None:
         async with self._lock:

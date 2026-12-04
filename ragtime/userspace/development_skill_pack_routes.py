@@ -13,8 +13,13 @@ from ragtime.content_protection.external import authorize_external_content, publ
 from ragtime.userspace.development_access import DevelopmentPrincipal, resolve_development_principal
 from ragtime.userspace.development_accounts import AccountDevelopmentService
 from ragtime.userspace.development_bootstrap import build_user_skill_pack, skills_revision
+from ragtime.userspace.development_transport import require_secure_transport
 
-router = APIRouter(prefix="/indexes/userspace/development/skill-pack", tags=["User Space Development"])
+router = APIRouter(
+    prefix="/indexes/userspace/development/skill-pack",
+    tags=["User Space Development"],
+    dependencies=[Depends(require_secure_transport)],
+)
 Client = Literal["opencode", "claude-code", "codex"]
 PROFILES = {
     "opencode": ("~/.config/opencode/skills", "%USERPROFILE%\\.config\\opencode\\skills", "Restart OpenCode. Skills load when it starts."),
