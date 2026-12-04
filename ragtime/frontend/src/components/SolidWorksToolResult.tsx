@@ -70,6 +70,35 @@ function uptime(seconds: number): string {
   return hours ? `${hours} h ${minutes % 60} min` : `${minutes} min`;
 }
 
+function PdmViewsTable({ views, ariaLabel }: { views: RecordValue[]; ariaLabel?: string }) {
+  return (
+    <div className="solidworks-result-table-wrap" data-solidworks-pdm-views>
+      <table className="tool-result-table" aria-label={ariaLabel}>
+        <thead>
+          <tr>
+            <th>Vault</th>
+            <th>Root</th>
+            <th>Login</th>
+            <th>User</th>
+          </tr>
+        </thead>
+        <tbody>
+          {views.map((view, index) => (
+            <tr key={`${text(view.vault ?? view.name)}-${index}`}>
+              <td>{text(view.vault ?? view.name)}</td>
+              <td>
+                <code>{text(view.root ?? view.root_path)}</code>
+              </td>
+              <td>{view.logged_in === true ? pill('Logged in') : '—'}</td>
+              <td>{text(view.user ?? view.username)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 function Status({ result }: { result: RecordValue }) {
   const account = record(result.account);
   const session = record(result.session);
@@ -149,32 +178,146 @@ function Status({ result }: { result: RecordValue }) {
           </table>
         </div>
       )}
-      {views.length > 0 && (
-        <div className="solidworks-result-table-wrap" data-solidworks-pdm-views>
-          <table className="tool-result-table">
+      {views.length > 0 && <PdmViewsTable views={views} />}
+    </div>
+  );
+}
+
+function loginPill(vault: RecordValue) {
+  if (vault.logged_in === true) return pill('Logged in', 'success');
+  if (vault.logged_in === false && vault.problem == null) return pill('Not logged in', 'warning');
+  switch (vault.problem) {
+    case 'login_failed':
+      return pill('Not logged in', 'warning');
+    case 'view_missing':
+      return pill('No vault view', 'warning');
+    case 'client_missing':
+      return pill('No PDM client', 'warning');
+    case 'busy':
+      return pill('PDM busy', 'warning');
+    case 'timeout':
+      return pill('PDM timed out', 'warning');
+    case 'not_checked':
+      return pill('Not checked');
+    case 'error':
+      return pill('Check failed', 'error');
+    default:
+      return typeof vault.problem === 'string' ? pill(label(vault.problem), 'warning') : null;
+  }
+}
+
+function PdmStatus({ result }: { result: RecordValue }) {
+  const vaults = records(result.linked_vaults);
+  const single = record(result.linked);
+  const rows = vaults.length ? vaults : Object.keys(single).length ? [single] : [];
+  const views = records(result.views);
+  const rest = Object.fromEntries(
+    Object.entries(result).filter(
+      ([key]) =>
+        !['client_installed', 'client_version', 'views', 'linked', 'linked_vaults'].includes(key),
+    ),
+  );
+  return (
+    <div data-solidworks-pdm-status>
+      {(result.client_installed != null || result.client_version != null) && (
+        <dl className="solidworks-result-facts">
+          <dt>PDM client</dt>
+          <dd>
+            {result.client_installed === false
+              ? pill('Not installed', 'warning')
+              : text(result.client_version)}
+          </dd>
+        </dl>
+      )}
+      {rows.length > 0 ? (
+        <div
+          className="solidworks-result-table-wrap"
+          data-solidworks-pdm-linked-vaults
+          tabIndex={0}
+          role="region"
+          aria-label="Linked vaults"
+        >
+          <table className="tool-result-table" aria-label={`Linked vaults (${rows.length})`}>
             <thead>
               <tr>
-                <th>Vault</th>
-                <th>Root</th>
+                <th>Linked vault</th>
                 <th>Login</th>
+                <th>Changes</th>
                 <th>User</th>
+                <th>Approved folders</th>
               </tr>
             </thead>
             <tbody>
-              {views.map((view, index) => (
-                <tr key={`${text(view.vault ?? view.name)}-${index}`}>
-                  <td>{text(view.vault ?? view.name)}</td>
-                  <td>
-                    <code>{text(view.root ?? view.root_path)}</code>
-                  </td>
-                  <td>{view.logged_in === true && pill('Logged in')}</td>
-                  <td>{text(view.user ?? view.username)}</td>
-                </tr>
-              ))}
+              {rows.map((vault, index) => {
+                const folders = strings(vault.approved_folders);
+                return (
+                  <tr
+                    key={`${text(vault.pdm_tool_id ?? vault.vault)}-${index}`}
+                    data-sw-pdm-vault={text(vault.pdm_tool_id ?? vault.vault)}
+                    data-sw-problem={text(vault.problem ?? 'none')}
+                  >
+                    <td>
+                      {text(vault.vault)}
+                      {vault.tool_name &&
+                      vault.tool_name !== vault.vault &&
+                      vault.tool_name !== `PDM ${vault.vault}` ? (
+                        <span className="solidworks-result-path">via {text(vault.tool_name)}</span>
+                      ) : null}
+                    </td>
+                    <td>
+                      <span className="solidworks-result-meta">
+                        {loginPill(vault)}
+                        {vault.backoff === true && pill('Retry paused')}
+                      </span>
+                    </td>
+                    <td>
+                      {vault.writes_enabled === true
+                        ? pill('Changes on', 'warning')
+                        : pill('Changes off')}
+                    </td>
+                    <td>{text(vault.user)}</td>
+                    <td>
+                      {folders.length ? (
+                        <span className="solidworks-result-meta">
+                          {folders.slice(0, 2).map((path) => (
+                            <code key={path} title={path}>
+                              {path}
+                            </code>
+                          ))}
+                          {folders.length > 2 && <span>and {folders.length - 2} more</span>}
+                        </span>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
+      ) : Array.isArray(result.linked_vaults) ? (
+        <p>No vault is linked to this SolidWorks tool.</p>
+      ) : null}
+      {rows.some((vault) => vault.backoff === true) && (
+        <p className="solidworks-result-note">
+          <Info size={12} />
+          Retry paused: after a failed login or a timeout, Ragtime waits up to 10 minutes before
+          asking PDM about that vault again. Use Check again in the tool&apos;s PDM settings to
+          retry now.
+        </p>
       )}
+      {rows.some((vault) => vault.problem === 'not_checked') && (
+        <p className="solidworks-result-note">
+          <Info size={12} />
+          Not checked: the check stopped early, after PDM was busy, didn&apos;t answer or failed, or
+          time ran out. Run it again once PDM answers.
+        </p>
+      )}
+      {views.length > 0 && (
+        <PdmViewsTable views={views} ariaLabel="Vault views on the agent computer" />
+      )}
+      {Object.keys(rest).length > 0 && <Facts value={rest} />}
     </div>
   );
 }
@@ -533,6 +676,7 @@ function ResultBody({
   if (parsed.operation.endsWith('.list'))
     return <ListResult operation={parsed.operation} result={result} />;
   if (parsed.operation === 'status') return <Status result={result} />;
+  if (parsed.operation === 'pdm.status') return <PdmStatus result={result} />;
   if (parsed.operation === 'document.open' || parsed.operation === 'document.close') {
     return (
       <div data-solidworks-document>

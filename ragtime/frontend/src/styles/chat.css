@@ -4003,6 +4003,11 @@ textarea.chat-header-title-input {
 }
 
 /* SolidWorks tool results */
+[data-solidworks-pdm-status] {
+  display: grid;
+  gap: var(--space-xs);
+}
+
 .solidworks-result-badge-warning {
   background: var(--color-warning-light);
   color: var(--color-text-primary);

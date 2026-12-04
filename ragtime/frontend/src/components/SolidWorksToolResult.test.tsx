@@ -35,6 +35,106 @@ function show(
 }
 
 describe('SolidWorksToolResult', () => {
+  it('shows legacy logged-out vaults and accepts duplicate vault identifiers', () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { container } = show({
+        operation: 'pdm.status',
+        result: {
+          linked_vaults: [
+            { vault: 'Legacy', logged_in: false },
+            { vault: 'Legacy', logged_in: false, problem: null },
+            { vault: 'Legacy', logged_in: false, problem: 'busy' },
+          ],
+        },
+      });
+      expect(screen.getAllByText('Not logged in')).toHaveLength(2);
+      expect(
+        screen
+          .getAllByText('Not logged in')[0]
+          .classList.contains('solidworks-result-badge-warning'),
+      ).toBe(true);
+      expect(screen.getByText('PDM busy')).toBeTruthy();
+      expect(container.querySelectorAll('[data-sw-pdm-vault]')).toHaveLength(3);
+      expect(headersOf(screen.getByRole('table', { name: 'Linked vaults (3)' }))).toEqual([
+        'Linked vault',
+        'Login',
+        'Changes',
+        'User',
+        'Approved folders',
+      ]);
+      expect(screen.getByRole('region', { name: 'Linked vaults' }).getAttribute('tabindex')).toBe(
+        '0',
+      );
+      expect(screen.queryByText('PDM client')).toBeNull();
+      expect(errors).not.toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it('omits redundant vault tool names and shows missing view logins', () => {
+    const { container } = show({
+      operation: 'pdm.status',
+      result: {
+        linked_vaults: [
+          { vault: 'Alpha', tool_name: 'PDM Alpha' },
+          { vault: 'Beta', tool_name: 'Beta' },
+        ],
+        views: [{ vault: 'Alpha', logged_in: false }],
+      },
+    });
+    expect(container.querySelector('.solidworks-result-path')).toBeNull();
+    const view = screen.getByRole('table', { name: 'Vault views on the agent computer' });
+    expect(view.querySelector('tbody tr')?.children[2].textContent).toBe('—');
+  });
+
+  it('shows linked PDM vaults, retry notes, views and remaining facts', () => {
+    const { container } = show({
+      operation: 'pdm.status',
+      result: {
+        client_version: '2024',
+        linked_vaults: [
+          { pdm_tool_id: 'a', vault: 'Alpha', logged_in: true, problem: null },
+          {
+            pdm_tool_id: 'b',
+            vault: 'Beta',
+            tool_name: 'Other',
+            problem: 'busy',
+            backoff: true,
+            approved_folders: ['a', 'b', 'c'],
+          },
+        ],
+        views: [{ vault: 'Alpha', root: 'C:\\Alpha' }],
+        extra_field: 'extra value',
+      },
+    });
+    expect(container.querySelectorAll('[data-sw-pdm-vault]')).toHaveLength(2);
+    expect(screen.getByText('Logged in')).toBeTruthy();
+    expect(screen.getByText('PDM busy')).toBeTruthy();
+    expect(screen.getByText('Retry paused')).toBeTruthy();
+    expect(screen.getByText(/Retry paused: after a failed login/)).toBeTruthy();
+    expect(screen.getByText('and 1 more')).toBeTruthy();
+    expect(screen.getByRole('table', { name: 'Vault views on the agent computer' })).toBeTruthy();
+    expect(screen.getByText('extra value')).toBeTruthy();
+  });
+
+  it('falls back to the single linked vault and reports an explicitly empty list', () => {
+    for (const linked_vaults of [undefined, []]) {
+      const { container, unmount } = show({
+        operation: 'pdm.status',
+        result: { linked_vaults, linked: { vault: 'Legacy', problem: 'not_checked' } },
+      });
+      expect(container.querySelectorAll('[data-sw-pdm-vault]')).toHaveLength(1);
+      expect(screen.getByText('Not checked')).toBeTruthy();
+      expect(screen.getByText(/Not checked: the check stopped early/)).toBeTruthy();
+      expect(container.textContent).not.toMatch(/[12] items/);
+      unmount();
+    }
+    show({ operation: 'pdm.status', result: { linked_vaults: [] } });
+    expect(screen.getByText('No vault is linked to this SolidWorks tool.')).toBeTruthy();
+  });
+
   it('keeps argument and fact label hooks', () => {
     const view = show({
       args: [{ key: 'limit', label: 'Limit', value: '20', kind: 'number' }],
