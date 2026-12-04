@@ -406,6 +406,10 @@ describe('SolidWorksApprovedFolders vault suggestions', () => {
     expect(states).toEqual(['read_only', 'can_change', 'no_access', 'not_checked']);
     expect(optionFor('\\04_custom')?.getAttribute('aria-disabled')).toBeNull();
     expect(optionFor('\\04_custom')?.textContent).toContain('can still be approved');
+    const spacer = optionFor('\\99_archive')?.querySelector<HTMLElement>('.sw-suggest-drill');
+    expect(spacer?.getAttribute('data-sw-drill-spacer')).toBe('true');
+    expect(spacer?.hasAttribute('style')).toBe(false);
+    expect(spacer?.getAttribute('aria-hidden')).toBe('true');
   });
 
   it('moves through options with the arrows, wrapping through the typed text', async () => {

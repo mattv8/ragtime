@@ -65,13 +65,16 @@ describe('sandbox setup', () => {
     expect(document.getElementById('solidworks-pdm-sandbox-success-vault')?.textContent).toContain(
       'Created \\Second\\Ragtime Sandbox.',
     );
+    expect(
+      document.getElementById('solidworks-pdm-sandbox-success-vault')?.getAttribute('role'),
+    ).toBe('status');
   });
 
   it('shows a single parent without radios and focuses the name', () => {
     render(<SolidWorksPdmSandboxSetup {...props} parents={[parents[1]]} />);
     open();
     expect(screen.queryByRole('radio')).toBeNull();
-    expect(screen.getByText(/Inside/).textContent).toBe('Inside \\First');
+    expect(screen.getByText('Inside').className).toBe('sw-group-label');
     expect(document.activeElement).toBe(screen.getByLabelText('Folder name'));
   });
 
@@ -81,7 +84,23 @@ describe('sandbox setup', () => {
       (screen.getByRole('button', { name: 'Create sandbox folder…' }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
-    expect(screen.getByText('No add-folder right')).toBeTruthy();
+    const reason = document.getElementById('solidworks-pdm-sandbox-reason');
+    expect(reason?.textContent).toBe(
+      "The PDM user can add files and check out in \\Blocked but can't add folders there. Grant the Add folder right in PDM Administration, then check again.",
+    );
+    expect(reason?.querySelector('code')?.textContent).toBe('\\Blocked');
+  });
+
+  it('explains when several parents are ineligible', () => {
+    render(
+      <SolidWorksPdmSandboxSetup
+        {...props}
+        parents={[parents[0], { path: '\\Other', canAddFolders: false }]}
+      />,
+    );
+    expect(document.getElementById('solidworks-pdm-sandbox-reason')?.textContent).toBe(
+      "The PDM user can add files and check out in the approved folders but can't add folders in any of them. Grant the Add folder right in PDM Administration, then check again.",
+    );
   });
 
   it('reselects an eligible parent after the selected one disappears', () => {
@@ -117,6 +136,8 @@ describe('sandbox setup', () => {
     open();
     fireEvent.click(screen.getByRole('button', { name: 'Create folder' }));
     expect(onBusyChange).toHaveBeenCalledWith(true);
+    expect(screen.getByRole('button', { name: 'Create folder' })).toBeTruthy();
+    expect(screen.getByText('Checking rights and creating the folder…')).toBeTruthy();
     unmount();
     expect(onBusyChange).toHaveBeenLastCalledWith(false);
     await act(async () => {
@@ -148,9 +169,12 @@ describe('sandbox setup', () => {
     expect(screen.getByText("Scripts aren't limited to this folder.")).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'About scripts' }));
     expect(screen.getByRole('button', { name: 'Go to Allow scripts' })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole('button', { name: 'About scripts' }), { key: 'Escape' });
+    expect(screen.queryByRole('button', { name: 'Go to Allow scripts' })).toBeNull();
+    expect(screen.getByRole('group', { name: 'Create sandbox folder' })).toBeTruthy();
   });
 
-  it('handles a name conflict and retries a rights failure', async () => {
+  it('handles a name conflict and marks a parent ineligible after an add-folder failure', async () => {
     create.mockRejectedValueOnce(new SolidworksApiError('Already exists', 409, 'sandbox_exists'));
     render(<SolidWorksPdmSandboxSetup {...props} />);
     open();
@@ -161,6 +185,74 @@ describe('sandbox setup', () => {
       new SolidworksApiError('denied', 409, 'pdm_rights_missing', ['add_folders']),
     );
     fireEvent.click(screen.getByRole('button', { name: 'Create folder' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy());
+    await waitFor(() =>
+      expect(document.getElementById('solidworks-pdm-sandbox-error')).toBeTruthy(),
+    );
+    const error = document.getElementById('solidworks-pdm-sandbox-error');
+    expect(error?.textContent).toBe(
+      'The PDM user is missing rights in \\First: add folders. Grant them in the PDM Administration tool.',
+    );
+    expect(error?.querySelector('code')?.textContent).toBe('\\First');
+    expect(error?.textContent).not.toContain('Then use Check again.');
+    expect((screen.getAllByRole('radio')[1] as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getAllByRole('radio')[2] as HTMLInputElement).checked).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  });
+
+  it('focuses the error when the only parent is denied and clears the denial when rights change', async () => {
+    create.mockRejectedValueOnce(
+      new SolidworksApiError('denied', 409, 'pdm_rights_missing', ['add_folders']),
+    );
+    const { rerender } = render(<SolidWorksPdmSandboxSetup {...props} parents={[parents[1]]} />);
+    open();
+    fireEvent.click(screen.getByRole('button', { name: 'Create folder' }));
+    await waitFor(() => {
+      const error = document.getElementById('solidworks-pdm-sandbox-error');
+      expect(document.activeElement).toBe(error);
+      expect(error?.getAttribute('tabindex')).toBe('-1');
+      expect(error?.textContent).toContain('Then use Check again.');
+    });
+    expect((screen.getByLabelText('Folder name') as HTMLInputElement).disabled).toBe(true);
+    expect(
+      (screen.getByRole('button', { name: 'Create folder' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    rerender(<SolidWorksPdmSandboxSetup {...props} parents={[{ ...parents[1] }]} />);
+    expect(
+      (screen.getByRole('button', { name: 'Create folder' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    rerender(
+      <SolidWorksPdmSandboxSetup {...props} parents={[{ ...parents[1], canAddFolders: true }]} />,
+    );
+    expect(
+      (screen.getByRole('button', { name: 'Create folder' }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect((screen.getByLabelText('Folder name') as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it('offers another parent in the failure copy when multiple eligible parents remain', async () => {
+    create.mockRejectedValueOnce(
+      new SolidworksApiError('denied', 409, 'pdm_rights_missing', ['add_folders']),
+    );
+    render(
+      <SolidWorksPdmSandboxSetup
+        {...props}
+        parents={[...parents, { path: '\\Third', canAddFolders: true }]}
+      />,
+    );
+    open();
+    fireEvent.click(screen.getByRole('button', { name: 'Create folder' }));
+    await waitFor(() =>
+      expect(document.getElementById('solidworks-pdm-sandbox-error')?.textContent).toContain(
+        ', or choose another parent.',
+      ),
+    );
+  });
+
+  it('hides the preview when the name is invalid', () => {
+    render(<SolidWorksPdmSandboxSetup {...props} />);
+    open();
+    expect(screen.getByText(/Will create/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Folder name'), { target: { value: 'bad.' } });
+    expect(screen.queryByText(/Will create/)).toBeNull();
   });
 });
