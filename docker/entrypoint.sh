@@ -22,6 +22,14 @@ ENABLE_HTTPS=${ENABLE_HTTPS:-false}
 INDEX_DATA_PATH=${INDEX_DATA_PATH:-/data}
 UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN=${UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN:-5}
 
+# Claude Code CLI state (login) lives in CLAUDE_CONFIG_DIR. Keep it private;
+# failure is non-fatal so startup continues without a persisted login.
+if [ -n "$CLAUDE_CONFIG_DIR" ]; then
+    if ! mkdir -p "$CLAUDE_CONFIG_DIR" || ! chmod 700 "$CLAUDE_CONFIG_DIR"; then
+        log "WARNING" "Could not prepare CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR; Claude Code login may not persist."
+    fi
+fi
+
 if [ -z "$PYTHON_BIN" ]; then
     if [ -x "/opt/venv/bin/python" ]; then
         PYTHON_BIN="/opt/venv/bin/python"

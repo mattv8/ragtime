@@ -245,8 +245,10 @@ RUN dos2unix /entrypoint.sh /docker-scripts/backup-restore.sh /docker-scripts/in
     mkdir -p /run/ragtime-keystore && chown ragtime:ragtime /run/ragtime-keystore
 ARG APP_VERSION=dev
 LABEL maintainer="elastropy.com" description="Ragtime - OpenAI-compatible RAG server with tool calling and indexer" version="${APP_VERSION}"
+# Claude Code CLI login lives on the persisted /data volume so container recreation keeps it.
 ENV RAGTIME_VERSION=${APP_VERSION} RAGTIME_LEGACY_CPU=${LEGACY_CPU} \
-    OBJECT_STORAGE_KEY_EXPORT_PATH=/run/ragtime-keystore/.encryption_key
+    OBJECT_STORAGE_KEY_EXPORT_PATH=/run/ragtime-keystore/.encryption_key \
+    CLAUDE_CONFIG_DIR=/data/_claude_code
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 CMD ["curl", "-f", "http://localhost:8000/health"]
 ENTRYPOINT ["tini", "--", "/entrypoint.sh"]

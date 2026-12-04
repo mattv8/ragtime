@@ -78,6 +78,8 @@ Subscription-backed providers (OpenAI Codex, Claude Code) authenticate from the 
 
 Claude Code chat requires CLI **2.1.290 or newer**. It uses your saved CLI login or `CLAUDE_CODE_OAUTH_TOKEN`, with Ragtime handling tool execution. Responses arrive as complete chunks rather than token-by-token. This transport supports text, not image attachments, and rejects tool schemas larger than 120,000 bytes. The legacy-CPU image retains an older CLI and does not support Claude Code chat; its other providers remain available.
 
+The CLI login is stored in `/data/_claude_code` (set by `CLAUDE_CONFIG_DIR`), so it survives container updates as long as `/data` is a persistent, writable mount. After upgrading from an image that kept the login inside the container, sign in to Claude Code once more in Settings. To keep it elsewhere, set `CLAUDE_CONFIG_DIR` in the container environment to a dedicated directory on a persistent mount; `CLAUDE_SECURESTORAGE_CONFIG_DIR`, if set, takes precedence for the credentials file. Server backups and filesystem indexes leave this directory out. Ragtime refreshes the 8-hour access token in the background through the CLI, so idle periods do not require signing in again; you still need to sign in again if the login is revoked or its refresh token expires.
+
 #### Connect an OpenAI-compatible service
 
 **Security:** Public generic OpenAI API model endpoints receive prompts and tool results and can influence tool calls; use only providers you trust. Ragtime shows this notice to administrators when an OpenAI-compatible provider is configured, or when an Ollama, llama.cpp, LM Studio, or oMLX chat endpoint uses a public host.

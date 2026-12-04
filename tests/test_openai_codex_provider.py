@@ -14,6 +14,7 @@ from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
 
 import ragtime.core.model_limits as model_limits
+from ragtime.core.claude_code_auth import ClaudeCodeTokenState
 from ragtime.core.model_providers import OPENAI_CODEX_RESPONSES_PAYLOAD_KEYS, get_provider
 from ragtime.core.openai_codex_auth import (
     OPENAI_CODEX_RESPONSES_ENDPOINT,
@@ -689,6 +690,10 @@ class OpenAICodexProviderTests(unittest.IsolatedAsyncioTestCase):
                     new=mock.AsyncMock(return_value="sk-ant-oat01-test"),
                 ),
                 mock.patch(
+                    "ragtime.indexer.routes.ensure_claude_code_token_fresh",
+                    new=mock.AsyncMock(return_value=ClaudeCodeTokenState.NOT_APPLICABLE),
+                ),
+                mock.patch(
                     "ragtime.indexer.routes.httpx.AsyncClient",
                     partial(_CapturingAsyncClient, captured, "api.anthropic.com", payload),
                 ),
@@ -716,9 +721,15 @@ class OpenAICodexProviderTests(unittest.IsolatedAsyncioTestCase):
     async def test_claude_code_requires_token_for_model_catalog(self) -> None:
         model_limits.invalidate_cache()
         try:
-            with mock.patch(
-                "ragtime.indexer.routes.get_claude_code_oauth_token",
-                new=mock.AsyncMock(return_value=None),
+            with (
+                mock.patch(
+                    "ragtime.indexer.routes.get_claude_code_oauth_token",
+                    new=mock.AsyncMock(return_value=None),
+                ),
+                mock.patch(
+                    "ragtime.indexer.routes.ensure_claude_code_token_fresh",
+                    new=mock.AsyncMock(return_value=ClaudeCodeTokenState.NOT_APPLICABLE),
+                ),
             ):
                 result = await indexer_routes._fetch_claude_code_models()
 

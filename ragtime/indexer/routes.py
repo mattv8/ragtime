@@ -77,6 +77,7 @@ from ragtime.core.auth import get_browser_matched_origin, get_external_origin
 from ragtime.core.claude_code import (
     ANTHROPIC_API_BASE,
     CLAUDE_CODE_AUTH_SESSION_TTL_SECONDS,
+    CLAUDE_CODE_LOGIN_EXPIRED_MESSAGE,
     ClaudeCodeLoginSession,
     build_claude_code_oauth_headers,
     complete_claude_code_login,
@@ -84,6 +85,7 @@ from ragtime.core.claude_code import (
     get_claude_code_status,
     start_claude_code_login,
 )
+from ragtime.core.claude_code_auth import REQUEST_PATH_WAIT_SECONDS, ClaudeCodeTokenState, ensure_claude_code_token_fresh
 from ragtime.core.container_capabilities import get_container_capabilities
 from ragtime.core.copilot_api import COPILOT_DEFAULT_BASE_URL, build_copilot_headers
 from ragtime.core.copilot_auth import (
@@ -11227,8 +11229,21 @@ async def _fetch_claude_code_models() -> LLMModelsResponse:
     any newly released Claude models) without a hand-curated list.
 
     """
+    try:
+        token_state = await ensure_claude_code_token_fresh(REQUEST_PATH_WAIT_SECONDS)
+    except Exception:
+        logger.warning("Claude Code token refresh check failed; continuing with the stored login", exc_info=True)
+        token_state = ClaudeCodeTokenState.TRANSIENT
+    if token_state is ClaudeCodeTokenState.EXPIRED:
+        return LLMModelsResponse(success=False, message=CLAUDE_CODE_LOGIN_EXPIRED_MESSAGE)
+
     token = await get_claude_code_oauth_token()
     if not token:
+        if token_state is ClaudeCodeTokenState.TRANSIENT:
+            return LLMModelsResponse(
+                success=False,
+                message="Claude Code token refresh is temporarily failing; it will retry shortly.",
+            )
         return LLMModelsResponse(
             success=False,
             message="Claude Code is not authenticated. Run Claude Code login to fetch subscription models.",
