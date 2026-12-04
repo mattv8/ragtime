@@ -10,6 +10,7 @@ import html
 import json
 import logging
 import os
+import posixpath
 import re
 import shutil
 import socket
@@ -28,6 +29,7 @@ import httpx
 from fastapi import HTTPException
 
 from runtime.manager.models import (
+    FILE_AUTHORITY_SAVED,
     RuntimeBridgeCredentialMetadata,
     RuntimeContentProbeRequest,
     RuntimeContentProbeResponse,
@@ -53,6 +55,7 @@ from runtime.manager.models import (
     WorkerHealthResponse,
     WorkerSessionResponse,
     WorkerStartSessionRequest,
+    file_authority_changed_detail,
 )
 from runtime.worker.sandbox import (
     SANDBOX_WORKSPACE_MOUNT,
@@ -72,7 +75,9 @@ from runtime.worker.sandbox import (
 )
 
 from ..core.secure_files import SecureFileError
+from ..core.secure_files import create_text as secure_create_text
 from ..core.secure_files import delete_file as secure_delete_file
+from ..core.secure_files import publish_text_no_replace as secure_publish_text_no_replace
 from ..core.secure_files import read_text as secure_read_text
 from ..core.secure_files import stat_file as secure_stat_file
 from ..core.secure_files import write_text as secure_write_text
@@ -347,6 +352,13 @@ class WorkerSession:
     bridge_refresh_requests: dict[str, tuple[str, RuntimeBridgeCredentialMetadata]] = field(default_factory=dict)
     bridge_recent_tokens: list[str] = field(default_factory=list)
     bridge_token_file_initial_token: str | None = None
+    # Advances whenever the file tree is rescheduled or its mount materialization is republished.
+    file_generation: int = 0
+
+
+def _file_authority_token(session: WorkerSession) -> str:
+    """Opaque live file-tree token: the session id plus its current generation."""
+    return f"{session.id}:{session.file_generation}"
 
 
 @dataclass
@@ -484,9 +496,10 @@ class WorkerService:
         *,
         args: list[str],
         env: dict[str, str] | None = None,
+        tree_root: Path | None = None,
     ) -> tuple[int, bytes, bytes]:
         _, workspace_files_path, _ = self._resolve_workspace_root(workspace_id)
-        workspace_tree_root = await self._active_workspace_tree_root(workspace_id, workspace_files_path)
+        workspace_tree_root = tree_root if tree_root is not None else await self._active_workspace_tree_root(workspace_id, workspace_files_path)
         # The active chroot mirror is a work tree, never the durable snapshot
         # object store. Keep platform Git metadata at the worker-local canonical
         # workspace path so commits made while active survive stop/restart.
@@ -526,13 +539,14 @@ class WorkerService:
         *,
         include_dirs: bool = False,
         workspace_mounts: list[dict[str, Any]] | None = None,
+        file_authority: str | None = None,
     ) -> RuntimeWorkspaceFileListResponse:
         _, workspace_files_path, _ = self._resolve_workspace_root(workspace_id)
         mount_specs = list(workspace_mounts or [])
         # List the same stable, worker-selected view used by file APIs. This
         # also fences runtime stop/root transitions while an enumeration runs.
         async with self._workspace_file_lock(workspace_id):
-            tree_root = await self._active_workspace_tree_root(workspace_id, workspace_files_path)
+            tree_root = await self._workspace_file_root(workspace_id, workspace_files_path, file_authority)
             base_entries = await asyncio.to_thread(list_workspace_tree_entries, tree_root, include_dirs=include_dirs)
             mount_prefixes = deduplicate_ancestor_paths(
                 [repo_rel for spec in mount_specs if (repo_rel := workspace_mount_target_repo_relative_path(str(spec.get("target_path", "") or "")))]
@@ -559,11 +573,55 @@ class WorkerService:
         session = max(active_sessions, key=lambda item: item.updated_at)
         return self._workspace_tree_root_for_session(session, workspace_files_path)
 
-    def _workspace_tree_root_for_session(self, session: WorkerSession, fallback_workspace_files_path: Path | None = None) -> Path:
+    def _scoped_workspace_file_root_locked(self, workspace_id: str, workspace_files_path: Path, expected: str) -> Path:
+        active = [s for s in self._sessions.values() if s.workspace_id == workspace_id and s.state in {"running", "starting"}]
+        selected = max(active, key=lambda item: item.updated_at) if active else None
+        if workspace_id in self._workspace_cleanup_tasks:
+            raise HTTPException(status_code=409, detail=file_authority_changed_detail())
+        if expected == FILE_AUTHORITY_SAVED and selected is None:
+            return workspace_files_path
+        if selected is None or _file_authority_token(selected) != expected or selected.state != "running":
+            raise HTTPException(status_code=409, detail=file_authority_changed_detail())
+        mapped = self._provider_to_session.get(selected.provider_session_id)
+        if mapped is not None and mapped != selected.id:
+            raise HTTPException(status_code=409, detail=file_authority_changed_detail())
+        return self._workspace_tree_root_for_session(selected, workspace_files_path, strict=True)
+
+    async def _workspace_file_root(self, workspace_id: str, workspace_files_path: Path, expected: str | None) -> Path:
+        if expected is None:
+            return await self._active_workspace_tree_root(workspace_id, workspace_files_path)
+        async with self._lock:
+            return self._scoped_workspace_file_root_locked(workspace_id, workspace_files_path, expected)
+
+    async def _scoped_git_file_root(self, workspace_id: str, workspace_files_path: Path, expected: str, args: list[str]) -> Path:
+        async with self._lock:
+            root = self._scoped_workspace_file_root_locked(workspace_id, workspace_files_path, expected)
+            if expected == FILE_AUTHORITY_SAVED or args[:2] != ["add", "-A"]:
+                return root
+            session = next(session for session in self._sessions.values() if _file_authority_token(session) == expected)
+            pathspecs = args[args.index("--") + 1 :] if "--" in args else args[2:]
+            marker = ":(exclude,top,literal)"
+            excludes = [
+                path[len(marker) :]
+                for path in pathspecs
+                if path.startswith(marker) and workspace_mount_target_repo_relative_path("/workspace/" + path[len(marker) :]) == path[len(marker) :]
+            ]
+            for mount in session.workspace_mounts:
+                target = str(mount.get("target_path", "") or "").strip()
+                if posixpath.normpath(target) == "/workspace":
+                    raise HTTPException(status_code=409, detail=file_authority_changed_detail())
+                prefix = workspace_mount_target_repo_relative_path(target)
+                if prefix and not any(workspace_path_matches_mount_prefix(prefix, exclude) for exclude in excludes):
+                    raise HTTPException(status_code=409, detail=file_authority_changed_detail())
+            return root
+
+    def _workspace_tree_root_for_session(self, session: WorkerSession, fallback_workspace_files_path: Path | None = None, *, strict: bool = False) -> Path:
         workspace_files_path = fallback_workspace_files_path if fallback_workspace_files_path is not None else session.workspace_files_path
         if not workspace_mirror_required(session.sandbox_spec, detect_capabilities()):
             return workspace_files_path
         workspace_path = session.sandbox_spec.rootfs_path / session.sandbox_spec.sandbox_workspace.lstrip("/")
+        if strict and not workspace_path.is_dir():
+            raise HTTPException(status_code=409, detail=file_authority_changed_detail())
         return workspace_path if workspace_path.is_dir() else workspace_files_path
 
     async def run_workspace_git_command(
@@ -573,17 +631,24 @@ class WorkerService:
         args: list[str],
         env: dict[str, str] | None = None,
         sqlite_history_operation_id: str | None = None,
+        file_authority: str | None = None,
     ) -> RuntimeWorkspaceGitCommandResponse:
         if sqlite_history_operation_id:
             async with self.sqlite_history_coordinator().guarded_git_operation(workspace_id, sqlite_history_operation_id):
                 # Snapshot and SCM commands operate on the active tree and cannot race
                 # another filesystem API mutation or a root transition.
                 async with self._workspace_file_lock(workspace_id):
+                    _, workspace_files_path, _ = self._resolve_workspace_root(workspace_id)
+                    tree_root = (
+                        await self._scoped_git_file_root(workspace_id, workspace_files_path, file_authority, args) if file_authority is not None else None
+                    )
                     # Shielding alone would let cancellation leave the guarded
                     # context while Git still owns the workspace.  Drain the raw
                     # execution before releasing guard authority so recovery never
                     # republishes over a running child.
-                    git = asyncio.create_task(self._run_git_in_workspace_raw(workspace_id, args=args, env=env))
+                    git = asyncio.create_task(
+                        self._run_git_in_workspace_raw(workspace_id, args=args, env=env, **({"tree_root": tree_root} if tree_root is not None else {}))
+                    )
                     try:
                         returncode, stdout_bytes, stderr_bytes = await asyncio.shield(git)
                     except asyncio.CancelledError:
@@ -602,12 +667,15 @@ class WorkerService:
             # Snapshot and SCM commands operate on the active tree and cannot race
             # another filesystem API mutation or a root transition.
             async with self._workspace_file_lock(workspace_id):
+                _, workspace_files_path, _ = self._resolve_workspace_root(workspace_id)
+                tree_root = await self._scoped_git_file_root(workspace_id, workspace_files_path, file_authority, args) if file_authority is not None else None
                 if self._has_durable_sqlite_maintenance_marker(workspace_id):
                     raise HTTPException(status_code=423, detail="Workspace SQLite maintenance is active")
                 returncode, stdout_bytes, stderr_bytes = await self._run_git_in_workspace_raw(
                     workspace_id,
                     args=args,
                     env=env,
+                    **({"tree_root": tree_root} if tree_root is not None else {}),
                 )
         return RuntimeWorkspaceGitCommandResponse(
             returncode=returncode,
@@ -1053,6 +1121,7 @@ class WorkerService:
             runtime_operation_started_at=session.runtime_operation_started_at,
             runtime_operation_updated_at=session.runtime_operation_updated_at,
             bridge_credential=self._bridge_credential_metadata(session),
+            file_authority=_file_authority_token(session),
             updated_at=session.updated_at,
         )
 
@@ -1253,15 +1322,28 @@ class WorkerService:
         rel_path: str,
         *,
         mutation: bool,
+        file_authority: str | None = None,
     ) -> tuple[WorkerSession, Path, str, str | None]:
         """Capture current root/policy only after the workspace file fence."""
         session = self._sessions.get(worker_session_id)
+        if file_authority is not None and (file_authority == FILE_AUTHORITY_SAVED or session is None or _file_authority_token(session) != file_authority):
+            raise HTTPException(status_code=409, detail=file_authority_changed_detail())
         if not session:
             raise HTTPException(status_code=404, detail="Worker session not found")
         mounted_target = resolve_workspace_mount_rooted_target(session.workspace_mounts, rel_path)
+        if file_authority is not None:
+            for mount in session.workspace_mounts:
+                target = str(mount.get("target_path", "") or "").strip()
+                prefix = workspace_mount_target_repo_relative_path(target)
+                if posixpath.normpath(target) == "/workspace" or (prefix and workspace_path_matches_mount_prefix(rel_path, prefix)):
+                    raise HTTPException(status_code=409, detail=file_authority_changed_detail())
         if mutation and mounted_target and mounted_target.read_only:
             raise HTTPException(status_code=403, detail="Mounted workspace paths are read-only")
-        workspace_tree_root = self._workspace_tree_root_for_session(session)
+        workspace_tree_root = (
+            self._scoped_workspace_file_root_locked(session.workspace_id, session.workspace_files_path, file_authority)
+            if file_authority is not None
+            else self._workspace_tree_root_for_session(session)
+        )
         return (
             session,
             mounted_target.root if mounted_target else workspace_tree_root,
@@ -1344,9 +1426,12 @@ class WorkerService:
         )
 
     @staticmethod
-    def _write_file_bundle(root: Path, relative_path: str, content: str, artifact_metadata: dict[str, Any] | None) -> Any:
+    def _write_file_bundle(root: Path, relative_path: str, content: str, artifact_metadata: dict[str, Any] | None, *, create_only: bool = False) -> Any:
         """Persist content and its sidecar as one cancellation-drained API unit."""
-        secure_write_text(root, relative_path, content)
+        if create_only:
+            secure_create_text(root, relative_path, content)
+        else:
+            secure_write_text(root, relative_path, content)
         sidecar_path = relative_path + ".artifact.json"
         if artifact_metadata is None:
             secure_delete_file(root, sidecar_path)
@@ -1360,8 +1445,13 @@ class WorkerService:
         secure_delete_file(root, relative_path + ".artifact.json")
 
     @staticmethod
-    def _move_file_bundle(old_root: Path, old_relative_path: str, new_root: Path, new_relative_path: str, content: str, sidecar: str | None) -> None:
-        secure_write_text(new_root, new_relative_path, content)
+    def _move_file_bundle(
+        old_root: Path, old_relative_path: str, new_root: Path, new_relative_path: str, content: str, sidecar: str | None, *, create_only: bool = False
+    ) -> None:
+        if create_only:
+            secure_publish_text_no_replace(new_root, new_relative_path, content)
+        else:
+            secure_write_text(new_root, new_relative_path, content)
         if sidecar is not None:
             secure_write_text(new_root, new_relative_path + ".artifact.json", sidecar)
         secure_delete_file(old_root, old_relative_path)
@@ -2784,6 +2874,7 @@ class WorkerService:
             if not replace_existing:
                 return
             existing.cancel()
+        session.file_generation += 1
         self._begin_operation(session, "queued")
         session.state = "starting"
         session.devserver_running = False
@@ -3110,6 +3201,7 @@ class WorkerService:
                             for mount in mount_specs:
                                 mounts_by_target[str(mount.get("target_path") or "").strip()] = mount
                             session.workspace_mounts = list(mounts_by_target.values())
+                        session.file_generation += 1
                         session.mount_targets_to_clear |= clear_target_paths
                         session.updated_at = utc_now()
                     await self._materialize_workspace_mounts(session)
@@ -3175,10 +3267,14 @@ class WorkerService:
         self,
         worker_session_id: str,
         file_path: str,
+        *,
+        file_authority: str | None = None,
     ) -> RuntimeFileReadResponse:
         async with self._lock:
             session = self._sessions.get(worker_session_id)
             if not session:
+                if file_authority is not None:
+                    raise HTTPException(status_code=409, detail=file_authority_changed_detail())
                 raise HTTPException(status_code=404, detail="Worker session not found")
             rel_path = self._normalize_file_path(file_path, enforce_sqlite_managed=True)
             workspace_id = session.workspace_id
@@ -3189,7 +3285,9 @@ class WorkerService:
         # second filesystem API call from racing metadata after its byte read.
         async with self._workspace_file_lock(workspace_id):
             async with self._lock:
-                session, root, root_relative_path, operation_id = self._capture_file_target_locked(worker_session_id, rel_path, mutation=False)
+                session, root, root_relative_path, operation_id = self._capture_file_target_locked(
+                    worker_session_id, rel_path, mutation=False, file_authority=file_authority
+                )
             content = await self._drain_file_io_task(asyncio.create_task(asyncio.to_thread(secure_read_text, root, root_relative_path)))
             # A descriptor stat distinguishes a real but non-UTF-8 regular file
             # from an absent or unsafe target without reopening a path by name.
@@ -3230,10 +3328,14 @@ class WorkerService:
         expected_content_hash: str | None = None,
         require_content_hash: bool = False,
         artifact_metadata: dict[str, Any] | None = None,
+        *,
+        file_authority: str | None = None,
     ) -> RuntimeFileReadResponse:
         async with self._lock:
             session = self._sessions.get(worker_session_id)
             if not session:
+                if file_authority is not None:
+                    raise HTTPException(status_code=409, detail=file_authority_changed_detail())
                 raise HTTPException(status_code=404, detail="Worker session not found")
             rel_path = self._normalize_file_path(
                 file_path,
@@ -3245,7 +3347,9 @@ class WorkerService:
         file_lock = self._workspace_file_lock(workspace_id)
         async with file_lock:
             async with self._lock:
-                session, root, root_relative_path, operation_id = self._capture_file_target_locked(worker_session_id, rel_path, mutation=True)
+                session, root, root_relative_path, operation_id = self._capture_file_target_locked(
+                    worker_session_id, rel_path, mutation=True, file_authority=file_authority
+                )
             previous_content = await self._drain_file_io_task(asyncio.create_task(asyncio.to_thread(secure_read_text, root, root_relative_path)))
             actual_hash = hashlib.sha256(previous_content.encode("utf-8")).hexdigest() if previous_content is not None else None
             if require_content_hash and expected_content_hash != actual_hash:
@@ -3255,8 +3359,19 @@ class WorkerService:
                 )
             try:
                 stat = await self._drain_file_io_task(
-                    asyncio.create_task(asyncio.to_thread(self._write_file_bundle, root, root_relative_path, content, artifact_metadata))
+                    asyncio.create_task(
+                        asyncio.to_thread(
+                            self._write_file_bundle,
+                            root,
+                            root_relative_path,
+                            content,
+                            artifact_metadata,
+                            **({"create_only": True} if require_content_hash and expected_content_hash is None else {}),
+                        )
+                    )
                 )
+            except FileExistsError as exc:
+                raise HTTPException(status_code=409, detail={"code": "content_hash_conflict", "expected_hash": None, "actual_hash": None}) from exc
             except SecureFileError as exc:
                 raise HTTPException(status_code=403, detail="Unsafe workspace file path") from exc
             except OSError as exc:
@@ -3285,10 +3400,13 @@ class WorkerService:
         *,
         expected_content_hash: str | None = None,
         require_content_hash: bool = False,
+        file_authority: str | None = None,
     ) -> dict[str, str | bool]:
         async with self._lock:
             session = self._sessions.get(worker_session_id)
             if not session:
+                if file_authority is not None:
+                    raise HTTPException(status_code=409, detail=file_authority_changed_detail())
                 raise HTTPException(status_code=404, detail="Worker session not found")
             rel_path = self._normalize_file_path(
                 file_path,
@@ -3300,7 +3418,9 @@ class WorkerService:
         file_lock = self._workspace_file_lock(workspace_id)
         async with file_lock:
             async with self._lock:
-                session, root, root_relative_path, operation_id = self._capture_file_target_locked(worker_session_id, rel_path, mutation=True)
+                session, root, root_relative_path, operation_id = self._capture_file_target_locked(
+                    worker_session_id, rel_path, mutation=True, file_authority=file_authority
+                )
             previous_content = await self._drain_file_io_task(asyncio.create_task(asyncio.to_thread(secure_read_text, root, root_relative_path)))
             actual_hash = hashlib.sha256(previous_content.encode("utf-8")).hexdigest() if previous_content is not None else None
             if require_content_hash and expected_content_hash != actual_hash:
@@ -3322,10 +3442,21 @@ class WorkerService:
                 current.updated_at = utc_now()
         return {"success": True, "path": rel_path}
 
-    async def move_file(self, worker_session_id: str, old_path: str, new_path: str) -> dict[str, str | bool]:
+    async def move_file(
+        self,
+        worker_session_id: str,
+        old_path: str,
+        new_path: str,
+        *,
+        expected_content_hash: str | None = None,
+        require_content_hash: bool = False,
+        file_authority: str | None = None,
+    ) -> dict[str, str | bool]:
         async with self._lock:
             session = self._sessions.get(worker_session_id)
             if not session:
+                if file_authority is not None:
+                    raise HTTPException(status_code=409, detail=file_authority_changed_detail())
                 raise HTTPException(status_code=404, detail="Worker session not found")
             old_rel = self._normalize_file_path(old_path, enforce_sqlite_managed=True)
             new_rel = self._normalize_file_path(new_path, enforce_sqlite_managed=True)
@@ -3334,18 +3465,44 @@ class WorkerService:
             workspace_id = session.workspace_id
         async with self._workspace_file_lock(workspace_id):
             async with self._lock:
-                session, old_root, old_root_path, operation_id = self._capture_file_target_locked(worker_session_id, old_rel, mutation=True)
-                _target_session, new_root, new_root_path, _target_operation = self._capture_file_target_locked(worker_session_id, new_rel, mutation=True)
+                session, old_root, old_root_path, operation_id = self._capture_file_target_locked(
+                    worker_session_id, old_rel, mutation=True, file_authority=file_authority
+                )
+                _target_session, new_root, new_root_path, _target_operation = self._capture_file_target_locked(
+                    worker_session_id, new_rel, mutation=True, file_authority=file_authority
+                )
             source = await self._drain_file_io_task(asyncio.create_task(asyncio.to_thread(secure_read_text, old_root, old_root_path)))
             if source is None:
+                if require_content_hash:
+                    raise HTTPException(status_code=409, detail={"code": "content_hash_conflict", "expected_hash": expected_content_hash, "actual_hash": None})
                 raise HTTPException(status_code=404, detail="File not found")
+            actual_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
+            if require_content_hash and expected_content_hash != actual_hash:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "content_hash_conflict", "expected_hash": expected_content_hash, "actual_hash": actual_hash},
+                )
             target = await self._drain_file_io_task(asyncio.create_task(asyncio.to_thread(secure_read_text, new_root, new_root_path)))
             if target is not None:
                 raise HTTPException(status_code=409, detail="Target file already exists")
             sidecar = await self._drain_file_io_task(asyncio.create_task(asyncio.to_thread(secure_read_text, old_root, old_root_path + ".artifact.json")))
-            await self._drain_file_io_task(
-                asyncio.create_task(asyncio.to_thread(self._move_file_bundle, old_root, old_root_path, new_root, new_root_path, source, sidecar))
-            )
+            try:
+                await self._drain_file_io_task(
+                    asyncio.create_task(
+                        asyncio.to_thread(
+                            self._move_file_bundle,
+                            old_root,
+                            old_root_path,
+                            new_root,
+                            new_root_path,
+                            source,
+                            sidecar,
+                            **({"create_only": True} if require_content_hash else {}),
+                        )
+                    )
+                )
+            except FileExistsError as exc:
+                raise HTTPException(status_code=409, detail="Target file already exists") from exc
         async with self._lock:
             current = self._sessions.get(worker_session_id)
             if current is not None and current is session and current.runtime_operation_id == operation_id:

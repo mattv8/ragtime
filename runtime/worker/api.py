@@ -20,6 +20,7 @@ from fastapi import (
     APIRouter,
     FastAPI,
     HTTPException,
+    Query,
     Request,
     WebSocket,
     WebSocketDisconnect,
@@ -515,9 +516,10 @@ async def refresh_bridge_credential(
 async def read_file(
     worker_session_id: str,
     file_path: str,
+    file_authority: str | None = Query(default=None),
     _auth: None = WorkerAuth,
 ) -> RuntimeFileReadResponse:
-    return await get_worker_service().read_file(worker_session_id, file_path)
+    return await get_worker_service().read_file(worker_session_id, file_path, file_authority=file_authority)
 
 
 @router.put(
@@ -528,6 +530,7 @@ async def write_file(
     worker_session_id: str,
     file_path: str,
     payload: dict[str, Any],
+    file_authority: str | None = Query(default=None),
     _auth: None = WorkerAuth,
 ) -> RuntimeFileReadResponse:
     return await get_worker_service().write_file(
@@ -537,6 +540,7 @@ async def write_file(
         expected_content_hash=(str(payload["expected_content_hash"]) if payload.get("expected_content_hash") is not None else None),
         require_content_hash=bool(payload.get("require_content_hash", False)),
         artifact_metadata=(payload.get("artifact_metadata") if isinstance(payload.get("artifact_metadata"), dict) else None),
+        file_authority=file_authority,
     )
 
 
@@ -545,6 +549,7 @@ async def delete_file(
     worker_session_id: str,
     file_path: str,
     payload: dict[str, Any] | None = None,
+    file_authority: str | None = Query(default=None),
     _auth: None = WorkerAuth,
 ) -> dict[str, Any]:
     payload = payload or {}
@@ -553,6 +558,7 @@ async def delete_file(
         file_path,
         expected_content_hash=(str(payload["expected_content_hash"]) if payload.get("expected_content_hash") is not None else None),
         require_content_hash=bool(payload.get("require_content_hash", False)),
+        file_authority=file_authority,
     )
 
 
@@ -560,12 +566,16 @@ async def delete_file(
 async def move_file(
     worker_session_id: str,
     payload: dict[str, Any],
+    file_authority: str | None = Query(default=None),
     _auth: None = WorkerAuth,
 ) -> dict[str, Any]:
     return await get_worker_service().move_file(
         worker_session_id,
         str(payload.get("old_path", "")),
         str(payload.get("new_path", "")),
+        expected_content_hash=(str(payload["expected_content_hash"]) if payload.get("expected_content_hash") is not None else None),
+        require_content_hash=bool(payload.get("require_content_hash", False)),
+        file_authority=file_authority,
     )
 
 

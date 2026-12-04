@@ -1,15 +1,76 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import weakref
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import HTTPException
 
 from ragtime.config import settings
 from ragtime.core.http_client import RejectResponseCookies
+
+
+class RuntimeSessionStale(HTTPException):
+    def __init__(self, origin: str) -> None:
+        self.origin = origin
+        super().__init__(
+            status_code=409,
+            detail={
+                "code": "runtime_session_stale",
+                "message": "The recorded runtime session is unavailable; edits may remain in its runtime tree.",
+                "hint": "An authorized operator can explicitly start the runtime, then review files and job state before retrying.",
+                "next_operation": "runtime_start",
+            },
+        )
+
+
+class RuntimeManagerFailure(HTTPException):
+    def __init__(self, *, status_code: int, detail: str, missing_origin: str | None) -> None:
+        self.missing_origin = missing_origin
+        super().__init__(status_code=status_code, detail=detail)
+
+
+def _missing_session_origin(response: httpx.Response) -> str | None:
+    if response.status_code != 404:
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    detail = body.get("detail")
+    if isinstance(detail, dict):
+        detail = detail.get("code")
+    if detail in ("runtime_manager_session_not_found", "Runtime session not found"):
+        return "manager"
+    if detail in ("runtime_worker_session_not_found", "Worker session not found"):
+        return "worker"
+    return None
+
+
+def _is_session_operation(method: str, path: str) -> bool:
+    path = urlsplit(path).path
+    if path == "/sessions/start":
+        return False
+    match = re.fullmatch(r"/sessions/[^/?]+(?P<suffix>/.*)?", path)
+    if not match:
+        return False
+    suffix = match.group("suffix") or ""
+    method = method.upper()
+    if not suffix:
+        return method == "GET"
+    if suffix.startswith("/fs/"):
+        return method in {"GET", "PUT", "DELETE"} or (method == "POST" and suffix == "/fs/move")
+    if suffix == "/exec":
+        return method == "POST"
+    if re.fullmatch(r"/exec-jobs(?:/[^/?]+)?", suffix):
+        return method == "GET" or (method == "POST" and suffix == "/exec-jobs")
+    return method == "POST" and bool(re.fullmatch(r"/exec-jobs/[^/?]+/cancel", suffix))
 
 
 @dataclass(frozen=True)
@@ -152,6 +213,7 @@ async def runtime_manager_request(
     retry_safe: bool = True,
     allow_list_response: bool = False,
     surface_error_status: bool = False,
+    classify_session_stale: bool = False,
     unavailable_detail_prefix: str = "Runtime manager unavailable",
     request_failed_detail_prefix: str = "Runtime manager request failed",
 ) -> Any:
@@ -196,12 +258,16 @@ async def runtime_manager_request(
             )
 
         if response.status_code >= 400:
+            origin = _missing_session_origin(response)
+            if classify_session_stale and origin is not None and _is_session_operation(method, path):
+                raise RuntimeSessionStale(origin)
             body_preview = response.text[:256]
             if surface_error_status and 400 <= response.status_code < 500:
                 raise HTTPException(status_code=response.status_code, detail=body_preview or "Runtime manager request rejected")
-            raise HTTPException(
+            raise RuntimeManagerFailure(
                 status_code=502,
                 detail=(f"{request_failed_detail_prefix} ({response.status_code}): {body_preview}"),
+                missing_origin=origin,
             )
 
         if not response.content:

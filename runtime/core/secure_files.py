@@ -157,6 +157,51 @@ def write_text(root: Path, relative_path: str, content: str, *, encoding: str = 
         os.close(root_fd)
 
 
+def create_text(root: Path, relative_path: str, content: str) -> None:
+    """Create a file exclusively through pinned directory descriptors."""
+    payload = content.encode("utf-8")
+    root_fd = _open_root(root)
+    try:
+        parent_fd, leaf = _open_parent(root_fd, _components(relative_path), create=True)
+        try:
+            fd = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent_fd)
+            try:
+                offset = 0
+                while offset < len(payload):
+                    offset += os.write(fd, payload[offset:])
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent_fd)
+    finally:
+        os.close(root_fd)
+
+
+def publish_text_no_replace(root: Path, relative_path: str, content: str) -> None:
+    """Publish complete text without replacing an existing destination."""
+    root_fd = _open_root(root)
+    try:
+        parent_fd, leaf = _open_parent(root_fd, _components(relative_path), create=True)
+        try:
+            temporary = f".{leaf}.{uuid.uuid4().hex}.tmp"
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent_fd)
+            try:
+                try:
+                    payload = content.encode("utf-8")
+                    offset = 0
+                    while offset < len(payload):
+                        offset += os.write(fd, payload[offset:])
+                finally:
+                    os.close(fd)
+                os.link(temporary, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+            finally:
+                os.unlink(temporary, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+    finally:
+        os.close(root_fd)
+
+
 def delete_file(root: Path, relative_path: str) -> bool:
     """Delete a regular file or final symlink; missing files are a no-op."""
     parts = _components(relative_path)

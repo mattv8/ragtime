@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
+from ragtime.core.runtime_manager_client import RuntimeSessionStale
 
 if "ragtime.rag.prompts" not in sys.modules:
     fake_rag_package = types.ModuleType("ragtime.rag")
@@ -153,7 +154,7 @@ class UserSpaceRuntimeStartPerformanceTests(unittest.IsolatedAsyncioTestCase):
         service._require_runtime_manager = lambda: None  # type: ignore[method-assign]
         service._get_active_session_row = AsyncMock(return_value=row)  # type: ignore[method-assign]
         service._audit = AsyncMock()  # type: ignore[method-assign]
-        service._runtime_manager_request = AsyncMock(side_effect=HTTPException(status_code=404, detail="(404) missing"))  # type: ignore[method-assign]
+        service._runtime_manager_request = AsyncMock(side_effect=RuntimeSessionStale("manager"))  # type: ignore[method-assign]
         recreated = {**_STATUS, "runtime_operation_id": "operation-recreated", "runtime_operation_phase": "queued"}
         service._runtime_provider_start_session = AsyncMock(return_value=recreated)  # type: ignore[method-assign]
 

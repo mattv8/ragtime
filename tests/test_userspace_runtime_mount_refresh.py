@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
-from fastapi import HTTPException
+import httpx
 
 if "ragtime.rag.prompts" not in sys.modules:
     fake_rag_package = types.ModuleType("ragtime.rag")
@@ -55,18 +55,6 @@ class _RuntimeRefreshService(UserSpaceRuntimeService):
 
     async def _get_active_session_row(self, workspace_id: str) -> SimpleNamespace | None:
         return self.active_row
-
-    async def _runtime_provider_refresh_mounts(
-        self,
-        provider_session_id: str | None,
-        workspace_mounts: list[dict[str, Any]],
-        *,
-        replace: bool = False,
-    ) -> dict[str, Any] | None:
-        raise HTTPException(
-            status_code=502,
-            detail='Runtime manager request failed (404): {"detail":"Runtime session not found"}',
-        )
 
     async def _invalidate_workspace_runtime_caches(
         self,
@@ -189,6 +177,8 @@ class _MountListService(UserSpaceService):
         user_id: str,
         required_role: str | None = None,
         is_admin: bool = False,
+        *,
+        sync_runtime_bootstrap: bool = True,
     ) -> UserSpaceWorkspace:
         return UserSpaceWorkspace(
             id=workspace_id,
@@ -220,6 +210,8 @@ class _GitCleanMountExclusionService(UserSpaceService):
         user_id: str,
         required_role: str | None = None,
         is_admin: bool = False,
+        *,
+        sync_runtime_bootstrap: bool = True,
     ) -> UserSpaceWorkspace:
         return UserSpaceWorkspace(
             id=workspace_id,
@@ -622,32 +614,36 @@ class UserSpaceRuntimeMountRefreshTests(unittest.IsolatedAsyncioTestCase):
             ttlExpiresAt=None,
             lastError=None,
         )
-        table = _FakeRuntimeSessionTable()
-        service = _RuntimeRefreshService(active_row)
+        cases = [
+            (404, {"detail": "Runtime session not found"}, True),
+            (404, {"detail": "Not Found"}, False),
+            (503, {"detail": "unavailable (404)"}, False),
+        ]
+        for status, body, missing in cases:
+            with self.subTest(status=status, body=body):
+                table = _FakeRuntimeSessionTable()
+                service = _RuntimeRefreshService(active_row)
+                async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(status, json=body))) as client:
+                    with (
+                        patch("ragtime.userspace.runtime_service.get_db", AsyncMock(return_value=_FakeRuntimeDb(table))),
+                        patch(
+                            "ragtime.userspace.runtime_service.userspace_service.resolve_workspace_mounts_for_runtime",
+                            AsyncMock(return_value=[{"target_path": "mnt", "source_local_path": "/tmp/mnt"}]),
+                        ),
+                        patch.object(service, "_require_runtime_manager"),
+                        patch("ragtime.core.runtime_manager_client._acquire_runtime_manager_client", AsyncMock(return_value=(None, client))),
+                        patch("ragtime.core.runtime_manager_client._release_runtime_manager_client", AsyncMock()),
+                        patch("ragtime.core.runtime_manager_client.asyncio.sleep", AsyncMock()),
+                    ):
+                        notice = await service.refresh_workspace_mount_after_sync(workspace_id, mount_id)
 
-        with (
-            patch(
-                "ragtime.userspace.runtime_service.get_db",
-                AsyncMock(return_value=_FakeRuntimeDb(table)),
-            ),
-            patch(
-                "ragtime.userspace.runtime_service.userspace_service.resolve_workspace_mounts_for_runtime",
-                AsyncMock(return_value=[{"target_path": "mnt", "source_local_path": "/tmp/mnt"}]),
-            ),
-        ):
-            notice = await service.refresh_workspace_mount_after_sync(
-                workspace_id,
-                mount_id,
-            )
-
-        self.assertIn("previous runtime session is no longer active", notice or "")
-        self.assertEqual(table.updates[0]["where"], {"id": "session-1"})
-        self.assertEqual(table.updates[0]["data"]["state"], "stopped")
-        self.assertIn(
-            "Runtime manager request failed (404)",
-            table.updates[0]["data"]["lastError"],
-        )
-        self.assertEqual(service.invalidated, [(workspace_id, True)])
+                if missing:
+                    self.assertIn("previous runtime session is no longer active", notice or "")
+                    self.assertEqual(table.updates[0]["data"]["state"], "stopped")
+                    self.assertEqual(service.invalidated, [(workspace_id, True)])
+                else:
+                    self.assertEqual(table.updates, [])
+                    self.assertEqual(service.invalidated, [])
 
     async def test_mount_watch_skips_full_signature_scan_until_throttle_expires(self) -> None:
         mount_id = "mount-1"

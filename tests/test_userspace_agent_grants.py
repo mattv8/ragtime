@@ -108,6 +108,8 @@ class _GrantService(UserSpaceService):
         user_id: str,
         required_role: str | None = None,
         is_admin: bool = False,
+        *,
+        sync_runtime_bootstrap: bool = True,
     ) -> UserSpaceWorkspace:
         self.enforcements.append((workspace_id, required_role))
         role = self.roles.get(workspace_id)

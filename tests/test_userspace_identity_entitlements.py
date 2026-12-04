@@ -142,6 +142,8 @@ class _AccessControlledService(UserSpaceService):
         user_id: str,
         required_role: str | None = None,
         is_admin: bool = False,
+        *,
+        sync_runtime_bootstrap: bool = True,
     ) -> Any:
         _ = workspace_id, required_role
         if is_admin or user_id in self.allowed_owner_ids:
