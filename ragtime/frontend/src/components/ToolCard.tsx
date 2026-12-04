@@ -709,7 +709,7 @@ export function ToolCard({
               <Icon name="database" size={12} />
               <span className="path-text">
                 {pdmLinks.length === 1
-                  ? `PDM: ${pdmLinks[0].tool_name ?? 'Unknown'}`
+                  ? `PDM: ${pdmLinks[0].database || pdmLinks[0].tool_name || 'Unknown'}`
                   : `PDM: ${pdmLinks.length} vaults`}
               </span>
             </span>
@@ -854,16 +854,19 @@ export function ToolCard({
           {linkedFrom.length > 0 && (
             <div className="tool-card-schema-stats" data-testid={`pdm-linked-from-${tool.id}`}>
               <dt className="schema-stats-label">
-                Used by{' '}
-                <InfoPopover id={`tool-${tool.id}-pdm-used-by-help`} label="About vault changes">
-                  Vault changes from these tools use each machine's Windows PDM login. This SQL
-                  login only builds the search index.
-                </InfoPopover>
+                Used{' '}
+                <span style={{ whiteSpace: 'nowrap' }}>
+                  by{' '}
+                  <InfoPopover id={`tool-${tool.id}-pdm-used-by-help`} label="About vault changes">
+                    Vault changes from these tools log in to PDM as the Windows account the agent
+                    runs as on each agent computer. This SQL login only builds the search index.
+                  </InfoPopover>
+                </span>
               </dt>
               <dd className="schema-stats-value">
                 <ul>
                   {linkedFrom.map((relation) => (
-                    <li key={relation.solidworksToolId}>
+                    <li key={relation.solidworksToolId} data-sw-tool={relation.solidworksToolId}>
                       {relation.solidworksToolName}{' '}
                       <span
                         className="sw-pill"
@@ -874,7 +877,7 @@ export function ToolCard({
                         ) : (
                           <Circle size={12} aria-hidden="true" />
                         )}
-                        {relation.allowWrite ? 'Changes on' : 'Read only'}
+                        {relation.allowWrite ? 'Changes on' : 'Changes off'}
                       </span>
                     </li>
                   ))}

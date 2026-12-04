@@ -207,7 +207,7 @@ describe('ToolsPanel', () => {
       return;
     }
     expect(row?.querySelector('.schema-stats-value')?.textContent).toBe(
-      'CAD workstation Read only',
+      'CAD workstation Changes off',
     );
     expect(row?.querySelector('[data-pdm-linked-note]')).toBeNull();
     expect(within(row!).getByRole('button', { name: 'About vault changes' })).toBeTruthy();
@@ -269,7 +269,7 @@ describe('ToolsPanel', () => {
     fireEvent.contextMenu(await screen.findByRole('heading', { name: 'PDM Tool' }));
     const linkedRow = screen.getByTestId(`pdm-linked-from-${pdmTool.id}`);
     expect([...linkedRow.querySelectorAll('li')].map((item) => item.textContent)).toEqual([
-      'CAD workstation Read only',
+      'CAD workstation Changes off',
       'Second workstation Changes on',
     ]);
     expect(linkedRow.querySelector('[data-pdm-linked-note]')).toBeNull();
