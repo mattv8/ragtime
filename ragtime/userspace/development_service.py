@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import posixpath
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -32,7 +33,9 @@ from ragtime.rag.components import RAGComponents, rag
 from ragtime.tools.filesystem_indexer import search_filesystem_index
 from ragtime.userspace.agent_read_service import agent_read_service
 from ragtime.userspace.development_access import DevelopmentPrincipal
+from ragtime.userspace.development_changesets import MAX_STAGED_BYTES, STAGED_LIMITS, apply_changeset, count_matches
 from ragtime.userspace.development_management import MANAGEMENT_OPERATIONS, execute_management_operation, management_operation_visible
+from ragtime.userspace.development_transfer import TransferError, TransferRejected, get_transfer_service
 from ragtime.userspace.instruction_bundle import build_instruction_bundle
 from ragtime.userspace.instruction_facts import build_env_var_turn_hint, build_runtime_observation_turn_hint, normalize_facts
 from ragtime.userspace.models import ExecuteComponentRequest, UpsertWorkspaceFileRequest
@@ -44,6 +47,8 @@ from ragtime.userspace.service import (
     _USPACE_RUNTIME_BRIDGE_SUPPORTED_TOOL_TYPES,
     userspace_service,
 )
+from ragtime.userspace.templates.ragtime_mirror import is_excluded as mirror_excludes_path
+from ragtime.userspace.templates.ragtime_mirror import is_portable_path, validate_paths
 
 
 def _schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -63,15 +68,85 @@ def _file_schema(properties: dict[str, Any], required: list[str]) -> dict[str, A
     return result
 
 
+TRANSFER_GRANT_HEADER = "X-Ragtime-Transfer-Grant"
+EXPORT_MAX_BYTES = 25 * 1024 * 1024
+EXPORT_FILE_MAX_BYTES = 1024 * 1024
+CLASSIFIER_CANDIDATE_MAX_BYTES = 1024 * 1024
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+class TransferTicket(dict):
+    """A transfer grant result. Gates authorize only its projection; the bearer is released after the gate."""
+
+    def projection(self) -> dict[str, Any]:
+        """Metadata without the bearer: the header is named, never valued."""
+        projected = {key: value for key, value in self.items() if key != "headers"}
+        projected["headers"] = [TRANSFER_GRANT_HEADER]
+        return projected
+
+
+def release_candidate(result: Any) -> Any:
+    """Only transfer tickets are projected; generic operation data is authorized unchanged."""
+    return result.projection() if isinstance(result, TransferTicket) else result
+
+
+def _transfer_origin() -> tuple[str, str]:
+    """Surface and route come only from the verified protection context, never from the caller."""
+    context = content_protection_service.current_context()
+    if context is None or not context.surface:
+        raise HTTPException(status_code=403, detail={"code": "transfer_unavailable", "message": "Transfer context is unavailable."})
+    return str(context.surface), str(context.mcp_route or "")
+
+
+def _transfer_failure(exc: Exception) -> HTTPException:
+    if isinstance(exc, TransferRejected):
+        return HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message})
+    return HTTPException(status_code=404, detail={"code": "transfer_unavailable", "message": "Transfer is unavailable."})
+
+
+def _ticket(grant: Any, *, staged: bool) -> TransferTicket:
+    """Relative path and method come from the grant; the bearer appears only in its header."""
+    ticket = TransferTicket(path=grant.path, method=grant.method, headers={TRANSFER_GRANT_HEADER: grant.bearer}, bytes=grant.bytes, expires_in=grant.expires_in)
+    if staged:
+        ticket["staged_id"] = grant.resource_id
+    return ticket
+
+
+def _export_payload(export: dict[str, Any]) -> bytes:
+    payload = json.dumps(export, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(payload) > EXPORT_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Export exceeds aggregate size limit")
+    return payload
+
+
+def _observation_unavailable(acknowledged: Any) -> Any:
+    """Report the last known state of an existing job after a transient read failure."""
+    return {**acknowledged, "observation_code": "observation_unavailable"} if isinstance(acknowledged, dict) else acknowledged
+
+
+async def _with_file_authority(workspace_id: str, call: Callable[[], Awaitable[Any]]) -> Any:
+    """Read under the workspace file authority; never nest it around a mutation."""
+    from ragtime.userspace.runtime_service import userspace_runtime_service  # inline-import: keep
+
+    async with userspace_runtime_service.workspace_file_authority(workspace_id):
+        return await call()
+
+
 _OPERATIONS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
     ("context", "Complete ACL-filtered external harness instruction bundle.", "read", _schema({})),
     ("operation_describe", "Describe one authorized operation and its input schema.", "read", _schema({"operation": {"type": "string"}}, ["operation"])),
     ("files_list", "List workspace files.", "read", _schema({"prefix": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}})),
     (
+        "files_manifest",
+        "List permitted workspace files and their UTF-8 hashes.",
+        "read",
+        _schema({"prefix": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}),
+    ),
+    (
         "file_read",
         "Read a UTF-8 workspace file with its content hash.",
         "read",
-        _schema({"path": {"type": "string"}, "start_line": {"type": "integer"}, "max_lines": {"type": "integer"}}, ["path"]),
+        _schema({"path": {"type": "string"}, "start_line": {"type": "integer"}, "max_lines": {"type": "integer"}, "exact": {"type": "boolean"}}, ["path"]),
     ),
     (
         "file_write",
@@ -100,19 +175,61 @@ _OPERATIONS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
                 "expected_hash": {"type": "string"},
                 "old": {"type": "string"},
                 "new": {"type": "string"},
+                "edits": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "items": _schema({"old": {"type": "string", "minLength": 1}, "new": {"type": "string"}}, ["old", "new"]),
+                },
                 "artifact_type": {"type": ["string", "null"]},
                 "live_data_requested": {"type": "boolean"},
                 "live_data_connections": {},
                 "live_data_checks": {},
             },
-            ["path", "expected_hash", "old", "new"],
-        ),
+            ["path", "expected_hash"],
+        )
+        | {
+            "oneOf": [
+                {"required": ["old", "new"], "not": {"required": ["edits"]}},
+                {"required": ["edits"], "not": {"anyOf": [{"required": ["old"]}, {"required": ["new"]}]}},
+            ]
+        },
     ),
     (
         "file_delete",
         "Delete a file when its expected content hash matches.",
         "write",
         _schema({"path": {"type": "string"}, "expected_hash": {"type": "string"}}, ["path", "expected_hash"]),
+    ),
+    (
+        "files_apply",
+        "Apply a strict batch of file writes, patches, deletes and moves; each carries its base_hash and results are reported per path. Pass inline changes or a staged_id from transfer_stage_create, never both.",
+        "write",
+        _schema(
+            {
+                "changes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 200,
+                    "items": {"type": "object"},
+                    "description": "Inline changes, at most 200 and 5 MiB.",
+                },
+                "staged_id": {"type": "string", "description": "Staged changeset from transfer_stage_create, at most 1000 changes and 25 MiB."},
+                "checkpoint": {"type": "boolean"},
+            },
+        ),
+    ),
+    (
+        "transfer_stage_create",
+        "Create a single-use upload ticket for one changeset JSON body of the given sha256 and byte size. PUT the exact bytes to the relative path with the grant header, then pass staged_id to files_apply.",
+        "write",
+        _schema({"sha256": {"type": "string"}, "bytes": {"type": "integer"}}, ["sha256", "bytes"]),
+    ),
+    (
+        "files_export",
+        "Create a single-use download ticket for the authorized UTF-8 workspace files as {workspace_id, files:[{path,sha256,content}], complete, excluded_prefixes, skipped}. GET the relative path with the grant header.",
+        "read",
+        _schema({"prefix": {"type": "string"}}),
     ),
     (
         "code_search",
@@ -161,14 +278,30 @@ _OPERATIONS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
         "exec_start",
         "Start an asynchronous sandbox exec job.",
         "exec",
-        _schema({"command": {"type": "string"}, "timeout_seconds": {"type": "integer"}, "cwd": {"type": "string"}}, ["command"]),
+        _schema(
+            {
+                "command": {"type": "string"},
+                "timeout_seconds": {"type": "integer"},
+                "cwd": {"type": "string"},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 55},
+            },
+            ["command"],
+        ),
     ),
     ("exec_list", "List runtime exec jobs.", "exec", _schema({})),
     (
         "exec_get",
         "Read incremental exec-job output.",
         "exec",
-        _schema({"job_id": {"type": "string"}, "cursor": {"type": "integer"}, "limit": {"type": "integer"}}, ["job_id"]),
+        _schema(
+            {
+                "job_id": {"type": "string"},
+                "cursor": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 55},
+            },
+            ["job_id"],
+        ),
     ),
     ("exec_cancel", "Cancel a running exec job.", "exec", _schema({"job_id": {"type": "string"}}, ["job_id"])),
     (
@@ -221,17 +354,27 @@ class DevelopmentService:
         await self._workspace(principal, workspace_id, "read")
         return self.list_operations(principal.scopes, principal=principal)
 
-    async def _workspace(self, principal: DevelopmentPrincipal, workspace_id: str, scope: str) -> Any:
+    async def _workspace(self, principal: DevelopmentPrincipal, workspace_id: str, scope: str, *, sync_runtime_bootstrap: bool = True) -> Any:
         if principal.workspace_id is not None and principal.workspace_id != workspace_id:
             raise HTTPException(status_code=403, detail="Development credential is bound to another workspace")
         if scope not in principal.scopes:
             raise HTTPException(status_code=403, detail=f"Development credential lacks {scope} scope")
         role = "viewer" if scope == "read" else "editor"
-        return await userspace_service.enforce_workspace_role(workspace_id, principal.user_id, role, is_admin=principal.is_admin)
+        return await userspace_service.enforce_workspace_role(
+            workspace_id,
+            principal.user_id,
+            role,
+            is_admin=principal.is_admin,
+            **({} if sync_runtime_bootstrap else {"sync_runtime_bootstrap": False}),
+        )
 
     @staticmethod
     def _hash(content: str) -> str:
         return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _is_file_not_found(exc: HTTPException) -> bool:
+        return exc.status_code == 404 and exc.detail == "File not found"
 
     @staticmethod
     def _validate_arguments(schema: dict[str, Any], arguments: Any) -> dict[str, Any]:
@@ -256,15 +399,41 @@ class DevelopmentService:
                 or (
                     "array" in allowed
                     and isinstance(value, list)
-                    and all(isinstance(item, str) for item in value)
-                    and (not isinstance(definition.get("items"), dict) or definition["items"].get("type") in {None, "string"})
+                    and (definition.get("items", {}).get("type") == "object" or all(isinstance(item, str) for item in value))
                 )
             )
             if not valid:
                 raise HTTPException(status_code=422, detail=f"arguments.{key} has an invalid type")
             if isinstance(definition, dict) and "enum" in definition and value not in definition["enum"]:
                 raise HTTPException(status_code=422, detail=f"arguments.{key} has an invalid value")
+            if key == "wait_seconds" and (not isinstance(value, int) or not 0 <= value <= 55):
+                raise HTTPException(status_code=422, detail="wait_seconds must be between 0 and 55")
+        if "edits" in properties:
+            has_edits = "edits" in arguments
+            if has_edits == ("old" in arguments or "new" in arguments) or (not has_edits and not {"old", "new"} <= arguments.keys()):
+                raise HTTPException(status_code=422, detail="Provide either old/new or edits")
+            if has_edits:
+                edits = arguments["edits"]
+                if not 1 <= len(edits) <= 200 or any(
+                    not isinstance(edit, dict)
+                    or set(edit) != {"old", "new"}
+                    or not isinstance(edit["old"], str)
+                    or not edit["old"]
+                    or not isinstance(edit["new"], str)
+                    for edit in edits
+                ):
+                    raise HTTPException(status_code=422, detail="Invalid patch edits")
+        if "changes" in properties and "staged_id" in properties and ("changes" in arguments) == ("staged_id" in arguments):
+            raise HTTPException(status_code=422, detail="Provide either changes or staged_id")
         return arguments
+
+    @staticmethod
+    def _apply_ordered_edits(content: str, edits: list[dict[str, str]]) -> str:
+        for edit in edits:
+            if count_matches(content, edit["old"]) != 1:
+                raise HTTPException(status_code=409, detail="Patch edit must match exactly once")
+            content = content.replace(edit["old"], edit["new"], 1)
+        return content
 
     @staticmethod
     def _build_file_write_request(
@@ -278,7 +447,7 @@ class DevelopmentService:
         payload: dict[str, Any] = {
             "content": content,
             "artifact_type": arguments.get("artifact_type", getattr(existing_file, "artifact_type", None) if patch else None),
-            "live_data_requested": arguments.get("live_data_requested", False),
+            "live_data_requested": arguments.get("live_data_requested", getattr(existing_file, "live_data_requested", False) if patch else False),
             "live_data_connections": arguments.get("live_data_connections", getattr(existing_file, "live_data_connections", None) if patch else None),
             "live_data_checks": arguments.get("live_data_checks", getattr(existing_file, "live_data_checks", None) if patch else None),
         }
@@ -288,17 +457,19 @@ class DevelopmentService:
             raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
     async def _read_with_hash(
-        self, principal: DevelopmentPrincipal, workspace_id: str, path: str, *, start_line: int = 1, max_lines: int = 400
+        self, principal: DevelopmentPrincipal, workspace_id: str, path: str, *, start_line: int = 1, max_lines: int = 400, exact: bool = False
     ) -> dict[str, Any]:
         file = await userspace_service.get_workspace_file(workspace_id, path, principal.user_id, is_admin=principal.is_admin)
-        lines = file.content.splitlines()
+        lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n|$)", file.content) if exact else file.content.splitlines()
+        if exact and lines and not lines[-1]:
+            lines.pop()
         start_line = max(1, start_line)
         max_lines = max(1, min(max_lines, 2000))
         selected = lines[start_line - 1 : start_line - 1 + max_lines]
         end_line = start_line - 1 + len(selected)
         return {
             "path": file.path,
-            "content": "\n".join(selected),
+            "content": ("" if exact else "\n").join(selected),
             "content_hash": self._hash(file.content),
             "updated_at": file.updated_at,
             "total_lines": len(lines),
@@ -307,6 +478,224 @@ class DevelopmentService:
             "next_start_line": end_line + 1 if end_line < len(lines) else None,
             "truncated": end_line < len(lines),
         }
+
+    async def _scope_entries(self, principal: DevelopmentPrincipal, workspace_id: str, prefix: str) -> tuple[list[Any], set[str], list[dict[str, str]]]:
+        """Visible files under prefix, declared exclusions, and paths withheld by reserved or mount policy."""
+        from runtime.core.workspace_ops import workspace_mount_target_repo_relative_path, workspace_path_matches_mount_prefix
+
+        mounts = await userspace_service.list_workspace_mounts(workspace_id, principal.user_id, is_admin=principal.is_admin)
+        excluded = {".git", ".ragtime/s3", "node_modules", "__pycache__", "dist"}
+        mount_prefixes: list[str] = []
+        root_mounted = False
+        for mount in mounts:
+            target = str(getattr(mount, "target_path", "") or "")
+            if target.rstrip("/") == "/workspace":
+                root_mounted = True
+            mount_prefix = workspace_mount_target_repo_relative_path(target)
+            if mount_prefix:
+                mount_prefixes.append(mount_prefix)
+                excluded.add(mount_prefix)
+        entries = await userspace_service.list_workspace_files(
+            workspace_id,
+            principal.user_id,
+            is_admin=principal.is_admin,
+            initialize_git=False,
+        )
+        if root_mounted:
+            raise HTTPException(status_code=409, detail="A workspace-root mount cannot be represented in a manifest")
+        excluded.update(entry.path for entry in entries if entry.path.startswith(".ragtime/db/") and not entry.path.startswith(".ragtime/db/migrations/"))
+        visible: list[Any] = []
+        withheld: list[dict[str, str]] = []
+        for entry in sorted(entries, key=lambda item: item.path):
+            path = str(entry.path)
+            if getattr(entry, "entry_type", "file") == "directory" or not path.startswith(prefix):
+                continue
+            if userspace_service._is_reserved_internal_path(path):
+                withheld.append({"path": path, "reason": "reserved"})
+                continue
+            if any(workspace_path_matches_mount_prefix(path, item) for item in mount_prefixes):
+                withheld.append({"path": path, "reason": "mounted"})
+                continue
+            if any(workspace_path_matches_mount_prefix(path, item) for item in excluded):
+                continue
+            visible.append(entry)
+        return visible, excluded, withheld
+
+    async def _files_manifest(self, principal: DevelopmentPrincipal, workspace_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        prefix = args.get("prefix", "")
+        offset = max(0, args.get("offset", 0))
+        limit = max(1, min(200, args.get("limit", 200)))
+        visible, excluded, _withheld = await self._scope_entries(principal, workspace_id, prefix)
+        files = []
+        for entry in visible[offset : offset + limit]:
+            if entry.size_bytes > 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Manifest file exceeds effective per-file limit")
+            try:
+                file = await userspace_service.get_workspace_file(
+                    workspace_id,
+                    entry.path,
+                    principal.user_id,
+                    is_admin=principal.is_admin,
+                    initialize_git=False,
+                )
+            except HTTPException as exc:
+                if exc.status_code != 415:
+                    raise
+                files.append({"path": entry.path, "size_bytes": entry.size_bytes, "sha256": None, "text": False, "updated_at": entry.updated_at})
+                continue
+            await authorize_external_content(
+                file.content,
+                direction="outbound",
+                principal=principal,
+                surface="development",
+                context=content_protection_service.current_context(),
+                tool_id="files_manifest",
+                resource_id=workspace_id,
+                operation="files_manifest",
+            )
+            size = len(file.content.encode("utf-8"))
+            if size > 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Manifest file exceeds effective per-file limit")
+            files.append(
+                {
+                    "path": file.path,
+                    "size_bytes": size,
+                    "sha256": self._hash(file.content),
+                    "text": True,
+                    "updated_at": file.updated_at,
+                    "artifact_type": getattr(file, "artifact_type", None),
+                    "live_data_connections": [item.model_dump(mode="json") for item in (getattr(file, "live_data_connections", None) or [])],
+                    "live_data_checks": [item.model_dump(mode="json") for item in (getattr(file, "live_data_checks", None) or [])],
+                }
+            )
+        next_offset = offset + len(files) if offset + len(files) < len(visible) else None
+        return {
+            "workspace_id": workspace_id,
+            "files": files,
+            "offset": offset,
+            "next_offset": next_offset,
+            "total": len(visible),
+            "complete": not prefix and offset == 0 and next_offset is None,
+            "excluded_prefixes": sorted(excluded),
+            "limits": {
+                "page_size": 200,
+                "file_bytes": 1024 * 1024,
+                "ragtime_exceptions": [
+                    ".ragtime/runtime-entrypoint.json",
+                    ".ragtime/runtime-bootstrap.json",
+                    ".ragtime/external-api.json",
+                    ".ragtime/scripts/",
+                    ".ragtime/db/migrations/",
+                ],
+            },
+        }
+
+    async def _export_snapshot(self, principal: DevelopmentPrincipal, workspace_id: str, prefix: str) -> dict[str, Any]:
+        """Build the export from authoritative reads; callers hold the file authority around this call."""
+        visible, excluded, withheld = await self._scope_entries(principal, workspace_id, prefix)
+        portable_exclusions = sorted(path for path in excluded if is_portable_path(path))
+        skipped = [item for item in withheld if is_portable_path(item["path"])]
+        complete = not prefix and len(portable_exclusions) == len(excluded) and len(skipped) == len(withheld)
+        files: list[dict[str, str]] = []
+        total = 0
+        for entry in visible:
+            if not is_portable_path(entry.path):
+                complete = False
+                continue
+            if mirror_excludes_path(entry.path):
+                skipped.append({"path": entry.path, "reason": "mirror_excluded"})
+                continue
+            if entry.size_bytes > EXPORT_FILE_MAX_BYTES:
+                raise HTTPException(status_code=413, detail="Export file exceeds effective per-file limit")
+            try:
+                file = await userspace_service.get_workspace_file(
+                    workspace_id,
+                    entry.path,
+                    principal.user_id,
+                    is_admin=principal.is_admin,
+                    initialize_git=False,
+                )
+            except HTTPException as exc:
+                if exc.status_code != 415:
+                    raise
+                skipped.append({"path": entry.path, "reason": "binary"})
+                continue
+            try:
+                raw = file.content.encode("utf-8")
+            except UnicodeEncodeError:
+                skipped.append({"path": entry.path, "reason": "binary"})
+                continue
+            if b"\0" in raw:
+                skipped.append({"path": entry.path, "reason": "binary"})
+                continue
+            total += len(raw)
+            if total > EXPORT_MAX_BYTES:
+                raise HTTPException(status_code=413, detail="Export exceeds aggregate size limit")
+            files.append({"path": file.path, "sha256": self._hash(file.content), "content": file.content})
+        try:
+            validate_paths(item["path"] for item in files)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail="Export contains paths that cannot coexist in a portable mirror") from exc
+        return {
+            "workspace_id": workspace_id,
+            "files": files,
+            "complete": complete,
+            "excluded_prefixes": portable_exclusions,
+            "skipped": skipped,
+        }
+
+    async def _files_export(self, principal: DevelopmentPrincipal, workspace_id: str, args: dict[str, Any]) -> TransferTicket:
+        surface, route = _transfer_origin()
+        context = content_protection_service.current_context()
+        prefix = str(args.get("prefix", ""))
+        export = await _with_file_authority(workspace_id, lambda: self._export_snapshot(principal, workspace_id, prefix))
+        payload = _export_payload(export)
+        if len(payload) > CLASSIFIER_CANDIDATE_MAX_BYTES and await content_protection_service.classification_required(context):
+            raise HTTPException(
+                status_code=413,
+                detail={"code": "export_exceeds_classifier_limit", "message": "Export exceeds the classifier candidate limit; export fewer files."},
+            )
+        try:
+            grant = await get_transfer_service().issue_export(principal, workspace_id=workspace_id, payload=payload, surface=surface, route=route)
+        except (TransferError, TransferRejected) as exc:
+            raise _transfer_failure(exc) from None
+        return _ticket(grant, staged=False)
+
+    async def _transfer_stage_create(self, principal: DevelopmentPrincipal, workspace_id: str, args: dict[str, Any]) -> TransferTicket:
+        digest, size = args["sha256"], args["bytes"]
+        if not _SHA256_HEX.fullmatch(digest) or not 1 <= size <= MAX_STAGED_BYTES:
+            raise HTTPException(status_code=422, detail="Invalid staged changeset digest or size")
+        surface, route = _transfer_origin()
+        try:
+            grant = await get_transfer_service().issue_upload(principal, workspace_id=workspace_id, sha256=digest, size=size, surface=surface, route=route)
+        except (TransferError, TransferRejected) as exc:
+            raise _transfer_failure(exc) from None
+        return _ticket(grant, staged=True)
+
+    async def _files_apply(self, principal: DevelopmentPrincipal, workspace_id: str, args: dict[str, Any]) -> Any:
+        if "staged_id" not in args:
+            return await apply_changeset(principal, workspace_id, args)
+        payload, encoded_bytes = await self._staged_changeset(principal, workspace_id, args)
+        return await apply_changeset(principal, workspace_id, payload, STAGED_LIMITS, encoded_bytes=encoded_bytes)
+
+    async def _staged_changeset(self, principal: DevelopmentPrincipal, workspace_id: str, args: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        """Take the staged bytes once and parse exactly those bytes; a failed take is never retried."""
+        surface, route = _transfer_origin()
+        try:
+            raw = await get_transfer_service().take_staged(args["staged_id"], principal, workspace_id=workspace_id, surface=surface, route=route)
+        except (TransferError, TransferRejected) as exc:
+            raise _transfer_failure(exc) from None
+        try:
+            staged = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise HTTPException(status_code=422, detail="Invalid changeset") from None
+        if not isinstance(staged, dict):
+            raise HTTPException(status_code=422, detail="Invalid changeset")
+        if "checkpoint" in args:
+            if "checkpoint" in staged:
+                raise HTTPException(status_code=422, detail="Invalid changeset")
+            staged["checkpoint"] = args["checkpoint"]
+        return staged, len(raw)
 
     async def _context(self, principal: DevelopmentPrincipal, workspace_id: str) -> dict[str, Any]:
         from ragtime.userspace.runtime_service import userspace_runtime_service
@@ -625,8 +1014,13 @@ class DevelopmentService:
         session = await userspace_runtime_service.get_runtime_session(workspace_id, principal.user_id)
         active = session.session
         if not active:
-            raise HTTPException(status_code=404, detail="No active runtime session")
+            raise HTTPException(status_code=404, detail={"code": "runtime_not_running", "message": "No active runtime session"})
         provider = active.provider_session_id
+        wait = args.get("wait_seconds", 0)
+        if not isinstance(wait, int) or isinstance(wait, bool) or wait < 0 or wait > 55:
+            raise HTTPException(status_code=422, detail="wait_seconds must be between 0 and 55")
+        if wait:
+            wait = min(wait, max(0, int(await get_http_proxy_safe_timeout_seconds()) - 5))
         if action == "exec_start":
             from ragtime.core.app_settings import get_app_settings
             from ragtime.core.userspace_limits import resolve_userspace_exec_timeout
@@ -635,7 +1029,7 @@ class DevelopmentService:
                 timeout_seconds = resolve_userspace_exec_timeout(await get_app_settings(), args.get("timeout_seconds"))
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-            return await userspace_runtime_service._runtime_manager_request(
+            created = await userspace_runtime_service._runtime_manager_request(
                 "POST",
                 f"/sessions/{provider}/exec-jobs",
                 json_payload={
@@ -648,12 +1042,43 @@ class DevelopmentService:
                 },
                 retry_safe=False,
             )
+            if not wait or created.get("status") not in {"running", "pending", "queued"}:
+                return created
+            return await self._wait_for_exec(userspace_runtime_service, provider, created["id"], 0, 16384, wait, initial=created)
         suffix = "exec-jobs" if action == "exec_list" else f"exec-jobs/{args['job_id']}"
         if action == "exec_cancel":
             return await userspace_runtime_service._runtime_manager_request("POST", f"/sessions/{provider}/{suffix}/cancel", retry_safe=False)
         if action == "exec_get":
-            suffix += f"?cursor={int(args.get('cursor', 0))}&limit={int(args.get('limit', 16384))}"
+            cursor = int(args.get("cursor", 0))
+            limit = int(args.get("limit", 16384))
+            if wait:
+                return await self._wait_for_exec(userspace_runtime_service, provider, args["job_id"], cursor, limit, wait)
+            suffix += f"?cursor={cursor}&limit={limit}"
         return await userspace_runtime_service._runtime_manager_request("GET", f"/sessions/{provider}/{suffix}", allow_list_response=action == "exec_list")
+
+    @staticmethod
+    async def _wait_for_exec(runtime: Any, provider: str | None, job_id: str, cursor: int, limit: int, wait: int, *, initial: Any = None) -> Any:
+        deadline = asyncio.get_running_loop().time() + wait
+        result = initial
+        path = f"/sessions/{provider}/exec-jobs/{job_id}?cursor={cursor}&limit={limit}"
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return result
+            try:
+                result = await asyncio.wait_for(runtime._runtime_manager_request("GET", path, retry_safe=False), timeout=remaining)
+            except asyncio.TimeoutError:
+                if result is not None:
+                    return _observation_unavailable(result)
+                raise HTTPException(status_code=504, detail="Exec job read timed out") from None
+            except Exception:
+                # An acknowledged job is never replayed; keep its identity and last known state.
+                if result is None:
+                    raise
+                return _observation_unavailable(result)
+            if result.get("status") not in {"running", "pending", "queued"}:
+                return result
+            await asyncio.sleep(min(0.2, max(0, deadline - asyncio.get_running_loop().time())))
 
     async def execute(self, principal: DevelopmentPrincipal, workspace_id: str, operation: str, arguments: dict[str, Any] | None = None) -> Any:
         """Guard development inputs before side effects and outputs before release."""
@@ -704,7 +1129,7 @@ class DevelopmentService:
             )
             result = await dispatch() if dispatch is not None else await self._execute_unprotected(principal, workspace_id, operation, arguments)
             await authorize_external_content(
-                result,
+                release_candidate(result),
                 direction="outbound",
                 principal=principal,
                 surface="development",
@@ -741,7 +1166,10 @@ class DevelopmentService:
             raise HTTPException(status_code=404, detail="Unknown development operation")
         args = self._validate_arguments(op[3], args)
         scope = op[2]
-        workspace = await self._workspace(principal, workspace_id, scope)
+        if operation in {"files_manifest", "files_export", "transfer_stage_create", "files_apply"}:
+            workspace = await self._workspace(principal, workspace_id, scope, sync_runtime_bootstrap=False)
+        else:
+            workspace = await self._workspace(principal, workspace_id, scope)
         await self._audit_operation(principal, workspace_id, operation, scope)
         if operation == "context":
             return await self._context(principal, workspace_id)
@@ -759,8 +1187,23 @@ class DevelopmentService:
                 limit=int(args.get("limit", 200)),
                 developer_full_inventory=True,
             )
+        if operation == "files_manifest":
+            return await _with_file_authority(workspace_id, lambda: self._files_manifest(principal, workspace_id, args))
+        if operation == "files_export":
+            return await self._files_export(principal, workspace_id, args)
+        if operation == "transfer_stage_create":
+            return await self._transfer_stage_create(principal, workspace_id, args)
         if operation == "file_read":
-            return await self._read_with_hash(principal, workspace_id, args["path"], start_line=args.get("start_line", 1), max_lines=args.get("max_lines", 400))
+            return await self._read_with_hash(
+                principal,
+                workspace_id,
+                args["path"],
+                start_line=args.get("start_line", 1),
+                max_lines=args.get("max_lines", 400),
+                exact=args.get("exact", False),
+            )
+        if operation == "files_apply":
+            return await self._files_apply(principal, workspace_id, args)
         if operation in {"file_write", "file_patch", "file_delete"}:
             normalized_path = userspace_service._normalize_workspace_relative_path(args["path"])
             lock = await userspace_service._get_workspace_file_mutation_lock(workspace_id, normalized_path)
@@ -772,7 +1215,7 @@ class DevelopmentService:
                     current_content = current_file.content
                     existing_file = current_file
                 except HTTPException as exc:
-                    if exc.status_code != 404:
+                    if not self._is_file_not_found(exc):
                         raise
                 expected = args["expected_hash"]
                 actual = self._hash(current_content) if current_content is not None else None
@@ -788,9 +1231,12 @@ class DevelopmentService:
                 else:
                     if current_content is None:
                         raise HTTPException(status_code=409, detail="Patch target not found")
-                    if args["old"] not in current_content:
-                        raise HTTPException(status_code=409, detail="Patch target not found")
-                    content = current_content.replace(args["old"], args["new"], 1)
+                    if "edits" in args:
+                        content = self._apply_ordered_edits(current_content, args["edits"])
+                    else:
+                        if args["old"] not in current_content:
+                            raise HTTPException(status_code=409, detail="Patch target not found")
+                        content = current_content.replace(args["old"], args["new"], 1)
                 request = self._build_file_write_request(
                     content=content,
                     arguments=args,

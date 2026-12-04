@@ -63,7 +63,7 @@ from ragtime.mcp.server import (
     register_tools_changed_callback,
 )
 from ragtime.mcp.tools import mcp_tool_adapter
-from ragtime.mcp.user_oauth import is_mcp_access_token_candidate, validate_mcp_token_and_fetch_user
+from ragtime.mcp.user_oauth import McpOAuthTokenData, is_mcp_access_token_candidate, validate_mcp_token_and_fetch_user
 from ragtime.userspace.development_access import DevelopmentPrincipal, resolve_development_principal
 
 logger = get_logger(__name__)
@@ -338,6 +338,8 @@ async def _validate_oauth2_token(scope: Scope, allowed_group_dn: str | None = No
         # Annotate scope for downstream MCP request logging
         scope["_mcp_user_id"] = token_data.user_id
         scope["_mcp_oauth_user"] = user
+        if isinstance(token_data, McpOAuthTokenData):
+            scope["_mcp_oauth_grant_id"] = token_data.grant_id
 
         if not allowed_group_dn:
             return True
@@ -398,11 +400,13 @@ async def _resolve_default_development_principal(
             expected_user_id = str(scope.get("_mcp_user_id") or "")
             if oauth_user is None or not expected_user_id or str(getattr(oauth_user, "id", "")) != expected_user_id:
                 return None
+            grant_id = scope.get("_mcp_oauth_grant_id")
             return DevelopmentPrincipal(
                 user_id=str(oauth_user.id),
                 is_admin=str(getattr(oauth_user, "role", "")) == "admin",
                 general_tools_allowed=resolved_auth_method == "oauth2",
                 auth_source="user",
+                oauth_grant_id=str(grant_id) if grant_id else None,
             )
         # Session credentials remain valid on the external development surface.
         # Do not attempt to reinterpret MCP grant or client credentials here.

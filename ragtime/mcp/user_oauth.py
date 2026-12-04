@@ -48,6 +48,12 @@ def derive_mcp_refresh_successor(refresh_token: str) -> str:
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
+class McpOAuthTokenData(TokenData):
+    """Validated grant-backed token; the grant ID is server-verified provenance."""
+
+    grant_id: str
+
+
 class McpOAuthError(Exception):
     """Safe protocol error translated by the OAuth HTTP handlers."""
 
@@ -308,7 +314,7 @@ async def validate_mcp_token_and_fetch_user(token: str, *, resource: str, issuer
         return None, None
     if await mfa_needed_for_user(user) and grant.mfa_verified_at is None:
         return None, None
-    return TokenData(
+    return McpOAuthTokenData(
         user_id=user.id,
         username=user.username,
         role=user.role,
@@ -316,4 +322,5 @@ async def validate_mcp_token_and_fetch_user(token: str, *, resource: str, issuer
         mfa_verified=grant.mfa_verified_at is not None,
         auth_methods=grant.auth_methods,
         security_generation=grant.security_generation,
+        grant_id=grant.id,
     ), user

@@ -34,6 +34,10 @@ class DevelopmentPrincipal:
     scopes: FrozenSet[str] = frozenset({"read", "write", "exec"})
     # This is transport-derived authority, not caller-provided tool input.
     auth_source: Literal["user", "workspace_credential"] | None = None
+    # Verifier-only provenance for transfer bindings. Only the credential and
+    # MCP OAuth validators set these; they are never read from tool arguments.
+    credential_selector: str | None = None
+    oauth_grant_id: str | None = None
 
 
 def _unauthorized() -> HTTPException:
@@ -53,7 +57,7 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _normalize_scopes(scopes: Any) -> FrozenSet[str]:
+def normalize_development_scopes(scopes: Any) -> FrozenSet[str]:
     if not isinstance(scopes, (list, tuple, set, frozenset)):
         return frozenset()
     return frozenset(str(scope) for scope in scopes if str(scope) in DEVELOPMENT_SCOPES)
@@ -87,7 +91,7 @@ async def resolve_development_principal(request: Request) -> DevelopmentPrincipa
         user = await db.user.find_unique(where={"id": credential.userId})
         if user is None:
             raise _unauthorized()
-        scopes = _normalize_scopes(getattr(credential, "scopes", None))
+        scopes = normalize_development_scopes(getattr(credential, "scopes", None))
         if not scopes:
             raise _unauthorized()
         return DevelopmentPrincipal(
@@ -97,6 +101,7 @@ async def resolve_development_principal(request: Request) -> DevelopmentPrincipa
             workspace_id=str(credential.workspaceId),
             scopes=scopes,
             auth_source="workspace_credential",
+            credential_selector=selector,
         )
 
     # Preserve the existing fail-closed session JWT parser for cookie/JWT auth.
@@ -114,7 +119,7 @@ async def create_workspace_development_credential(
     *, workspace_id: str, user_id: str, name: str, scopes: list[str], expires_at: datetime | None
 ) -> dict[str, Any]:
     cleaned_name = str(name or "").strip()
-    normalized_scopes = _normalize_scopes(scopes)
+    normalized_scopes = normalize_development_scopes(scopes)
     if not (1 <= len(cleaned_name) <= 100):
         raise HTTPException(status_code=400, detail="name must be 1-100 characters")
     if not normalized_scopes:
@@ -146,7 +151,7 @@ def development_credential_response(row: Any) -> dict[str, Any]:
         "workspace_id": str(row.workspaceId),
         "user_id": str(row.userId),
         "name": str(row.name),
-        "scopes": sorted(_normalize_scopes(getattr(row, "scopes", []))),
+        "scopes": sorted(normalize_development_scopes(getattr(row, "scopes", []))),
         "expires_at": row.expiresAt.isoformat() if getattr(row, "expiresAt", None) else None,
         "revoked_at": row.revokedAt.isoformat() if getattr(row, "revokedAt", None) else None,
         "created_at": row.createdAt.isoformat() if getattr(row, "createdAt", None) else None,

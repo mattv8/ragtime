@@ -74,7 +74,7 @@ from ragtime.userspace.development_bootstrap import (
     read_resources,
     serialize_mcp_payload,
 )
-from ragtime.userspace.development_service import development_service
+from ragtime.userspace.development_service import development_service, release_candidate
 
 logger = get_logger(__name__)
 
@@ -182,11 +182,39 @@ def mcp_request_context(principal: Any | None, route_id: str = "default") -> Ite
         _development_principal.reset(principal_token)
 
 
+_SIGNATURES_MAX_BYTES = 6 * 1024
+_SIGNATURES_TRUNCATED = "[signatures truncated; use the contract reader]"
+
+
 async def _get_development_operations(principal: Any) -> list[dict[str, Any]]:
     """Get only operations whose declared scope is present on this credential."""
     operations = development_service.list_operations(principal=principal)
     scopes = set(getattr(principal, "scopes", frozenset()))
     return [operation for operation in operations if str(operation.get("scope", "read")) in scopes]
+
+
+def _operation_signatures(operations: list[dict[str, Any]]) -> str:
+    signatures = []
+    size = 0
+    for operation in operations:
+        name = operation.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        schema = operation.get("input_schema") or {}
+        properties = schema.get("properties", {}) if isinstance(schema, dict) else {}
+        required_values = schema.get("required") if isinstance(schema, dict) else None
+        required = {value for value in required_values if isinstance(value, str)} if isinstance(required_values, list) else set()
+        if not isinstance(properties, dict):
+            properties = {}
+        fields = [f"{field}{'' if field in required else '?'}" for field in properties if isinstance(field, str)]
+        signature = f"{name}({', '.join(fields)})"
+        encoded_size = len(signature.encode("utf-8")) + 2
+        if size + encoded_size + len(_SIGNATURES_TRUNCATED.encode("utf-8")) + 2 > _SIGNATURES_MAX_BYTES:
+            signatures.append(_SIGNATURES_TRUNCATED)
+            break
+        signatures.append(signature)
+        size += encoded_size
+    return "; ".join(signatures)
 
 
 async def _development_tools_for_principal(principal: Any) -> list[Tool]:
@@ -202,7 +230,8 @@ async def _development_tools_for_principal(principal: Any) -> list[Tool]:
                 "Perform an authorized workspace development operation. Operations are "
                 "authorized again when executed; pass only the arguments defined for the "
                 "selected operation. Use workspace_development_contract for the complete contract. "
-                f"Available operation names: {operation_descriptions}"
+                f"Available operation names: {operation_descriptions}. "
+                f"Signatures (? = optional): {_operation_signatures(operations)}"
             ),
             inputSchema={
                 "type": "object",
@@ -316,11 +345,15 @@ async def _development_tools_for_principal(principal: Any) -> list[Tool]:
         ),
         Tool(
             name="workspace_development_context",
-            description="Retrieve the current authorized workspace development context and instruction bundle.",
+            description="Retrieve the current authorized workspace development context. Set compact to true for names and scopes instead of detailed contract references.",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "workspace_id": {"type": "string", "description": "Authorized workspace identifier."},
+                    "compact": {
+                        "type": "boolean",
+                        "description": "Omit detailed operation references; contracts remain available through the contract reader.",
+                    },
                 },
                 "required": ["workspace_id"],
                 "additionalProperties": False,
@@ -351,11 +384,16 @@ async def _development_tools_for_principal(principal: Any) -> list[Tool]:
     return tools
 
 
-def _development_error(code: str, message: Any) -> CallToolResult:
+def _development_error(code: str, message: Any, *, hint: str | None = None, next_operation: str | None = None) -> CallToolResult:
     # Error construction must remain safe even when the original error is huge.
     safe_code = code if len(str(code).encode("utf-8")) <= 128 else "operation_failed"
     try:
-        text = serialize_mcp_payload({"error": {"code": safe_code, "message": message}})
+        error = {"code": safe_code, "message": message}
+        if hint:
+            error["hint"] = hint
+        if next_operation:
+            error["next_operation"] = next_operation
+        text = serialize_mcp_payload({"error": error})
     except Exception:
         text = serialize_mcp_payload({"error": {"code": safe_code, "message": "Error response truncated", "truncated": True}})
     return CallToolResult(content=[TextContent(type="text", text=text)], isError=True)
@@ -409,7 +447,7 @@ def _development_refusal_error(detail: dict[str, str]) -> CallToolResult:
 async def _development_result(result: Any, *, operation: str, execution_completed: bool = True) -> CallToolResult:
     """Release development resource/context bundles only after authorization."""
     await authorize_external_content(
-        result,
+        release_candidate(result),
         direction="outbound",
         principal=get_request_development_principal(),
         surface="development",
@@ -438,9 +476,13 @@ async def _execute_development_tool(name: str, arguments: dict[str, Any]) -> Cal
     if name not in reader_names and (not isinstance(operation, str) or not operation):
         return _development_error("invalid_arguments", "operation is required.")
     operation_arguments = {} if name == "workspace_development_context" else arguments.get("arguments", {})
+    compact = arguments.get("compact", False) if name == "workspace_development_context" else False
+    if not isinstance(compact, bool):
+        return _development_error("invalid_arguments", "compact must be a boolean.")
     if not isinstance(operation_arguments, dict):
         return _development_error("invalid_arguments", "arguments must be an object.")
 
+    allowed_names: set[str] = set()
     try:
         allowed_names = {str(item["name"]) for item in await _get_development_operations(principal) if item.get("name")}
         if name in reader_names:
@@ -493,7 +535,7 @@ async def _execute_development_tool(name: str, arguments: dict[str, Any]) -> Cal
             return await _development_result(result, operation=operation)
         result = await development_service.execute(principal, workspace_id, operation, operation_arguments)
         if operation == "context":
-            result = build_compact_context(result, operations=await _get_development_operations(principal), workspace_id=workspace_id)
+            result = build_compact_context(result, operations=await _get_development_operations(principal), workspace_id=workspace_id, compact=compact)
         return await _development_result(result, operation=operation)
     except Exception as exc:
         # The shared service remains the authorization boundary. Keep failures
@@ -509,7 +551,31 @@ async def _execute_development_tool(name: str, arguments: dict[str, Any]) -> Cal
             if isinstance(detail, dict) and detail.get("code")
             else ("operation_failed" if status_code is None else f"http_{status_code}")
         )
-        return _development_error(code, message or "Workspace development operation failed.")
+        hint = None
+        next_operation = None
+        if code in {"runtime_session_stale", "runtime_not_running"}:
+            hint = "Check runtime status and context. An editor with exec scope can explicitly start the runtime; otherwise ask the workspace owner. Afterward review authoritative files and job state."
+            if "runtime_status" in allowed_names:
+                next_operation = "runtime_status"
+        elif code == "content_hash_conflict":
+            hint = "Re-read the authoritative file and its hash before preparing a new change."
+            if "file_read" in allowed_names:
+                next_operation = "file_read"
+        elif code in {"patch_target_not_found", "patch_ambiguous"} or (operation == "file_patch" and status_code == 409 and detail == "Patch target not found"):
+            hint = "Re-read the authoritative file and prepare an exact, unique patch."
+            if "file_read" in allowed_names:
+                next_operation = "file_read"
+        elif code == "stale_revision":
+            hint = (
+                f"Restart {name} at offset zero to obtain its current revision."
+                if name in reader_names
+                else "Restart the relevant reader at offset zero to obtain its current revision."
+            )
+            if "context" in allowed_names:
+                next_operation = "context"
+        if hint and isinstance(message, dict):
+            message = {key: value for key, value in message.items() if key not in {"hint", "next_operation"}}
+        return _development_error(code, message or "Workspace development operation failed.", hint=hint, next_operation=next_operation)
 
 
 async def _execute_account_tool(name: str, principal: Any, arguments: dict[str, Any]) -> CallToolResult:

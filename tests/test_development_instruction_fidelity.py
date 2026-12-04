@@ -30,6 +30,11 @@ class DevelopmentInstructionFidelityTests(unittest.TestCase):
         self.assertNotIn("create_html_component", documents["ui"])
         self.assertEqual(set(GUIDANCE_TOPIC_METADATA), set(documents))
         self.assertIn("Environment values are intentionally absent", documents["workspace"])
+        workspace = documents["workspace"].lower()
+        self.assertNotIn("do not skip validation or snapshot", workspace)
+        self.assertNotIn("then create a snapshot", workspace)
+        self.assertIn("only snapshot if authorized", workspace)
+        self.assertIn("configured scm push", workspace)
 
     def test_persistence_lanes_have_independent_applicability(self) -> None:
         persistence = build_external_guidance_documents()["persistence"]

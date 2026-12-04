@@ -31,6 +31,47 @@ class DevelopmentBootstrapTests(unittest.TestCase):
         self.guidance = {"workspace": "workspace guidance", "runtime": "runtime guidance"}
         self.manifest = build_bootstrap_manifest(origin="https://ragtime.test", workspace_id="workspace-1", scopes={"read"}, guidance=self.guidance)
 
+    def test_user_pack_revision_and_compact_contracts(self) -> None:
+        from ragtime.userspace.development_bootstrap import build_user_skill_pack, skills_revision
+
+        pack = build_user_skill_pack(guidance=self.guidance)
+        self.assertIn("ragtime-workspace/scripts/ragtime_mirror.py", pack)
+        revision = skills_revision(pack=pack)
+        other = build_bootstrap_manifest(origin="https://other.test", workspace_id="other", scopes={"write"}, guidance=self.guidance)
+        self.assertEqual(self.manifest["skills_revision"], revision)
+        self.assertEqual(other["skills_revision"], revision)
+        operations = [{"name": "file_read", "scope": "read", "schema": {"large": "x" * 100}}]
+        compact = build_compact_context({}, guidance=self.guidance, operations=operations, compact=True)
+        self.assertEqual(compact["skills_revision"], revision)
+        self.assertEqual(compact["operation_contracts"], [{"name": "file_read", "scope": "read"}])
+        self.assertIn("sha256", build_compact_context({}, guidance=self.guidance, operations=operations)["operation_contracts"][0])
+
+    def test_document_pages_expand_with_serialized_bound(self) -> None:
+        text = '"\\\n🙂' * 10000
+        first = read_document("workspace", None, guidance={"workspace": text})
+        self.assertGreater(len(first["text"].encode()), 8192)
+        self.assertLessEqual(len(json.dumps(first, ensure_ascii=False, separators=(",", ":")).encode()), MAX_MCP_RESPONSE_BYTES)
+
+    def test_user_pack_references_are_complete_and_revision_covers_them(self) -> None:
+        from ragtime.userspace.development_bootstrap import build_user_skill_pack, skills_revision
+
+        guidance = {"workspace": "🙂" * 10000}
+        pack = build_user_skill_pack(guidance=guidance)
+        references = sorted(path for path in pack if "/references/" in path and not path.endswith("/000.md"))
+        self.assertEqual("".join(pack[path] for path in references), guidance["workspace"])
+        self.assertEqual(skills_revision(guidance=guidance), skills_revision(pack=pack))
+        self.assertIn(skills_revision(pack=pack), pack["ragtime-workspace/references/000.md"])
+        altered = dict(pack, **{"ragtime-workspace/scripts/ragtime_mirror.py": "changed"})
+        self.assertNotEqual(skills_revision(pack=pack), skills_revision(pack=altered))
+        self.assertNotEqual(skills_revision(guidance=guidance), skills_revision(guidance={"workspace": guidance["workspace"] + "x"}))
+
+    def test_default_guide_is_short_and_external_guidance_has_no_batch_advice(self) -> None:
+        from ragtime.mcp.guide import GENERAL_TOOLS_GUIDE, WORKSPACE_GUIDE
+        from ragtime.userspace.instruction_content import build_external_guidance_documents
+
+        self.assertLessEqual(len((GENERAL_TOOLS_GUIDE + "\n\n" + WORKSPACE_GUIDE).encode()), 2048)
+        self.assertNotIn("batched", build_external_guidance_documents()["workspace"].lower())
+
     def test_manifest_has_hashed_native_assets_without_credentials(self) -> None:
         encoded = json.dumps(self.manifest)
         self.assertNotIn("rtdev_", encoded)
@@ -81,7 +122,8 @@ class DevelopmentBootstrapTests(unittest.TestCase):
                     self.assertIn("\n---\n", skill)
                     self.assertIn(canonical_text, skill)
                     self.assertLessEqual(len(skill.encode("utf-8")), MAX_NATIVE_SKILL_BYTES)
-                    self.assertFalse(any(key.startswith(f"{prefix}/{topic}/references/") for key in artifacts))
+                    if topic != "workspace":
+                        self.assertFalse(any(key.startswith(f"{prefix}/{topic}/references/") for key in artifacts))
 
     def test_oversized_native_skill_references_reconstruct_exact_guidance(self) -> None:
         guidance = {"workspace": "λ" * 30000}
@@ -90,7 +132,7 @@ class DevelopmentBootstrapTests(unittest.TestCase):
             with self.subTest(profile=prefix):
                 skill = artifacts[f"{prefix}/workspace/SKILL.md"]["content"]
                 self.assertLessEqual(len(skill.encode("utf-8")), MAX_NATIVE_SKILL_BYTES)
-                reference_ids = sorted(key for key in artifacts if key.startswith(f"{prefix}/workspace/references/"))
+                reference_ids = sorted(key for key in artifacts if key.startswith(f"{prefix}/workspace/references/") and not key.endswith("/000.md"))
                 self.assertGreater(len(reference_ids), 1)
                 self.assertEqual("".join(artifacts[key]["content"] for key in reference_ids), guidance["workspace"])
                 for index, artifact_id in enumerate(reference_ids, start=1):
@@ -98,6 +140,24 @@ class DevelopmentBootstrapTests(unittest.TestCase):
                     self.assertIn(f"{index}. [Reference {index:03d}](references/{index:03d}.md)", skill)
                     expected_path = PurePosixPath(artifacts[f"{prefix}/workspace/SKILL.md"]["path"]).parent / "references" / f"{index:03d}.md"
                     self.assertEqual(str(expected_path), reference["path"])
+
+    def test_skill_map_matches_fetchable_profile_artifacts(self) -> None:
+        from ragtime.userspace.development_bootstrap import build_user_skill_pack, serialize_mcp_payload
+
+        pack = build_user_skill_pack(guidance=self.guidance)
+        for prefix, root in (("opencode-skills", ".opencode/skills"), ("skills", ".agents/skills"), ("claude-skills", ".claude/skills")):
+            for path, text in pack.items():
+                topic_path = path.removeprefix("ragtime-")
+                artifact = get_bootstrap_artifact(
+                    artifact_id=f"{prefix}/{topic_path}",
+                    revision=self.manifest["guidance_revision"],
+                    origin="https://ragtime.test",
+                    workspace_id="workspace-1",
+                    guidance=self.guidance,
+                )
+                self.assertEqual(artifact["path"], f"{root}/{path}")
+                self.assertEqual(artifact["content"], text)
+                serialize_mcp_payload(artifact)
 
     def test_core_binds_workspace_and_refresh_requirements(self) -> None:
         core = get_bootstrap_artifact(
@@ -111,7 +171,7 @@ class DevelopmentBootstrapTests(unittest.TestCase):
         self.assertIn("operations inside the `workspace_development` wrapper", core)
         self.assertIn("start each new client turn", core)
         self.assertIn("after compaction", core)
-        self.assertIn("Load `ragtime-workspace` first", core)
+        self.assertIn("Read the workspace document first", core)
         self.assertIn("guidance hashes", core)
         self.assertIn("`ssh_execute` requires both credential `exec` and `write` scopes", core)
         self.assertIn("`expected_content_hash`", core)
@@ -194,7 +254,7 @@ class DevelopmentBootstrapTests(unittest.TestCase):
         self.assertEqual(first["sha256"], content_hash(guidance["workspace"]))
 
     def test_continuations_require_the_target_sha_but_first_pages_do_not(self) -> None:
-        guidance = {"workspace": "x" * 20000}
+        guidance = {"workspace": "x" * 50000}
         first = read_document("workspace", None, guidance=guidance)
         self.assertIsNotNone(first["next_offset"])
         with self.assertRaises(HTTPException) as missing_pin:
