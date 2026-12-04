@@ -125,7 +125,7 @@ describe('ToolsPanel', () => {
     render(<ToolsPanel />);
     await screen.findByRole('heading', { name: 'CAD workstation' });
     const badge = document.querySelector('[data-solidworks-pdm-badge]')!;
-    expect(badge.textContent).toBe('PDM: PDM Tool');
+    expect(badge.textContent).toBe('PDM: PDM');
     expect(badge.getAttribute('data-solidworks-pdm-count')).toBe('1');
     expect(Boolean(document.querySelector('[data-solidworks-pdm-unavailable]'))).toBe(
       !exists || !enabled,

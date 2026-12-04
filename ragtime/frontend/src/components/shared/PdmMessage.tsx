@@ -14,25 +14,28 @@ export function PdmMessage({
   tone,
   boxed,
   alert,
+  agentNotice,
   children,
 }: {
   id?: string;
   tone: PdmMessageTone;
   boxed?: boolean;
   alert?: boolean;
+  agentNotice?: string;
   children: ReactNode;
 }) {
   const Icon = MESSAGE_ICON[tone];
   return (
-    <p
+    <div
       id={id}
       className="sw-message"
       data-tone={tone}
+      data-sw-agent-notice={agentNotice}
       data-boxed={boxed ? 'true' : undefined}
       role={alert ? 'alert' : undefined}
     >
       <Icon className="sw-message-icon" size={14} aria-hidden="true" />
       <span>{children}</span>
-    </p>
+    </div>
   );
 }

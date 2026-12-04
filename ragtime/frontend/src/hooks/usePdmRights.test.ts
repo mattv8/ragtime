@@ -67,8 +67,8 @@ describe('usePdmRights', () => {
     expect(result.current.state.folders).toEqual({ '\\b': 'write_ready' });
   });
 
-  it.each([{ toolId: 'other' }, { pdmToolId: 'other' }, { enabled: false }])(
-    'discards carried rights when identity or activity changes: %j',
+  it.each([{ toolId: 'other' }, { pdmToolId: 'other' }])(
+    'discards carried rights when identity changes: %j',
     async (change) => {
       api.checkPdmRights.mockResolvedValue({
         ...response,
@@ -80,12 +80,24 @@ describe('usePdmRights', () => {
       await advance();
       expect(result.current.state.folders['\\a']).toBe('write_ready');
       rerender({ ...initial, ...change });
+      expect(result.current.ok).toBe(false);
       expect(result.current.state.folders['\\a']).toBe('not_checked');
       expect(result.current.state.user).toBeNull();
       rerender(initial);
       expect(result.current.state.folders['\\a']).toBe('not_checked');
     },
   );
+
+  it('hides results while disabled but preserves identity success on re-enable', async () => {
+    const { result, rerender } = renderHook((props) => usePdmRights(props), {
+      initialProps: initial,
+    });
+    await advance();
+    rerender({ ...initial, enabled: false });
+    expect(result.current.ok).toBe(true);
+    rerender(initial);
+    expect(result.current.ok).toBe(true);
+  });
 
   it('preserves root semantics while changes are disabled and does not carry old errors', async () => {
     api.checkPdmRights.mockResolvedValueOnce({
@@ -182,8 +194,63 @@ describe('usePdmRights', () => {
     const { result } = renderHook(() => usePdmRights(initial));
     await advance();
     expect(result.current.error).toBe('failed');
+    expect(result.current.errorInfo).toEqual({ code: 'x', message: 'failed' });
+    expect(result.current.ok).toBe(false);
     await act(async () => result.current.recheck());
     expect(result.current.error).toBe('offline');
+  });
+
+  it('allows manual checks while disabled and avoids a duplicate on enable', async () => {
+    const { result, rerender } = renderHook((props) => usePdmRights(props), {
+      initialProps: { ...initial, enabled: false, manual: true },
+    });
+    expect(result.current.loading).toBe(false);
+    await act(async () => result.current.recheck());
+    expect(result.current.ok).toBe(true);
+    expect(result.current.user).toBe('Alice');
+    rerender({ ...initial, manual: true });
+    await advance();
+    expect(api.checkPdmRights).toHaveBeenCalledTimes(1);
+  });
+
+  it('carries manual success across folder changes and refreshes the new key once', async () => {
+    const props = { ...initial, enabled: false, manual: true };
+    const { result, rerender } = renderHook((value) => usePdmRights(value), {
+      initialProps: props,
+    });
+    await act(async () => result.current.recheck());
+    rerender({ ...props, folders: ['\\B'] });
+    expect(result.current.ok).toBe(true);
+    expect(result.current.user).toBe('Alice');
+    await advance();
+    expect(api.checkPdmRights).toHaveBeenCalledTimes(2);
+    expect(api.checkPdmRights.mock.calls[1][1].folders).toEqual(['\\B']);
+    expect(result.current.ok).toBe(true);
+    api.checkPdmRights.mockRejectedValueOnce(new Error('offline'));
+    await act(async () => result.current.recheck());
+    expect(result.current.ok).toBe(false);
+  });
+
+  it('aborts a manual request on an A to B to A key round trip', async () => {
+    let finish!: (value: PdmRightsResponse) => void;
+    api.checkPdmRights.mockImplementationOnce(
+      () =>
+        new Promise<PdmRightsResponse>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const props = { ...initial, enabled: false, manual: true };
+    const { result, rerender } = renderHook((value) => usePdmRights(value), {
+      initialProps: props,
+    });
+    act(() => result.current.recheck());
+    const signal = api.checkPdmRights.mock.calls[0][2] as AbortSignal;
+    rerender({ ...props, folders: ['\\B'] });
+    expect(signal.aborted).toBe(true);
+    rerender(props);
+    await act(async () => finish(response));
+    expect(result.current.ok).toBe(false);
+    expect(result.current.loading).toBe(false);
   });
 
   it('rechecks immediately with stable callback identity and cancels debounce', async () => {

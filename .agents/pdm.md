@@ -57,8 +57,9 @@
   each vault's hits are merged by rank and tagged with `vault` and `tool`; a
   vault that fails is listed under `unavailable` and the rest still answer.
 - The SQL login reads the vault database for indexing only. Vault reads and
-  writes on a SolidWorks machine use that machine's PDM client login, never
-  this one.
+  writes on a SolidWorks machine use the agent computer's Windows account
+  through `LoginAuto`, never this one. That account needs its one-time vault
+  login there (`.agents/solidworks.md`, "Vault login and status").
 - The SolidWorks `studying-models` routine finds comparable models with
   `pdm.search`: semantic search by product family, description or part-number
   pattern, then the items' `revision`, `configurations` and `bom_count`. A

@@ -3,10 +3,18 @@ import { vaultFolderKey } from './solidworksPdmLink';
 
 export type FolderRightsState = 'write_ready' | 'missing_write' | 'not_found' | 'not_checked';
 
+export const FOLDER_RIGHTS_LABEL: Record<Exclude<FolderRightsState, 'not_checked'>, string> = {
+  write_ready: 'Can add and check out',
+  missing_write: 'Missing add or check-out rights',
+  not_found: 'Not found in the vault, or hidden from this PDM user',
+};
+
 export interface RightsState {
   root: 'ok' | 'no_read' | 'not_checked';
   folders: Record<string, FolderRightsState>;
   extraWriteInfo: boolean;
+  rootWriteReady: boolean;
+  addFolders: Record<string, boolean | null>;
   user: string | null;
 }
 
@@ -28,9 +36,12 @@ export function resolveRightsState({
   const root = response?.root;
   const items = new Map(response?.folders.map((item) => [vaultFolderKey(item.path), item]));
   const folderRights: Record<string, FolderRightsState> = {};
+  const addFolders: Record<string, boolean | null> = {};
   for (const folder of folders) {
     const key = vaultFolderKey(folder);
     folderRights[key] = allowChanges ? folderState(items.get(key)) : 'not_checked';
+    const item = items.get(key);
+    addFolders[key] = item?.checked ? (item.rights?.add_folders ?? null) : null;
   }
   const rootState =
     !root?.checked || root.exists === null
@@ -41,6 +52,8 @@ export function resolveRightsState({
   return {
     root: rootState,
     folders: folderRights,
+    rootWriteReady: Boolean(root?.checked && root.exists && root.write_ready),
+    addFolders,
     extraWriteInfo: Boolean(
       !allowChanges &&
       root?.checked &&

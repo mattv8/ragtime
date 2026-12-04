@@ -62,6 +62,28 @@ class PdmRightsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(context["allow_write"])
         self.assertEqual(context["pdm"], {"tool_id": "unsaved", "vault": "vault", "approved_folders": [], "comment_prefix": ""})
 
+    async def test_explicit_rights_records_login_failure_and_clears_on_success(self):
+        from ragtime.solidworks.pdm_vault_probe import login_backoff  # inline-import: keep
+
+        login_backoff.clear({}, "vault")
+        original = self.transport.call
+
+        async def failure(request, *, timeout_seconds):
+            return {
+                "id": request["id"],
+                "operation": request["operation"],
+                "ok": False,
+                "error": {"code": "pdm_unavailable", "details": {"reason": "login_failed"}},
+            }
+
+        self.transport.call = failure
+        result = await self.service.rights({}, "pdm", [])
+        self.assertEqual(result["error"]["reason"], "login_failed")
+        self.assertEqual(login_backoff.get({}, "vault"), "login_failed")
+        self.transport.call = original
+        await self.service.rights({}, "pdm", [])
+        self.assertIsNone(login_backoff.get({}, "vault"))
+
     async def test_invalid_vault_skips_transport(self):
         self.tool.connection_config["database"] = "a/b"
         result = await self.service.rights({}, "pdm", [])
@@ -198,7 +220,8 @@ class PdmRightsTests(unittest.IsolatedAsyncioTestCase):
         response = await self.service.rights({}, "pdm", ["\\folder"])
         self.assertTrue(response["root"]["checked"])
         self.assertFalse(response["folders"][0]["checked"])
-        self.assertEqual(response["error"], {"code": "operation_timeout", "message": "The SolidWorks agent did not answer in time. Try again."})
+        self.assertEqual(response["error"]["code"], "operation_timeout")
+        self.assertEqual(response["error"]["reason"], "timeout")
 
     def test_error_mapping_never_echoes_details(self):
         for source, expected in [
@@ -233,12 +256,27 @@ class PdmRightsTests(unittest.IsolatedAsyncioTestCase):
         cases = [
             ("host_not_running", None, "host_not_running", "The SolidWorks agent is not running or did not respond."),
             ("no_interactive_session", None, "no_interactive_session", "The account has no interactive desktop session."),
-            ("operation_timeout", None, "operation_timeout", "The SolidWorks agent did not answer in time. Try again."),
+            (
+                "operation_timeout",
+                None,
+                "operation_timeout",
+                "The SolidWorks agent did not answer in time. PDM may be waiting for a login on the agent computer.",
+            ),
             ("unknown_operation", None, "host_update_required", "Update the SolidWorks agent to 0.4.0 or later to check vault access."),
             ("pdm_unavailable", "client_missing", "pdm_unavailable", "The PDM client is not installed on this machine."),
             ("pdm_unavailable", "view_missing", "pdm_unavailable", "This machine has no vault view for the linked vault."),
-            ("pdm_unavailable", "login_failed", "pdm_unavailable", "Logging in to the vault view failed. Log in once in the PDM client on this machine."),
-            ("pdm_unavailable", "busy", "pdm_unavailable", "The PDM client is busy with an earlier request. Try again in a moment."),
+            (
+                "pdm_unavailable",
+                "login_failed",
+                "pdm_unavailable",
+                "Automatic login to the vault failed. Log in to the vault view once as the agent's Windows account.",
+            ),
+            (
+                "pdm_unavailable",
+                "busy",
+                "pdm_unavailable",
+                "PDM on the agent computer is still busy with an earlier request. It may be waiting for a login; check the agent computer's screen.",
+            ),
             ("pdm_not_found", None, "pdm_not_found", "That vault folder no longer exists."),
             ("stale_snapshot", None, "stale_snapshot", "The folder changed while you were browsing. Reload it."),
             ("invalid_arguments", None, "invalid_arguments", "The vault path is not valid."),
@@ -260,7 +298,14 @@ class PdmRightsTests(unittest.IsolatedAsyncioTestCase):
                 patch("ragtime.solidworks.pdm_rights.logger.warning") as warning,
             ):
                 response = await self.service.rights({}, "pdm", [])
-                self.assertEqual(response["error"], {"code": expected, "message": message})
+                self.assertEqual(
+                    response["error"],
+                    {
+                        "code": expected,
+                        "message": message,
+                        "reason": "timeout" if expected == "operation_timeout" else reason if expected == "pdm_unavailable" else None,
+                    },
+                )
                 self.assertNotIn("host-secret", str(response))
                 self.assertNotIn("host-secret", str(warning.call_args_list))
 
@@ -268,7 +313,7 @@ class PdmRightsTests(unittest.IsolatedAsyncioTestCase):
         cases: list[tuple[TransportErrorKind, str, str]] = [
             ("ssh_auth_failed", "ssh_auth_failed", "SSH authentication failed; check the configured credentials."),
             ("ssh_unreachable", "ssh_unreachable", "SSH connection failed; check the SSH host and connection."),
-            ("timeout", "operation_timeout", "The SolidWorks agent did not answer in time. Try again."),
+            ("timeout", "operation_timeout", "The SolidWorks agent did not answer in time. PDM may be waiting for a login on the agent computer."),
             ("no_response", "host_not_running", "The SolidWorks agent is not running or did not respond."),
         ]
         for kind, expected, message in cases:
@@ -278,7 +323,7 @@ class PdmRightsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLogs("ragtime.solidworks.pdm_rights", level="WARNING") as logs,
             ):
                 response = await self.service.rights({}, "pdm", [])
-                self.assertEqual(response["error"], {"code": expected, "message": message})
+                self.assertEqual(response["error"], {"code": expected, "message": message, "reason": "timeout" if expected == "operation_timeout" else None})
                 self.assertNotIn("transport-secret", str(response))
                 self.assertNotIn("transport-secret", str(logs.output))
 

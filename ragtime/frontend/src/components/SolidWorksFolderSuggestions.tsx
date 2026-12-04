@@ -217,7 +217,7 @@ function SuggestionOption({
       <span className="browser-entry-badge" data-tone={tone} aria-hidden="true">
         {badge}
       </span>
-      {canOpen && (
+      {canOpen ? (
         <span
           className="sw-suggest-drill"
           aria-hidden="true"
@@ -227,6 +227,10 @@ function SuggestionOption({
             onOpen(suggestion);
           }}
         >
+          <ChevronRight size={16} />
+        </span>
+      ) : (
+        <span className="sw-suggest-drill" aria-hidden="true" data-sw-drill-spacer="true">
           <ChevronRight size={16} />
         </span>
       )}

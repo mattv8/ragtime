@@ -10,6 +10,9 @@
   gap: var(--space-sm);
   min-width: 0;
 }
+#solidworks-pdm-link-panel {
+  container: sw-pdm-panel / inline-size;
+}
 #solidworks-host-auto-update-live:empty {
   margin-top: calc(-1 * var(--space-sm));
 }
@@ -40,7 +43,8 @@
   padding-inline-start: var(--space-lg);
 }
 /* Shared .field-help uses the muted token, which fails 4.5:1 in both packs' light and dark modes. */
-.sw-options .field-help {
+.sw-options .field-help,
+.sw-panel .field-help {
   color: var(--color-text-secondary);
 }
 .sw-panel-header {
@@ -256,41 +260,6 @@
   }
 }
 
-/* Both folder browsers (approve and sandbox parent pick) share these rules through their id prefixes. */
-:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])[role='group'] {
-  display: grid;
-  gap: var(--space-sm);
-}
-:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])[id$='-label'] {
-  margin-bottom: 0;
-}
-:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])[id$='-help'],
-:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])
-  [data-browser-select-reason] {
-  color: var(--color-text-secondary);
-}
-:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])
-  [data-browser-select-reason] {
-  padding: var(--space-xs) var(--space-sm);
-}
-:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])[id$='-header'] {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-sm);
-}
-:is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])
-  :is(.browser-entry, .breadcrumb-btn, .mount-header, .browser-filter-input):focus-visible {
-  outline: 2px solid var(--color-focus);
-  outline-offset: -2px;
-}
-@media (pointer: coarse) {
-  :is([id^='solidworks-pdm-folder-browser'], [id^='solidworks-pdm-sandbox-browser'])
-    :is(.browser-entry, .breadcrumb-btn, .mount-header, .browser-filter-input) {
-    min-height: 44px;
-  }
-}
 .sw-input-with-action {
   display: flex;
   flex-wrap: wrap;
@@ -309,13 +278,10 @@
 
 .sw-pdm-controls {
   border: 0;
+  border-radius: 0;
   padding: 0;
   margin: 0;
   min-width: 0;
-}
-
-.sw-progress {
-  accent-color: var(--color-primary);
 }
 
 /* Screen-reader-only text. */
@@ -380,46 +346,92 @@
 
 .sw-vault-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: var(--space-md);
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-md) var(--space-lg);
   align-items: stretch;
 }
 .sw-vault-grid .sw-facts {
   grid-template-columns: minmax(0, 1fr);
 }
-.sw-vault-list {
-  display: grid;
+.sw-vault-detail {
+  container: sw-vault / inline-size;
 }
-.sw-vault-list--capped {
-  max-height: calc(5.5 * 2.75rem);
-  overflow-y: auto;
+.sw-vault-detail[role='group'] {
+  border-top: 1px solid var(--color-border);
+  padding-top: var(--space-sm);
 }
-.sw-vault-row {
+.sw-facts code,
+.sw-sandbox-parent code {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+.sw-vault-tabs {
   display: flex;
   flex-wrap: wrap;
+  border-bottom: 1px solid var(--color-border);
+}
+#solidworks-pdm-link-notice:empty {
+  margin-top: calc(-1 * var(--space-sm));
+}
+.sw-vault-tab {
+  display: inline-flex;
   align-items: center;
   gap: var(--space-sm);
-  min-height: 2.75rem;
-  padding: var(--space-xs) var(--space-sm);
+  padding: var(--space-sm) var(--space-md);
+  margin-bottom: -1px;
+  background: none;
+  border: 0;
   border-bottom: 1px solid var(--color-border);
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
   cursor: pointer;
 }
-.sw-vault-row[data-sw-selected='true'] {
-  background: var(--color-primary-light);
-  box-shadow: inset 3px 0 0 var(--color-primary);
+.sw-vault-tab[aria-selected='true'] {
+  color: var(--color-text-primary);
+  border-bottom-color: var(--color-primary);
+  box-shadow: inset 0 -1px var(--color-primary);
 }
-.sw-vault-row[data-sw-selected='true'] strong {
-  font-weight: 600;
+.sw-vault-tab:hover {
+  background: none;
+  color: var(--color-text-primary);
 }
-.sw-vault-row:has(input:focus-visible) {
+.sw-vault-tab .rc-polling-indicator {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+}
+.sw-vault-tab[data-tone='danger'] > svg {
+  color: var(--color-error);
+}
+.sw-vault-tab[data-tone='info'] > svg {
+  color: var(--color-info);
+}
+[data-theme-pack='modern'] #solidworks-pdm-link-panel .sw-vault-tab[aria-selected='true'],
+[data-theme-pack='modern']
+  #solidworks-pdm-link-panel
+  .sw-vault-tab[aria-selected='true']:hover:not(:disabled) {
+  background: transparent;
+  color: var(--color-text-primary);
+  border-bottom-color: var(--color-primary);
+}
+@container sw-pdm-panel (max-width: 36rem) {
+  .sw-vault-tab {
+    flex: 1 1 auto;
+    min-width: 6rem;
+  }
+}
+.sw-vault-tab:focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: -2px;
 }
-.sw-vault-row-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-xs);
-  margin-inline-start: auto;
+.sw-vault-tab[data-tone='warning'] > svg {
+  color: var(--color-warning);
+}
+.sw-vault-tab[data-tone='success'] > svg {
+  color: var(--color-success);
 }
 .sw-add-bar,
 .sw-suggestions,
@@ -479,10 +491,14 @@
 }
 .sw-review-dl dd {
   margin: 0;
+  font-size: var(--text-sm);
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: var(--space-sm);
+  gap: var(--space-xs) var(--space-sm);
+}
+.sw-review-dl dd code {
+  font-size: var(--text-sm);
 }
 .sw-review-sql-user {
   display: inline-flex;
@@ -495,7 +511,10 @@
   align-items: center;
   gap: var(--space-sm);
 }
-.sw-review-folders {
+.sw-review-vault-header h5 {
+  font-size: var(--text-sm);
+}
+.review-section .sw-review-folders {
   flex-basis: 100%;
   list-style: none;
   margin: var(--space-xs) 0 0;
@@ -509,6 +528,9 @@
   align-items: center;
   gap: var(--space-sm);
 }
+.review-section .sw-review-folders code {
+  font-size: var(--text-sm);
+}
 @media (max-width: 40rem) {
   .sw-setup-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -521,26 +543,63 @@
   }
 }
 @media (pointer: coarse) {
-  .sw-vault-row,
+  .sw-vault-tab,
   .sw-add-bar select,
+  .sw-add-bar button,
+  .sw-detail-actions button,
+  #solidworks-pdm-refresh,
   .sw-panel-header .sw-inline-link,
   .sw-detail-actions .sw-inline-link {
     min-height: 44px;
   }
 }
 .sw-vault-grid > .sw-box + .sw-box {
-  border-inline-start: 1px solid var(--color-border);
-  padding-inline-start: var(--space-lg);
+  border-top: 1px solid var(--color-border);
+  padding-top: var(--space-md);
 }
-@media (max-width: 40rem) {
+@container sw-vault (min-width: 36rem) {
   .sw-vault-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sw-vault-grid > [data-sw-box='index'] {
+    grid-column: 1 / -1;
+    border-bottom: 1px solid var(--color-border);
+    padding-bottom: var(--space-md);
+  }
+  .sw-vault-grid > .sw-box + .sw-box {
+    border-top: 0;
+    padding-top: 0;
+  }
+  .sw-vault-grid > [data-sw-box='index'] .sw-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .sw-vault-grid > [data-sw-box='login'] {
+    border-inline-start: 1px solid var(--color-border);
+    padding-inline-start: var(--space-lg);
+  }
+}
+@container sw-vault (min-width: 60rem) {
+  .sw-vault-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .sw-vault-grid > [data-sw-box='index'] {
+    grid-column: auto;
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+  .sw-vault-grid > [data-sw-box='index'] .sw-facts {
     grid-template-columns: minmax(0, 1fr);
   }
   .sw-vault-grid > .sw-box + .sw-box {
-    border-inline-start: 0;
-    padding-inline-start: 0;
-    border-top: 1px solid var(--color-border);
-    padding-top: var(--space-md);
+    border-top: 0;
+    padding-top: 0;
+    border-inline-start: 1px solid var(--color-border);
+    padding-inline-start: var(--space-lg);
+  }
+}
+@container sw-vault (max-width: 30rem) {
+  .sw-vault-grid .sw-actions button {
+    width: 100%;
   }
 }
 
@@ -575,10 +634,81 @@
   font-size: var(--text-sm);
 }
 .sw-check {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: start;
   gap: var(--space-xs);
+}
+.sw-nowrap {
+  white-space: nowrap;
+}
+.sw-access-guide {
+  margin: 0 0 0 calc(14px + var(--space-xs));
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+.sw-index-progress {
+  display: grid;
+  gap: var(--space-xs);
+  margin-top: var(--space-xs);
+}
+.sw-index-progress-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--text-sm);
+}
+.sw-index-progress .progress-details {
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+}
+@media (prefers-reduced-motion: reduce) {
+  .sw-index-progress .progress-fill::after {
+    animation: none;
+  }
+}
+.sw-switch[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.sw-sandbox-form {
+  display: grid;
+  gap: var(--space-sm);
+}
+.sw-sandbox-parents {
+  display: grid;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  gap: var(--space-xs);
+}
+.sw-sandbox-parent:has(input:disabled) code {
+  color: var(--color-text-secondary);
+}
+.sw-sandbox-parents input {
+  accent-color: var(--color-primary);
+}
+.sw-sandbox-parent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  padding: var(--space-xs) var(--space-sm);
+  width: fit-content;
+  max-width: 100%;
+  border-radius: var(--radius-sm);
+}
+@container sw-vault (max-width: 36rem) {
+  .sw-sandbox-parent-why {
+    flex-basis: 100%;
+    padding-inline-start: calc(14px + var(--space-sm));
+  }
+}
+.sw-sandbox-parent:has(input:checked) {
+  background: var(--color-primary-light);
+}
+.sw-sandbox-parent-why {
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
 }
 .sw-check > svg {
   flex: none;
@@ -588,6 +718,9 @@
 }
 .sw-check[data-tone='warning'] > svg {
   color: var(--color-warning);
+}
+.sw-check[data-tone='error'] > svg {
+  color: var(--color-error);
 }
 .sw-check[data-tone='muted'] > svg {
   color: var(--color-text-secondary);
@@ -736,6 +869,21 @@
   gap: var(--space-sm);
   margin: 0;
 }
+.sw-switch-row label:has(.sw-switch[aria-disabled='true']) {
+  cursor: not-allowed;
+}
+.sw-unlink-confirm {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+#solidworks-pdm-link-panel .btn[aria-disabled='true'],
+#solidworks-pdm-link-panel .btn[aria-disabled='true']:hover {
+  opacity: 0.6;
+  cursor: not-allowed;
+  background: transparent;
+}
 .sw-switch-summary {
   font-size: var(--text-sm);
   color: var(--color-text-secondary);
@@ -757,6 +905,7 @@
   outline-offset: 2px;
 }
 :is(#solidworks-pdm-changes, [data-sw-pdm-changes='true']) {
+  margin-top: var(--space-md);
   padding-top: var(--space-sm);
   border-top: 1px solid var(--color-border);
 }
@@ -765,6 +914,8 @@
 }
 /* Sandbox setup: divided from the toggle row above it, as #solidworks-pdm-changes-detail is. */
 :is(#solidworks-pdm-sandbox, [data-sw-sandbox='true']) {
+  display: grid;
+  gap: var(--space-sm);
   margin-top: var(--space-sm);
   padding-top: var(--space-sm);
   border-top: 1px solid var(--color-border);
@@ -772,14 +923,23 @@
 /* Sandbox setup: one column; long vault paths wrap instead of widening the box on 390 px. */
 :is(#solidworks-pdm-sandbox-form, [id^='solidworks-pdm-sandbox-form-']) {
   display: grid;
-  gap: var(--space-md);
+  gap: var(--space-sm);
 }
-:is(#solidworks-pdm-sandbox-parent-group, [id^='solidworks-pdm-sandbox-parent-group-']) {
-  display: grid;
-  gap: var(--space-xs);
+.sw-sandbox-form .form-group {
+  margin: 0;
 }
-.sw-sandbox-target,
-[data-sw-sandbox-parent='true'] {
+.sw-sandbox-form .sw-group-label {
+  color: var(--color-text-secondary);
+}
+.sw-sandbox-parents legend {
+  padding: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+}
+.sw-sandbox-form input[data-sw-sandbox-name] {
+  max-width: 24rem;
+}
+.sw-sandbox-target {
   font-family: var(--font-mono);
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
@@ -958,6 +1118,8 @@ button.sw-inline-link {
 .sw-suggest {
   position: absolute;
   inset-inline: 0;
+  inset-inline-end: auto;
+  width: min(100%, 40rem);
   top: 100%;
   z-index: var(--z-dropdown);
   margin-top: var(--space-xs);
@@ -1026,6 +1188,9 @@ button.sw-inline-link {
   padding: 2px;
   border-radius: var(--radius-sm);
   color: var(--color-text-secondary);
+}
+.sw-suggest-drill[data-sw-drill-spacer='true'] {
+  visibility: hidden;
 }
 .sw-suggest-drill:hover,
 .sw-suggest-option[aria-selected='true'] .sw-suggest-drill {

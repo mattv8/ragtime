@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToolWizard } from './ToolWizard';
 import { DEFAULT_PDM_CONNECTION_CONFIG } from './pdm/pdmDefaults';
 import type { ToolConfig } from '@/types';
-import type { SolidworksConnectionConfig } from '../api/solidworks';
+import { solidworksApi, type SolidworksConnectionConfig } from '../api/solidworks';
 import { api as clientApi } from '@/api/client';
 import type { SolidWorksHostPanelProps } from './SolidWorksHostPanel';
 import type { SolidWorksOptionsPanelProps } from './SolidWorksOptionsPanel';
@@ -28,6 +28,8 @@ vi.mock('./SolidWorksPdmLinkPanel', async (importOriginal) => {
                 folders: {},
                 user: 'rights.user',
                 extraWriteInfo: false,
+                rootWriteReady: false,
+                addFolders: {},
               },
             })
           }
@@ -58,6 +60,11 @@ vi.mock('./SolidWorksHostPanel', () => ({
       account: { name: 'HAMMERTON\\cad-agent', is_administrator: false },
       session: { interactive: true },
       solidworks: { installed_versions: [2024], instances: [] },
+      pdm: {
+        client_installed: true,
+        client_version: '2024',
+        views: [{ vault: 'PDM', root: 'C:\\PDM', logged_in: true, user: 'rights.user' }],
+      },
       error: null,
     });
     return (
@@ -2417,6 +2424,23 @@ describe('ToolWizard', () => {
         screen.getByTestId('solidworks-pdm-link-panel').getAttribute('data-sw-pdm-state'),
       ).not.toBe('loading'),
     );
+  const enablePdmWriteFixture = async () => {
+    vi.spyOn(solidworksApi, 'checkPdmRights').mockResolvedValue({
+      checked: true,
+      user: 'rights.user',
+      error: null,
+      root: {
+        path: '\\',
+        checked: true,
+        exists: true,
+        rights: { read: true, add_files: true, check_out: true, add_folders: true },
+        write_ready: true,
+      },
+      folders: [],
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Report host running' }));
+    await waitFor(() => expect(allowChangesInput().getAttribute('aria-disabled')).not.toBe('true'));
+  };
   const linkVault = (id: string) => {
     fireEvent.change(document.getElementById('solidworks-pdm-add-select')!, {
       target: { value: id },
@@ -2489,9 +2513,7 @@ describe('ToolWizard', () => {
     linkVault(pdmVaultId);
     fireEvent.click(screen.getByRole('button', { name: 'Publish test rights' }));
     await openSolidworksReview();
-    expect(document.querySelector('[data-sw-review-row="vault-access"]')?.textContent).toBe(
-      'Can read',
-    );
+    expect(document.querySelector('#solidworks-review-pdm')?.textContent).toContain('rights.user');
   });
 
   it('clears published rights when the linked search index changes', async () => {
@@ -2504,8 +2526,8 @@ describe('ToolWizard', () => {
     unlinkVault(pdmVaultId);
     linkVault('pdm-other');
     await openSolidworksReview();
-    expect(document.querySelector('[data-sw-review-row="vault-access"]')?.textContent).toBe(
-      'Not checked',
+    expect(document.querySelector('#solidworks-review-pdm')?.textContent).not.toContain(
+      'rights.user',
     );
   });
 
@@ -2631,6 +2653,7 @@ describe('ToolWizard', () => {
     await openSolidworksStep(savedSolidworksTool(), onSave);
     await waitForPdmReady();
     linkVault(pdmVaultId);
+    await enablePdmWriteFixture();
     fireEvent.click(allowChangesInput());
     fireEvent.change(folderInput(), { target: { value: '\\13_Ragtime' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add folder' }));
@@ -2726,6 +2749,7 @@ describe('ToolWizard', () => {
     await pass();
     linkVault(pdmVaultId);
     expect(screen.queryByTestId('mock-sw-result')).toBeNull();
+    await enablePdmWriteFixture();
     await pass();
     fireEvent.click(allowChangesInput());
     expect(screen.queryByTestId('mock-sw-result')).toBeNull();

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { CheckCircle } from 'lucide-react';
 import { solidworksApi, SolidworksApiError, type PdmSandboxResponse } from '../api/solidworks';
-import { SolidWorksPdmFolderBrowser } from './SolidWorksPdmFolderBrowser';
+import { vaultFolderKey } from '../utils/solidworksPdmLink';
+import { InfoPopover } from './shared/InfoPopover';
 import { PdmMessage } from './shared/PdmMessage';
 import { scopedId } from './SolidWorksFolderSuggestions';
 
@@ -12,11 +13,15 @@ export interface SandboxTarget {
   vaultName: string;
 }
 
+export interface SandboxParent {
+  path: string;
+  canAddFolders: boolean | null;
+}
+
 export interface SolidWorksPdmSandboxSetupProps {
   idScope?: string;
-  target: SandboxTarget | null;
-  /** Why the trigger is disabled; shown as help while `target` is null. */
-  unavailableReason: string | null;
+  target: SandboxTarget;
+  parents: SandboxParent[];
   allowScripts: boolean;
   disabled?: boolean;
   onBusyChange: (busy: boolean) => void;
@@ -25,8 +30,7 @@ export interface SolidWorksPdmSandboxSetupProps {
 
 interface Failure {
   tone: 'error' | 'warning';
-  text: string;
-  retry: boolean;
+  text: ReactNode;
 }
 
 const DEFAULT_NAME = 'Ragtime Sandbox';
@@ -34,10 +38,6 @@ const FORM_ID = 'solidworks-pdm-sandbox-form';
 const NAME_HELP =
   "Letters, digits, spaces, dots, hyphens and underscores. Start with a letter or digit; don't end with a dot or space.";
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
-const NO_DELETE_TEXT =
-  'Ragtime cannot delete vault folders. To remove one later, ask a PDM administrator.';
-const SCRIPTS_OFF =
-  "Allow scripts is off, so the AI can't run scripts. This setup doesn't change it.";
 const SCRIPTS_ON =
   "Allow scripts is on. Scripts run as this computer's Windows user, so they are not limited to the sandbox folder. This setup doesn't change it.";
 const MISSING_RIGHT_LABELS: Record<string, string> = {
@@ -70,36 +70,40 @@ function nameConflictMessage(error: unknown): string | null {
     : null;
 }
 
-function describeFailure(error: unknown, parent: string): Failure {
+function describeFailure(error: unknown, parent: string, eligibleCount: number): Failure {
   if (!(error instanceof SolidworksApiError)) {
     const message = error instanceof Error ? error.message : String(error);
-    return { tone: 'error', text: `Could not create the folder: ${message}`, retry: false };
+    return { tone: 'error', text: `Could not create the folder: ${message}` };
   }
   switch (error.code) {
     case 'pdm_rights_missing':
       return {
         tone: 'error',
-        text: `The PDM user is missing rights in ${parent}${missingRightsText(error.missing)}. Grant them in the PDM Administration tool, or choose another parent.`,
-        retry: true,
+        text: (
+          <>
+            The PDM user is missing rights in <code>{parent}</code>
+            {missingRightsText(error.missing)}. Grant them in the PDM Administration tool
+            {eligibleCount > 1 ? ', or choose another parent' : ''}.
+            {eligibleCount === 0 && ' Then use Check again.'}
+          </>
+        ),
       };
     case 'host_updating':
       return {
         tone: 'warning',
         text: 'The SolidWorks agent is updating. Try again in a few minutes.',
-        retry: false,
       };
     case 'host_not_running':
       return {
         tone: 'warning',
         text: "The SolidWorks agent isn't running. Start it in the agent panel above, then try again.",
-        retry: false,
       };
     case 'sandbox_overlap':
     case 'pdm_link_not_saved':
     case 'tool_disabled':
-      return { tone: 'error', text: error.message, retry: false };
+      return { tone: 'error', text: error.message };
     default:
-      return { tone: 'error', text: `Could not create the folder: ${error.message}`, retry: false };
+      return { tone: 'error', text: `Could not create the folder: ${error.message}` };
   }
 }
 
@@ -112,7 +116,7 @@ function goToAllowScripts() {
 export function SolidWorksPdmSandboxSetup({
   idScope,
   target,
-  unavailableReason,
+  parents,
   allowScripts,
   disabled,
   onBusyChange,
@@ -120,18 +124,28 @@ export function SolidWorksPdmSandboxSetup({
 }: SolidWorksPdmSandboxSetupProps) {
   const [open, setOpen] = useState(false);
   const [parent, setParent] = useState<string | null>(null);
+  const [deniedParents, setDeniedParents] = useState<string[]>([]);
   const [name, setName] = useState(DEFAULT_NAME);
   const [nameError, setNameError] = useState<string | null>(null);
   const [touched, setTouched] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [success, setSuccess] = useState<PdmSandboxResponse | null>(null);
-  const targetKey = target ? `${target.toolId}\n${target.pdmToolId}\n${target.vaultName}` : null;
+  const targetKey = `${target.toolId}\n${target.pdmToolId}\n${target.vaultName}`;
   const [scope, setScope] = useState(targetKey);
+  const parentsKey = JSON.stringify(
+    parents.map(({ path, canAddFolders }) => [path, canAddFolders]),
+  );
+  const [deniedParentsKey, setDeniedParentsKey] = useState(parentsKey);
+  if (deniedParentsKey !== parentsKey) {
+    setDeniedParentsKey(parentsKey);
+    setDeniedParents([]);
+  }
   // A different tool, PDM tool or vault starts a new draft: the parent and errors belong to the old one.
   if (scope !== targetKey) {
     setScope(targetKey);
     setParent(null);
+    setDeniedParents([]);
     setFailure(null);
     setNameError(null);
   }
@@ -139,23 +153,49 @@ export function SolidWorksPdmSandboxSetup({
   const formRef = useRef<HTMLDivElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const createRef = useRef<HTMLButtonElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
   const successRef = useRef<HTMLDivElement>(null);
   const focusParentOnOpen = useRef(false);
   const focusTriggerOnClose = useRef(false);
+  const mountedRef = useRef(true);
+  const busyRef = useRef(false);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
 
-  const formVisible = open && target !== null;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (busyRef.current) {
+        busyRef.current = false;
+        onBusyChangeRef.current(false);
+      }
+    };
+  }, []);
+
+  const eligibleParents = parents.filter(
+    (item) => item.canAddFolders !== false && !deniedParents.includes(vaultFolderKey(item.path)),
+  );
+  const selectedParent = eligibleParents.find((item) => item.path === parent) ?? eligibleParents[0];
+  const selectedPath = selectedParent?.path ?? null;
+  useEffect(() => {
+    if (parent !== selectedPath) setParent(selectedPath);
+  }, [parent, selectedPath]);
+  const formVisible = open;
   const locked = busy || disabled === true;
   const problem = sandboxNameProblem(name);
   const nameInvalid = nameError !== null || (touched && problem !== null);
   const nameMessage = nameError ?? problem ?? NAME_HELP;
-  const canCreate = formVisible && parent !== null && problem === null && !locked;
+  const canCreate = formVisible && selectedPath !== null && problem === null && !locked;
   const phase = busy ? 'busy' : formVisible ? 'open' : success ? 'success' : 'idle';
 
-  // The browser mounts with the form, so the filter input exists only after the form is visible.
   useEffect(() => {
     if (!formVisible || !focusParentOnOpen.current) return;
     focusParentOnOpen.current = false;
-    formRef.current?.querySelector<HTMLInputElement>('.browser-filter-input')?.focus();
+    (
+      formRef.current?.querySelector<HTMLInputElement>('input[type="radio"]:checked') ??
+      nameRef.current
+    )?.focus();
   }, [formVisible]);
 
   // The trigger is unmounted while the form is open, so focus returns once it is back.
@@ -165,10 +205,9 @@ export function SolidWorksPdmSandboxSetup({
     triggerRef.current?.focus();
   }, [formVisible]);
 
-  // A failed attempt keeps focus on Create; it was disabled while the request ran.
   useEffect(() => {
-    if (failure) createRef.current?.focus();
-  }, [failure]);
+    if (failure && !busy) (canCreate ? createRef.current : errorRef.current)?.focus();
+  }, [failure, busy, canCreate]);
 
   // A name the vault already has sends focus back to the name, with the parent still chosen.
   useEffect(() => {
@@ -180,6 +219,7 @@ export function SolidWorksPdmSandboxSetup({
   }, [success]);
 
   const setBusyState = (next: boolean) => {
+    busyRef.current = next;
     setBusy(next);
     onBusyChange(next);
   };
@@ -202,6 +242,7 @@ export function SolidWorksPdmSandboxSetup({
 
   const onFormKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'Escape') return;
+    if (formRef.current?.querySelector('[aria-expanded="true"].info-popover-trigger')) return;
     event.stopPropagation();
     if (!busy) closeForm();
   };
@@ -219,14 +260,14 @@ export function SolidWorksPdmSandboxSetup({
   };
 
   const create = async () => {
-    if (!canCreate || target === null || parent === null) return;
+    if (!canCreate || selectedPath === null) return;
     setBusyState(true);
     setFailure(null);
     setNameError(null);
     try {
       const result = await solidworksApi.createPdmSandbox(target.toolId, {
         pdm_tool_id: target.pdmToolId,
-        parent,
+        parent: selectedPath,
         name,
       });
       setOpen(false);
@@ -236,9 +277,16 @@ export function SolidWorksPdmSandboxSetup({
     } catch (error) {
       const conflict = nameConflictMessage(error);
       if (conflict !== null) setNameError(conflict);
-      else setFailure(describeFailure(error, parent));
+      else {
+        const denied =
+          error instanceof SolidworksApiError &&
+          error.code === 'pdm_rights_missing' &&
+          error.missing.includes('add_folders');
+        if (denied) setDeniedParents((previous) => [...previous, vaultFolderKey(selectedPath)]);
+        setFailure(describeFailure(error, selectedPath, eligibleParents.length - (denied ? 1 : 0)));
+      }
     } finally {
-      setBusyState(false);
+      if (mountedRef.current) setBusyState(false);
     }
   };
 
@@ -248,25 +296,31 @@ export function SolidWorksPdmSandboxSetup({
   };
 
   return (
-    <div
+    <section
       id={scopedId('solidworks-pdm-sandbox', idScope)}
       data-sw-sandbox="true"
-      className="sw-box"
+      className="sw-sandbox"
       data-sw-box="sandbox"
       data-sw-sandbox-state={phase}
       role="group"
       aria-labelledby={scopedId('solidworks-pdm-sandbox-title', idScope)}
     >
-      <h5 id={scopedId('solidworks-pdm-sandbox-title', idScope)} className="sw-box-title">
-        Sandbox folder
-      </h5>
+      <div className="sw-box-head">
+        <h5 id={scopedId('solidworks-pdm-sandbox-title', idScope)} className="sw-box-title">
+          Sandbox folder
+        </h5>
+        <InfoPopover
+          id={scopedId('solidworks-pdm-sandbox-help', idScope)}
+          label="About the sandbox folder"
+        >
+          The new folder sits inside an approved folder, so it is already approved and needs no
+          other change. Ragtime cannot delete vault folders. To remove one later, ask a PDM
+          administrator.
+        </InfoPopover>
+      </div>
       <p id={scopedId('solidworks-pdm-sandbox-intro', idScope)} className="field-help">
-        A vault folder for the AI to work in. One step creates it, approves it and turns on Allow
-        changes.
+        Optional. A new folder inside an approved folder for the AI to work in.
       </p>
-      <PdmMessage id={scopedId('solidworks-pdm-sandbox-no-delete', idScope)} tone="info">
-        {NO_DELETE_TEXT}
-      </PdmMessage>
       {!formVisible && !success && (
         <>
           <div className="sw-actions">
@@ -276,19 +330,27 @@ export function SolidWorksPdmSandboxSetup({
               type="button"
               className="btn btn-secondary btn-sm"
               aria-describedby={
-                target === null && unavailableReason
+                selectedPath === null
                   ? scopedId('solidworks-pdm-sandbox-reason', idScope)
                   : undefined
               }
-              disabled={disabled === true || target === null}
+              disabled={disabled === true || selectedPath === null}
               onClick={openForm}
             >
               Create sandbox folder…
             </button>
           </div>
-          {target === null && unavailableReason && (
+          {selectedPath === null && (
             <p id={scopedId('solidworks-pdm-sandbox-reason', idScope)} className="field-help">
-              {unavailableReason}
+              {parents.length === 1 ? (
+                <>
+                  The PDM user can add files and check out in <code>{parents[0].path}</code> but
+                  can't add folders there. Grant the Add folder right in PDM Administration, then
+                  check again.
+                </>
+              ) : (
+                "The PDM user can add files and check out in the approved folders but can't add folders in any of them. Grant the Add folder right in PDM Administration, then check again."
+              )}
             </p>
           )}
         </>
@@ -297,13 +359,14 @@ export function SolidWorksPdmSandboxSetup({
         <div
           id={scopedId('solidworks-pdm-sandbox-success', idScope)}
           data-sw-sandbox-success="true"
+          role="status"
           ref={successRef}
           tabIndex={-1}
         >
           <div className="sw-check" data-tone="success">
             <CheckCircle size={14} aria-hidden="true" />
             <span>
-              Created <code>{success.folder}</code>. It is approved and Allow changes is on.
+              Created <code>{success.folder}</code>.
             </span>
           </div>
           <div className="sw-actions">
@@ -311,7 +374,7 @@ export function SolidWorksPdmSandboxSetup({
               id={scopedId('solidworks-pdm-sandbox-again', idScope)}
               type="button"
               className="btn btn-secondary btn-sm"
-              disabled={disabled === true || target === null}
+              disabled={disabled === true || selectedPath === null}
               onClick={createAnother}
             >
               Create another
@@ -319,9 +382,10 @@ export function SolidWorksPdmSandboxSetup({
           </div>
         </div>
       )}
-      {formVisible && target && (
+      {formVisible && (
         <div
           id={scopedId(FORM_ID, idScope)}
+          className="sw-sandbox-form"
           data-sw-sandbox-form="true"
           ref={formRef}
           role="group"
@@ -329,37 +393,40 @@ export function SolidWorksPdmSandboxSetup({
           aria-busy={busy || undefined}
           onKeyDown={onFormKeyDown}
         >
-          <div
-            id={scopedId('solidworks-pdm-sandbox-parent-group', idScope)}
-            data-sw-sandbox-parent-group="true"
-          >
-            <span className="sw-group-label">Parent folder</span>
-            <code
-              id={scopedId('solidworks-pdm-sandbox-parent', idScope)}
-              data-sw-sandbox-parent="true"
+          {parents.length === 1 ? (
+            <p id={scopedId('solidworks-pdm-sandbox-parent', idScope)}>
+              <span className="sw-group-label">Inside</span> <code>{parents[0].path}</code>
+              {eligibleParents.length === 0 && (
+                <span className="sw-sandbox-parent-why"> No add-folder right</span>
+              )}
+            </p>
+          ) : (
+            <fieldset
+              id={scopedId('solidworks-pdm-sandbox-parents', idScope)}
+              className="sw-sandbox-parents"
             >
-              {parent ?? 'None chosen'}
-            </code>
-            {parent === null && (
-              <p
-                id={scopedId('solidworks-pdm-sandbox-parent-help', idScope)}
-                className="field-help"
-              >
-                Choose a parent folder first.
-              </p>
-            )}
-            <div data-sw-sandbox-browser="true">
-              <SolidWorksPdmFolderBrowser
-                key={`${target.toolId}:${target.pdmToolId}:${target.vaultName}`}
-                idPrefix={scopedId('solidworks-pdm-sandbox-browser', idScope)}
-                toolId={target.toolId}
-                pdmToolId={target.pdmToolId}
-                vaultName={target.vaultName}
-                onPick={pickParent}
-                disabled={locked}
-              />
-            </div>
-          </div>
+              <legend>Inside</legend>
+              {parents.map((item) => (
+                <label
+                  key={vaultFolderKey(item.path)}
+                  className="sw-sandbox-parent"
+                  data-sw-folder={vaultFolderKey(item.path)}
+                >
+                  <input
+                    type="radio"
+                    name={scopedId('solidworks-pdm-sandbox-parent', idScope)}
+                    checked={selectedPath === item.path}
+                    disabled={locked || !eligibleParents.includes(item)}
+                    onChange={() => pickParent(item.path)}
+                  />
+                  <code>{item.path}</code>
+                  {!eligibleParents.includes(item) && (
+                    <span className="sw-sandbox-parent-why">No add-folder right</span>
+                  )}
+                </label>
+              ))}
+            </fieldset>
+          )}
           <div className="form-group">
             <label htmlFor={scopedId('solidworks-pdm-sandbox-name', idScope)}>Folder name</label>
             <input
@@ -371,7 +438,7 @@ export function SolidWorksPdmSandboxSetup({
               maxLength={64}
               autoComplete="off"
               spellCheck={false}
-              disabled={locked}
+              disabled={locked || selectedPath === null}
               aria-invalid={nameInvalid ? true : undefined}
               aria-describedby={scopedId('solidworks-pdm-sandbox-name-help', idScope)}
               onChange={(event) => changeName(event.target.value)}
@@ -387,29 +454,33 @@ export function SolidWorksPdmSandboxSetup({
               {nameMessage}
             </p>
           </div>
-          {parent !== null && (
+          {selectedPath !== null && problem === null && (
             <p id={scopedId('solidworks-pdm-sandbox-target', idScope)} className="sw-muted">
-              Will create <code className="sw-sandbox-target">{`${parent}\\${name}`}</code>
+              Will create{' '}
+              <code className="sw-sandbox-target">{`${selectedPath.replace(/\\$/, '')}\\${name}`}</code>
             </p>
           )}
-          <ul id={scopedId('solidworks-pdm-sandbox-effects', idScope)} className="sw-checks">
-            <li>Creates the folder in the vault.</li>
-            <li>Approves it for vault changes.</li>
-            <li>Turns on Allow changes.</li>
-          </ul>
-          <PdmMessage id={scopedId('solidworks-pdm-sandbox-scripts', idScope)} tone="info">
-            {allowScripts ? SCRIPTS_ON : SCRIPTS_OFF}{' '}
-            <button
-              id={scopedId('solidworks-pdm-sandbox-scripts-link', idScope)}
-              data-sw-sandbox-scripts-link="true"
-              type="button"
-              className="sw-inline-link"
-              disabled={locked}
-              onClick={goToAllowScripts}
-            >
-              Go to Allow scripts
-            </button>
-          </PdmMessage>
+          {allowScripts && (
+            <div id={scopedId('solidworks-pdm-sandbox-scripts', idScope)} className="sw-muted">
+              Scripts aren't limited to this folder.{' '}
+              <InfoPopover
+                id={scopedId('solidworks-pdm-sandbox-scripts-help', idScope)}
+                label="About scripts"
+              >
+                {SCRIPTS_ON}{' '}
+                <button
+                  id={scopedId('solidworks-pdm-sandbox-scripts-link', idScope)}
+                  data-sw-sandbox-scripts-link="true"
+                  type="button"
+                  className="sw-inline-link"
+                  disabled={locked}
+                  onClick={goToAllowScripts}
+                >
+                  Go to Allow scripts
+                </button>
+              </InfoPopover>
+            </div>
+          )}
           <div
             id={scopedId('solidworks-pdm-sandbox-result', idScope)}
             role="status"
@@ -422,44 +493,30 @@ export function SolidWorksPdmSandboxSetup({
             )}
           </div>
           {failure && (
-            <>
-              <PdmMessage
-                id={scopedId('solidworks-pdm-sandbox-error', idScope)}
-                tone={failure.tone}
-                alert
-              >
-                {failure.text}
-              </PdmMessage>
-              {failure.retry && (
-                <div className="sw-actions">
-                  <button
-                    id={scopedId('solidworks-pdm-sandbox-retry', idScope)}
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    disabled={locked}
-                    onClick={() => void create()}
-                  >
-                    Try again
-                  </button>
-                </div>
-              )}
-            </>
+            <div
+              id={scopedId('solidworks-pdm-sandbox-error', idScope)}
+              ref={errorRef}
+              tabIndex={-1}
+              role="alert"
+            >
+              <PdmMessage tone={failure.tone}>{failure.text}</PdmMessage>
+            </div>
           )}
           <div className="sw-actions">
             <button
               id={scopedId('solidworks-pdm-sandbox-create', idScope)}
               ref={createRef}
               type="button"
-              className="btn"
+              className="btn btn-sm"
               disabled={!canCreate}
               onClick={() => void create()}
             >
-              {busy ? 'Creating…' : 'Create folder'}
+              Create folder
             </button>
             <button
               id={scopedId('solidworks-pdm-sandbox-cancel', idScope)}
               type="button"
-              className="btn btn-secondary"
+              className="btn btn-secondary btn-sm"
               disabled={locked}
               onClick={closeForm}
             >
@@ -468,6 +525,6 @@ export function SolidWorksPdmSandboxSetup({
           </div>
         </div>
       )}
-    </div>
+    </section>
   );
 }

@@ -11,6 +11,7 @@ import paramiko
 from ragtime.core.tool_timeouts import resolve_effective_command_timeout
 from ragtime.solidworks.host_artifact import get_host_artifact
 from ragtime.solidworks.pdm_link import PdmLinkError, build_pdm_context, resolve_actor_label, resolve_pdm_links
+from ragtime.solidworks.pdm_vault_probe import probe_vaults
 from ragtime.solidworks.protocol import build_request
 from ragtime.solidworks.transport import SolidworksTransport, SolidworksTransportError, SshSolidworksTransport, _classify_failure
 
@@ -321,48 +322,34 @@ class SolidworksHostStatusService:
             logger.warning("PDM link could not be resolved for the SolidWorks host status: %s", type(exc).__name__)
             status["warning"] = status["warning"] or PDM_VIEWS_WARNING
             return
-        linked_vaults = []
-        for index, link in enumerate(links):
-            rem = deadline - time.monotonic()
-            if rem < 1:
-                status["warning"] = status["warning"] or PDM_VIEWS_WARNING
-                break
-            vault_timeout = max(1, int(rem / (len(links) - index)))
-            try:
-                actor = await resolve_actor_label()
-                pdm_context = build_pdm_context(config, link, actor)
-                call_context = {
-                    **context,
-                    "pdm": pdm_context,
-                    "allow_write": bool(config.get("allow_write", False)) and link.allow_write,
-                    "deadline_seconds": max(5, vault_timeout - 10) if vault_timeout >= 5 else max(1, vault_timeout - 2),
-                }
-                response = await transport.call(
-                    build_request("pdm.status", {}, call_context),
-                    timeout_seconds=vault_timeout,
-                )
-                result = _ok_result(response, "pdm.status")
-                views = _pdm_views(result.get("views")) if result else None
-                linked = result.get("linked") if result else None
-            except Exception:
-                views = None
-                linked = None
-            if (
-                views is None
-                or not isinstance(linked, dict)
-                or linked.get("problem") in ("busy", "timeout")
-                or (result and result.get("problem") in ("busy", "timeout"))
-            ):
-                status["warning"] = status["warning"] or PDM_VIEWS_WARNING
-                break
-            for view in views:
+        actor = await resolve_actor_label()
+
+        async def call(link, budget):
+            vault_timeout = max(1, int(budget))
+            call_context = {
+                **context,
+                "pdm": build_pdm_context(config, link, actor),
+                "allow_write": bool(config.get("allow_write", False)) and link.allow_write,
+                "deadline_seconds": max(5, vault_timeout - 10) if vault_timeout >= 5 else max(1, vault_timeout - 2),
+            }
+            response = await transport.call(build_request("pdm.status", {}, call_context), timeout_seconds=vault_timeout)
+            result = _ok_result(response, "pdm.status")
+            views = _pdm_views(result.get("views")) if result else None
+            if result and views is None:
+                return {"ok": False}
+            for view in views or []:
                 if view["logged_in"]:
                     existing = next((i for i, item in enumerate(pdm["views"]) if item["vault"].casefold() == view["vault"].casefold()), None)
                     if existing is None:
                         pdm["views"].append(view)
                     else:
                         pdm["views"][existing] = view
-            linked_vaults.append({**linked, "pdm_tool_id": link.tool_id, "tool_name": link.tool_name})
+            return response
+
+        logged_in = {view["vault"] for view in pdm["views"] if view["logged_in"]}
+        linked_vaults = await probe_vaults(config, links, call, deadline, logged_in)
+        if any(entry["problem"] in ("busy", "timeout", "error", "not_checked") for entry in linked_vaults):
+            status["warning"] = status["warning"] or PDM_VIEWS_WARNING
         pdm["linked_vaults"] = linked_vaults
         pdm["linked"] = linked_vaults[0] if len(links) == 1 and linked_vaults else None
 

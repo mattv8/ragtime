@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, render } from '@testing-library/react';
 import type { SolidworksHostStatus } from '../api/solidworks';
 import type { ToolConfig } from '../types/api';
+import { IDLE_WRITE_CHECK } from '../utils/solidworksPdmAccess';
+import { FOLDER_RIGHTS_LABEL } from '../utils/solidworksPdmRights';
 import { SolidWorksPdmReview, type SolidWorksPdmReviewProps } from './SolidWorksPdmReview';
 
 const tool = (id: string, database: string) =>
@@ -33,7 +35,14 @@ const links = [
   { pdm_tool_id: 'b', allow_write: true, approved_folders: ['\\Parts'] },
 ];
 const targets = { a: { tool: tool('a', 'Alpha'), status }, b: { tool: tool('b', 'Beta'), status } };
-const rights = { root: 'ok' as const, folders: {}, user: 'windows.user', extraWriteInfo: false };
+const rights = {
+  root: 'ok' as const,
+  folders: {},
+  user: 'windows.user',
+  extraWriteInfo: false,
+  rootWriteReady: false,
+  addFolders: {},
+};
 const show = (props: Partial<SolidWorksPdmReviewProps> = {}) =>
   render(<SolidWorksPdmReview hostStatus={host} {...props} />);
 
@@ -51,11 +60,12 @@ describe('SolidWorksPdmReview', () => {
     show({ links: [links[0]], targets, rightsMap: { a: rights } });
     const root = document.querySelector('#solidworks-review-pdm')!;
     expect(root.textContent).toContain('1 vault linked.');
-    expect(root.textContent).toContain('Search index (SQL)');
-    expect(root.textContent).toContain('SQL user sql.reader');
-    expect(root.textContent).toContain('Vault files (Windows PDM)');
+    expect(root.textContent).toContain('Search index');
+    expect(root.textContent).toContain('Read-only SQL sql.reader');
+    expect(root.textContent).toContain('Agent computer');
+    expect(root.textContent).toContain('Vault login');
     expect(root.textContent).toContain('Logged in as windows.user');
-    expect(root.querySelector('[data-sw-review-row="vault-access"]')?.textContent).toBe('Can read');
+    expect(root.textContent).not.toContain('Can read');
     expect(root.textContent).not.toMatch(/[·•|]/);
   });
 
@@ -71,7 +81,7 @@ describe('SolidWorksPdmReview', () => {
     expect(
       document.querySelector('#solidworks-review-pdm-folders-b li')?.getAttribute('data-sw-rights'),
     ).toBe('missing_write');
-    expect(document.body.textContent).toContain('Missing rights');
+    expect(document.body.textContent).toContain(FOLDER_RIGHTS_LABEL.missing_write);
   });
 
   it('summarizes two vaults with one warning', () => {
@@ -103,14 +113,126 @@ describe('SolidWorksPdmReview', () => {
       target: targets.a,
       rights,
     });
-    expect(document.body.textContent).toContain('No folders approved');
+    expect(document.body.textContent).toContain('no folders are approved');
     expect(document.querySelector('#solidworks-review-pdm-vault-a')).not.toBeNull();
   });
 
-  it('shows extra write information when changes are off', () => {
+  it('does not show extra write information when changes are off', () => {
     show({ links: [links[0]], targets, rightsMap: { a: { ...rights, extraWriteInfo: true } } });
-    expect(document.querySelector('[data-sw-review-row="extra-write"]')?.textContent).toBe(
-      'Can also write',
+    expect(document.body.textContent).not.toContain('Can also write');
+  });
+
+  it('warns when changes are on and login fails', () => {
+    show({
+      links: [links[1]],
+      targets,
+      accessMap: { b: { access: 'login_failed', writeCheck: IDLE_WRITE_CHECK } },
+    });
+    expect(document.body.textContent).toContain('Not logged in to Beta');
+    expect(document.body.textContent).toContain(
+      "Changes are on but can't be used until the vault login works.",
+    );
+    expect(document.body.textContent).toContain(
+      'then go back to the SolidWorks step and use Check again.',
+    );
+  });
+
+  it('shows the verified write check', () => {
+    show({
+      links: [links[1]],
+      targets,
+      rightsMap: { b: rights },
+      accessMap: {
+        b: {
+          access: 'ready',
+          writeCheck: { ...IDLE_WRITE_CHECK, status: 'verified', rootReady: true },
+        },
+      },
+    });
+    expect(document.body.textContent).toContain('Can add and check out in the vault root');
+    expect(document.body.textContent).not.toContain("Changes are on but can't be used");
+  });
+
+  it.each(['none', 'error'] as const)('does not blame login for write status %s', (status) => {
+    show({
+      links: [links[1]],
+      targets,
+      rightsMap: { b: rights },
+      accessMap: { b: { access: 'ready', writeCheck: { ...IDLE_WRITE_CHECK, status } } },
+    });
+    expect(document.body.textContent).toContain(
+      status === 'none' ? 'No folder with add and check-out rights' : "Couldn't check write access",
+    );
+    expect(document.body.textContent).not.toContain("Changes are on but can't be used");
+    if (status === 'none') {
+      expect(document.body.textContent).toContain('No write rights');
+      expect(document.body.textContent).toContain(
+        "Changes are on but windows.user can't add or check out in the approved folders. Changes will be refused.",
+      );
+      expect(document.body.textContent).toContain(
+        'then go back to the SolidWorks step and use Check again.',
+      );
+    } else {
+      expect(document.body.textContent).not.toContain('Changes will be refused');
+    }
+  });
+
+  it('does not blame login for read failure or while checking', () => {
+    const { rerender } = show({
+      links: [links[1]],
+      targets,
+      rightsMap: { b: { ...rights, root: 'no_read' } },
+      accessMap: { b: { access: 'ready', writeCheck: IDLE_WRITE_CHECK } },
+    });
+    expect(document.body.textContent).toContain('Cannot read the vault');
+    expect(document.body.textContent).toContain(
+      'then go back to the SolidWorks step and use Check again.',
+    );
+    expect(document.body.textContent).not.toContain("Changes are on but can't be used");
+    rerender(
+      <SolidWorksPdmReview
+        hostStatus={host}
+        links={[links[1]]}
+        targets={targets}
+        accessMap={{ b: { access: 'checking', writeCheck: IDLE_WRITE_CHECK } }}
+      />,
+    );
+    expect(document.body.textContent).not.toContain("Changes are on but can't be used");
+  });
+
+  it('falls back to machine state when the access map has no entry', () => {
+    show({ hostStatus: null, links: [links[1]], targets, accessMap: {} });
+    expect(document.body.textContent).toContain('Login not checked');
+    expect(document.body.textContent).toContain(
+      "Changes are on but can't be used until the vault login works.",
+    );
+    expect(document.body.textContent).toContain('Vault view root Unknown');
+  });
+
+  it('matches the detail naming and missing view root', () => {
+    const { rerender } = show({ links: [links[0]], targets });
+    expect(document.body.textContent).not.toContain('via PDM Alpha');
+    const named = { ...targets.a, tool: { ...targets.a.tool, name: 'Custom tool' } };
+    const noViews = { ...host, pdm: { ...host.pdm!, views: [] } } as SolidworksHostStatus;
+    rerender(
+      <SolidWorksPdmReview hostStatus={noViews} links={[links[0]]} targets={{ a: named }} />,
+    );
+    expect(document.body.textContent).toContain('via Custom tool');
+    expect(document.body.textContent).toContain('Vault view root None');
+    expect(document.body.textContent).toContain(
+      'then go back to the SolidWorks step and use Check again.',
+    );
+  });
+
+  it('uses the fallback PDM user for missing write rights', () => {
+    show({
+      hostStatus: null,
+      links: [links[1]],
+      targets,
+      accessMap: { b: { access: 'ready', writeCheck: { ...IDLE_WRITE_CHECK, status: 'none' } } },
+    });
+    expect(document.body.textContent).toContain(
+      "Changes are on but the PDM user can't add or check out in the approved folders. Changes will be refused.",
     );
   });
 });

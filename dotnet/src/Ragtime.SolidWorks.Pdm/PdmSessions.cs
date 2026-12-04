@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using Newtonsoft.Json;
+using Ragtime.SolidWorks.Core;
 
 namespace Ragtime.SolidWorks.Pdm
 {
@@ -14,7 +16,7 @@ namespace Ragtime.SolidWorks.Pdm
         private readonly object _gate = new object();
         private IReadOnlyDictionary<string, string?> _loggedIn = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
 
-        /// <summary>Creates the cache; <paramref name="log"/> receives the write-call log lines.</summary>
+        /// <summary>Creates the cache; <paramref name="log"/> receives login and write-call log lines.</summary>
         public PdmSessions(Action<string> log)
         {
             _log = log;
@@ -35,7 +37,18 @@ namespace Ragtime.SolidWorks.Pdm
                 Publish();
             }
 
-            session = PdmVaultLogin.Open(vault, _log);
+            _log($"{DateTime.UtcNow:O} op=\"login\" vault={JsonConvert.ToString(vault)} start");
+            try
+            {
+                session = PdmVaultLogin.Open(vault, _log);
+            }
+            catch (Exception error)
+            {
+                var kind = error is PdmGatewayException failure ? failure.Kind.ToString() : error.GetType().Name;
+                _log($"{DateTime.UtcNow:O} op=\"login\" vault={JsonConvert.ToString(vault)} failed outcome={JsonConvert.ToString(kind)}");
+                throw;
+            }
+            _log($"{DateTime.UtcNow:O} op=\"login\" vault={JsonConvert.ToString(vault)} ok user={JsonConvert.ToString(session.User)}");
             _vaults[vault] = session;
             Publish();
             return session;

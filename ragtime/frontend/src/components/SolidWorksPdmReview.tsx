@@ -1,8 +1,17 @@
-import { AlertTriangle, CheckCircle, Info, LoaderCircle, MinusCircle, XCircle } from 'lucide-react';
 import type { SolidworksHostStatus, SolidworksPdmLinkConfig } from '../api/solidworks';
 import type { SolidworksPdmConnectionConfig } from '../types/api';
 import {
+  describeAgentColumn,
+  describeReadFailure,
+  describeVaultAccess,
+  describeWriteCheck,
+  IDLE_WRITE_CHECK,
+  type VaultAccessState,
+  type WriteCheckState,
+} from '../utils/solidworksPdmAccess';
+import {
   findMatchingView,
+  findLinkedVaultStatus,
   formatLastIndexed,
   resolveLinkState,
   resolveMachineState,
@@ -10,14 +19,16 @@ import {
   vaultFolderKey,
   type VaultStatusPill,
 } from '../utils/solidworksPdmLink';
-import type { FolderRightsState, RightsState } from '../utils/solidworksPdmRights';
+import { FOLDER_RIGHTS_LABEL, type RightsState } from '../utils/solidworksPdmRights';
 import type { PdmLinkValue, PdmResolution, PdmTarget } from './SolidWorksPdmLinkPanel';
 import { PdmMessage } from './shared/PdmMessage';
+import { PdmPillIcon } from './shared/PdmPillIcon';
 
 export interface SolidWorksPdmReviewProps {
   links?: SolidworksPdmLinkConfig[];
   targets?: Record<string, PdmTarget>;
   rightsMap?: Record<string, RightsState | null>;
+  accessMap?: Record<string, { access: VaultAccessState; writeCheck: WriteCheckState }>;
   resolutions?: Record<string, PdmResolution>;
   link?: PdmLinkValue;
   allowChanges?: boolean;
@@ -31,35 +42,14 @@ const unchecked: RightsState = {
   root: 'not_checked',
   folders: {},
   extraWriteInfo: false,
+  rootWriteReady: false,
+  addFolders: {},
   user: null,
 };
-const icons = {
-  success: CheckCircle,
-  warning: AlertTriangle,
-  danger: XCircle,
-  info: Info,
-  muted: MinusCircle,
-};
-const folderLabels: Record<FolderRightsState, string> = {
-  write_ready: 'Can add and check out',
-  missing_write: 'Missing rights',
-  not_found: 'Not found',
-  not_checked: 'Not checked',
-};
-const machineLabels = {
-  unknown: 'Not checked',
-  client_missing: 'PDM client missing',
-  no_views: 'No vault view',
-  vault_mismatch: 'Vault mismatch',
-  logged_out: 'Not logged in',
-  ready: 'Logged in',
-};
-
 function Pill({ label, tone, spinner }: Pick<VaultStatusPill, 'label' | 'tone' | 'spinner'>) {
-  const Icon = spinner ? LoaderCircle : icons[tone];
   return (
     <span className="sw-pill" data-tone={tone}>
-      <Icon size={14} aria-hidden="true" />
+      <PdmPillIcon tone={tone} spinner={spinner} size={12} />
       {label}
     </span>
   );
@@ -86,7 +76,8 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
     const database = target
       ? (target.tool.connection_config as SolidworksPdmConnectionConfig).database
       : null;
-    const machineState = resolveMachineState(props.hostStatus, database);
+    const machineState = resolveMachineState(props.hostStatus, database, id);
+    const access = props.accessMap?.[id]?.access;
     const linkState = resolveLinkState({
       loading: !target && resolution !== 'missing' && resolution !== 'failed',
       loadError: !target && resolution === 'failed' ? 'Load failed' : null,
@@ -97,9 +88,10 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
     const pill = resolveVaultRowPill({
       linkState,
       indexStatus: target?.status ?? null,
-      machineState,
+      machineState: access === 'checking' ? 'unknown' : (access ?? machineState),
       rights,
-      rightsLoading: false,
+      rightsLoading: access === 'checking',
+      writeCheck: props.accessMap?.[id]?.writeCheck,
       rightsError: null,
       allowChanges: link.allow_write,
       approvedFolders: link.approved_folders,
@@ -161,12 +153,38 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
               indexPill,
             }) => {
               const view = findMatchingView(props.hostStatus?.pdm?.views ?? [], database);
-              const user = rights.user ?? view?.user;
+              const user = rights.user ?? view?.user ?? null;
               const sqlUser =
                 target && (target.tool.connection_config as SolidworksPdmConnectionConfig).user;
+              const name = database || target?.tool.name || 'Missing PDM tool';
+              const access = props.accessMap?.[id]?.access ?? machineState;
+              const write = props.accessMap?.[id]?.writeCheck ?? IDLE_WRITE_CHECK;
+              const login = describeVaultAccess(
+                access,
+                {
+                  vault: name,
+                  root: view?.root ?? null,
+                  account: props.hostStatus?.account?.name ?? null,
+                  pdmUser: user,
+                  backoff: findLinkedVaultStatus(props.hostStatus, id)?.backoff,
+                },
+                'review',
+              );
+              const agent = describeAgentColumn(
+                machineState,
+                {
+                  vault: name,
+                  database: database ?? '',
+                  clientVersion: props.hostStatus?.pdm?.client_version ?? null,
+                },
+                'review',
+              );
+              const writeCopy = describeWriteCheck(write, user, 'review');
+              const readFailure = describeReadFailure(user, 'review');
               return (
                 <section
                   id={`solidworks-review-pdm-vault-${id}`}
+                  aria-labelledby={`solidworks-review-pdm-heading-${id}`}
                   className="sw-review-vault"
                   data-sw-review-vault={id}
                   key={id}
@@ -175,7 +193,7 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
                     resolution === 'missing' ? (
                       <>
                         <header className="sw-review-vault-header">
-                          <h5>Missing PDM tool</h5>
+                          <h5 id={`solidworks-review-pdm-heading-${id}`}>Missing PDM tool</h5>
                           <Pill {...pill} />
                         </header>
                         <PdmMessage tone="warning">
@@ -183,7 +201,7 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
                         </PdmMessage>
                       </>
                     ) : (
-                      <p>
+                      <p id={`solidworks-review-pdm-heading-${id}`}>
                         {resolution === 'failed'
                           ? 'PDM tools could not be loaded.'
                           : 'Loading PDM tool…'}
@@ -192,23 +210,28 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
                   ) : (
                     <>
                       <header className="sw-review-vault-header">
-                        <h5>{database}</h5>
+                        <h5 id={`solidworks-review-pdm-heading-${id}`}>{name}</h5>
+                        {database &&
+                          target.tool.name !== database &&
+                          target.tool.name !== `PDM ${database}` && (
+                            <span className="sw-muted">via {target.tool.name}</span>
+                          )}
                         <Pill {...pill} />
                       </header>
                       <dl className="sw-review-dl">
                         <div>
-                          <dt>Search index (SQL)</dt>
+                          <dt>Search index</dt>
                           <dd>
-                            <span>{target.tool.name}</span>
                             {sqlUser && (
                               <span className="sw-review-sql-user">
-                                <span className="sw-muted">SQL user</span> <code>{sqlUser}</code>
+                                <span className="sw-muted">Read-only SQL</span>{' '}
+                                <code>{sqlUser}</code>
                               </span>
                             )}
                             {linkState === 'linked_ready' && target.status ? (
                               <>
                                 <Pill
-                                  label={`${target.status.document_count.toLocaleString()} documents`}
+                                  label={`${target.status.document_count.toLocaleString()} documents indexed`}
                                   tone="success"
                                 />
                                 <span>Indexed {formatLastIndexed(target.status)}</span>
@@ -219,39 +242,59 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
                           </dd>
                         </div>
                         <div>
-                          <dt>Vault files (Windows PDM)</dt>
+                          <dt>Agent computer</dt>
                           <dd>
-                            <span data-sw-review-row="pdm-user">
-                              {machineState === 'ready' && user
-                                ? `Logged in as ${user}`
-                                : machineLabels[machineState]}
-                            </span>
-                            {view?.root && <code>{view.root}</code>}
-                            <span
-                              data-sw-review-row="vault-access"
-                              className="sw-pill"
-                              data-tone={
-                                rights.root === 'ok'
-                                  ? 'success'
-                                  : rights.root === 'no_read'
-                                    ? 'warning'
-                                    : 'muted'
-                              }
-                            >
-                              {rights.root === 'ok'
-                                ? 'Can read'
-                                : rights.root === 'no_read'
-                                  ? 'Cannot read'
-                                  : 'Not checked'}
-                            </span>
-                            {!link.allow_write && rights.extraWriteInfo && (
-                              <span
-                                data-sw-review-row="extra-write"
-                                className="sw-pill"
-                                data-tone="info"
-                              >
-                                Can also write
+                            {props.hostStatus?.account?.name && (
+                              <span className="sw-muted">
+                                Runs as <code>{props.hostStatus.account.name}</code>
                               </span>
+                            )}
+                            <Pill label={agent.client.text} tone={agent.client.tone} />
+                            <Pill label={agent.view.text} tone={agent.view.tone} />
+                            {agent.view.guidance && (
+                              <span className="sw-muted">{agent.view.guidance}</span>
+                            )}
+                            <span className="sw-muted">
+                              Vault view root{' '}
+                              {view?.root ? (
+                                <code>{view.root}</code>
+                              ) : ['vault_mismatch', 'no_views'].includes(machineState) ? (
+                                'None'
+                              ) : (
+                                'Unknown'
+                              )}
+                            </span>
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>Vault login</dt>
+                          <dd>
+                            {user && (
+                              <span className="sw-muted">
+                                PDM user <code>{user}</code>
+                              </span>
+                            )}
+                            <Pill
+                              label={login.text}
+                              tone={login.tone}
+                              spinner={access === 'checking'}
+                            />
+                            {login.guidance && <span className="sw-muted">{login.guidance}</span>}
+                            {rights.root === 'no_read' && (
+                              <Pill label={readFailure.text} tone={readFailure.tone} />
+                            )}
+                            {rights.root === 'no_read' && (
+                              <span className="sw-muted">{readFailure.guidance}</span>
+                            )}
+                            {access === 'ready' && writeCopy.text && (
+                              <Pill
+                                label={writeCopy.text}
+                                tone={writeCopy.tone}
+                                spinner={write.status === 'checking'}
+                              />
+                            )}
+                            {access === 'ready' && writeCopy.guidance && (
+                              <span className="sw-muted">{writeCopy.guidance}</span>
                             )}
                           </dd>
                         </div>
@@ -259,12 +302,15 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
                           <dt>Changes</dt>
                           <dd>
                             <Pill
-                              label={link.allow_write ? 'On' : 'Off'}
+                              label={link.allow_write ? 'Changes on' : 'Changes off'}
                               tone={link.allow_write ? 'warning' : 'muted'}
                             />
                             {link.allow_write &&
                               (link.approved_folders.length === 0 ? (
-                                <Pill label="No folders approved" tone="warning" />
+                                <PdmMessage tone="warning">
+                                  Changes are on but no folders are approved. Changes will be
+                                  refused.
+                                </PdmMessage>
                               ) : (
                                 <ul
                                   id={`solidworks-review-pdm-folders-${id}`}
@@ -281,7 +327,11 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
                                       >
                                         <code>{folder}</code>{' '}
                                         <Pill
-                                          label={folderLabels[state]}
+                                          label={
+                                            state === 'not_checked'
+                                              ? 'Not checked'
+                                              : FOLDER_RIGHTS_LABEL[state]
+                                          }
                                           tone={
                                             state === 'write_ready'
                                               ? 'success'
@@ -295,6 +345,20 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
                                   })}
                                 </ul>
                               ))}
+                            {link.allow_write &&
+                              link.approved_folders.length > 0 &&
+                              access !== 'ready' &&
+                              access !== 'checking' && (
+                                <PdmMessage tone="warning">
+                                  Changes are on but can't be used until the vault login works.
+                                </PdmMessage>
+                              )}
+                            {link.allow_write && access === 'ready' && write.status === 'none' && (
+                              <PdmMessage tone="warning">
+                                Changes are on but {user ?? 'the PDM user'} can't add or check out
+                                in the approved folders. Changes will be refused.
+                              </PdmMessage>
+                            )}
                           </dd>
                         </div>
                       </dl>

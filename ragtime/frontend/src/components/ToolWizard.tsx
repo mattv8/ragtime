@@ -54,6 +54,7 @@ import {
 } from './SolidWorksPdmLinkPanel';
 import { SolidWorksPdmReview } from './SolidWorksPdmReview';
 import type { RightsState } from '../utils/solidworksPdmRights';
+import type { VaultAccessState, WriteCheckState } from '../utils/solidworksPdmAccess';
 import { normalizePdmLinks } from '../utils/solidworksPdmLink';
 import { SolidWorksScriptsPanel, SolidWorksScriptsReview } from './SolidWorksScriptsPanel';
 import { DEFAULT_PDM_CONNECTION_CONFIG } from './pdm/pdmDefaults';
@@ -2428,6 +2429,9 @@ export function ToolWizard({
   });
   const [pdmTargets, setPdmTargets] = useState<Record<string, PdmTarget>>({});
   const [pdmRightsMap, setPdmRightsMap] = useState<Record<string, RightsState | null>>({});
+  const [pdmAccessMap, setPdmAccessMap] = useState<
+    Record<string, { access: VaultAccessState; writeCheck: WriteCheckState }>
+  >({});
   const [pdmResolutions, setPdmResolutions] = useState<Record<string, PdmResolution>>({});
   const [pdmBusy, setPdmBusy] = useState(false);
   const effectiveAllowWrite =
@@ -7709,6 +7713,7 @@ export function ToolWizard({
             hostStatus={solidworksHostStatus}
             resolutions={pdmResolutions}
             rightsMap={pdmRightsMap}
+            accessMap={pdmAccessMap}
           />
         )}
         <div className="review-section">
@@ -7787,6 +7792,7 @@ export function ToolWizard({
               onTargetsChange={setPdmTargets}
               onResolutionsChange={setPdmResolutions}
               onRightsMapChange={setPdmRightsMap}
+              onAccessMapChange={setPdmAccessMap}
             />
             <SolidWorksScriptsPanel
               value={solidworksOptions.allow_scripts === true}

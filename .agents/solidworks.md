@@ -16,7 +16,9 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   executes operations; `transport.py` and `protocol.py` carry them;
   `host_status.py`, `host_installer.py` and `host_artifact.py` serve the
   wizard's SolidWorks agent panel; `pdm_link.py` resolves the PDM link; `pdm_rights.py`
-  serves the rights check and folder picker; `routes.py` is the admin-only
+  serves the rights check and folder suggestions; `pdm_vault_probe.py` is the
+  shared linked-vault status probe (see "Vault login and status"); `routes.py`
+  is the admin-only
   `/indexes/solidworks` API; `guidance.py` holds the topic table
   (`GUIDE_TOPICS`) and `guidance/*.md` is the guide the chat agent reads.
   `ragtime/skills/builtin.py` is the built-in skill registry (see "Built-in
@@ -410,7 +412,10 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   2. Compute the approval before any agent call (`_approval`). A target inside an
      approved folder is `covered` and the list stays as it is. A target that
      contains an approved folder, or fails `validate_approved_folders`, is 409
-     `sandbox_overlap`.
+     `sandbox_overlap`. The UI only offers parents inside an approved folder, so
+     its target is always covered and nothing new is approved. Only a route
+     call for a target outside every approved folder approves it; that is the
+     one case where the sandbox approves its own folder.
   3. Rights check on the parent only (`pdm_rights_service.rights`). Missing
      `read`, `add_folders`, `add_files` or `check_out` is 409 `pdm_rights_missing`
      with `details.missing`.
@@ -437,7 +442,10 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
 - Success: `{pdm_tool_id, folder, created, covered, approved_folders, allow_write,
   scripts_enabled}`. `scripts_enabled` is read only; the route never changes
   `allow_scripts`.
-- The UI (`SolidWorksPdmSandboxSetup.tsx`) maps the error codes to form text.
+- The UI (`SolidWorksPdmSandboxSetup.tsx`) is shown only when changes are on,
+  at least one folder is approved and the write check is verified. Its parent
+  is one of the approved folders; there is no vault folder browser. It maps
+  the error codes to form text.
   On success the panel adds the folder to the wizard draft and sets
   `allow_write`, so a later Save keeps both.
 
@@ -466,19 +474,19 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
     searched in turn and merged by rank (round-robin); each item carries its
     `vault` and `tool`. A failed vault is listed under `unavailable` and the
     others still answer.
-  - `pdm.status` aggregates every link under bounded per-vault deadlines and
-    returns `linked_vaults`, with `problem` (`timeout`, `busy` or `error`) on a
-    vault that did not answer. `host_status` reports the same `linked_vaults`.
-    With `vault`, `pdm.status` checks one link.
+  - `pdm.status` aggregates every link and returns `linked_vaults` (see "Vault
+    login and status"). `host_status` reports the same `linked_vaults`. With
+    `vault`, `pdm.status` checks one link.
 - Hiding: every linked PDM tool is hidden from Chat and MCP tool lists by
   `hidden_pdm_config_ids`, and its admin skills stay resolvable under their
   PDM-owned URIs (see "Linked pair").
 - The PDM tool's SQL login is for indexing only. The agent's `pdm.*`
   operations log in with `LoginAuto` as the vault-view user of the Windows
   account; that is the only PDM identity for vault files. Ragtime stores no
-  PDM credentials.
+  PDM credentials. The login needs the one-time setup on the agent computer
+  described in "Vault login and status".
 - `pdm.folder.rights` and `pdm.folder.children` serve the wizard's rights
-  check and folder picker through `/indexes/solidworks/tools/{id}/pdm/*`.
+  check and folder suggestions through `/indexes/solidworks/tools/{id}/pdm/*`.
   They run with `allow_write: false` and no approved folders, and the
   chat-agent wrapper hides and refuses them. Folder rights do not cover
   workflow-state permissions.
@@ -486,6 +494,58 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
 - Lookup arguments, ordering and the identifier boost of `pdm.lookup` and
   `pdm.search` are in `.agents/pdm.md`. Both run in `execute_index_operation`
   (`ragtime/solidworks/pdm_link.py`) without calling the agent.
+
+## Vault login and status
+
+- Ragtime stores no PDM credentials. For each linked vault the agent calls
+  `IEdmVault5.LoginAuto(vault, 0)` as the Windows account it runs as, shown as
+  "Runs as" in the wizard.
+- Prerequisite, on the agent computer: that account must have logged in to each
+  linked vault once through its vault view, or have Automatic login set up for
+  it. Otherwise PDM shows a login dialog on the agent computer's desktop. All
+  PDM work shares one STA thread, so that dialog blocks every vault until
+  someone answers it. Fix: sign in as that account, open the vault view folder
+  in File Explorer, log in once and tick **Automatic login**.
+- `pdm.status` and host status share one probe, `ragtime/solidworks/pdm_vault_probe.py`.
+  Each linked vault gets one entry in `linked_vaults`, in link order, with its
+  login state, `problem` and `backoff`. `problem` is
+  `login_failed`, `view_missing`, `client_missing`, `busy`, `timeout`,
+  `not_checked` or `error`, and null when the vault is logged in.
+- Vaults the agent's `status` views already show as logged in are probed first.
+  After a `busy`, `timeout`, `error` or transport failure, the probe stops
+  calling the agent and marks the vaults it did not reach `not_checked`.
+- The agent reports a login that hangs past its deadline as `problem: "timeout"`.
+  Older agents fail the whole `pdm.status` call with `operation_timeout`; Ragtime
+  maps that to `timeout`.
+- Login backoff: after `login_failed` or `timeout`, Ragtime skips that vault's
+  login for 10 minutes for that agent computer (process-local, not stored). The
+  entry gets `backoff: true` and no login is attempted. The panel's **Check
+  again** (rights and folders calls) ignores the backoff, clears it on success
+  and records it again on another failure. `busy` is not backed off, because
+  the agent does not call LoginAuto while busy. Automatic probes of the same
+  vault on the same agent computer are serialized and re-check the backoff
+  after waiting, so overlapping refreshes never queue a second login. Residual:
+  AI live PDM operations on that vault can still trigger the prompt.
+- Rights and folder calls return `error` as `{code, message, reason}`; `reason`
+  uses the same problem names.
+- `host.log` records login start, login ok (vault, PDM user), login failed
+  (vault, failure kind) and abandoned PDM calls (a caller gave up on a running
+  item). It never logs credentials or file contents.
+- Wizard: with two or more vaults, the vault detail sits under a tab strip, one
+  tab per link in link order. Each vault has three columns: Search index, Agent
+  computer and Vault login. Allow changes can be turned on only after the vault
+  login works and the write check finds the root, an approved folder or a
+  top-level folder (first 50) that the PDM user can add to and check out in.
+  Turning it off is always allowed. This is a UI-only gate: runtime write
+  gating is unchanged (see "Safety invariants"), and PDM still enforces rights.
+  The sandbox appears only when changes are on and verified ("Sandbox folders").
+- Wizard checks never start a login on their own for a vault in a login problem
+  (`logged_out`, `login_failed`, PDM busy or timed out): only that vault's
+  **Check again** does. The panel's **Refresh** re-runs the rights and write
+  checks only for vaults that are ready, `not_checked` or `check_failed`. A
+  successful Check again counts until a newer agent status reports a login
+  problem for that vault. The review step and the chat `pdm.status` card use
+  the same per-vault states as the vault detail.
 
 ## Verification
 

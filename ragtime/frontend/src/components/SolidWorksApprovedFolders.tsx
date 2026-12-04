@@ -13,7 +13,7 @@ import {
   splitVaultDraft,
   vaultFolderKey,
 } from '../utils/solidworksPdmLink';
-import type { FolderRightsState } from '../utils/solidworksPdmRights';
+import { FOLDER_RIGHTS_LABEL, type FolderRightsState } from '../utils/solidworksPdmRights';
 import { InfoPopover } from './shared/InfoPopover';
 import { PdmMessage, type PdmMessageTone } from './shared/PdmMessage';
 import {
@@ -216,6 +216,10 @@ export function SolidWorksApprovedFolders({
 
   /** Adds `input` to the list. `suggestion` is the listed folder it came from, if any. */
   function add(input: string, suggestion?: PdmFolderChild) {
+    if (!input.trim() && folders.length > 0) {
+      setFeedback(null);
+      return;
+    }
     const result = addApprovedFolder(folders, input, vaultRoot);
     if (!result.ok) {
       setFeedback({ text: result.error, tone: result.info ? 'info' : 'error' });
@@ -499,8 +503,7 @@ export function SolidWorksApprovedFolders({
       </div>
       {vault ? (
         <p id={scopedId(HINT_ID, idScope)} className="field-help">
-          Click the field or type <code>\</code> to browse folders. Press Enter to add a typed path.
-          Each folder includes its subfolders.
+          Type a vault path and press Enter, or pick a suggestion.
         </p>
       ) : (
         <p id={scopedId(UNAVAILABLE_ID, idScope)} className="field-help">
@@ -527,12 +530,6 @@ export function SolidWorksApprovedFolders({
   );
 }
 
-const RIGHTS_LABEL: Partial<Record<FolderRightsState, string>> = {
-  write_ready: 'Can add and check out',
-  missing_write: 'Missing add or check-out rights',
-  not_found: 'Not found in the vault, or hidden from this PDM user',
-};
-
 function FolderChip({
   folder,
   right,
@@ -546,17 +543,13 @@ function FolderChip({
   onRemove: () => void;
   onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
 }) {
-  const label = RIGHTS_LABEL[right];
+  const label = right === 'not_checked' ? undefined : FOLDER_RIGHTS_LABEL[right];
   const ready = right === 'write_ready';
   return (
     <li className="sw-chip" data-sw-folder={vaultFolderKey(folder)} data-sw-rights={right}>
       <code>{folder}</code>
       {label && (
-        <span
-          className="sw-chip-rights"
-          data-tone={ready ? 'success' : 'warning'}
-          title={ready ? undefined : label}
-        >
+        <span className="sw-chip-rights" data-tone={ready ? 'success' : 'warning'}>
           {ready ? (
             <CheckCircle size={12} aria-hidden="true" />
           ) : (
