@@ -539,6 +539,13 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   Turning it off is always allowed. This is a UI-only gate: runtime write
   gating is unchanged (see "Safety invariants"), and PDM still enforces rights.
   The sandbox appears only when changes are on and verified ("Sandbox folders").
+- Wizard checks never start a login on their own for a vault in a login problem
+  (`logged_out`, `login_failed`, PDM busy or timed out): only that vault's
+  **Check again** does. The panel's **Refresh** re-runs the rights and write
+  checks only for vaults that are ready, `not_checked` or `check_failed`. A
+  successful Check again counts until a newer agent status reports a login
+  problem for that vault. The review step and the chat `pdm.status` card use
+  the same per-vault states as the vault detail.
 
 ## Verification
 
