@@ -26,6 +26,7 @@ from urllib.request import Request, urlopen
 
 from ragtime.config.settings import ENCRYPTION_KEY_FILE, settings
 from ragtime.core.backup_crypto import BackupCryptoError, decrypt_stream, encrypt_stream, is_encrypted_backup
+from ragtime.core.claude_code import claude_code_config_dir, claude_code_credentials_dir
 from ragtime.core.file_lock import backup_restore_lock
 from ragtime.core.logging import get_logger
 
@@ -691,7 +692,28 @@ def _is_relative_subpath(relative: Path, root_name: str) -> bool:
     return bool(parts) and parts[0] == root_name
 
 
-def _should_skip_data_path(relative: Path, *, skip_runtime_history: bool = False) -> bool:
+def _claude_code_data_paths() -> set[Path]:
+    data_dir = DATA_DIR.resolve()
+    paths: set[Path] = set()
+    for directory, root_file in (
+        (claude_code_config_dir(), ".claude.json"),
+        (claude_code_credentials_dir(), ".credentials.json"),
+    ):
+        for candidate, base in (
+            (Path(os.path.abspath(directory)), Path(os.path.abspath(DATA_DIR))),
+            (directory.resolve(), data_dir),
+        ):
+            try:
+                relative = candidate.relative_to(base)
+            except ValueError:
+                continue
+            paths.add(relative if relative.parts else Path(root_file))
+    return paths
+
+
+def _should_skip_data_path(relative: Path, *, skip_runtime_history: bool = False, claude_code_paths: set[Path] | None = None) -> bool:
+    if _is_excluded_restore_path(relative, claude_code_paths if claude_code_paths is not None else _claude_code_data_paths()):
+        return True
     path = relative.as_posix()
     history_path = relative.parts[:2] == ("_userspace", "_sqlite_history")
     if history_path and len(relative.parts) >= 3 and relative.parts[2] in {"secrets", "cache", "scratch", "transfers"}:
@@ -926,12 +948,17 @@ def _restore_snapshot(snapshot_path: Path, target: Path, *, exclude_paths: set[P
             _remove_restore_path(child, Path(child.name), excluded)
     else:
         target.mkdir(parents=True, exist_ok=True)
+
+    def ignore_excluded(directory: str, names: list[str]) -> set[str]:
+        relative = Path(directory).relative_to(snapshot_path)
+        return {name for name in names if _is_excluded_restore_path(relative / name, excluded)}
+
     for child in snapshot_path.iterdir():
         destination = target / child.name
         if _is_excluded_restore_path(Path(child.name), excluded):
             continue
         if child.is_dir() and not child.is_symlink():
-            shutil.copytree(child, destination, symlinks=True, dirs_exist_ok=True)
+            shutil.copytree(child, destination, symlinks=True, dirs_exist_ok=True, ignore=ignore_excluded)
         else:
             shutil.copy2(child, destination, follow_symlinks=False)
 
@@ -1028,10 +1055,11 @@ def _copy_backup_data_tree(
     skip_runtime_history: bool = False,
 ) -> int:
     destination_dir.mkdir(parents=True, exist_ok=True)
+    claude_code_paths = _claude_code_data_paths()
     all_children = [
         child
         for child in _iter_tree_entries(source_dir)
-        if not _should_skip_data_path(child.relative_to(source_dir), skip_runtime_history=skip_runtime_history)
+        if not _should_skip_data_path(child.relative_to(source_dir), skip_runtime_history=skip_runtime_history, claude_code_paths=claude_code_paths)
     ]
     total_items = sum(1 for child in all_children if not child.is_dir() or child.is_symlink())
     reporter = _ItemProgressReporter(
@@ -1773,7 +1801,7 @@ def restore_backup(options: RestoreOptions, progress: Optional[ProgressCallback]
     snapshot_path: Optional[Path] = None
     database_safety_dump_path: Optional[Path] = None
     db_mutated = False
-    runtime_history_exclusions = _runtime_history_restore_exclusions()
+    data_restore_exclusions = _runtime_history_restore_exclusions() | _claude_code_data_paths()
     try:
         with _locked_operation():
             try:
@@ -1784,7 +1812,7 @@ def restore_backup(options: RestoreOptions, progress: Optional[ProgressCallback]
                     snapshot_path, snapshot_count = _snapshot_directory(
                         DATA_DIR,
                         Path(tempdir.name),
-                        exclude_paths=runtime_history_exclusions,
+                        exclude_paths=data_restore_exclusions,
                         progress=progress,
                         progress_start=48,
                         progress_end=50,
@@ -1825,7 +1853,7 @@ def restore_backup(options: RestoreOptions, progress: Optional[ProgressCallback]
                         DATA_DIR,
                         replace=options.replace_data,
                         preserve_paths=preserved_data_keys,
-                        exclude_paths=runtime_history_exclusions,
+                        exclude_paths=data_restore_exclusions,
                         progress=progress,
                         progress_phase="files_restore_start",
                         progress_start=90,
@@ -1859,7 +1887,7 @@ def restore_backup(options: RestoreOptions, progress: Optional[ProgressCallback]
                 rollback_errors: list[str] = []
                 if snapshot_path is not None:
                     try:
-                        _restore_snapshot(snapshot_path, DATA_DIR, exclude_paths=runtime_history_exclusions)
+                        _restore_snapshot(snapshot_path, DATA_DIR, exclude_paths=data_restore_exclusions)
                     except Exception as rollback_exc:
                         logger.error("Data rollback failed after restore error: %s", rollback_exc)
                         rollback_errors.append(f"data rollback failed: {rollback_exc}")
