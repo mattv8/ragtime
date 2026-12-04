@@ -35,7 +35,14 @@ RESTIC_BINARY = Path("/opt/ragtime-backup/bin/restic")
 class MockCoordinator:
     """Mock coordinator for transfer testing."""
 
+    with_activation_intent = SqliteHistoryCoordinator.with_activation_intent
+    _scan_legacy_recovery = SqliteHistoryCoordinator._scan_legacy_recovery
+    _activation_path = SqliteHistoryCoordinator._activation_path
+    _active = SqliteHistoryCoordinator._active
+    persist_activation = SqliteHistoryCoordinator.persist_activation
+
     def __init__(self, runtime_root: Path) -> None:
+        self._root = runtime_root
         self._runtime_root = runtime_root
 
     def _service(self) -> object:
@@ -502,7 +509,14 @@ class RuntimeHistoryTransferTests(unittest.IsolatedAsyncioTestCase):
 class _ServiceCoordinator:
     """Coordinator+service stand-in exposing a real Restic repository."""
 
+    with_activation_intent = SqliteHistoryCoordinator.with_activation_intent
+    _scan_legacy_recovery = SqliteHistoryCoordinator._scan_legacy_recovery
+    _activation_path = SqliteHistoryCoordinator._activation_path
+    _active = SqliteHistoryCoordinator._active
+    persist_activation = SqliteHistoryCoordinator.persist_activation
+
     def __init__(self, root: Path) -> None:
+        self._root = root
         history = root / "_sqlite_history"
         self.repository = ResticRepository(
             repository_path=history / "restic",
@@ -853,14 +867,13 @@ class RuntimeHistoryTransferRoundtripTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored.read_bytes(), image.read_bytes())
 
     async def test_start_recovers_activation_rename_crash_before_activation_is_read(self) -> None:
-        """Startup rolls back a journal left after activation was moved aside."""
+        """Startup completes activation after a committed import's marker write fails."""
         source, artifact, _digest, _image = await self._stage_active_coordinator_source(self.base / "source-crash")
         _completed, bundle = await self._run_export(source.get_history_transfers(), include_key=True)
 
         destination_root = self.base / "destination-crash"
         destination_root.mkdir()
         destination = SqliteHistoryCoordinator(destination_root, object())
-        destination.activate()
         transfers = destination.get_history_transfers()
         upload = self.base / "crash.bundle"
         shutil.copy2(bundle, upload)
@@ -876,10 +889,11 @@ class RuntimeHistoryTransferRoundtripTests(unittest.IsolatedAsyncioTestCase):
             accepted = await transfers.accept_import(upload, {"repository_id": artifact.repository_id})
             await transfers._tasks[accepted["import_id"]]
 
-        self.assertEqual(transfers.import_receipt(accepted["import_id"])["status"], "failed")
-        self.assertFalse(activation.exists(), "old activation was renamed to its journal backup")
+        self.assertEqual(transfers.import_receipt(accepted["import_id"])["status"], "recovery_pending")
+        self.assertFalse(activation.exists())
         journal = destination_root / "_sqlite_history" / "transfers" / "import-journal.json"
         self.assertTrue(journal.exists())
+        self.assertEqual(json.loads(journal.read_text())["phase"], "committed")
 
         recovered = SqliteHistoryCoordinator(destination_root, object())
         self._coordinators.append(recovered)
@@ -887,6 +901,7 @@ class RuntimeHistoryTransferRoundtripTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(journal.exists())
         self.assertTrue(recovered.capability())
+        self.assertEqual(recovered.get_history_transfers().import_receipt(accepted["import_id"])["status"], "completed")
         self.assertEqual(
             json.loads(activation.read_text(encoding="utf-8")),
             {"version": 2, "active": True},

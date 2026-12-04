@@ -669,7 +669,7 @@ legend {
 
 .admin-badge {
   background: var(--color-primary);
-  color: white;
+  color: var(--color-text-inverse);
   font-size: 0.65rem;
   padding: 2px 8px;
   border-radius: var(--radius-full);
@@ -1675,7 +1675,12 @@ legend {
 
 .wizard-step.active .step-number {
   background: var(--color-primary);
-  color: white;
+  color: var(--color-text-inverse);
+}
+
+[data-theme-pack='modern'] .admin-badge,
+[data-theme-pack='modern'] .wizard-step.active .step-number {
+  color: var(--color-primary-text);
 }
 
 .wizard-step.completed .step-number {

@@ -45,6 +45,34 @@ describe('ConnectYourAgentPanel', () => {
     apiMock.listWorkspaceDevelopmentCredentials.mockResolvedValue([]);
   });
 
+  it('blocks creation after a list failure and retries loading credentials', async () => {
+    const user = userEvent.setup();
+    apiMock.listWorkspaceDevelopmentCredentials
+      .mockRejectedValueOnce(new Error('Network unavailable'))
+      .mockResolvedValueOnce([]);
+    render(<ConnectYourAgentPanel workspaceId="workspace-1" canManage />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('Network unavailable');
+    expect(
+      (screen.getByRole('button', { name: 'Create credential and continue' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    expect(document.activeElement).toBe(
+      screen.getByRole('heading', { name: 'Development credentials' }),
+    );
+    await waitFor(() =>
+      expect(
+        (
+          screen.getByRole('button', {
+            name: 'Create credential and continue',
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false),
+    );
+  });
+
   it('adds the created credential card immediately and opens its connect step', async () => {
     const user = userEvent.setup();
     apiMock.createWorkspaceDevelopmentCredential.mockResolvedValue({
@@ -221,6 +249,10 @@ describe('ConnectYourAgentPanel', () => {
     );
     render(<ConnectYourAgentPanel workspaceId="workspace-1" canManage />);
 
+    expect(
+      screen.getByRole('region', { name: 'Development credentials' }).getAttribute('aria-busy'),
+    ).toBe('true');
+    expect(screen.getByRole('status').textContent).toContain('Loading credentials');
     expect((screen.getByLabelText('Credential name') as HTMLInputElement).disabled).toBe(true);
     expect((screen.getByLabelText('Expiration') as HTMLSelectElement).disabled).toBe(true);
     expect(screen.getByRole('button', { name: /^Read only$/ }).hasAttribute('disabled')).toBe(true);
@@ -310,9 +342,16 @@ describe('ConnectYourAgentPanel', () => {
 
     await user.click(screen.getByRole('button', { name: /create credential and continue/i }));
     await user.click(await screen.findByRole('button', { name: /^codex$/i }));
+    const preview = screen
+      .getByText('Preview setup instructions')
+      .closest('details')
+      ?.querySelector('pre');
+    expect(preview?.textContent).not.toContain('fresh-token-value');
+    expect(preview?.textContent).toContain('‹credential included when you copy›');
     await user.click(screen.getByRole('button', { name: /^copy setup instructions$/i }));
 
     expect(await navigator.clipboard.readText()).toContain('**Profile ID:** codex');
+    expect(await navigator.clipboard.readText()).toContain('fresh-token-value');
   });
 
   it('offers the ChatGPT OAuth guide before credential creation without token actions', async () => {

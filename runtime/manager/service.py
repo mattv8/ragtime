@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from runtime.core.utils import get_positive_int_env, utc_now
 from runtime.manager.models import (
+    FILE_AUTHORITY_SAVED,
     BridgeCredentialRefreshRequest,
     ManagerSession,
     RuntimeAppRestartRequest,
@@ -43,6 +44,7 @@ from runtime.manager.models import (
     StartSessionRequest,
     WorkerSessionResponse,
     WorkerStartSessionRequest,
+    file_authority_changed_detail,
 )
 from runtime.worker.service import get_worker_service
 
@@ -119,6 +121,7 @@ class SessionManager:
             runtime_operation_started_at=session.runtime_operation_started_at,
             runtime_operation_updated_at=session.runtime_operation_updated_at,
             bridge_credential=session.bridge_credential,
+            file_authority=session.file_authority,
             updated_at=session.updated_at,
         )
 
@@ -231,6 +234,7 @@ class SessionManager:
         session.runtime_operation_started_at = worker_data.runtime_operation_started_at
         session.runtime_operation_updated_at = worker_data.runtime_operation_updated_at
         session.bridge_credential = worker_data.bridge_credential
+        session.file_authority = worker_data.file_authority
 
     def _create_session(
         self,
@@ -261,6 +265,7 @@ class SessionManager:
             runtime_operation_started_at=worker_data.runtime_operation_started_at,
             runtime_operation_updated_at=worker_data.runtime_operation_updated_at,
             bridge_credential=worker_data.bridge_credential,
+            file_authority=worker_data.file_authority,
             updated_at=now,
             lease_expires_at=now + timedelta(seconds=self._lease_ttl_seconds),
         )
@@ -661,7 +666,7 @@ class SessionManager:
 
         session = await self._sync_session_from_worker_by_provider_id(provider_session_id)
         if session is None:
-            raise HTTPException(status_code=404, detail="Runtime session not found")
+            raise HTTPException(status_code=409, detail="Runtime session changed during observation")
         return self._as_response(session)
 
     async def stop_session(self, provider_session_id: str) -> RuntimeSessionResponse:
@@ -829,13 +834,27 @@ class SessionManager:
         )
         return RuntimePtyUrlResponse(ws_url=ws_url)
 
+    def _session_for_file_authority(self, provider_session_id: str, file_authority: str | None) -> ManagerSession:
+        """Compare the caller's expected live tree before dispatching to the worker.
+
+        The worker repeats the exact-id check under its workspace file lock.
+        """
+        if file_authority == FILE_AUTHORITY_SAVED and provider_session_id in self._sessions:
+            raise HTTPException(status_code=409, detail=file_authority_changed_detail())
+        session = self._get_session_or_raise(provider_session_id)
+        if file_authority is not None and session.file_authority != file_authority:
+            raise HTTPException(status_code=409, detail=file_authority_changed_detail())
+        return session
+
     async def read_file(
         self,
         provider_session_id: str,
         file_path: str,
+        *,
+        file_authority: str | None = None,
     ) -> RuntimeFileReadResponse:
-        session = self._get_session_or_raise(provider_session_id)
-        return await self._worker_service.read_file(session.worker_session_id, file_path)
+        session = self._session_for_file_authority(provider_session_id, file_authority)
+        return await self._worker_service.read_file(session.worker_session_id, file_path, file_authority=file_authority)
 
     async def write_file(
         self,
@@ -845,8 +864,10 @@ class SessionManager:
         expected_content_hash: str | None = None,
         require_content_hash: bool = False,
         artifact_metadata: dict[str, Any] | None = None,
+        *,
+        file_authority: str | None = None,
     ) -> RuntimeFileReadResponse:
-        session = self._get_session_or_raise(provider_session_id)
+        session = self._session_for_file_authority(provider_session_id, file_authority)
         return await self._worker_service.write_file(
             session.worker_session_id,
             file_path,
@@ -854,6 +875,7 @@ class SessionManager:
             expected_content_hash=expected_content_hash,
             require_content_hash=require_content_hash,
             artifact_metadata=artifact_metadata,
+            file_authority=file_authority,
         )
 
     async def delete_file(
@@ -863,18 +885,36 @@ class SessionManager:
         *,
         expected_content_hash: str | None = None,
         require_content_hash: bool = False,
+        file_authority: str | None = None,
     ) -> dict[str, Any]:
-        session = self._get_session_or_raise(provider_session_id)
+        session = self._session_for_file_authority(provider_session_id, file_authority)
         return await self._worker_service.delete_file(
             session.worker_session_id,
             file_path,
             expected_content_hash=expected_content_hash,
             require_content_hash=require_content_hash,
+            file_authority=file_authority,
         )
 
-    async def move_file(self, provider_session_id: str, old_path: str, new_path: str) -> dict[str, Any]:
-        session = self._get_session_or_raise(provider_session_id)
-        return await self._worker_service.move_file(session.worker_session_id, old_path, new_path)
+    async def move_file(
+        self,
+        provider_session_id: str,
+        old_path: str,
+        new_path: str,
+        *,
+        expected_content_hash: str | None = None,
+        require_content_hash: bool = False,
+        file_authority: str | None = None,
+    ) -> dict[str, Any]:
+        session = self._session_for_file_authority(provider_session_id, file_authority)
+        return await self._worker_service.move_file(
+            session.worker_session_id,
+            old_path,
+            new_path,
+            expected_content_hash=expected_content_hash,
+            require_content_hash=require_content_hash,
+            file_authority=file_authority,
+        )
 
     async def capture_screenshot(
         self,
@@ -957,6 +997,9 @@ class SessionManager:
                 leases.pop(lease_id)
                 if not leases:
                     self._workspace_sqlite_maintenance.pop(workspace_id, None)
+
+    async def close_legacy_maintenance_git(self, workspace_id: str, lease_id: str, container_instance: str | None = None) -> dict[str, bool]:
+        return await self._worker_service.close_legacy_maintenance_git(workspace_id, lease_id, container_instance)
 
     async def start_exec_job(
         self,
@@ -1077,11 +1120,13 @@ class SessionManager:
         *,
         include_dirs: bool = False,
         workspace_mounts: list[dict[str, Any]] | None = None,
+        file_authority: str | None = None,
     ) -> RuntimeWorkspaceFileListResponse:
         return await self._worker_service.list_workspace_files(
             workspace_id,
             include_dirs=include_dirs,
             workspace_mounts=workspace_mounts or [],
+            file_authority=file_authority,
         )
 
     async def run_workspace_git_command(
@@ -1091,12 +1136,16 @@ class SessionManager:
         args: list[str],
         env: dict[str, str] | None = None,
         sqlite_history_operation_id: str | None = None,
+        legacy_maintenance_lease_id: str | None = None,
+        file_authority: str | None = None,
     ) -> RuntimeWorkspaceGitCommandResponse:
         return await self._worker_service.run_workspace_git_command(
             workspace_id,
             args=args,
             env=env,
             sqlite_history_operation_id=sqlite_history_operation_id,
+            legacy_maintenance_lease_id=legacy_maintenance_lease_id,
+            file_authority=file_authority,
         )
 
     async def get_workspace_scm_status(

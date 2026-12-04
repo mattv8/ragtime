@@ -136,7 +136,20 @@
 .userspace-connect-agent .coding-agent-setup-client-picker [aria-pressed='true'] {
   border-color: var(--color-primary);
   background: var(--color-primary-light);
-  color: var(--color-primary);
+}
+
+:root:not([data-theme-pack='modern'])
+  .userspace-connect-agent
+  .coding-agent-setup-client-picker
+  [aria-pressed='true'] {
+  color: var(--color-text-primary);
+  font-weight: 600;
+}
+
+[data-theme-pack='modern']
+  .userspace-connect-agent
+  .coding-agent-client-btn:not([aria-pressed='true']) {
+  border: 1px solid var(--color-control-border);
 }
 
 .userspace-connect-agent .coding-agent-setup-guide-copy,
@@ -161,6 +174,11 @@
   border-radius: var(--radius-sm);
   background: var(--color-warning-light);
   color: var(--color-text-primary);
+}
+
+.userspace-connect-agent [data-guide-note-tone='info'] .coding-agent-guide-note {
+  border-color: var(--color-info-border);
+  background: var(--color-info-light);
 }
 
 .userspace-connect-agent .coding-agent-guide-section {
@@ -315,8 +333,17 @@
 }
 
 @media (pointer: coarse) {
-  .userspace-connect-agent .coding-agent-client-btn {
+  .userspace-connect-agent
+    :is(
+      .coding-agent-client-btn,
+      .btn,
+      .coding-agent-skill-pack-toggle,
+      .coding-agent-guide-alternative > summary
+    ) {
     min-height: 2.75rem;
+  }
+  .userspace-connect-agent .btn.btn-icon {
+    min-width: 2.75rem;
   }
 }
 
@@ -357,4 +384,208 @@
   border: 0;
   border-radius: var(--workbench-control-radius);
   background: var(--color-editor);
+}
+.userspace-connect-agent .coding-agent-skill-pack {
+  min-width: 0;
+  margin-top: var(--space-md);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+.userspace-connect-agent .coding-agent-skill-pack-heading {
+  margin: 0;
+  font: inherit;
+}
+.userspace-connect-agent .coding-agent-skill-pack-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-xs) var(--space-sm);
+  width: 100%;
+  padding: var(--space-sm) var(--space-md);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.userspace-connect-agent .coding-agent-skill-pack-toggle::before {
+  content: '';
+  align-self: center;
+  width: 0.4rem;
+  height: 0.4rem;
+  border-right: 2px solid var(--color-text-secondary);
+  border-bottom: 2px solid var(--color-text-secondary);
+  transform: rotate(-45deg);
+}
+.userspace-connect-agent .coding-agent-skill-pack-toggle[aria-expanded='true']::before {
+  transform: rotate(45deg);
+}
+.userspace-connect-agent .coding-agent-skill-pack-toggle:focus-visible {
+  outline: 2px solid var(--color-input-focus);
+  outline-offset: 2px;
+}
+.userspace-connect-agent .coding-agent-skill-pack-toggle:hover {
+  background: var(--color-surface-hover);
+}
+
+:root:not([data-theme-pack]) .userspace-connect-agent .coding-agent-skill-pack .badge-muted {
+  color: var(--color-text-primary);
+}
+
+.userspace-connect-agent .coding-agent-skill-pack .btn[aria-disabled='true'] {
+  cursor: progress;
+  border-style: dashed;
+}
+
+.userspace-connect-agent .coding-agent-skill-pack .coding-agent-client-btn[aria-disabled='true'] {
+  cursor: not-allowed;
+  border-style: solid;
+}
+
+.userspace-connect-agent .coding-agent-skill-pack-hint {
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 400;
+}
+.userspace-connect-agent .coding-agent-skill-pack-body {
+  display: grid;
+  gap: var(--space-sm);
+  min-width: 0;
+  padding: 0 var(--space-md) var(--space-md);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+}
+.userspace-connect-agent .coding-agent-skill-pack-body p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.userspace-connect-agent .coding-agent-skill-pack-body[data-skill-pack-open='false'] {
+  padding-block: 0;
+}
+.userspace-connect-agent .coding-agent-skill-pack-profile {
+  display: grid;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+.userspace-connect-agent .coding-agent-skill-pack-profile-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+.userspace-connect-agent .coding-agent-skill-pack-profile-header h5 {
+  margin: 0;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.userspace-connect-agent .coding-agent-skill-pack-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.userspace-connect-agent .coding-agent-skill-pack-meta code {
+  font-family: var(--font-mono);
+  font-size: inherit;
+}
+.userspace-connect-agent .coding-agent-skill-pack-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  min-width: 0;
+}
+.userspace-connect-agent .coding-agent-skill-pack-action .btn {
+  display: inline-flex;
+  gap: var(--space-xs);
+}
+.userspace-connect-agent
+  .coding-agent-skill-pack-action
+  .btn-primary
+  .userspace-toolbar-live-spinner {
+  border-color: color-mix(in srgb, currentColor 35%, transparent);
+  border-top-color: currentColor;
+}
+@media (prefers-reduced-motion: reduce) {
+  .userspace-connect-agent .coding-agent-skill-pack-action .userspace-toolbar-live-spinner {
+    animation: none;
+  }
+}
+.userspace-connect-agent .coding-agent-skill-pack-filename {
+  min-width: 0;
+  color: var(--color-text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.userspace-connect-agent .coding-agent-skill-pack-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  color: var(--color-text-primary);
+  font-size: var(--text-xs);
+  margin: 0;
+}
+.userspace-connect-agent .coding-agent-skill-pack-status:empty {
+  margin-block-end: calc(var(--space-sm) * -1);
+}
+.userspace-connect-agent .coding-agent-skill-pack-status-icon {
+  color: var(--color-success);
+}
+.userspace-connect-agent .coding-agent-skill-pack-error {
+  display: grid;
+  gap: var(--space-xs);
+  padding: var(--space-sm);
+  border: 1px solid var(--color-error-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-error-light);
+  color: var(--color-text-primary);
+  font-size: var(--text-xs);
+}
+.userspace-connect-agent .coding-agent-skill-pack-error strong {
+  font-size: var(--text-sm);
+}
+.userspace-connect-agent .coding-agent-skill-pack-error .btn {
+  justify-self: start;
+}
+.userspace-connect-agent .coding-agent-skill-pack .coding-agent-guide-steps code {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.userspace-connect-agent .coding-agent-skill-pack-alt-path {
+  display: block;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+}
+@container (max-width: 28rem) {
+  .userspace-connect-agent .coding-agent-skill-pack-toggle {
+    padding-inline: var(--space-sm);
+  }
+  .userspace-connect-agent .coding-agent-skill-pack-body {
+    padding: 0 var(--space-sm) var(--space-sm);
+  }
+  .userspace-connect-agent .coding-agent-skill-pack-action {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .userspace-connect-agent .coding-agent-skill-pack-action .btn {
+    width: 100%;
+  }
+}
+[data-theme-pack='modern'] .userspace-connect-agent .coding-agent-skill-pack {
+  border: var(--workbench-container-border);
+  border-radius: var(--workbench-surface-radius);
+  background: var(--color-panel);
+}
+[data-theme-pack='modern'] .userspace-connect-agent .coding-agent-skill-pack-error {
+  border-radius: var(--workbench-control-radius);
 }

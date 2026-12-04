@@ -6,7 +6,7 @@ import time
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 
 from ragtime.core.mount_health import MountHealthChecker
 from ragtime.core.performance import SlowRequestMiddleware
@@ -27,6 +27,8 @@ from runtime.manager.models import (
     RuntimeFileMoveRequest,
     RuntimeFileReadResponse,
     RuntimeFileWriteRequest,
+    RuntimeLegacyGitDrainRequest,
+    RuntimeLegacyGitDrainResponse,
     RuntimeManagerHealthResponse,
     RuntimeManagerMaintenanceAcquireRequest,
     RuntimeManagerMaintenanceLeaseResponse,
@@ -158,6 +160,7 @@ def create_app() -> FastAPI:
             active_sessions=pool["active_sessions"],
             max_sessions=pool["max_sessions"],
             sessions=pool["sessions"],
+            metadata={"runtime_capabilities": {"workspace_file_authority": True}},
         )
 
     @application.get("/mounts/health")
@@ -218,6 +221,13 @@ def create_app() -> FastAPI:
     @application.delete("/workspaces/{workspace_id}/sqlite-maintenance/{lease_id}", status_code=204)
     async def release_sqlite_workspace_maintenance(workspace_id: str, lease_id: str, _auth: None = ManagerAuth) -> None:
         await manager.release_sqlite_workspace_maintenance(workspace_id, lease_id)
+
+    @application.post("/workspaces/{workspace_id}/sqlite-maintenance/{lease_id}/close-git")
+    async def close_legacy_maintenance_git(
+        workspace_id: str, lease_id: str, payload: RuntimeLegacyGitDrainRequest | None = None, _auth: None = ManagerAuth
+    ) -> RuntimeLegacyGitDrainResponse:
+        result = await manager.close_legacy_maintenance_git(workspace_id, lease_id, payload.container_instance if payload else None)
+        return RuntimeLegacyGitDrainResponse.model_validate(result)
 
     @application.get("/sessions/{provider_session_id}", response_model=RuntimeSessionResponse)
     async def get_session(
@@ -298,8 +308,9 @@ def create_app() -> FastAPI:
         provider_session_id: str,
         file_path: str,
         _auth: None = ManagerAuth,
+        file_authority: str | None = Query(default=None),
     ) -> RuntimeFileReadResponse:
-        return await manager.read_file(provider_session_id, file_path)
+        return await manager.read_file(provider_session_id, file_path, file_authority=file_authority)
 
     @application.put(
         "/sessions/{provider_session_id}/fs/{file_path:path}",
@@ -310,6 +321,7 @@ def create_app() -> FastAPI:
         file_path: str,
         payload: RuntimeFileWriteRequest,
         _auth: None = ManagerAuth,
+        file_authority: str | None = Query(default=None),
     ) -> RuntimeFileReadResponse:
         return await manager.write_file(
             provider_session_id,
@@ -318,6 +330,7 @@ def create_app() -> FastAPI:
             expected_content_hash=payload.expected_content_hash,
             require_content_hash=payload.require_content_hash,
             artifact_metadata=payload.artifact_metadata,
+            file_authority=file_authority,
         )
 
     @application.delete("/sessions/{provider_session_id}/fs/{file_path:path}")
@@ -326,6 +339,7 @@ def create_app() -> FastAPI:
         file_path: str,
         payload: RuntimeFileDeleteRequest | None = None,
         _auth: None = ManagerAuth,
+        file_authority: str | None = Query(default=None),
     ) -> dict[str, Any]:
         payload = payload or RuntimeFileDeleteRequest()
         return await manager.delete_file(
@@ -333,6 +347,7 @@ def create_app() -> FastAPI:
             file_path,
             expected_content_hash=payload.expected_content_hash,
             require_content_hash=payload.require_content_hash,
+            file_authority=file_authority,
         )
 
     @application.post("/sessions/{provider_session_id}/fs/move")
@@ -340,8 +355,16 @@ def create_app() -> FastAPI:
         provider_session_id: str,
         payload: RuntimeFileMoveRequest,
         _auth: None = ManagerAuth,
+        file_authority: str | None = Query(default=None),
     ) -> dict[str, Any]:
-        return await manager.move_file(provider_session_id, payload.old_path, payload.new_path)
+        return await manager.move_file(
+            provider_session_id,
+            payload.old_path,
+            payload.new_path,
+            expected_content_hash=payload.expected_content_hash,
+            require_content_hash=payload.require_content_hash,
+            file_authority=file_authority,
+        )
 
     @application.post(
         "/sessions/{provider_session_id}/screenshot",
@@ -482,11 +505,13 @@ def create_app() -> FastAPI:
         workspace_id: str,
         payload: RuntimeWorkspaceFileListRequest,
         _auth: None = ManagerAuth,
+        file_authority: str | None = Query(default=None),
     ) -> RuntimeWorkspaceFileListResponse:
         return await manager.list_workspace_files(
             workspace_id,
             include_dirs=payload.include_dirs,
             workspace_mounts=payload.workspace_mounts,
+            file_authority=file_authority,
         )
 
     @application.post(
@@ -497,12 +522,15 @@ def create_app() -> FastAPI:
         workspace_id: str,
         payload: RuntimeWorkspaceGitCommandRequest,
         _auth: None = ManagerAuth,
+        file_authority: str | None = Query(default=None),
     ) -> RuntimeWorkspaceGitCommandResponse:
         return await manager.run_workspace_git_command(
             workspace_id,
             args=payload.args,
             env=payload.env,
             sqlite_history_operation_id=payload.sqlite_history_operation_id,
+            legacy_maintenance_lease_id=payload.legacy_maintenance_lease_id,
+            file_authority=file_authority,
         )
 
     @application.get(

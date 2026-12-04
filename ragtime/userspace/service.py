@@ -8394,12 +8394,19 @@ class UserSpaceService:
             stderr_bytes = base64.b64decode(str(payload.get("stderr_b64") or ""))
         else:
             from ragtime.userspace.runtime_service import userspace_runtime_service
+            from ragtime.userspace.sqlite_runtime import current_legacy_restore_git_lease_id
 
-            returncode, stdout_bytes, stderr_bytes = await userspace_runtime_service.run_workspace_git_command_internal(
-                workspace_id,
-                args=args,
-                env=env,
-            )
+            legacy_lease_id = current_legacy_restore_git_lease_id(workspace_id)
+            if legacy_lease_id:
+                returncode, stdout_bytes, stderr_bytes = await userspace_runtime_service.run_workspace_git_command_internal(
+                    workspace_id, args=args, env=env, legacy_maintenance_lease_id=legacy_lease_id
+                )
+            else:
+                returncode, stdout_bytes, stderr_bytes = await userspace_runtime_service.run_workspace_git_command_internal(
+                    workspace_id,
+                    args=args,
+                    env=env,
+                )
         if check and returncode != 0:
             stderr = stderr_bytes.decode("utf-8", errors="replace").strip()
             raise HTTPException(
@@ -8516,7 +8523,7 @@ class UserSpaceService:
                     artifact_metadata=metadata if isinstance(metadata, dict) else None,
                 )
             except HTTPException as exc:
-                if exc.status_code == 409 and attempt == 0:
+                if exc.status_code == 409 and isinstance(exc.detail, dict) and exc.detail.get("code") == "content_hash_conflict" and attempt == 0:
                     continue
                 raise
             self.invalidate_file_list_cache(workspace_id)
@@ -8524,6 +8531,23 @@ class UserSpaceService:
         return True
 
     async def _ensure_workspace_git_repo(self, workspace_id: str) -> None:
+        from ragtime.userspace.development_file_authority import current_file_authority
+
+        authority = current_file_authority(workspace_id)
+        if authority is not None:
+            if authority.is_saved:
+                self._workspace_files_dir(workspace_id).mkdir(parents=True, exist_ok=True)
+                git_dir = self._workspace_git_dir(workspace_id)
+                if not git_dir.exists() or not git_dir.is_dir():
+                    await self._run_git(workspace_id, ["init"])
+                await self._ensure_workspace_git_identity(workspace_id)
+                return
+            initialized = await self._run_git(workspace_id, ["rev-parse", "--is-inside-work-tree"], check=False)
+            if initialized.returncode != 0:
+                await self._run_git(workspace_id, ["init"])
+            await self._ensure_workspace_git_identity(workspace_id)
+            return
+
         # Git commands already resolve the worker-selected active root. Do not
         # inspect the durable .git directory when an active worker is present.
         if await self._ensure_active_workspace_gitignore(workspace_id):
@@ -9422,6 +9446,16 @@ class UserSpaceService:
         workspace_id: str,
         relative_path: str,
     ) -> Path:
+        path, _ = await self._resolve_workspace_tree_file_path_with_provenance(workspace_id, relative_path)
+        return path
+
+    async def _resolve_workspace_tree_file_path_with_provenance(
+        self,
+        workspace_id: str,
+        relative_path: str,
+    ) -> tuple[Path, bool]:
+        from ragtime.userspace.development_file_authority import current_file_authority, file_authority_changed_detail
+
         normalized_path = self._normalize_workspace_relative_path(relative_path)
         if not normalized_path or normalized_path.startswith("/"):
             raise HTTPException(status_code=400, detail="Invalid file path")
@@ -9429,6 +9463,14 @@ class UserSpaceService:
         best_prefix = ""
         best_source_dir: Path | None = None
         mount_specs = await self.resolve_workspace_mounts_for_runtime(workspace_id)
+        authority = current_file_authority(workspace_id)
+        if authority is not None and authority.is_saved and authority.saved_mounts.mounts is None:
+            authority.saved_mounts.mounts = frozenset(
+                (prefix, Path(source).resolve())
+                for spec in mount_specs
+                if (prefix := self._workspace_mount_target_repo_relative_path(str(spec.get("target_path", "") or "")))
+                and (source := str(spec.get("source_local_path", "") or "").strip())
+            )
         for spec in mount_specs:
             repo_relative_prefix = self._workspace_mount_target_repo_relative_path(str(spec.get("target_path", "") or ""))
             if not repo_relative_prefix or not self._workspace_path_matches_mount_prefix(
@@ -9445,8 +9487,19 @@ class UserSpaceService:
                 best_prefix = repo_relative_prefix
                 best_source_dir = Path(source_local_path)
 
+        if authority is not None and authority.is_saved:
+            recorded = authority.saved_mounts.mounts or frozenset()
+            expected = max(
+                (pair for pair in recorded if self._workspace_path_matches_mount_prefix(normalized_path, pair[0])),
+                key=lambda pair: len(pair[0]),
+                default=None,
+            )
+            current = (best_prefix, best_source_dir.resolve()) if best_source_dir is not None else None
+            if current != expected:
+                raise HTTPException(status_code=409, detail=file_authority_changed_detail())
+
         if best_source_dir is None:
-            return self._resolve_workspace_file_path(workspace_id, normalized_path)
+            return self._resolve_workspace_file_path(workspace_id, normalized_path), False
 
         suffix = normalized_path[len(best_prefix) :].lstrip("/")
         target = best_source_dir if not suffix else best_source_dir / suffix
@@ -9454,7 +9507,7 @@ class UserSpaceService:
         resolved_target = target.resolve()
         if resolved_target != resolved_source_dir and resolved_source_dir not in resolved_target.parents:
             raise HTTPException(status_code=400, detail="Invalid file path")
-        return resolved_target
+        return resolved_target, True
 
     @staticmethod
     def _normalize_workspace_relative_path(relative_path: str) -> str:
@@ -11210,6 +11263,8 @@ class UserSpaceService:
     async def _list_disabled_workspace_mount_target_repo_paths(
         self,
         workspace_id: str,
+        *,
+        collapse: bool = True,
     ) -> list[str]:
         db = await get_db()
         rows = await db.workspacemount.find_many(
@@ -11224,7 +11279,7 @@ class UserSpaceService:
                 continue
             seen.add(relative)
             paths.append(relative)
-        return self._deduplicate_ancestor_paths(paths)
+        return self._deduplicate_ancestor_paths(paths) if collapse else paths
 
     async def _clean_workspace_untracked_files(
         self,
@@ -11256,11 +11311,22 @@ class UserSpaceService:
         historical tracked blobs materialized by checkout/reset.
         """
         from ragtime.userspace.sqlite_history import SqliteHistoryService, get_sqlite_history_service
-        from ragtime.userspace.sqlite_runtime import run_sqlite_blocking
-        from runtime.core.secure_files import SecureFileError, delete_file, publish_regular_file
+        from ragtime.userspace.sqlite_runtime import (
+            _receipt_path,
+            clear_legacy_restore_receipt,
+            close_legacy_restore_git,
+            current_legacy_maintenance_authority,
+            legacy_restore_git_lease,
+            preserve_legacy_restore_databases,
+            publish_legacy_restore_receipt,
+            restore_refusal_detail,
+            run_sqlite_blocking,
+        )
 
         history = get_sqlite_history_service()
         if await history.runtime_history_active():
+            if os.path.lexists(_receipt_path(workspace_id)):
+                raise HTTPException(status_code=409, detail=restore_refusal_detail("receipt"))
             operation_id = str(uuid4())
             await history._runtime_history_request(
                 "POST",
@@ -11294,36 +11360,31 @@ class UserSpaceService:
         async with sqlite_workspace_access(workspace_id, maintenance=True) as files_dir:
             history = get_sqlite_history_service()
             await history.capture_workspace_databases(workspace_id, trigger="pre_restore", mandatory=True, files_dir=files_dir)
-            with tempfile.TemporaryDirectory(prefix="ragtime-code-restore-") as temp_name:
-                temp_dir = Path(temp_name)
-                preserved: dict[str, Path] = {}
-                temp_blobs = temp_dir / "blobs"
-                temp_blobs.mkdir()
-                # Do not enumerate or open `.ragtime/db` through path helpers:
-                # history pins its directory and delegates SQLite I/O to the
-                # Landlock child even while preserving data across Git.
-                for name in SqliteHistoryService._database_names(files_dir):
-                    destination = temp_blobs / name
-                    await run_sqlite_blocking(SqliteHistoryService._capture_confined, files_dir, name, temp_blobs, name)
-                    preserved[name] = destination
+            authority = current_legacy_maintenance_authority(workspace_id)
+            if authority is None:
+                raise HTTPException(status_code=423, detail="SQLite maintenance authority is unavailable")
+            lease_id, container_instance, online = authority
+            receipt = await run_sqlite_blocking(
+                preserve_legacy_restore_databases,
+                workspace_id,
+                lease_id,
+                files_dir,
+                SqliteHistoryService._database_names(files_dir),
+                container_instance=container_instance,
+            )
+            if await history.runtime_history_cutover_in_progress():
+                await run_sqlite_blocking(clear_legacy_restore_receipt, receipt)
+                body_error = HTTPException(status_code=409, detail=restore_refusal_detail("cutover"))
+            else:
                 try:
-                    yield files_dir
+                    with legacy_restore_git_lease(workspace_id):
+                        yield files_dir
                 except BaseException as exc:
-                    # A Git failure must not escape the runtime fence: publish
-                    # the preserved DB copies, then allow maintenance to exit
-                    # normally before reporting the original failure.
                     body_error = exc
-                try:
-                    for name in preserved:
-                        await run_sqlite_blocking(publish_regular_file, temp_dir, f"blobs/{name}", files_dir, f".ragtime/db/{name}")
-                        for suffix in ("-wal", "-shm", "-journal"):
-                            await run_sqlite_blocking(delete_file, files_dir, f".ragtime/db/{name}{suffix}")
-                except SecureFileError as exc:
-                    raise HTTPException(status_code=409, detail="SQLite restore target is unsafe") from exc
-                except BaseException:
-                    # Publication failure is fail-closed: let it cross the
-                    # maintenance boundary so its durable marker remains.
-                    raise
+                if online:
+                    await close_legacy_restore_git(workspace_id, lease_id, container_instance=container_instance)
+                await run_sqlite_blocking(publish_legacy_restore_receipt, receipt, files_dir)
+                await run_sqlite_blocking(clear_legacy_restore_receipt, receipt)
         if body_error is not None:
             raise body_error
 
@@ -11364,13 +11425,22 @@ class UserSpaceService:
         if not normalized_path:
             raise HTTPException(status_code=400, detail="Invalid file path")
 
-        disabled_prefixes = await self._list_disabled_workspace_mount_target_repo_paths(workspace_id)
-        for prefix in disabled_prefixes:
-            if self._workspace_path_matches_mount_prefix(normalized_path, prefix):
-                raise HTTPException(
-                    status_code=409,
-                    detail=("Path is inside an unmounted workspace mount and is not accessible"),
-                )
+        from ragtime.userspace.development_file_authority import current_file_authority, file_authority_changed_detail
+
+        authority = current_file_authority(workspace_id)
+        recorded = authority.saved_mounts.mounts if authority is not None and authority.is_saved else None
+        if recorded:
+            disabled_prefixes = await self._list_disabled_workspace_mount_target_repo_paths(workspace_id, collapse=False)
+        else:
+            disabled_prefixes = await self._list_disabled_workspace_mount_target_repo_paths(workspace_id)
+        matching = {prefix for prefix in disabled_prefixes if self._workspace_path_matches_mount_prefix(normalized_path, prefix)}
+        if matching and recorded and any(prefix in matching for prefix, _ in recorded):
+            raise HTTPException(status_code=409, detail=file_authority_changed_detail())
+        if matching:
+            raise HTTPException(
+                status_code=409,
+                detail=("Path is inside an unmounted workspace mount and is not accessible"),
+            )
         return normalized_path
 
     async def _stage_workspace_snapshot_files(self, workspace_id: str) -> None:
@@ -11381,6 +11451,9 @@ class UserSpaceService:
         - Mount materialized directories (from DB workspace_mounts)
         - SQLite databases (when workspace sqlite persistence mode is 'exclude')
         """
+        from ragtime.userspace.development_file_authority import current_file_authority
+
+        scoped = current_file_authority(workspace_id) is not None
         # Collect all paths/patterns to purge from the index.
         rm_cached_paths: list[str] = []
         reset_patterns: list[str] = []
@@ -11391,15 +11464,22 @@ class UserSpaceService:
         # Mount targets — authoritative exclusion from DB records.
         mount_paths = await self._list_workspace_mount_target_repo_paths(workspace_id)
         if mount_paths:
-            rm_cached_paths.extend(mount_paths)
+            rm_cached_paths.extend(f":(top,literal){path}" if scoped else path for path in mount_paths)
             logger.debug(
                 "Excluding mount target paths from snapshot for %s: %s",
                 workspace_id,
                 mount_paths,
             )
 
-        # Stage everything first.
-        await self._run_git(workspace_id, ["add", "-A"])
+        # Scoped staging must not rely on refreshing the workspace's .gitignore.
+        if scoped:
+            exclusions = [
+                *(f":(exclude,glob)**/{pattern}**" for pattern in WORKSPACE_DEFAULT_GITIGNORE_PATTERNS),
+                *(f":(exclude,top,literal){path}" for path in mount_paths),
+            ]
+            await self._run_git(workspace_id, ["add", "-A", "--", ".", *exclusions])
+        else:
+            await self._run_git(workspace_id, ["add", "-A"])
 
         # Snapshots never commit managed SQLite binaries or their sidecars,
         # irrespective of prompt persistence mode.  Do this after add so old
@@ -13249,7 +13329,11 @@ class UserSpaceService:
         user_id: str,
         required_role: str | None = None,
         is_admin: bool = False,
+        *,
+        sync_runtime_bootstrap: bool = True,
     ) -> UserSpaceWorkspace:
+        from ragtime.userspace.development_file_authority import current_file_authority
+
         db = await get_db()
 
         workspace = await db.workspace.find_unique(
@@ -13265,8 +13349,10 @@ class UserSpaceService:
         if not workspace:
             raise HTTPException(status_code=404, detail="Workspace not found")
 
+        should_sync_bootstrap = sync_runtime_bootstrap and current_file_authority(workspace_id) is None
         if is_admin:
-            self._sync_runtime_bootstrap_config(workspace_id)
+            if should_sync_bootstrap:
+                self._sync_runtime_bootstrap_config(workspace_id)
             return self._workspace_from_record(workspace)
 
         user_role: str | None = None
@@ -13290,7 +13376,8 @@ class UserSpaceService:
             # downgrades a former admin-owner's member row to "editor").
             user_record = await db.user.find_unique(where={"id": user_id})
             if user_record and getattr(user_record, "role", None) == "admin":
-                self._sync_runtime_bootstrap_config(workspace_id)
+                if should_sync_bootstrap:
+                    self._sync_runtime_bootstrap_config(workspace_id)
                 return self._workspace_from_record(workspace)
             if user_role is None:
                 raise HTTPException(status_code=404, detail="Workspace not found")
@@ -13298,7 +13385,8 @@ class UserSpaceService:
                 raise HTTPException(status_code=403, detail="Editor access required")
             raise HTTPException(status_code=403, detail="Owner access required")
 
-        self._sync_runtime_bootstrap_config(workspace_id)
+        if should_sync_bootstrap:
+            self._sync_runtime_bootstrap_config(workspace_id)
         return self._workspace_from_record(workspace)
 
     async def _get_workspace_record(self, workspace_id: str) -> Any:
@@ -15134,12 +15222,15 @@ class UserSpaceService:
         user_id: str,
         required_role: str,
         is_admin: bool = False,
+        *,
+        sync_runtime_bootstrap: bool = True,
     ) -> UserSpaceWorkspace:
         return await self._enforce_workspace_access(
             workspace_id,
             user_id,
             required_role=required_role,
             is_admin=is_admin,
+            **({} if sync_runtime_bootstrap else {"sync_runtime_bootstrap": False}),
         )
 
     async def update_workspace(
@@ -19677,7 +19768,10 @@ class UserSpaceService:
             create_data["userMountSourceId"] = mount_source.id
         else:
             create_data["mountSourceId"] = mount_source.id
-        created = await db.workspacemount.create(data=cast(Any, create_data))
+        from ragtime.userspace.runtime_service import userspace_runtime_service, workspace_lifecycle_lock
+
+        async with workspace_lifecycle_lock(workspace_id, data_root=userspace_runtime_service._file_authority_root()):
+            created = await db.workspacemount.create(data=cast(Any, create_data))
         await db.workspace.update(where={"id": workspace_id}, data={"updatedAt": now})
         return self._workspace_mount_from_record(created, mount_source)
 
@@ -19826,7 +19920,13 @@ class UserSpaceService:
 
         await self._invalidate_workspace_mount_sync_preview(mount_id)
 
-        updated = await db.workspacemount.update(where={"id": mount_id}, data=cast(Any, update_data))
+        if "targetPath" in update_data:
+            from ragtime.userspace.runtime_service import userspace_runtime_service, workspace_lifecycle_lock
+
+            async with workspace_lifecycle_lock(workspace_id, data_root=userspace_runtime_service._file_authority_root()):
+                updated = await db.workspacemount.update(where={"id": mount_id}, data=cast(Any, update_data))
+        else:
+            updated = await db.workspacemount.update(where={"id": mount_id}, data=cast(Any, update_data))
         await db.workspace.update(
             where={"id": workspace_id},
             data={"updatedAt": update_data["updatedAt"]},
@@ -20804,10 +20904,14 @@ class UserSpaceService:
         user_id: str,
         include_dirs: bool = False,
         is_admin: bool = False,
+        *,
+        initialize_git: bool = True,
     ) -> list[UserSpaceFileInfo]:
         await self._enforce_workspace_access(workspace_id, user_id, is_admin=is_admin)
-        await self._ensure_workspace_git_repo(workspace_id)
+        if initialize_git:
+            await self._ensure_workspace_git_repo(workspace_id)
 
+        from ragtime.userspace.development_file_authority import current_file_authority  # inline-import: keep
         from ragtime.userspace.runtime_service import userspace_runtime_service
 
         # Shell execs do not call the control-plane mutation hooks. An active
@@ -20815,7 +20919,7 @@ class UserSpaceService:
         # expose completed exec changes immediately.
         active_or_stopping = await userspace_runtime_service.has_active_workspace_session(workspace_id)
         cached = self._file_list_cache.get(workspace_id)
-        if not active_or_stopping and cached is not None:
+        if initialize_git and current_file_authority(workspace_id) is None and not active_or_stopping and cached is not None:
             cached_result, cached_include_dirs, cached_ts = cached
             if cached_include_dirs == include_dirs and (_time.monotonic() - cached_ts) < _FILE_LIST_CACHE_TTL_SECONDS:
                 return cached_result
@@ -20852,7 +20956,7 @@ class UserSpaceService:
         if active_or_stopping:
             # Never carry an active-root listing into a later inactive fallback.
             self._file_list_cache.pop(workspace_id, None)
-        else:
+        elif initialize_git and current_file_authority(workspace_id) is None:
             self._file_list_cache[workspace_id] = (
                 base_result,
                 include_dirs,
@@ -20907,6 +21011,7 @@ class UserSpaceService:
         # The generated dashboard entrypoint is another workspace write. When
         # a runtime is active, it must use the same worker-selected tree as the
         # requested module instead of silently changing the durable mirror.
+        saved_main_needs_wiring = False
         if _requires_entrypoint_wiring(normalized_path, request.artifact_type):
             active_main = await userspace_runtime_service.read_active_workspace_file_internal(
                 workspace_id,
@@ -20938,17 +21043,7 @@ class UserSpaceService:
                     self._file_list_cache.pop(workspace_id, None)
                     await self._mark_workspace_code_index_dirty(workspace_id, _USERSPACE_PREVIEW_ENTRY_PATH, "upsert")
             else:
-                main_path = self._resolve_workspace_file_path(workspace_id, _USERSPACE_PREVIEW_ENTRY_PATH)
-                if not main_path.exists() or not main_path.is_file():
-                    main_path.parent.mkdir(parents=True, exist_ok=True)
-                    main_path.write_text(self._build_dashboard_entrypoint_content(normalized_path), encoding="utf-8")
-                try:
-                    main_content = main_path.read_text(encoding="utf-8")
-                except OSError:
-                    main_content = ""
-                candidates = _entrypoint_module_specifier_candidates(normalized_path)
-                if not _entrypoint_references_module(main_content, candidates):
-                    main_path.write_text(self._append_dashboard_entrypoint_reference(main_content, normalized_path), encoding="utf-8")
+                saved_main_needs_wiring = True
 
         parsed_live_data_connections = request.live_data_connections or []
         parsed_live_data_checks = request.live_data_checks or []
@@ -21104,38 +21199,88 @@ class UserSpaceService:
                 updated_at=coerce_utc_datetime(runtime_result.get("actual_updated_at") or runtime_result.get("updated_at")),
             )
 
-        file_path = await self._resolve_workspace_tree_file_path(
+        file_path, is_mount = await self._resolve_workspace_tree_file_path_with_provenance(
             workspace_id,
             normalized_path,
         )
-        mutation_lock = await self._get_workspace_file_mutation_lock(workspace_id, normalized_path)
+        from ragtime.userspace.workspace_file_locks import _path_lock_identity, atomic_write, run_locked_io, saved_path_locks  # inline-import: keep
+
+        files_root = self._workspace_files_dir(workspace_id).resolve()
+        lock_paths = [normalized_path if is_mount else file_path.relative_to(files_root).as_posix()]
+        main_path = None
+        if saved_main_needs_wiring:
+            main_path = self._resolve_workspace_file_path(workspace_id, _USERSPACE_PREVIEW_ENTRY_PATH)
+            main_lock_path = main_path.relative_to(files_root).as_posix()
+            if file_path == main_path or _path_lock_identity(lock_paths[0]) == _path_lock_identity(main_lock_path):
+                raise HTTPException(status_code=409, detail={"code": "entrypoint_overlap"})
+            lock_paths.append(main_lock_path)
+        mutation_locks = await self._get_workspace_file_mutation_locks(workspace_id, lock_paths)
+        temp_dir = self._workspace_dir(workspace_id) / "tmp" if not is_mount else None
+        create_only = require_content_hash and expected_content_hash is None
 
         async def write_locked() -> Any:
             actual_hash: str | None = None
+            if create_only and not is_mount and file_path.exists():
+                raise HTTPException(status_code=409, detail={"code": "already_exists"})
             if file_path.exists() and file_path.is_file():
                 try:
-                    existing_content = await asyncio.to_thread(file_path.read_text, encoding="utf-8")
+                    existing_content = await asyncio.to_thread(file_path.read_bytes)
+                    existing_content.decode("utf-8")
                 except UnicodeDecodeError as exc:
                     raise HTTPException(status_code=415, detail="Workspace file is not UTF-8 text") from exc
-                actual_hash = hashlib.sha256(existing_content.encode("utf-8")).hexdigest()
+                actual_hash = hashlib.sha256(existing_content).hexdigest()
             if require_content_hash and expected_content_hash != actual_hash:
+                if create_only and actual_hash is not None:
+                    raise HTTPException(status_code=409, detail={"code": "already_exists"})
                 raise HTTPException(
                     status_code=409, detail={"code": "content_hash_conflict", "expected_hash": expected_content_hash, "actual_hash": actual_hash}
                 )
-            return await asyncio.to_thread(
-                self._write_workspace_file_sync,
-                file_path,
-                request.content,
-                request.artifact_type,
-                request.live_data_connections,
-                request.live_data_checks,
-            )
+            next_content = None
+            if main_path is not None:
+                try:
+                    main_content = await asyncio.to_thread(main_path.read_text, encoding="utf-8")
+                    main_exists = True
+                except FileNotFoundError:
+                    main_content = ""
+                    main_exists = False
+                candidates = _entrypoint_module_specifier_candidates(normalized_path)
+                if not _entrypoint_references_module(main_content, candidates):
+                    next_content = (
+                        self._append_dashboard_entrypoint_reference(main_content, normalized_path)
+                        if main_exists
+                        else self._build_dashboard_entrypoint_content(normalized_path)
+                    )
 
-        if mutation_lock_held:
-            stat = await write_locked()
-        else:
-            async with mutation_lock:
+            def publish() -> Any:
+                stat = self._write_workspace_file_sync(
+                    file_path,
+                    request.content,
+                    request.artifact_type,
+                    request.live_data_connections,
+                    request.live_data_checks,
+                    temp_dir,
+                    create_only,
+                )
+                if main_path is not None and next_content is not None:
+                    atomic_write(main_path, self._workspace_dir(workspace_id) / "tmp", next_content, create_only=False)
+                return stat
+
+            try:
+                return await run_locked_io(publish)
+            except FileExistsError as exc:
+                raise HTTPException(status_code=409, detail={"code": "already_exists"}) from exc
+
+        acquired_locks = []
+        try:
+            if not mutation_lock_held:
+                for mutation_lock in mutation_locks:
+                    await mutation_lock.acquire()
+                    acquired_locks.append(mutation_lock)
+            async with saved_path_locks(workspace_id, lock_paths):
                 stat = await write_locked()
+        finally:
+            for mutation_lock in reversed(acquired_locks):
+                mutation_lock.release()
         self._file_list_cache.pop(workspace_id, None)
         await self.clear_workspace_changed_file_acknowledgements_for_paths_for_all_users(
             workspace_id,
@@ -21166,9 +21311,12 @@ class UserSpaceService:
         user_id: str,
         decode_errors: Literal["strict", "replace"] = "strict",
         is_admin: bool = False,
+        *,
+        initialize_git: bool = True,
     ) -> UserSpaceFileResponse:
         await self._enforce_workspace_access(workspace_id, user_id, is_admin=is_admin)
-        await self._ensure_workspace_git_repo(workspace_id)
+        if initialize_git:
+            await self._ensure_workspace_git_repo(workspace_id)
         normalized_path = self._normalize_workspace_relative_path(relative_path)
         if self._is_reserved_internal_path(normalized_path):
             raise HTTPException(status_code=404, detail="File not found")
@@ -21176,6 +21324,8 @@ class UserSpaceService:
             workspace_id,
             normalized_path,
         )
+        if not initialize_git and (not normalized_path or any(part in ("", ".", "..") for part in normalized_path.split("/"))):
+            raise HTTPException(status_code=400, detail="Invalid file path")
 
         from ragtime.userspace.runtime_service import userspace_runtime_service
 
@@ -21222,8 +21372,30 @@ class UserSpaceService:
             workspace_id,
             normalized_path,
         )
-        if not file_path.exists() or not file_path.is_file():
+        from ragtime.userspace.development_file_authority import current_file_authority
+
+        authority = current_file_authority(workspace_id)
+        recorded_mounts = authority.saved_mounts.mounts if authority is not None and authority.is_saved else None
+        mounted = any(self._workspace_path_matches_mount_prefix(normalized_path, prefix) for prefix, _ in recorded_mounts or ())
+        if not initialize_git and not mounted:
+            root = self._workspace_files_dir(workspace_id).resolve()
+            lexical_path = root
+            parts = normalized_path.split("/")
+            for index, part in enumerate(parts):
+                lexical_path = lexical_path / part
+                if lexical_path.is_symlink():
+                    raise HTTPException(status_code=400, detail="Workspace path contains a symlink")
+                if lexical_path.exists() and index < len(parts) - 1 and not lexical_path.is_dir():
+                    raise HTTPException(status_code=400, detail="Workspace path is not a regular file")
+
+            if file_path != lexical_path:
+                raise HTTPException(status_code=400, detail="Workspace path resolves to an alias")
+        if not file_path.exists():
             raise HTTPException(status_code=404, detail="File not found")
+        if not file_path.is_file():
+            raise HTTPException(
+                status_code=400 if not initialize_git else 404, detail="File not found" if initialize_git else "Workspace path is not a regular file"
+            )
 
         try:
             artifact_type, live_data_connections, live_data_checks, content, stat = await asyncio.to_thread(
@@ -21282,31 +21454,37 @@ class UserSpaceService:
             await self._mark_workspace_code_index_dirty(workspace_id, normalized_path, "delete")
             return
 
-        file_path = await self._resolve_workspace_tree_file_path(
+        file_path, is_mount = await self._resolve_workspace_tree_file_path_with_provenance(
             workspace_id,
             normalized_path,
         )
+        from ragtime.userspace.workspace_file_locks import run_locked_io, saved_path_locks  # inline-import: keep
+
+        lock_path = normalized_path if is_mount else file_path.relative_to(self._workspace_files_dir(workspace_id).resolve()).as_posix()
         mutation_lock = await self._get_workspace_file_mutation_lock(workspace_id, normalized_path)
 
         async def delete_locked() -> None:
             actual_hash: str | None = None
             if file_path.exists() and file_path.is_file():
                 try:
-                    existing_content = await asyncio.to_thread(file_path.read_text, encoding="utf-8")
+                    existing_content = await asyncio.to_thread(file_path.read_bytes)
+                    existing_content.decode("utf-8")
                 except UnicodeDecodeError as exc:
                     raise HTTPException(status_code=415, detail="Workspace file is not UTF-8 text") from exc
-                actual_hash = hashlib.sha256(existing_content.encode("utf-8")).hexdigest()
+                actual_hash = hashlib.sha256(existing_content).hexdigest()
             if require_content_hash and expected_content_hash != actual_hash:
                 raise HTTPException(
                     status_code=409, detail={"code": "content_hash_conflict", "expected_hash": expected_content_hash, "actual_hash": actual_hash}
                 )
-            await asyncio.to_thread(self._delete_workspace_file_sync, file_path)
+            await run_locked_io(self._delete_workspace_file_sync, file_path)
 
         if mutation_lock_held:
-            await delete_locked()
+            async with saved_path_locks(workspace_id, [lock_path]):
+                await delete_locked()
         else:
             async with mutation_lock:
-                await delete_locked()
+                async with saved_path_locks(workspace_id, [lock_path]):
+                    await delete_locked()
 
         self._file_list_cache.pop(workspace_id, None)
         await self.clear_workspace_changed_file_acknowledgements_for_paths_for_all_users(
@@ -21329,12 +21507,16 @@ class UserSpaceService:
         old_relative_path: str,
         new_relative_path: str,
         user_id: str,
+        *,
+        expected_content_hash: str | None = None,
+        require_content_hash: bool = False,
+        mutation_lock_held: bool = False,
     ) -> dict[str, str]:
         await self._enforce_workspace_access(workspace_id, user_id, required_role="editor")
         await self._ensure_workspace_git_repo(workspace_id)
 
-        normalized_old = (old_relative_path or "").strip().replace("\\", "/").lstrip("/")
-        normalized_new = (new_relative_path or "").strip().replace("\\", "/").lstrip("/")
+        normalized_old = self._normalize_workspace_relative_path(old_relative_path)
+        normalized_new = self._normalize_workspace_relative_path(new_relative_path)
         if not normalized_old or not normalized_new:
             raise HTTPException(status_code=400, detail="Invalid file path")
         if normalized_old == normalized_new:
@@ -21356,7 +21538,19 @@ class UserSpaceService:
 
         from ragtime.userspace.runtime_service import userspace_runtime_service
 
-        if await userspace_runtime_service.move_active_workspace_file_internal(workspace_id, normalized_old, normalized_new):
+        if require_content_hash:
+            runtime_moved = await userspace_runtime_service.move_active_workspace_file_internal(
+                workspace_id,
+                normalized_old,
+                normalized_new,
+                expected_content_hash=expected_content_hash,
+                require_content_hash=True,
+            )
+        else:
+            runtime_moved = await userspace_runtime_service.move_active_workspace_file_internal(workspace_id, normalized_old, normalized_new)
+        if require_content_hash and runtime_moved is not True and runtime_moved is not False:
+            raise HTTPException(status_code=409, detail="Workspace move authority is unavailable")
+        if runtime_moved:
             self._file_list_cache.pop(workspace_id, None)
             await self.clear_workspace_changed_file_acknowledgements_for_paths_for_all_users(
                 workspace_id,
@@ -21367,31 +21561,61 @@ class UserSpaceService:
             await self._mark_workspace_code_index_dirty(workspace_id, normalized_new, "upsert")
             return {"old_path": normalized_old, "new_path": normalized_new}
 
-        source_path = await self._resolve_workspace_tree_file_path(
+        source_path, source_is_mount = await self._resolve_workspace_tree_file_path_with_provenance(
             workspace_id,
             normalized_old,
         )
-        target_path = await self._resolve_workspace_tree_file_path(
+        target_path, target_is_mount = await self._resolve_workspace_tree_file_path_with_provenance(
             workspace_id,
             normalized_new,
         )
 
+        from ragtime.userspace.workspace_file_locks import run_locked_io, saved_path_locks  # inline-import: keep
+
+        lexical_saved = not source_is_mount and not target_is_mount
+        root = self._workspace_files_dir(workspace_id).resolve()
+        lock_paths = [
+            normalized_old if source_is_mount else source_path.relative_to(root).as_posix(),
+            normalized_new if target_is_mount else target_path.relative_to(root).as_posix(),
+        ]
         mutation_locks = await self._get_workspace_file_mutation_locks(workspace_id, [normalized_old, normalized_new])
-        for mutation_lock in mutation_locks:
-            await mutation_lock.acquire()
+        acquired_locks = []
         try:
-            try:
-                await asyncio.to_thread(
+            if not mutation_lock_held:
+                for mutation_lock in mutation_locks:
+                    await mutation_lock.acquire()
+                    acquired_locks.append(mutation_lock)
+
+            async def move_locked() -> None:
+                if require_content_hash:
+                    if not source_path.is_file():
+                        raise FileNotFoundError(str(source_path))
+                    raw_content = await asyncio.to_thread(source_path.read_bytes)
+                    try:
+                        raw_content.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise HTTPException(status_code=415, detail="Workspace file is not UTF-8 text") from exc
+                    actual_hash = hashlib.sha256(raw_content).hexdigest()
+                    if expected_content_hash != actual_hash:
+                        raise HTTPException(
+                            status_code=409, detail={"code": "content_hash_conflict", "expected_hash": expected_content_hash, "actual_hash": actual_hash}
+                        )
+                await run_locked_io(
                     self._move_workspace_file_sync,
                     source_path,
                     target_path,
+                    lexical_saved,
                 )
+
+            try:
+                async with saved_path_locks(workspace_id, lock_paths):
+                    await move_locked()
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=404, detail="File not found") from exc
             except FileExistsError as exc:
-                raise HTTPException(status_code=409, detail="Target file already exists") from exc
+                raise HTTPException(status_code=409, detail={"code": "already_exists"}) from exc
         finally:
-            for mutation_lock in reversed(mutation_locks):
+            for mutation_lock in reversed(acquired_locks):
                 mutation_lock.release()
 
         self._file_list_cache.pop(workspace_id, None)
@@ -24509,9 +24733,16 @@ SELECT json_build_object(
         artifact_type: ArtifactType | None,
         live_data_connections: list[UserSpaceLiveDataConnection] | None,
         live_data_checks: list[UserSpaceLiveDataCheck] | None,
+        temp_dir: Path | None = None,
+        create_only: bool = False,
     ) -> os.stat_result:
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_text(content, encoding="utf-8")
+        if temp_dir is None:
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_text(content, encoding="utf-8")
+        else:
+            from ragtime.userspace.workspace_file_locks import atomic_write  # inline-import: keep
+
+            atomic_write(file_path, temp_dir, content, create_only=create_only)
 
         sidecar = file_path.with_suffix(file_path.suffix + ".artifact.json")
         sidecar_payload: dict[str, Any] = {}
@@ -24525,10 +24756,21 @@ SELECT json_build_object(
             sidecar_payload["live_data_checks"] = [check.model_dump(mode="json") for check in live_data_checks]
 
         if sidecar_payload:
-            sidecar.write_text(
-                json.dumps(sidecar_payload),
-                encoding="utf-8",
-            )
+            if temp_dir is None:
+                sidecar.write_text(json.dumps(sidecar_payload), encoding="utf-8")
+            else:
+                created = file_path.stat() if create_only else None
+                try:
+                    atomic_write(sidecar, temp_dir, json.dumps(sidecar_payload), create_only=create_only)
+                except BaseException:
+                    if created is not None:
+                        try:
+                            current = file_path.stat()
+                            if (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+                                file_path.unlink()
+                        except FileNotFoundError:
+                            pass
+                    raise
         elif sidecar.exists() and sidecar.is_file():
             sidecar.unlink()
 
@@ -24547,7 +24789,7 @@ SELECT json_build_object(
     ]:
         artifact_type, live_data_connections, live_data_checks = self._read_artifact_sidecar(file_path)
         try:
-            content = file_path.read_text(encoding="utf-8", errors=decode_errors)
+            content = file_path.read_bytes().decode("utf-8", errors=decode_errors)
         except UnicodeDecodeError as exc:
             raise _NonUtf8WorkspaceFileError(file_path) from exc
         stat = file_path.stat()
@@ -24560,7 +24802,7 @@ SELECT json_build_object(
         if sidecar.exists() and sidecar.is_file():
             sidecar.unlink()
 
-    def _move_workspace_file_sync(self, source_path: Path, target_path: Path) -> None:
+    def _move_workspace_file_sync(self, source_path: Path, target_path: Path, lexical_saved: bool = False) -> None:
         if not source_path.exists() or not source_path.is_file():
             raise FileNotFoundError(str(source_path))
         if target_path.exists():
@@ -24572,6 +24814,32 @@ SELECT json_build_object(
             raise FileExistsError(str(target_sidecar))
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
+        if lexical_saved:
+            linked = os.stat(source_path, follow_symlinks=False)
+            os.link(source_path, target_path)
+            try:
+                current = os.stat(target_path, follow_symlinks=False)
+            except FileNotFoundError as exc:
+                raise RuntimeError("Workspace move outcome is unknown") from exc
+            if (linked.st_dev, linked.st_ino) != (current.st_dev, current.st_ino):
+                raise RuntimeError("Workspace move outcome is unknown")
+            try:
+                if source_sidecar.is_file():
+                    os.link(source_sidecar, target_sidecar)
+            except BaseException as exc:
+                try:
+                    current = os.stat(target_path, follow_symlinks=False)
+                    if (linked.st_dev, linked.st_ino) == (current.st_dev, current.st_ino):
+                        os.unlink(target_path)
+                    else:
+                        raise RuntimeError("Workspace move outcome is unknown") from exc
+                except FileNotFoundError as missing:
+                    raise RuntimeError("Workspace move outcome is unknown") from missing
+                raise
+            os.unlink(source_path)
+            if source_sidecar.is_file():
+                os.unlink(source_sidecar)
+            return
         source_path.rename(target_path)
         if source_sidecar.exists() and source_sidecar.is_file():
             target_sidecar.parent.mkdir(parents=True, exist_ok=True)

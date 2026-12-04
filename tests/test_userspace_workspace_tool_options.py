@@ -266,6 +266,8 @@ class _WorkspaceUpdateService(UserSpaceService):
         user_id: str,
         required_role: str | None = None,
         is_admin: bool = False,
+        *,
+        sync_runtime_bootstrap: bool = True,
     ) -> UserSpaceWorkspace:
         if required_role == "editor" and self.role not in {"owner", "editor"} and not is_admin:
             raise HTTPException(status_code=403, detail="Editor access required")

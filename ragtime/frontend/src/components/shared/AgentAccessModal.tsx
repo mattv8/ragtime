@@ -8,6 +8,7 @@ import type {
   WorkspaceSqliteGrantMode,
 } from '@/types';
 import { ModalTabs, type ModalTab } from './ModalTabs';
+import { useDialogFocusTrap } from '@/hooks/useDialogFocusTrap';
 
 type AgentAccessWorkspaceOption = Pick<UserSpaceWorkspace, 'id' | 'name'> & {
   canGrantReadWrite?: boolean;
@@ -147,18 +148,6 @@ export function AgentAccessModal({
     setTargetWorkspaceId('');
     setCreateError(null);
   }, [isOpen, openRequest]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !isOperationLocked) {
-        event.preventDefault();
-        onClose();
-      }
-    };
-    document.addEventListener('keydown', handleKeyDown);
-    return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isOperationLocked, onClose]);
 
   useEffect(() => {
     if (!hasTabs) setActiveTab('workspace-grants');
@@ -481,60 +470,96 @@ export function AgentAccessModal({
   ];
 
   return (
-    <div className="modal-overlay" onClick={handleClose}>
+    <AgentAccessDialog onClose={handleClose} locked={isOperationLocked} hasTabs={hasTabs}>
+      {(closeButtonRef) => (
+        <>
+          <div className="modal-header">
+            <h3 id="userspace-agent-access-modal-title">Agent Access</h3>
+            <button
+              ref={closeButtonRef}
+              type="button"
+              className="modal-close"
+              onClick={handleClose}
+              aria-label="Close agent access"
+              disabled={isOperationLocked}
+            >
+              &times;
+            </button>
+          </div>
+          <div className="modal-body">
+            {hasTabs ? (
+              <ModalTabs
+                idPrefix="userspace-agent-access"
+                label="Agent Access"
+                tabs={tabs}
+                activeTabId={activeTab}
+                onChange={setActiveTab}
+              />
+            ) : (
+              workspaceGrantsPanel
+            )}
+          </div>
+          <div className="modal-footer">
+            <button
+              className="btn btn-secondary"
+              onClick={handleClose}
+              disabled={isOperationLocked}
+            >
+              Close
+            </button>
+            {activeTab === 'workspace-grants' && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleAddGrant()}
+                disabled={
+                  isOperationLocked ||
+                  !targetWorkspaceId ||
+                  workspaceOptions.length === 0 ||
+                  grantedWorkspaceIds.has(targetWorkspaceId)
+                }
+              >
+                {savingTargetId === targetWorkspaceId ? 'Adding...' : 'Add grant'}
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </AgentAccessDialog>
+  );
+}
+
+function AgentAccessDialog({
+  onClose,
+  locked,
+  hasTabs,
+  children,
+}: {
+  onClose: () => void;
+  locked: boolean;
+  hasTabs: boolean;
+  children: (closeButtonRef: React.RefObject<HTMLButtonElement>) => ReactNode;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const initialFocusRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    initialFocusRef.current = locked ? dialogRef.current : closeButtonRef.current;
+  }, [locked]);
+  useDialogFocusTrap(dialogRef, initialFocusRef, { onEscape: onClose, disableEscape: locked });
+  return (
+    <div className="modal-overlay" onClick={onClose}>
       <div
+        ref={dialogRef}
         id="userspace-agent-access-modal"
         className={`modal-content modal-small userspace-agent-access-modal${hasTabs ? ' modal-with-tabs' : ''}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="userspace-agent-access-modal-title"
+        tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="modal-header">
-          <h3 id="userspace-agent-access-modal-title">Agent Access</h3>
-          <button
-            type="button"
-            className="modal-close"
-            onClick={handleClose}
-            aria-label="Close agent access"
-            disabled={isOperationLocked}
-          >
-            &times;
-          </button>
-        </div>
-        <div className="modal-body">
-          {hasTabs ? (
-            <ModalTabs
-              idPrefix="userspace-agent-access"
-              label="Agent Access"
-              tabs={tabs}
-              activeTabId={activeTab}
-              onChange={setActiveTab}
-            />
-          ) : (
-            workspaceGrantsPanel
-          )}
-        </div>
-        <div className="modal-footer">
-          <button className="btn btn-secondary" onClick={handleClose} disabled={isOperationLocked}>
-            Close
-          </button>
-          {activeTab === 'workspace-grants' && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => void handleAddGrant()}
-              disabled={
-                isOperationLocked ||
-                !targetWorkspaceId ||
-                workspaceOptions.length === 0 ||
-                grantedWorkspaceIds.has(targetWorkspaceId)
-              }
-            >
-              {savingTargetId === targetWorkspaceId ? 'Adding...' : 'Add grant'}
-            </button>
-          )}
-        </div>
+        {children(closeButtonRef)}
       </div>
     </div>
   );

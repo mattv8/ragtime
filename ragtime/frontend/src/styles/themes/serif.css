@@ -137,11 +137,11 @@
   --color-text-muted: #87867f;
   --color-text-inverse: #faf9f5;
 
-  --color-primary: #c96442;
-  --color-primary-hover: #b5543a;
-  --color-primary-light: rgba(201, 100, 66, 0.12);
-  --color-primary-soft: rgba(201, 100, 66, 0.18);
-  --color-primary-border: rgba(201, 100, 66, 0.3);
+  --color-primary: #af5132;
+  --color-primary-hover: #9f4a2d;
+  --color-primary-light: rgba(175, 81, 50, 0.12);
+  --color-primary-soft: rgba(175, 81, 50, 0.18);
+  --color-primary-border: rgba(175, 81, 50, 0.3);
   --color-primary-text: #ffffff;
 
   --color-accent: #d97757;
@@ -172,7 +172,7 @@
   --color-editor: var(--color-surface);
   --color-panel: var(--color-bg-secondary);
   --color-widget: var(--color-surface);
-  --color-focus: #3898ec;
+  --color-focus: #1581df;
   --color-sash-hover: var(--color-focus);
 
   --login-gradient-start: #f5f4ed;
@@ -239,11 +239,11 @@
     --color-text-muted: #87867f;
     --color-text-inverse: #faf9f5;
 
-    --color-primary: #c96442;
-    --color-primary-hover: #b5543a;
-    --color-primary-light: rgba(201, 100, 66, 0.12);
-    --color-primary-soft: rgba(201, 100, 66, 0.18);
-    --color-primary-border: rgba(201, 100, 66, 0.3);
+    --color-primary: #af5132;
+    --color-primary-hover: #9f4a2d;
+    --color-primary-light: rgba(175, 81, 50, 0.12);
+    --color-primary-soft: rgba(175, 81, 50, 0.18);
+    --color-primary-border: rgba(175, 81, 50, 0.3);
     --color-primary-text: #ffffff;
 
     --color-accent: #d97757;
@@ -274,7 +274,7 @@
     --color-editor: var(--color-surface);
     --color-panel: var(--color-bg-secondary);
     --color-widget: var(--color-surface);
-    --color-focus: #3898ec;
+    --color-focus: #1581df;
     --color-sash-hover: var(--color-focus);
 
     --login-gradient-start: #f5f4ed;

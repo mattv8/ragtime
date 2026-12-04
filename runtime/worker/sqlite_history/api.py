@@ -80,7 +80,8 @@ def history_router(prefix: str, auth: Any, coordinator: Callable[[], SqliteHisto
     @router.get("/sqlite-history/activation")
     async def activation(_auth: None = auth) -> dict[str, Any]:
         service = coordinator()
-        return {"version": 2, "active": service._active(), "capability": service.capability()}
+        state = service.activation_state()
+        return {"version": 2, "active": state == "active", "capability": service.capability(), "state": state}
 
     @router.post("/sqlite-history/activation", status_code=201)
     async def activate(_auth: None = auth) -> dict[str, Any]:

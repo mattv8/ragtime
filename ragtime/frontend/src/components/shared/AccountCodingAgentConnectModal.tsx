@@ -6,6 +6,7 @@ import {
   type OAuthCodingAgentClientId,
 } from './CodingAgentOAuthConnection';
 import { CopyableSnippet } from './CodingAgentSetupPrimitives';
+import { AccountCodingAgentSkillPack } from './AccountCodingAgentSkillPack';
 import './CodingAgentSetup.css';
 
 interface AccountCodingAgentConnectModalProps {
@@ -76,8 +77,8 @@ function AccountCodingAgentConnectDialog({
         </div>
         <div className="modal-body" data-userspace-panel="account-agent-connection">
           <p>
-            Connect first. Connecting does not create a workspace; create one only when you
-            explicitly ask your agent to do so.
+            Connect your agent once to reach every Ragtime workspace you can access, now and later.
+            Connecting never creates a workspace; your agent creates one only when you ask.
           </p>
           <ModalTabs
             idPrefix="userspace-account-agent-connect"
@@ -94,6 +95,7 @@ function AccountCodingAgentConnectDialog({
             <h4>Verify account access</h4>
             <CopyableSnippet value={DISCOVERY_PROMPT} label="Copy read-only discovery prompt" />
           </section>
+          <AccountCodingAgentSkillPack />
         </div>
       </div>
     </div>

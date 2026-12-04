@@ -30,6 +30,18 @@ describe('theme pack registry', () => {
     expect(resolveThemePackId('unknown-pack', 'unknown-pack')).toBe('default');
   });
 
+  it('keeps Default and Serif primary swatches aligned with their theme tokens', () => {
+    const defaultCss = readFileSync(join(cwd(), 'src/styles/theme.css'), 'utf8');
+    const serifCss = readFileSync(join(cwd(), 'src/styles/themes/serif.css'), 'utf8');
+    const defaultTokens = parseCustomProperties(getRuleBody(defaultCss, ':root'));
+    const serifLightTokens = parseCustomProperties(
+      getRuleBody(serifCss, "[data-theme-pack='serif'][data-theme='light']"),
+    );
+
+    expect(getThemePack('default').swatches.primary).toBe(defaultTokens['--color-primary']);
+    expect(getThemePack('serif').swatches.primary).toBe(serifLightTokens['--color-primary']);
+  });
+
   it('keeps the Modern explicit-light and system-light token sets identical', () => {
     const css = readFileSync(join(cwd(), 'src/styles/themes/modern.css'), 'utf8');
     const explicitLight = parseCustomProperties(

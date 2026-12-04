@@ -15,10 +15,11 @@ import json
 import logging
 import os
 import re
+import shutil
 import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable
+from typing import Any, AsyncIterator, Callable, Iterator
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -27,6 +28,22 @@ from .models import HISTORY_RECEIPT_RETENTION_SECONDS
 from .operations import OperationConflict, OperationNotFound, OperationStore
 
 logger = logging.getLogger(__name__)
+
+
+def restore_refusal_detail(code: str) -> dict[str, str]:
+    if code == "runtime_history_cutover_in_progress":
+        message = "Database history is being upgraded. Try again in a moment."
+    else:
+        message = "A previous restore didn't finish. In Database history, choose Abort under Interrupted database maintenance, then try again."
+    return {"code": code, "message": message}
+
+
+def _fsync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _digest(value: dict[str, Any]) -> str:
@@ -87,8 +104,116 @@ class SqliteHistoryCoordinator:
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=503, detail="Runtime SQLite history activation state is unavailable") from exc
 
+    def activation_state(self) -> str:
+        intent = self._root / ".sqlite-history-activation-intent.json"
+        intent_present = False
+        try:
+            intent.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Runtime SQLite history activation state is unavailable") from exc
+        else:
+            intent_present = True
+        journal = self._root / "_sqlite_history" / "transfers" / "import-journal.json"
+        try:
+            if journal.is_symlink():
+                raise ValueError("unsafe import journal")
+            payload = json.loads(journal.read_text(encoding="utf-8"))
+            if (
+                not isinstance(payload, dict)
+                or not isinstance(payload.get("phase"), str)
+                or payload["phase"] not in {"installing", "committed"}
+                or ("activation_required" in payload and type(payload["activation_required"]) is not bool)
+            ):
+                raise ValueError("invalid import journal")
+            if payload["phase"] == "installing":
+                return "activating"
+            if payload.get("activation_required") is True and not self._active():
+                return "activating"
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail="Runtime SQLite history activation state is unavailable") from exc
+        if intent_present:
+            return "activating"
+        return "active" if self._active() else "inactive"
+
+    def _scan_legacy_recovery(self) -> None:
+        try:
+            for workspace in (self._root / "workspaces").iterdir():
+                history = workspace / "sqlite_backups"
+                for name in ("legacy-restore-recovery.json", "sqlite-maintenance-intent.json"):
+                    if os.path.lexists(history / name):
+                        raise HTTPException(status_code=409, detail=restore_refusal_detail("restore_recovery_required"))
+                lock = history / "sqlite-operation.lock"
+                try:
+                    fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+                except FileNotFoundError:
+                    fd = None
+                try:
+                    if fd is not None:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            raise OSError("Unsafe operation lock")
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError as exc:
+                            raise HTTPException(status_code=409, detail=restore_refusal_detail("restore_recovery_required")) from exc
+                    preserved = history / "legacy-restore-preserved"
+                    if os.path.lexists(preserved):
+                        if (
+                            not stat.S_ISDIR(workspace.lstat().st_mode)
+                            or not stat.S_ISDIR(history.lstat().st_mode)
+                            or not stat.S_ISDIR(preserved.lstat().st_mode)
+                        ):
+                            raise OSError("Unsafe preserved directory")
+                        shutil.rmtree(preserved)
+                        _fsync_directory(history)
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="SQLite restore recovery state is unavailable") from exc
+
+    @contextlib.contextmanager
+    def with_activation_intent(self) -> Iterator[None]:
+        self._root.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(self._root / ".sqlite-history-activation.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        intent = self._root / ".sqlite-history-activation-intent.json"
+        temporary = self._root / f".activation-intent-{uuid4().hex}.tmp"
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise HTTPException(status_code=409, detail=restore_refusal_detail("runtime_history_cutover_in_progress")) from exc
+            try:
+                with temporary.open("x", encoding="utf-8") as output:
+                    json.dump({"version": 1}, output)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(temporary, intent)
+                _fsync_directory(self._root)
+                self._scan_legacy_recovery()
+                yield
+            finally:
+                temporary.unlink(missing_ok=True)
+                intent.unlink(missing_ok=True)
+                _fsync_directory(self._root)
+        finally:
+            os.close(lock_fd)
+
     def activate(self) -> dict[str, Any]:
         """Persist the v2 cutover; authentication is enforced by the route."""
+        if not self._active():
+            with self.with_activation_intent():
+                self.persist_activation()
+        self.schedule_maintenance()
+        return {"version": 2, "active": True, "capability": self.capability()}
+
+    def persist_activation(self) -> None:
+        """Persist activation while the caller owns the cutover intent."""
         path = self._activation_path
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")
@@ -97,14 +222,12 @@ class SqliteHistoryCoordinator:
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        _fsync_directory(path.parent)
+
+    def schedule_maintenance(self) -> None:
+        """Start maintenance on the coordinator's event loop if needed."""
         if self._started and (self._maintenance_task is None or self._maintenance_task.done()):
             self._maintenance_task = asyncio.get_running_loop().create_task(self._maintenance_loop(), name="sqlite-history-maintenance")
-        return {"version": 2, "active": True, "capability": self.capability()}
 
     def _default_history_factory(self) -> Any:
         from . import service as history_module
@@ -144,6 +267,20 @@ class SqliteHistoryCoordinator:
     async def start(self) -> None:
         if self._started:
             return
+        self._root.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(self._root / ".sqlite-history-activation.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                for intent in (self._root / ".sqlite-history-activation-intent.json", self._activation_path.parent / "activation-intent.json"):
+                    if os.path.lexists(intent):
+                        intent.unlink()
+                        _fsync_directory(intent.parent)
+        finally:
+            os.close(lock_fd)
         self._started = True
         await self.sqlite_history_bootstrap_manager().start()
         # Transfer journals can restore the activation marker and repository.

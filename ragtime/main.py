@@ -26,7 +26,6 @@ from urllib.parse import quote, urlencode
 from dotenv import load_dotenv
 from fastapi import FastAPI, Form, HTTPException, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -137,6 +136,10 @@ from ragtime.userspace.agent_routes import (
 )
 from ragtime.userspace.development_credentials_routes import router as userspace_development_credentials_router
 from ragtime.userspace.development_routes import router as userspace_development_router
+from ragtime.userspace.development_skill_pack_routes import router as userspace_development_skill_pack_router
+from ragtime.userspace.development_transfer import get_transfer_service
+from ragtime.userspace.development_transfer_routes import TransferCORSMiddleware
+from ragtime.userspace.development_transfer_routes import router as userspace_development_transfer_router
 from ragtime.userspace.external_api_routes import router as userspace_external_api_router
 from ragtime.userspace.html_templates import render_share_unlock_prompt_html
 from ragtime.userspace.preview_host import PreviewHostDispatchMiddleware
@@ -191,6 +194,12 @@ async def _auth_cleanup_loop() -> None:
             raise
         except Exception:
             logger.exception("Expired auth record cleanup failed")
+        try:
+            await get_transfer_service().cleanup_expired()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Expired transfer cleanup failed")
         await asyncio.sleep(_AUTH_CLEANUP_INTERVAL_SECONDS)
 
 
@@ -344,6 +353,10 @@ async def lifespan(app: FastAPI):
 
     # Remove expired chat attachment uploads left from previous sessions
     await cleanup_expired_chat_attachments()
+    try:
+        await get_transfer_service().cleanup_expired()
+    except Exception:
+        logger.exception("Initial transfer cleanup failed")
     try:
         await cleanup_expired_artifacts()
     except Exception:
@@ -500,6 +513,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
             "cookie",
             "x-api-key",
             "proxy-authorization",
+            "x-ragtime-transfer-grant",
         }
         safe_headers = {k: ("***" if k.lower() in _sensitive_header_keys else v) for k, v in request.headers.items()}
         logger.debug(f"Request body (debug): {body_str}")
@@ -548,7 +562,7 @@ else:
 
 app.add_middleware(OAuthTokenRateLimitMiddleware)
 app.add_middleware(
-    CORSMiddleware,
+    TransferCORSMiddleware,
     allow_origins=origins,
     allow_credentials=True,
     allow_methods=["*"],
@@ -614,6 +628,8 @@ app.include_router(sqlite_history_router)
 app.include_router(userspace_external_api_router)
 app.include_router(userspace_runtime_router)
 app.include_router(userspace_development_router)
+app.include_router(userspace_development_skill_pack_router)
+app.include_router(userspace_development_transfer_router)
 app.include_router(userspace_development_credentials_router)
 app.include_router(agent_router)  # Public workspace agent surface at /agent/w/{token}
 app.include_router(agent_management_router)  # Agent access management under /indexes/userspace

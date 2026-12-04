@@ -35,9 +35,18 @@ from ragtime.core.runtime_manager_client import runtime_manager_enabled, runtime
 from ragtime.userspace import sqlite_history_confinement
 from ragtime.userspace.sqlite_capture_admission import capture_request_admission, run_admitted_subprocess
 from ragtime.userspace.sqlite_runtime import (
+    LegacyRestoreReceiptError,
+    _receipt_path,
+    _sqlite_workspace_operation,
     assert_sqlite_workspace_maintenance_held,
+    clear_legacy_restore_receipt,
+    close_legacy_restore_git,
+    disk_history_cutover_in_progress,
+    publish_legacy_restore_receipt,
+    read_legacy_restore_receipt,
     read_marker,
     recover_sqlite_workspace_maintenance,
+    restore_refusal_detail,
     run_sqlite_blocking,
     sqlite_workspace_access,
     sqlite_workspace_operation_active,
@@ -178,6 +187,8 @@ class SqliteHistoryService:
         if not runtime_manager_enabled():
             if previously_active:
                 raise HTTPException(status_code=503, detail="Runtime SQLite history must be available after activation")
+            if await run_sqlite_blocking(disk_history_cutover_in_progress):
+                raise HTTPException(status_code=409, detail=restore_refusal_detail("cutover"))
             return False
         try:
             response = await cls._runtime_history_request("GET", "/sqlite-history/activation")
@@ -186,6 +197,8 @@ class SqliteHistoryService:
             # handoff is inactive.  In particular, a restarted controller must
             # not resume a local writer while an active runtime is unreachable.
             raise
+        if response.get("state") == "activating":
+            raise HTTPException(status_code=409, detail=restore_refusal_detail("cutover"))
         if response.get("active") is False:
             if previously_active:
                 raise HTTPException(status_code=503, detail="Runtime SQLite history activation cannot be downgraded")
@@ -212,6 +225,19 @@ class SqliteHistoryService:
             finally:
                 Path(name).unlink(missing_ok=True)
         return True
+
+    @classmethod
+    async def runtime_history_cutover_in_progress(cls) -> bool:
+        if not runtime_manager_enabled():
+            return await run_sqlite_blocking(disk_history_cutover_in_progress)
+        try:
+            response = await cls._runtime_history_request("GET", "/sqlite-history/activation")
+        except HTTPException as exc:
+            raise HTTPException(status_code=503, detail=restore_refusal_detail("receipt")) from exc
+        state = response.get("state")
+        if not isinstance(state, str) or state not in {"inactive", "activating", "active"}:
+            raise HTTPException(status_code=503, detail=restore_refusal_detail("receipt"))
+        return state != "inactive" or response.get("active") is True
 
     @staticmethod
     async def _runtime_history_request(method: str, path: str, *, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -433,6 +459,26 @@ class SqliteHistoryService:
         return await run_sqlite_blocking(read)
 
     async def interrupted_maintenance(self, workspace_id: str) -> dict[str, Any] | None:
+        try:
+            receipt = await run_sqlite_blocking(read_legacy_restore_receipt, workspace_id)
+        except LegacyRestoreReceiptError:
+            return {
+                "state": "invalid",
+                "operation_id": "unknown",
+                "detail": "SQLite restore recovery receipt is invalid",
+                "can_complete": False,
+                "can_abort": False,
+            }
+        if receipt is not None:
+            if await sqlite_workspace_operation_active(workspace_id):
+                return {"state": "active", "operation_id": None, "detail": "SQLite workspace operation is active", "can_complete": False, "can_abort": False}
+            return {
+                "state": "interrupted",
+                "operation_id": receipt.lease_id,
+                "detail": "SQLite restore requires verified recovery",
+                "can_complete": False,
+                "can_abort": True,
+            }
         if await self.runtime_history_active():
             response = await self._runtime_history_request("GET", f"/workspaces/{self._runtime_workspace_path(workspace_id)}/sqlite-history")
             value = response.get("interrupted_maintenance")
@@ -1884,13 +1930,8 @@ class SqliteHistoryService:
         release.  The opposite action against a terminal operation is rejected.
         This intentionally does not infer completion from elapsed time.
         """
-        if await self.runtime_history_active():
-            return await self._runtime_history_request(
-                "POST",
-                f"/workspaces/{self._runtime_workspace_path(workspace_id)}/sqlite-history/recover/{quote(operation_id, safe='')}",
-                payload={"action": action},
-            )
-        root = self._root(workspace_id)
+        files_dir = self._files_dir_for_workspace(workspace_id)
+        root = self._root(workspace_id) if os.path.lexists(files_dir) else _receipt_path(workspace_id).parent
         marker = root / "sqlite-maintenance-intent.json"
 
         # Read marker BEFORE acquiring catalog lock to avoid lock inversion.
@@ -1935,10 +1976,26 @@ class SqliteHistoryService:
                     return _terminal_result(operation)
                 return None
 
-        replay = await run_sqlite_blocking(terminal_replay)
-        if replay is not None:
-            return replay
-        if marker_payload is None or not marker_lease_id:
+        if marker_payload is None or marker_payload.get("origin") == "runtime":
+            if _receipt_path(workspace_id).parent.parent.is_dir():
+                async with _sqlite_workspace_operation(workspace_id, exclusive=True, nonblocking=True):
+                    try:
+                        if await run_sqlite_blocking(read_legacy_restore_receipt, workspace_id) is not None:
+                            raise HTTPException(status_code=409, detail=restore_refusal_detail("receipt"))
+                    except LegacyRestoreReceiptError as exc:
+                        raise HTTPException(status_code=409, detail=restore_refusal_detail("receipt")) from exc
+                    if await run_sqlite_blocking(read_marker_safely) != marker_payload:
+                        raise HTTPException(status_code=409, detail=restore_refusal_detail("receipt"))
+            if await self.runtime_history_active():
+                return await self._runtime_history_request(
+                    "POST",
+                    f"/workspaces/{self._runtime_workspace_path(workspace_id)}/sqlite-history/recover/{quote(operation_id, safe='')}",
+                    payload={"action": action},
+                )
+            if marker_payload is None:
+                replay = await run_sqlite_blocking(terminal_replay)
+                if replay is not None:
+                    return replay
             raise HTTPException(status_code=409, detail="SQLite maintenance fence cannot be verified")
 
         def recover_receipt() -> tuple[str, dict[str, Any]]:
@@ -2030,8 +2087,36 @@ class SqliteHistoryService:
         # context takes the exclusive non-blocking operation flock and verifies
         # that marker again before *any* receipt mutation/publication.
         async with sqlite_workspace_recovery(workspace_id, marker_lease_id):
+            marker_payload = await run_sqlite_blocking(read_marker_safely)
+            if marker_payload is None or marker_payload.get("lease_id") != marker_lease_id:
+                raise HTTPException(status_code=409, detail="SQLite maintenance fence cannot be verified")
+            try:
+                legacy_receipt = await run_sqlite_blocking(read_legacy_restore_receipt, workspace_id)
+            except LegacyRestoreReceiptError as exc:
+                raise HTTPException(status_code=409, detail=restore_refusal_detail("receipt")) from exc
+            if legacy_receipt is not None:
+                if action != "abort" or operation_id != legacy_receipt.lease_id or marker_lease_id != legacy_receipt.lease_id:
+                    raise HTTPException(status_code=409, detail=restore_refusal_detail("receipt"))
+                if marker_payload.get("origin") == "online":
+                    try:
+                        # Compose stops the old runtime container before routing
+                        # recovery to a new instance with no admitted Git.
+                        await close_legacy_restore_git(workspace_id, marker_lease_id, container_instance=legacy_receipt.container_instance)
+                    except HTTPException as exc:
+                        raise HTTPException(status_code=409, detail=restore_refusal_detail("drain")) from exc
+                try:
+                    async with sqlite_workspace_access(workspace_id, maintenance=True, recovery_receipt=legacy_receipt) as files:
+                        await run_sqlite_blocking(publish_legacy_restore_receipt, legacy_receipt, files)
+                        await run_sqlite_blocking(clear_legacy_restore_receipt, legacy_receipt)
+                except LegacyRestoreReceiptError as exc:
+                    raise HTTPException(status_code=409, detail=restore_refusal_detail("receipt")) from exc
+                await recover_sqlite_workspace_maintenance(workspace_id, marker_lease_id, action="abort")
+                return {"operation_id": operation_id, "status": "aborted", "restored_backup_id": None, "safety_backup_id": None, "runtime_stopped": True}
             lease_id, result = await run_sqlite_blocking(recover_receipt)
             if lease_id:
+                if action == "abort" and operation_id == marker_lease_id and marker_payload.get("origin") == "online":
+                    # Git requires a durable receipt, and receipt removal follows drain and publication.
+                    await close_legacy_restore_git(workspace_id, marker_lease_id, receiptless_recovery=True)
                 await recover_sqlite_workspace_maintenance(workspace_id, lease_id, action=action)
             return result
 

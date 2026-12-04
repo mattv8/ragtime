@@ -32,6 +32,7 @@ class ManagerSession:
     bridge_credential: RuntimeBridgeCredentialMetadata | None
     updated_at: datetime
     lease_expires_at: datetime
+    file_authority: str | None = None
 
 
 class StartSessionRequest(BaseModel):
@@ -135,8 +136,19 @@ class _BaseSessionFields(BaseModel):
     updated_at: datetime = Field(description="Session update time")
 
 
+FILE_AUTHORITY_SAVED = "saved"
+
+
+def file_authority_changed_detail() -> dict[str, str]:
+    return {"code": "file_authority_changed", "message": "Workspace file authority changed; retry against the current tree"}
+
+
 class RuntimeSessionResponse(_BaseSessionFields):
     provider_session_id: str = Field(description="Runtime provider session identifier")
+    file_authority: str | None = Field(
+        default=None,
+        description="Opaque live workspace file tree generation observed from the worker",
+    )
 
 
 class WorkerStartSessionRequest(BaseModel):
@@ -161,6 +173,7 @@ class WorkerStartSessionRequest(BaseModel):
 
 class WorkerSessionResponse(_BaseSessionFields):
     worker_session_id: str = Field(description="Worker-local session id")
+    file_authority: str | None = Field(default=None, description="Opaque live workspace file tree generation")
 
 
 class RuntimePtyUrlResponse(BaseModel):
@@ -193,6 +206,8 @@ class RuntimeFileDeleteRequest(BaseModel):
 class RuntimeFileMoveRequest(BaseModel):
     old_path: str = Field(min_length=1, description="Existing workspace-relative path")
     new_path: str = Field(min_length=1, description="New workspace-relative path")
+    expected_content_hash: str | None = None
+    require_content_hash: bool = False
 
 
 class RuntimeContentProbeRequest(BaseModel):
@@ -578,6 +593,10 @@ class RuntimeWorkspaceGitCommandRequest(BaseModel):
         default=None,
         description="Trusted guarded SQLite-history restore operation authorizing this Git command",
     )
+    legacy_maintenance_lease_id: str | None = Field(
+        default=None,
+        description="Trusted legacy SQLite maintenance lease authorizing this Git command",
+    )
 
 
 class RuntimeWorkspaceGitCommandResponse(BaseModel):
@@ -609,6 +628,10 @@ class RuntimeManagerHealthResponse(BaseModel):
     active_sessions: int = Field(description="Active runtime session count")
     max_sessions: int = Field(description="Maximum concurrent sessions")
     sessions: list[ManagerSessionSummary] = Field(default_factory=list, description="Summary of active sessions")
+    metadata: dict[str, Any] | None = Field(
+        default=None,
+        description="Authenticated runtime capability metadata; null for unauthenticated liveness",
+    )
 
 
 class RuntimeManagerMaintenanceAcquireRequest(BaseModel):
@@ -658,6 +681,16 @@ class RuntimeWorkspaceMaintenanceResponse(BaseModel):
     authoritative_root: str = Field(description="Pinned authoritative workspace files root")
     sandbox_mode: str = Field(description="bind or chroot")
     maintenance: bool = Field(description="Whether the lease drains and blocks the workspace")
+    container_instance: str | None = Field(default=None, description="Runtime container generation, when available")
+
+
+class RuntimeLegacyGitDrainRequest(BaseModel):
+    container_instance: str | None = None
+
+
+class RuntimeLegacyGitDrainResponse(BaseModel):
+    drained: bool
+    lease_known: bool
 
 
 class WorkerHealthResponse(BaseModel):

@@ -496,6 +496,77 @@ textarea:focus {
    USER SPACE - Replit-style split layout
    ============================================================================= */
 
+/* Empty state */
+.userspace-empty-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm) var(--space-md);
+  margin: var(--space-sm) var(--space-md) 0;
+  padding: var(--space-md);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+}
+
+.userspace-empty-state-copy {
+  display: grid;
+  gap: var(--space-xs);
+  flex: 1 1 20rem;
+  min-width: 0;
+}
+
+.userspace-empty-state-title {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--color-text-primary);
+}
+
+.userspace-empty-state-copy p {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+}
+
+.userspace-empty-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.userspace-empty-state-error {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  padding: var(--space-sm);
+  border: 1px solid var(--color-error-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-error-light);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+}
+
+@media (max-width: 768px) {
+  .userspace-empty-state {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+  }
+
+  .userspace-empty-state-copy,
+  .userspace-empty-state-error {
+    flex: 0 0 auto;
+  }
+
+  .userspace-empty-state-actions .btn {
+    flex: 1 1 100%;
+  }
+}
+
 .userspace-layout {
   display: flex;
   flex-direction: column;
@@ -10928,6 +10999,32 @@ fieldset legend.legend-with-status .legend-divider {
 
 .userspace-connect-agent-card-meta {
   font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+}
+
+.userspace-connect-agent-status,
+.userspace-connect-agent-hint {
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+}
+
+.userspace-connect-agent-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.userspace-connect-agent-section > .error-message {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  padding: var(--space-sm);
+  border: 1px solid var(--color-error-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-error-light);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
 }
 
 .userspace-connect-agent-card-actions {
@@ -11016,6 +11113,22 @@ fieldset legend.legend-with-status .legend-divider {
   min-width: 0;
   max-width: 100%;
   padding: var(--space-xs) 0;
+}
+
+.userspace-connect-agent-first-request {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.userspace-connect-agent-first-request code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@container (max-width: 28rem) {
+  .userspace-connect-agent-card-header {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
 
 .userspace-connect-agent-endpoint-label {

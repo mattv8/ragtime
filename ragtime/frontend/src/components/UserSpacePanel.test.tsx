@@ -240,8 +240,24 @@ vi.mock('./shared/ConnectYourAgentPanel', () => ({
   ),
 }));
 vi.mock('./shared/AccountCodingAgentConnectModal', () => ({
-  AccountCodingAgentConnectModal: ({ isOpen }: { isOpen: boolean }) =>
-    isOpen ? <div role="dialog" aria-label="Connect your account agent" /> : null,
+  AccountCodingAgentConnectModal: ({
+    isOpen,
+    onClose,
+  }: {
+    isOpen: boolean;
+    onClose: () => void;
+  }) =>
+    isOpen ? (
+      <div
+        role="dialog"
+        aria-label="Connect your account agent"
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') onClose();
+        }}
+      >
+        <button type="button">Close</button>
+      </div>
+    ) : null,
 }));
 vi.mock('./shared/ShareLinkModal', () => ({
   ShareLinkModal: (props: {
@@ -308,7 +324,20 @@ vi.mock('./WorkspaceScmWizard', () => ({
     </div>
   ),
 }));
-vi.mock('./shared/AdminWorkspaceModal', () => ({ default: () => null }));
+vi.mock('./shared/AdminWorkspaceModal', () => ({
+  default: ({
+    onSelectWorkspace,
+    onWorkspaceDeleted,
+  }: {
+    onSelectWorkspace: (workspace: typeof WORKSPACE) => void;
+    onWorkspaceDeleted: (id: string) => void;
+  }) => (
+    <div>
+      <button onClick={() => onSelectWorkspace(WORKSPACE)}>Select admin workspace</button>
+      <button onClick={() => onWorkspaceDeleted(WORKSPACE.id)}>Delete admin workspace</button>
+    </div>
+  ),
+}));
 vi.mock('./shared/AgentAccessButton', () => ({
   AgentAccessButton: forwardRef<HTMLButtonElement, { onClick: () => void; title: string }>(
     ({ onClick, title }, ref) => (
@@ -1128,7 +1157,7 @@ describe('UserSpacePanel workspace tool descriptions', () => {
     expect(screen.queryByTestId('connect-your-agent')).toBeNull();
 
     const manageAgentAccessButton = document.querySelector(
-      '[title="Manage cross-workspace agent access"]',
+      '[title="Agent access and coding agent setup"]',
     );
     expect(manageAgentAccessButton).not.toBeNull();
     await act(async () => {
@@ -1168,7 +1197,7 @@ describe('UserSpacePanel workspace tool descriptions', () => {
     expect(screen.queryByRole('button', { name: 'Dismiss agent setup' })).toBeNull();
     await waitFor(() => {
       expect(document.activeElement).toBe(
-        screen.getByRole('button', { name: 'Manage cross-workspace agent access' }),
+        screen.getByRole('button', { name: 'Agent access and coding agent setup' }),
       );
     });
 
@@ -1215,20 +1244,57 @@ describe('UserSpacePanel workspace tool descriptions', () => {
     previewApiMock.listUserSpaceWorkspaces.mockResolvedValue({ items: [], total: 0 });
     render(<UserSpacePanel currentUser={{ ...CURRENT_USER }} />);
 
-    const emptyState = await screen.findByRole('region', { name: 'Connect your account agent' });
+    const emptyState = await screen.findByRole('region', { name: 'No workspaces yet' });
     expect(screen.getAllByRole('button', { name: 'Connect account agent' })).toHaveLength(1);
-    await user.click(within(emptyState).getByRole('button', { name: 'Connect account agent' }));
+    const cta = within(emptyState).getByRole('button', { name: 'Connect account agent' });
+    expect(cta.className).toContain('btn-primary');
+    await user.click(cta);
 
     expect(screen.getByRole('dialog', { name: 'Connect your account agent' })).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(document.activeElement).toBe(cta));
   });
 
   it('opens account agent setup from the active-workspace toolbar', async () => {
     const user = userEvent.setup();
     render(<UserSpacePanel currentUser={{ ...CURRENT_USER }} />);
 
-    await user.click(await screen.findByRole('button', { name: 'Connect account agent' }));
+    const trigger = await screen.findByRole('button', { name: 'Connect account agent' });
+    expect(trigger.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(trigger.title).toContain('Account-wide');
+    await user.click(trigger);
 
     expect(screen.getByRole('dialog', { name: 'Connect your account agent' })).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+  });
+
+  it('keeps account setup available and retries a failed workspace list', async () => {
+    previewApiMock.listUserSpaceWorkspaces.mockRejectedValueOnce(new Error('List unavailable'));
+    previewApiMock.listUserSpaceWorkspaces.mockResolvedValue({ items: [], total: 0 });
+    render(<UserSpacePanel currentUser={{ ...CURRENT_USER }} />);
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.getByRole('button', { name: 'Connect account agent' })).toBeTruthy();
+    await userEvent.click(retry);
+    await waitFor(() => expect(previewApiMock.listUserSpaceWorkspaces).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: 'Connect account agent' }),
+      ),
+    );
+  });
+
+  it('does not retain a list error after a workspace is added and removed', async () => {
+    previewApiMock.listUserSpaceWorkspaces.mockRejectedValue(new Error('List unavailable'));
+    render(<UserSpacePanel currentUser={{ ...CURRENT_USER }} />);
+    await screen.findByRole('button', { name: 'Retry' });
+    previewApiMock.listUserSpaceWorkspaces.mockImplementation(() => new Promise(() => {}));
+    await userEvent.click(screen.getByTitle('Manage all workspaces (Admin)'));
+    await userEvent.click(screen.getByRole('button', { name: 'Select admin workspace' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Delete admin workspace' }));
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
   it('returns a rail-opened modal to Workspace Grants for an ordinary toolbar open', async () => {
@@ -1238,7 +1304,7 @@ describe('UserSpacePanel workspace tool descriptions', () => {
     expect(screen.getByTestId('agent-access-modal').dataset.openRequest).toBe('coding-agent-setup');
 
     await userEvent.click(
-      screen.getByRole('button', { name: 'Manage cross-workspace agent access' }),
+      screen.getByRole('button', { name: 'Agent access and coding agent setup' }),
     );
     await waitFor(() => {
       expect(screen.getByTestId('agent-access-modal').dataset.openRequest).toBe('');
@@ -1257,12 +1323,12 @@ describe('UserSpacePanel workspace tool descriptions', () => {
 
     await waitFor(() => {
       expect(
-        document.querySelector('[title="Manage cross-workspace agent access"]'),
+        document.querySelector('[title="Agent access and coding agent setup"]'),
       ).not.toBeNull();
     });
     await act(async () => {
       (
-        document.querySelector('[title="Manage cross-workspace agent access"]') as HTMLButtonElement
+        document.querySelector('[title="Agent access and coding agent setup"]') as HTMLButtonElement
       ).click();
     });
 
@@ -1389,7 +1455,7 @@ describe('UserSpacePanel workspace tool descriptions', () => {
     await renderPanelWithRuntimeOverlay(false);
 
     const manageAgentAccessButton = document.querySelector(
-      '[title="Manage cross-workspace agent access"]',
+      '[title="Agent access and coding agent setup"]',
     );
     const manageShareButton = document.querySelector('[title="Manage share link"]');
     expect(manageAgentAccessButton).not.toBeNull();

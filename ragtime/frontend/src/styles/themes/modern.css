@@ -192,6 +192,7 @@
 
   --color-border: #2b2b2b;
   --color-border-strong: #3c3c3c;
+  --color-control-border: #737373;
   --color-focus: #0078d4;
   --color-sash-hover: var(--color-focus);
 
@@ -295,6 +296,7 @@
 
   --color-border: #e5e5e5;
   --color-border-strong: #cecece;
+  --color-control-border: #858585;
   --color-focus: #005fb8;
   --color-sash-hover: var(--color-focus);
 
@@ -399,6 +401,7 @@
 
     --color-border: #e5e5e5;
     --color-border-strong: #cecece;
+    --color-control-border: #858585;
     --color-focus: #005fb8;
     --color-sash-hover: var(--color-focus);
 

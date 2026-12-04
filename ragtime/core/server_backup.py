@@ -1310,8 +1310,18 @@ def _runtime_history_export(destination: Path, *, include_repository_key: bool) 
     }
 
 
-def _runtime_history_import(bundle: Path, metadata: dict[str, object]) -> None:
-    """Ask runtime to validate and atomically activate an immutable bundle."""
+_RUNTIME_HISTORY_IMPORT_FAILED = "Runtime SQLite history import did not validate and activate"
+_RUNTIME_HISTORY_ACTIVATION_PENDING_MESSAGE = "Runtime SQLite history activation is still pending; restart the runtime to finish it."
+_RUNTIME_RESTORE_ACTIVATION_PENDING_MESSAGE = "Restore completed. Runtime SQLite history activation is still pending; restart the runtime to finish it."
+
+
+def _runtime_history_import(bundle: Path, metadata: dict[str, object]) -> str:
+    """Ask runtime to validate and atomically activate an immutable bundle.
+
+    Returns ``"completed"`` when activation finished, or ``"activation_pending"``
+    when the runtime history committed but activation still needs a restart.
+    The caller must not roll back in the pending case.
+    """
     if bundle.is_symlink() or not bundle.is_file():
         raise BackupValidationError("Backup archive contains an invalid runtime SQLite history bundle")
     endpoint = _runtime_history_endpoint()
@@ -1346,7 +1356,7 @@ def _runtime_history_import(bundle: Path, metadata: dict[str, object]) -> None:
         raise BackupValidationError("Runtime SQLite history import returned an invalid receipt")
     import_id = receipt["import_id"]
     deadline = time.monotonic() + 3600
-    while receipt.get("status") not in {"completed", "failed"}:
+    while not _runtime_history_receipt_is_terminal(receipt):
         if time.monotonic() >= deadline:
             raise BackupValidationError("Runtime SQLite history import did not complete in time")
         time.sleep(1)
@@ -1361,8 +1371,38 @@ def _runtime_history_import(bundle: Path, metadata: dict[str, object]) -> None:
                 receipt = json.loads(response.read().decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise BackupValidationError("Runtime SQLite history import returned an invalid receipt") from exc
-    if receipt.get("status") != "completed":
-        raise BackupValidationError("Runtime SQLite history import did not validate and activate")
+    status = receipt.get("status")
+    if status == "completed":
+        return "completed"
+    if status == "recovery_pending" and receipt.get("commit_state") == "committed":
+        return "activation_pending"
+    message = _runtime_history_receipt_message(receipt)
+    if message is not None:
+        raise BackupValidationError(f"{_RUNTIME_HISTORY_IMPORT_FAILED}: {message}")
+    raise BackupValidationError(_RUNTIME_HISTORY_IMPORT_FAILED)
+
+
+def _runtime_history_receipt_is_terminal(receipt: dict[str, object]) -> bool:
+    """Only a proved commit is terminal among pending receipts.
+
+    ``recovery_pending`` with any commit state other than ``committed`` (unknown,
+    missing) is non-terminal: the poller keeps waiting until its deadline, so the
+    outer restore never treats an unresolved import as committed.
+    """
+    status = receipt.get("status")
+    if status in {"completed", "failed", "rollback_pending"}:
+        return True
+    return status == "recovery_pending" and receipt.get("commit_state") == "committed"
+
+
+def _runtime_history_receipt_message(receipt: dict[str, object]) -> str | None:
+    error = receipt.get("error")
+    if isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"]:
+        return error["message"]
+    message = receipt.get("message")
+    if isinstance(message, str) and message:
+        return message
+    return None
 
 
 def _stream_sha256(path: Path) -> tuple[int, str]:
@@ -1876,10 +1916,17 @@ def restore_backup(options: RestoreOptions, progress: Optional[ProgressCallback]
 
                 if runtime_history_bundle is not None:
                     _emit_progress(progress, "sqlite_history_import_start", progress=98, message="Validating and activating runtime SQLite history")
-                    _runtime_history_import(*runtime_history_bundle)
-                    _emit_progress(progress, "sqlite_history_import_complete", progress=99, message="Runtime SQLite history activated")
+                    # A pending activation is a committed runtime import: never roll back across it.
+                    if _runtime_history_import(*runtime_history_bundle) == "activation_pending":
+                        _emit_progress(progress, "sqlite_history_import_complete", progress=99, message=_RUNTIME_HISTORY_ACTIVATION_PENDING_MESSAGE)
+                        final_message = _RUNTIME_RESTORE_ACTIVATION_PENDING_MESSAGE
+                    else:
+                        _emit_progress(progress, "sqlite_history_import_complete", progress=99, message="Runtime SQLite history activated")
+                        final_message = "Restore completed"
+                else:
+                    final_message = "Restore completed"
 
-                _emit_progress(progress, "complete", progress=100, message="Restore completed", scope=restore_scope.value)
+                _emit_progress(progress, "complete", progress=100, message=final_message, scope=restore_scope.value)
                 if options.scope_override is not None:
                     manifest.scope = options.scope_override
                 return manifest

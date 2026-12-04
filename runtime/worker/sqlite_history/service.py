@@ -50,6 +50,7 @@ from runtime.core.sqlite_workspace_state import (
 )
 from runtime.worker import mount_sync_launcher
 
+from .coordinator import restore_refusal_detail
 from .models import ResticArtifact
 from .storage import held_repository_fds
 
@@ -277,7 +278,10 @@ async def sqlite_workspace_recovery(workspace_id: str, lease_id: str) -> AsyncIt
     if context is None:
         raise RuntimeError("Runtime SQLite history context is not installed")
     with workspace_operation(context.root, workspace_id, exclusive=True, nonblocking=True):
-        marker = read_marker(context.history_root(workspace_id) / MARKER_NAME)
+        root = context.history_root(workspace_id)
+        marker = read_marker(root / MARKER_NAME)
+        if os.path.lexists(root / "legacy-restore-recovery.json") or (marker is not None and marker.get("origin") != "runtime"):
+            raise HTTPException(status_code=409, detail=restore_refusal_detail("legacy_maintenance_active"))
         if marker is None or marker.get("lease_id") != lease_id:
             raise HTTPException(status_code=423, detail="SQLite maintenance marker ownership was lost")
         yield

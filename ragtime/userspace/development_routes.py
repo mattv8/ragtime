@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from ragtime.content_protection.external import authorize_external_content, public_error_detail
@@ -13,6 +14,23 @@ from ragtime.userspace.development_bootstrap import build_bootstrap_manifest, ge
 from ragtime.userspace.development_service import development_service
 
 router = APIRouter(prefix="/indexes/userspace/development/workspaces/{workspace_id}", tags=["User Space Development"])
+_MCP_ONLY_OPERATIONS = frozenset({"files_export", "transfer_stage_create"})
+
+
+def _http_operations(operations: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result = []
+    for item in operations:
+        if item["name"] in _MCP_ONLY_OPERATIONS:
+            continue
+        if item["name"] == "files_apply":
+            item = deepcopy(item)
+            item["description"] = "Apply a strict inline batch of file writes, patches, deletes and moves."
+            schema = item["input_schema"]
+            schema["properties"].pop("staged_id", None)
+            schema.pop("oneOf", None)
+            schema["required"] = ["changes"]
+        result.append(item)
+    return result
 
 
 class DevelopmentOperationRequest(BaseModel):
@@ -26,7 +44,8 @@ async def get_context(workspace_id: str, principal: DevelopmentPrincipal = Depen
 
 @router.get("/operations")
 async def get_operations(workspace_id: str, principal: DevelopmentPrincipal = Depends(resolve_development_principal)) -> dict[str, Any]:
-    return {"operations": await development_service.list_authorized_operations(principal, workspace_id)}
+    operations = await development_service.list_authorized_operations(principal, workspace_id)
+    return {"operations": _http_operations(operations)}
 
 
 @router.get("/bootstrap")
@@ -54,8 +73,6 @@ async def get_bootstrap(workspace_id: str, request: Request, principal: Developm
         return result
     except Exception as exc:
         if hasattr(exc, "public_detail"):
-            from fastapi import HTTPException
-
             raise HTTPException(status_code=403, detail=public_error_detail(exc)) from exc
         raise
 
@@ -86,8 +103,6 @@ async def get_bootstrap_file(
         )
     except Exception as exc:
         if hasattr(exc, "public_detail"):
-            from fastapi import HTTPException
-
             raise HTTPException(status_code=403, detail=public_error_detail(exc)) from exc
         raise
     return Response(
@@ -101,4 +116,12 @@ async def get_bootstrap_file(
 async def execute_operation(
     workspace_id: str, operation: str, body: DevelopmentOperationRequest, principal: DevelopmentPrincipal = Depends(resolve_development_principal)
 ) -> Any:
-    return await development_service.execute(principal, workspace_id, operation, body.arguments)
+    if operation in _MCP_ONLY_OPERATIONS or (operation == "files_apply" and "staged_id" in body.arguments):
+        raise HTTPException(status_code=403, detail={"code": "operation_not_allowed"})
+    target = body.arguments.get("operation")
+    if operation == "operation_describe" and isinstance(target, str) and target in _MCP_ONLY_OPERATIONS:
+        raise HTTPException(status_code=403, detail={"code": "operation_not_allowed"})
+    result = await development_service.execute(principal, workspace_id, operation, body.arguments)
+    if operation == "operation_describe":
+        return _http_operations([result])[0]
+    return result

@@ -4,6 +4,7 @@ import asyncio
 import functools
 import unittest
 from types import SimpleNamespace
+from typing import cast
 from unittest import mock
 
 import httpx
@@ -46,6 +47,127 @@ class RuntimeManagerClientTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         await runtime_manager_client.close_runtime_manager_client()
         self.addAsyncCleanup(runtime_manager_client.close_runtime_manager_client)
+
+    async def test_only_session_lookup_misses_are_stale(self) -> None:
+        cases = [
+            (404, {"detail": "Runtime session not found"}, "/sessions/abc", True),
+            (404, {"detail": {"code": "runtime_manager_session_not_found"}}, "/sessions/abc", True),
+            (404, {"detail": "Worker session not found"}, "/sessions/abc/fs/a", True),
+            (404, {"detail": {"code": "runtime_worker_session_not_found"}}, "/sessions/abc/exec-jobs/x", True),
+            (404, {"detail": "Worker session not found"}, "/sessions/abc/exec-jobs/x?cursor=0&limit=10", True),
+            (404, {"detail": "Not Found"}, "/sessions/abc", False),
+            (404, {"detail": "Runtime session not found"}, "/workspaces/abc/files", False),
+            (503, {"detail": "Runtime session not found (404)"}, "/sessions/abc", False),
+            (404, {"detail": "Runtime session not found"}, "/sessions/abc/unknown", False),
+        ]
+        for status, body, path, stale in cases:
+            with self.subTest(status=status, body=body, path=path):
+                await runtime_manager_client.close_runtime_manager_client()
+                client = _FakeClient([httpx.Response(status, json=body)])
+                with (
+                    mock.patch.object(runtime_manager_client, "settings", _settings(userspace_runtime_manager_retry_attempts=1)),
+                    mock.patch.object(runtime_manager_client.httpx, "AsyncClient", return_value=client),
+                ):
+                    with self.assertRaises(HTTPException) as raised:
+                        await runtime_manager_client.runtime_manager_request("GET", path, classify_session_and_job_misses=True)
+                self.assertEqual(raised.exception.status_code, 409 if stale else 502)
+                if stale:
+                    detail = cast(object, raised.exception.detail)
+                    assert isinstance(detail, dict)
+                    self.assertEqual(detail["code"], "runtime_session_stale")
+                    self.assertFalse(hasattr(raised.exception, "public_detail"))
+
+    async def test_missing_exec_job_is_exec_job_not_found(self) -> None:
+        client = _FakeClient([httpx.Response(404, json={"detail": "Execution job not found"})])
+        with (
+            mock.patch.object(runtime_manager_client, "settings", _settings()),
+            mock.patch.object(runtime_manager_client.httpx, "AsyncClient", return_value=client),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await runtime_manager_client.runtime_manager_request("GET", "/sessions/abc/exec-jobs/x", classify_session_and_job_misses=True)
+        self.assertEqual(raised.exception.status_code, 404)
+        detail = cast(object, raised.exception.detail)
+        assert isinstance(detail, dict)
+        self.assertEqual(detail["code"], "exec_job_not_found")
+        self.assertNotIn("hint", detail)
+        self.assertNotIn("next_operation", detail)
+
+    async def test_job_miss_classification_requires_exact_status_route_and_detail(self) -> None:
+        for status, body, path in (
+            (404, {"detail": "Not Found"}, "/sessions/abc/exec-jobs/x"),
+            (503, {"detail": "Execution job not found"}, "/sessions/abc/exec-jobs/x"),
+            (404, {"detail": "Execution job not found"}, "/sessions/abc/fs/a"),
+        ):
+            with self.subTest(status=status, path=path):
+                await runtime_manager_client.close_runtime_manager_client()
+                client = _FakeClient([httpx.Response(status, json=body)])
+                with (
+                    mock.patch.object(runtime_manager_client, "settings", _settings(userspace_runtime_manager_retry_attempts=1)),
+                    mock.patch.object(runtime_manager_client.httpx, "AsyncClient", return_value=client),
+                    self.assertRaises(runtime_manager_client.RuntimeManagerFailure) as raised,
+                ):
+                    await runtime_manager_client.runtime_manager_request("GET", path, classify_session_and_job_misses=True)
+                self.assertEqual(raised.exception.status_code, 502)
+
+    async def test_start_missing_is_not_stale_or_retried(self) -> None:
+        client = _FakeClient([httpx.Response(404, json={"detail": "Runtime session not found"})])
+        with (
+            mock.patch.object(runtime_manager_client, "settings", _settings()),
+            mock.patch.object(runtime_manager_client.httpx, "AsyncClient", return_value=client),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await runtime_manager_client.runtime_manager_request("POST", "/sessions/start", retry_safe=False, classify_session_and_job_misses=True)
+        self.assertNotIsInstance(raised.exception, runtime_manager_client.RuntimeSessionStale)
+        self.assertEqual(raised.exception.status_code, 502)
+        self.assertEqual(len(client.requests), 1)
+        self.assertFalse(runtime_manager_client._is_session_operation("POST", "/sessions/provider"))
+        self.assertFalse(runtime_manager_client._is_session_operation("GET", "/sessions/provider/exec"))
+        self.assertFalse(runtime_manager_client._is_session_operation("GET", "/sessions/start"))
+
+    async def test_shared_client_preserves_legacy_chat_error(self) -> None:
+        client = _FakeClient([httpx.Response(404, json={"detail": "Runtime session not found"})])
+        with (
+            mock.patch.object(runtime_manager_client, "settings", _settings()),
+            mock.patch.object(runtime_manager_client.httpx, "AsyncClient", return_value=client),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                await runtime_manager_client.runtime_manager_request("POST", "/sessions/provider/exec")
+        self.assertEqual(raised.exception.status_code, 502)
+        self.assertIn("Runtime session not found", raised.exception.detail)
+        self.assertIn("(404)", raised.exception.detail)
+
+    async def test_chat_retries_exec_browse_and_pdf_with_transport_miss(self) -> None:
+        from ragtime.chat_runtime.service import ChatRuntimeService, _ChatDiagSession
+
+        for operation in ("exec", "external-browse", "pdf-read"):
+            with self.subTest(operation=operation):
+                calls = []
+
+                def respond(request: httpx.Request) -> httpx.Response:
+                    calls.append(request.url.path)
+                    if "/old/" in request.url.path:
+                        return httpx.Response(404, json={"detail": "Runtime session not found"})
+                    return httpx.Response(200, json={"ok": True})
+
+                service = ChatRuntimeService()
+                old = _ChatDiagSession(conversation_id="conv", workspace_id="workspace", provider_session_id="old", last_used_at=0)
+                new = _ChatDiagSession(conversation_id="conv", workspace_id="workspace", provider_session_id="new", last_used_at=0)
+                service._sessions["conv"] = old
+                async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                    with (
+                        mock.patch.object(service, "_enabled", return_value=True),
+                        mock.patch.object(service, "_ensure_session", new=mock.AsyncMock(side_effect=[old, new])),
+                        mock.patch.object(runtime_manager_client, "_acquire_runtime_manager_client", new=mock.AsyncMock(return_value=(None, client))),
+                        mock.patch.object(runtime_manager_client, "_release_runtime_manager_client", new=mock.AsyncMock()),
+                    ):
+                        result = await service._request_with_session_retry(
+                            conversation_id="conv",
+                            operation_name=operation,
+                            path_template=f"/sessions/{{provider_session_id}}/{operation}",
+                            json_payload={},
+                        )
+                self.assertEqual(result, {"ok": True})
+                self.assertEqual(calls, [f"/sessions/old/{operation}", f"/sessions/new/{operation}"])
 
     async def test_reuses_pool_and_resolves_token_for_each_request(self) -> None:
         configured_settings = _settings()

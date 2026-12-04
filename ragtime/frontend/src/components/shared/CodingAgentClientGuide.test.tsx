@@ -32,6 +32,26 @@ describe('CodingAgentClientGuide', () => {
     expect(screen.getAllByText(expected).length).toBeGreaterThan(0);
   });
 
+  it.each([
+    ['opencode', '.opencode/skills', '~/.config/opencode/skills'],
+    ['claude-code', '.claude/skills', '~/.claude/skills'],
+    ['codex', '.agents/skills', '~/.agents/skills'],
+  ] as const)('describes project and user skill locations for %s', (clientId, project, user) => {
+    const { container } = render(
+      <CodingAgentClientGuide
+        clientId={clientId}
+        mcpUrl="https://example.test/mcp"
+        workspaceId="workspace-1"
+      />,
+    );
+    const note = container.querySelector(
+      '[data-guide-note="skill-install-scope"][data-guide-note-tone="info"]',
+    );
+    expect(note?.textContent).toContain(project);
+    expect(note?.textContent).toContain(user);
+    expect(note?.textContent).toContain('may load the project copy first');
+  });
+
   it('provides OAuth MCP endpoint and safe verification for ChatGPT', () => {
     render(
       <CodingAgentClientGuide

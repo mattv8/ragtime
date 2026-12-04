@@ -75,6 +75,36 @@ afterEach(() => {
 });
 
 describe('AgentAccessModal', () => {
+  it('traps keyboard focus inside the open dialog', async () => {
+    const user = userEvent.setup();
+    renderModal();
+    const close = screen.getByRole('button', { name: 'Close agent access' });
+    await waitFor(() => expect(document.activeElement).toBe(close));
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: /^Close$/ }));
+    await user.tab();
+    expect(document.activeElement).toBe(close);
+  });
+
+  it('focuses the dialog when the close button is locked on opening', async () => {
+    render(
+      <AgentAccessModal
+        isOpen
+        onClose={vi.fn()}
+        sourceWorkspace={SOURCE_WORKSPACE}
+        availableWorkspaces={[]}
+        grants={[]}
+        onUpsert={vi.fn()}
+        onRevoke={vi.fn()}
+        loading
+      />,
+    );
+    expect(
+      (screen.getByRole('button', { name: 'Close agent access' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('dialog')));
+  });
+
   it('renders one combined help note, keeps existing-row labels and groups, and removes add-form permission controls', () => {
     renderModal({
       grants: [
@@ -281,6 +311,11 @@ describe('AgentAccessModal', () => {
       />,
     );
     expect(screen.getByRole('tablist', { name: 'Agent Access' })).toBeTruthy();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: 'Close agent access' }),
+      ),
+    );
     screen.getByRole('tab', { name: 'Workspace Grants' }).focus();
     await user.keyboard('{ArrowRight}');
     expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'Agent Collaboration' }));

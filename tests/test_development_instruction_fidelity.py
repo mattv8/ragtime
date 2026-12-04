@@ -1,10 +1,13 @@
 """Semantic canaries for externally delivered User Space guidance."""
 
 import unittest
+from pathlib import Path
 
 from ragtime.userspace.development_service import development_service
 from ragtime.userspace.instruction_bundle import build_instruction_bundle
 from ragtime.userspace.instruction_content import GUIDANCE_TOPIC_METADATA, build_external_guidance_documents
+
+README = Path(__file__).resolve().parents[1] / "README.md"
 
 
 class DevelopmentInstructionFidelityTests(unittest.TestCase):
@@ -30,6 +33,73 @@ class DevelopmentInstructionFidelityTests(unittest.TestCase):
         self.assertNotIn("create_html_component", documents["ui"])
         self.assertEqual(set(GUIDANCE_TOPIC_METADATA), set(documents))
         self.assertIn("Environment values are intentionally absent", documents["workspace"])
+        workspace = documents["workspace"].lower()
+        self.assertNotIn("do not skip validation or snapshot", workspace)
+        self.assertNotIn("then create a snapshot", workspace)
+        self.assertIn("only snapshot if authorized", workspace)
+        self.assertIn("configured scm push", workspace)
+
+    def test_external_guidance_states_transport_recovery_and_coordination_rules(self) -> None:
+        workspace = build_external_guidance_documents()["workspace"].lower()
+
+        for phrase in (
+            "`https_required`",
+            "do not follow redirects",
+            "only on `/mcp`",
+            "`file_authority_changed`",
+            "`exec_job_not_found`",
+            "`workspace_busy`",
+            "`already_exists`",
+            "`path_alias`",
+            "`path_overlap`",
+            "`observation_unavailable`",
+            "`context` is observational and unpinned",
+            "not coordinated across server processes",
+            "`exec_list`",
+            "overwrite",
+            "rotated",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase.lower(), workspace)
+        self.assertNotIn("enforced", workspace)
+        self.assertNotIn("restore_recovery_required", workspace)
+
+    @unittest.skipUnless(README.is_file(), "README.md is not copied into the CI test image")
+    def test_readme_byoh_section_documents_transport_and_coordination_limits(self) -> None:
+        text = README.read_text(encoding="utf-8")
+        section = text[text.index("##### Guidance, environment metadata, and runtime observation") : text.index("### Vector Store Abstraction")]
+
+        for phrase in (
+            "TLS is required for remote use",
+            "misconfiguration guard",
+            "`https_required`",
+            "is revoked",
+            "must not follow redirects",
+            "MCP-only",
+            "shared POSIX volume",
+            "Re-stage with `transfer_stage_create` or re-export with `files_export`",
+            "coordinated across server processes",
+            "not coordinated across server processes",
+            "`file_authority_changed`",
+            "`files_manifest`",
+            "`exec_job_not_found`",
+            "`workspace_busy`",
+            "`already_exists`",
+            "`path_alias`",
+            "`path_overlap`",
+            "observation_unavailable",
+            "unpinned",
+            "never removed",
+            "`mounted_path`",
+            "`file_write`",
+            "`exec_list`",
+            "overwrite",
+            "rotated",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, section)
+        self.assertNotIn("enforced", section.lower())
+        self.assertNotIn("restore_recovery_required", section)
 
     def test_persistence_lanes_have_independent_applicability(self) -> None:
         persistence = build_external_guidance_documents()["persistence"]

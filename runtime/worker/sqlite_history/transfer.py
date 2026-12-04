@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import tarfile
 import tempfile
 import threading
@@ -37,6 +38,15 @@ _MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024 * 1024
 _EXTRACTION_FREE_SPACE_MARGIN = 64 * 1024 * 1024
 _TERMINAL_STATUSES = frozenset({"completed", "failed"})
 _JOURNAL_VERSION = 1
+_PUBLIC_IMPORT_ERRORS = frozenset({"restore_recovery_required", "runtime_history_cutover_in_progress", "legacy_maintenance_active"})
+_RECOVERY_PENDING_MESSAGE = "Runtime SQLite history was imported, but activation didn't finish. Restart the runtime to finish activation."
+_ROLLBACK_PENDING_MESSAGE = "Runtime SQLite history import failed and its rollback didn't finish. Restart the runtime to finish rolling it back."
+
+
+class _ImportOutcomeError(OSError):
+    def __init__(self, committed: bool | None) -> None:
+        super().__init__("Runtime history import outcome requires recovery")
+        self.committed = committed
 
 
 class RuntimeHistoryTransfers:
@@ -81,8 +91,13 @@ class RuntimeHistoryTransfers:
         await asyncio.to_thread(self._recover_sync)
 
     def _require_recovered(self) -> None:
-        if os.path.lexists(self._journal_path()):
-            raise HTTPException(status_code=503, detail="Runtime history import recovery is required")
+        try:
+            os.lstat(self._journal_path())
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Runtime history import recovery is required") from exc
+        raise HTTPException(status_code=503, detail="Runtime history import recovery is required")
 
     async def shutdown(self) -> None:
         """Drain in-flight transfer tasks; never cancel a mutating install."""
@@ -112,27 +127,51 @@ class RuntimeHistoryTransfers:
         root = self._runtime_root()
         path = self._journal_path()
         path.with_suffix(".tmp").unlink(missing_ok=True)
-        if path.is_symlink() or not path.is_file():
+        try:
+            details = os.lstat(path)
+        except FileNotFoundError:
             return
+        if not stat.S_ISREG(details.st_mode):
+            raise RuntimeError("runtime history import journal is invalid")
         payload = json.loads(path.read_text(encoding="utf-8"))
         if (
             not isinstance(payload, dict)
             or payload.get("version") != _JOURNAL_VERSION
+            or not isinstance(payload.get("phase"), str)
             or payload.get("phase") not in {"installing", "committed"}
             or not isinstance(payload.get("actions"), list)
+            or ("activation_required" in payload and type(payload["activation_required"]) is not bool)
         ):
             raise RuntimeError("runtime history import journal is invalid")
         undo = [self._journal_action(root, entry) for entry in payload["actions"]]
-        with repository_gate(root, exclusive=True):
+        with repository_gate(root, exclusive=True), self._coordinator.with_activation_intent():
             if payload["phase"] == "committed":
-                self._cleanup_backups(undo)
-                self._clear_journal()
+                self._finalize_committed_import(payload, undo)
                 _logger.info("Finished committed history import cleanup for transfer %s", payload.get("transfer_id"))
             elif self._rollback_actions(undo):
+                transfer_id = payload.get("transfer_id")
+                if isinstance(transfer_id, str):
+                    self._write_receipt("imports", transfer_id, {"import_id": transfer_id, "status": "failed", "completed_at": self._now()})
                 self._clear_journal()
                 _logger.warning("Rolled back incomplete history import for transfer %s", payload.get("transfer_id"))
             else:
                 raise RuntimeError("runtime history import rollback is incomplete")
+
+    def _finalize_committed_import(self, payload: dict[str, Any], undo: list[tuple[Path, Path, bool]]) -> None:
+        if "activation_required" not in payload:
+            _logger.warning("Committed history import journal has no activation_required field; activation is not inferred")
+        elif payload["activation_required"] and not self._coordinator._active():
+            self._coordinator.persist_activation()
+        transfer_id = payload.get("transfer_id")
+        if isinstance(transfer_id, str):
+            try:
+                completed = self.import_receipt(transfer_id).get("status") == "completed"
+            except HTTPException:
+                completed = False
+            if not completed:
+                self._write_receipt("imports", transfer_id, {"import_id": transfer_id, "status": "completed", "completed_at": self._now()})
+        self._cleanup_backups(undo)
+        self._clear_journal()
 
     def _fail_orphaned_receipts(self) -> None:
         """Fail accepted receipts whose owner no longer holds the liveness flock.
@@ -158,6 +197,13 @@ class RuntimeHistoryTransfers:
                     continue
                 if not isinstance(receipt, dict) or receipt.get("status") in _TERMINAL_STATUSES:
                     continue
+                if kind == "imports":
+                    referenced = self._journal_references(entry.name)
+                    if referenced is None:
+                        _logger.warning("Cannot classify orphaned history import %s while journal is unavailable", entry.name)
+                        continue
+                    if referenced:
+                        continue
                 try:
                     lock_fd = self._acquire_transfer_lock(kind, entry.name)
                 except (BlockingIOError, OSError):
@@ -225,15 +271,39 @@ class RuntimeHistoryTransfers:
             self._remove_path(payload)
         if kind == "exports" and age >= export_age and payload.exists():
             self._remove_path(payload)
-        if age >= receipt_age and not payload.exists() and not self._journal_references(entry.name):
+        if age >= receipt_age and not payload.exists() and self._journal_references(entry.name) is False:
             self._remove_path(entry)
 
-    def _journal_references(self, transfer_id: str) -> bool:
+    def _journal_references(self, transfer_id: str) -> bool | None:
+        try:
+            details = os.lstat(self._journal_path())
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        if not stat.S_ISREG(details.st_mode):
+            return None
         try:
             payload = json.loads(self._journal_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return False
-        return isinstance(payload, dict) and payload.get("transfer_id") == transfer_id
+            return None
+        if (
+            not isinstance(payload, dict)
+            or payload.get("version") != _JOURNAL_VERSION
+            or not isinstance(payload.get("phase"), str)
+            or payload["phase"] not in {"installing", "committed"}
+            or not isinstance(payload.get("actions"), list)
+            or ("activation_required" in payload and type(payload["activation_required"]) is not bool)
+            or not isinstance(payload.get("transfer_id"), str)
+        ):
+            return None
+        try:
+            UUID(payload["transfer_id"])
+            for entry in payload["actions"]:
+                self._journal_action(self._runtime_root(), entry)
+        except (ValueError, RuntimeError):
+            return None
+        return bool(payload["transfer_id"] == transfer_id)
 
     # -- per-transfer liveness ----------------------------------------------
 
@@ -429,13 +499,63 @@ class RuntimeHistoryTransfers:
             try:
                 activate = await asyncio.to_thread(self._import_sync, transfer_id, metadata)
                 if activate:
-                    # Coordinator activation schedules maintenance and must run
-                    # on its owning asyncio loop, never the install worker.
-                    self._coordinator.activate()
-                self._write_receipt("imports", transfer_id, {"import_id": transfer_id, "status": "completed", "completed_at": self._now()})
-            except Exception:
-                _logger.exception("Import failed for %s", transfer_id)
-                self._write_receipt("imports", transfer_id, {"import_id": transfer_id, "status": "failed", "completed_at": self._now()})
+                    self._coordinator.schedule_maintenance()
+            except Exception as exc:
+                try:
+                    if self.import_receipt(transfer_id).get("status") == "completed":
+                        _logger.exception("Completed history import cleanup failed for %s", transfer_id)
+                        return
+                except HTTPException:
+                    pass
+                outcome = exc.committed if isinstance(exc, _ImportOutcomeError) else False
+                if outcome is True:
+                    try:
+                        await asyncio.to_thread(self._recover_import_journal)
+                        self._coordinator.schedule_maintenance()
+                    except Exception:
+                        try:
+                            completed = self.import_receipt(transfer_id).get("status") == "completed"
+                        except HTTPException:
+                            completed = False
+                        if completed:
+                            _logger.exception("Completed history import cleanup failed for %s", transfer_id)
+                        else:
+                            _logger.exception("Committed history import recovery is pending for %s", transfer_id)
+                            self._write_receipt(
+                                "imports",
+                                transfer_id,
+                                {"import_id": transfer_id, "status": "recovery_pending", "commit_state": "committed", "message": _RECOVERY_PENDING_MESSAGE},
+                            )
+                elif outcome is None:
+                    _logger.exception("History import outcome requires recovery for %s", transfer_id)
+                    try:
+                        journal = json.loads(self._journal_path().read_text(encoding="utf-8")) if self._journal_references(transfer_id) is True else None
+                        phase = journal.get("phase") if isinstance(journal, dict) and journal.get("transfer_id") == transfer_id else None
+                    except (OSError, ValueError):
+                        phase = None
+                    if phase == "installing":
+                        pending_receipt = {"import_id": transfer_id, "status": "rollback_pending", "message": _ROLLBACK_PENDING_MESSAGE}
+                    else:
+                        pending_receipt = {
+                            "import_id": transfer_id,
+                            "status": "recovery_pending",
+                            "commit_state": "unknown",
+                            "message": _RECOVERY_PENDING_MESSAGE,
+                        }
+                    self._write_receipt("imports", transfer_id, pending_receipt)
+                else:
+                    _logger.exception("Import failed for %s", transfer_id)
+                    receipt: dict[str, Any] = {"import_id": transfer_id, "status": "failed", "completed_at": self._now()}
+                    if isinstance(exc, HTTPException):
+                        detail: Any = exc.detail
+                        if (
+                            isinstance(detail, dict)
+                            and isinstance(detail.get("code"), str)
+                            and detail["code"] in _PUBLIC_IMPORT_ERRORS
+                            and isinstance(detail.get("message"), str)
+                        ):
+                            receipt["error"] = {"code": detail["code"], "message": detail["message"]}
+                    self._write_receipt("imports", transfer_id, receipt)
         finally:
             self._remove_path(self._receipt_path("imports", transfer_id).parent / "import.bundle")
             self._release_transfer_lock(lock_fd)
@@ -495,8 +615,9 @@ class RuntimeHistoryTransfers:
                 self._require_recovered()
                 self._validate_destination_key(unpacked, expected_id, includes_key)
                 self._validate_destination_catalogs(root, expected_id, unpacked, reachable_snapshots)
-                self._install_verified(root, unpacked, transfer_id)
-                return getattr(self._coordinator, "activate", None) is not None
+                activate = getattr(self._coordinator, "activate", None) is not None
+                self._install_verified(root, unpacked, transfer_id, activate=activate)
+                return activate
         finally:
             shutil.rmtree(unpacked, ignore_errors=True)
 
@@ -666,6 +787,21 @@ class RuntimeHistoryTransfers:
         finally:
             os.close(fd)
 
+    def _mkdir_durable(self, directory: Path, *, mode: int = 0o777) -> None:
+        missing: list[Path] = []
+        current = directory
+        while not current.exists():
+            missing.append(current)
+            current = current.parent
+        for path in reversed(missing):
+            path.mkdir(mode=mode, exist_ok=True)
+            self._fsync_directory(path.parent)
+
+    def _fsync_staged_tree(self, path: Path) -> None:
+        if path.is_dir():
+            for directory, _subdirectories, _files in os.walk(path, topdown=False):
+                self._fsync_directory(Path(directory))
+
     @staticmethod
     def _fsync_file(path: Path) -> None:
         with path.open("rb") as source:
@@ -679,11 +815,12 @@ class RuntimeHistoryTransfers:
         RuntimeHistoryTransfers._fsync_directory(target.parent)
 
     @staticmethod
-    def _journal_payload(root: Path, transfer_id: str, phase: str, undo: list[tuple[Path, Path, bool]]) -> dict[str, Any]:
+    def _journal_payload(root: Path, transfer_id: str, phase: str, undo: list[tuple[Path, Path, bool]], activation_required: bool) -> dict[str, Any]:
         return {
             "version": _JOURNAL_VERSION,
             "transfer_id": transfer_id,
             "phase": phase,
+            "activation_required": activation_required,
             "actions": [
                 {
                     "target": target.relative_to(root).as_posix(),
@@ -714,7 +851,7 @@ class RuntimeHistoryTransfers:
             raise RuntimeError("runtime history import journal path is invalid")
         return root.joinpath(*relative.parts)
 
-    def _install_verified(self, root: Path, unpacked: Path, transfer_id: str) -> None:
+    def _install_verified(self, root: Path, unpacked: Path, transfer_id: str, *, activate: bool = False) -> None:
         """Install a verified bundle under a durable write-ahead journal.
 
         The journal (root-relative paths only) is fsynced before the first
@@ -728,10 +865,11 @@ class RuntimeHistoryTransfers:
         """
         live = root / "_sqlite_history"
         incoming = unpacked / "_sqlite_history"
-        with repository_gate(root, exclusive=True):
-            live.mkdir(parents=True, exist_ok=True)
+        with repository_gate(root, exclusive=True), self._coordinator.with_activation_intent():
+            self._mkdir_durable(live)
             actions: list[tuple[Path, Path, Path, bool]] = []  # source, target, backup, had_existing
-            for name in ("restic", "operations", "activation-v1.json"):
+            activation_required = activate or (incoming / "activation-v1.json").exists()
+            for name in ("restic", "operations"):
                 candidate = incoming / name
                 if not candidate.exists():
                     continue
@@ -742,37 +880,55 @@ class RuntimeHistoryTransfers:
                 for catalog in sorted(workspaces_dir.glob("*/sqlite_backups")):
                     workspace = catalog.parent.name
                     target = root / "workspaces" / workspace / "sqlite_backups"
-                    target.parent.mkdir(parents=True, exist_ok=True)
+                    self._mkdir_durable(target.parent)
+                    for name in ("sqlite-operation.lock", "sqlite-maintenance-intent.json.lock"):
+                        existing_lock = target / name
+                        if os.path.lexists(existing_lock):
+                            incoming_lock = catalog / name
+                            incoming_lock.unlink(missing_ok=True)
+                            os.link(existing_lock, incoming_lock, follow_symlinks=False)
                     backup = target.parent / f".sqlite_backups.before-import-{transfer_id}"
                     actions.append((catalog, target, backup, target.exists()))
             portable_key = unpacked / "secrets" / "repository-password"
             if portable_key.is_file() and not portable_key.is_symlink():
                 secrets_dir = live / "secrets"
-                secrets_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self._mkdir_durable(secrets_dir, mode=0o700)
                 target = secrets_dir / "repository-password"
                 backup = secrets_dir / f".repository-password.before-import-{transfer_id}"
                 actions.append((portable_key, target, backup, target.exists()))
-            if not actions:
-                return
             undo = [(target, backup, had_existing) for _source, target, backup, had_existing in actions]
-            self._write_journal(self._journal_payload(root, transfer_id, "installing", undo))
+            self._write_journal(self._journal_payload(root, transfer_id, "installing", undo, activation_required))
+            commit_started = False
             try:
+                for source, _target, _backup, _had_existing in actions:
+                    self._fsync_staged_tree(source)
                 for source, target, backup, had_existing in actions:
                     if had_existing:
                         os.replace(target, backup)
                     os.replace(source, target)
-            except BaseException:
-                if self._rollback_actions(undo):
+                    self._fsync_directory(source.parent)
+                    self._fsync_directory(target.parent)
+                commit_started = True
+                self._write_journal(self._journal_payload(root, transfer_id, "committed", undo, activation_required))
+            except Exception as exc:
+                if commit_started:
+                    try:
+                        phase = json.loads(self._journal_path().read_text(encoding="utf-8")).get("phase")
+                    except (OSError, ValueError, AttributeError):
+                        raise _ImportOutcomeError(None) from exc
+                    if phase != "installing":
+                        raise _ImportOutcomeError(None) from exc
+                if not self._rollback_actions(undo):
+                    raise _ImportOutcomeError(None) from exc
+                try:
                     self._clear_journal()
-                else:
-                    _logger.error(
-                        "Runtime history import %s rollback is incomplete; journal retained for startup recovery",
-                        transfer_id,
-                    )
+                except Exception as cleanup_exc:
+                    raise _ImportOutcomeError(None) from cleanup_exc
                 raise
-            self._write_journal(self._journal_payload(root, transfer_id, "committed", undo))
-            self._cleanup_backups(undo)
-            self._clear_journal()
+            try:
+                self._finalize_committed_import(self._journal_payload(root, transfer_id, "committed", undo, activation_required), undo)
+            except Exception as exc:
+                raise _ImportOutcomeError(True) from exc
 
     def _rollback_actions(self, actions: list[tuple[Path, Path, bool]]) -> bool:
         """Restore originals in reverse order; report success only when complete.
@@ -789,6 +945,7 @@ class RuntimeHistoryTransfers:
                     os.replace(backup, target)
                 elif not had_existing:
                     self._remove_path(target)
+                self._fsync_directory(target.parent)
             except OSError:
                 _logger.exception("Runtime history import rollback failed for %s", target)
                 restored = False
@@ -892,4 +1049,6 @@ class RuntimeHistoryTransfers:
                             raise RuntimeError("history transfer bundle uncompressed size exceeds limit")
                     if source.read(1):
                         raise RuntimeError("history transfer bundle member size is invalid")
-                os.chmod(target, member.mode & 0o777)
+                    os.fchmod(output.fileno(), member.mode & 0o777)
+                    output.flush()
+                    os.fsync(output.fileno())

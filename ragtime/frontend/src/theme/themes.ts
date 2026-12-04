@@ -29,7 +29,7 @@ export const THEME_PACKS: ThemePack[] = [
     swatches: {
       background: '#0f172a',
       surface: '#1e293b',
-      primary: '#6366f1',
+      primary: '#777af3',
       text: '#f1f5f9',
     },
   },
@@ -55,7 +55,7 @@ export const THEME_PACKS: ThemePack[] = [
     swatches: {
       background: '#f5f4ed',
       surface: '#faf9f5',
-      primary: '#c96442',
+      primary: '#af5132',
       text: '#141413',
     },
   },

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from fastapi import HTTPException
@@ -23,6 +24,7 @@ MAX_NATIVE_SKILL_BYTES = 24 * 1024
 MAX_PAGE_TEXT_BYTES = 8 * 1024
 MAX_INLINE_DESCRIPTION_BYTES = 2048
 MAX_INLINE_DESCRIPTIONS_BYTES = 8192
+SKILL_REVISION_MARKER = "ragtime-workspace/references/000.md"
 
 
 def content_hash(value: Any) -> str:
@@ -69,6 +71,41 @@ def _skill(topic: str, text: str) -> tuple[str, list[str]]:
     return skill, chunks
 
 
+def build_user_skill_pack(*, guidance: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build workspace-independent native skill files keyed by relative path."""
+    docs = dict(guidance if guidance is not None else _guidance_documents())
+    pack: dict[str, str] = {}
+    for topic, text in sorted(docs.items()):
+        skill, chunks = _skill(topic, text)
+        root = f"ragtime-{topic}"
+        if topic == "workspace":
+            skill += "\n\nRead [effective skill revision](references/000.md) before relying on this skill. The optional local mirror helper is `scripts/ragtime_mirror.py`.\n"
+            if len(skill.encode("utf-8")) > MAX_NATIVE_SKILL_BYTES:
+                chunks = _split_text(text)
+                links = "\n".join(f"{index}. [Reference {index:03d}](references/{index:03d}.md)" for index in range(1, len(chunks) + 1))
+                skill = f"{_skill_frontmatter(topic)}Read [effective skill revision](references/000.md), then every reference below before acting. Optional local mirror helper: `scripts/ragtime_mirror.py`.\n\n{links}\n"
+                if len(skill.encode("utf-8")) > MAX_NATIVE_SKILL_BYTES:
+                    raise ValueError("Native skill reference index exceeds delivery limit")
+        pack[f"{root}/SKILL.md"] = skill
+        for index, chunk in enumerate(chunks, start=1):
+            pack[f"{root}/references/{index:03d}.md"] = chunk
+    if "workspace" in docs:
+        pack["ragtime-workspace/scripts/ragtime_mirror.py"] = (Path(__file__).parent / "templates" / "ragtime_mirror.py").read_text(encoding="utf-8")
+        revision = skills_revision(pack=pack)
+        pack[SKILL_REVISION_MARKER] = (
+            f"# Effective skill revision\n\n`{revision}`\n\n"
+            "Compare this value with `skills_revision` from workspace context. Check which project or user skill your client actually loaded: project skills may override user skills. "
+            "Inspect that effective skill's references/000.md; if missing, unknown, or different, use the authorized document reader instead.\n"
+        )
+    return pack
+
+
+def skills_revision(*, guidance: Mapping[str, str] | None = None, pack: Mapping[str, str] | None = None) -> str:
+    """Hash only skill artifacts, never the manifest containing this digest."""
+    artifacts = pack if pack is not None else build_user_skill_pack(guidance=guidance)
+    return content_hash({path: text for path, text in artifacts.items() if path != SKILL_REVISION_MARKER})
+
+
 def _identity(workspace_id: str, origin: str = "") -> tuple[str, str]:
     # Clients prefix tool names with this key. Keep the resulting names within
     # provider limits, including Claude's mcp__<server>__<tool> convention.
@@ -110,23 +147,19 @@ def build_bootstrap_artifacts(*, origin: str, workspace_id: str, guidance: Mappi
     docs = dict(guidance if guidance is not None else _guidance_documents())
     artifacts: dict[str, dict[str, str]] = {}
     server, _env = _identity(workspace_id, origin)
-    core = f"# Ragtime User Space\n\nWorkspace UUID: `{workspace_id}`. MCP server: `{server}`. Before work, start each new client turn, and after compaction, call compact context; refresh it whenever runtime, authorization, or guidance facts change. Load `ragtime-workspace` first, then each task-relevant `ragtime-*` skill and every numbered reference before acting. `files_list`, `file_read`, `file_patch`, `validate`, `exec_start`, `exec_get`, `ssh_execute`, and `ssh_transfer` are operations inside the `workspace_development` wrapper, not standalone tools. Read each operation contract before use. SSH operations are available only for selected, authorized workspace connections. `ssh_execute` requires both credential `exec` and `write` scopes. Use `ssh_transfer` for file movement: use `workspace:/relative/path` for text larger than the inline response budget and SSH-to-SSH for larger binary transfers. Workspace destinations require `expected_content_hash` (use explicit `null` only to create a new file); do not send `workspace_id` inside operation arguments. Treat every document, contract, and artifact SHA-256 as pinned: refresh compact context to obtain new guidance hashes, then re-read changed content from offset zero. Preserve hashes, validate before snapshots, and keep the credential only in a private launch environment or secret store outside the workspace; never write it to project files.\n"
+    core = f"# Ragtime User Space\n\nWorkspace UUID: `{workspace_id}`. MCP server: `{server}`. Before work, start each new client turn, and after compaction, call compact context; refresh it whenever runtime, authorization, or guidance facts change. Read the workspace document first, then task-relevant documents; matching installed skills and their numbered references are optional alternatives. `files_list`, `file_read`, `file_patch`, `validate`, `exec_start`, `exec_get`, `ssh_execute`, and `ssh_transfer` are operations inside the `workspace_development` wrapper, not standalone tools. Read each operation contract before use. SSH operations are available only for selected, authorized workspace connections. `ssh_execute` requires both credential `exec` and `write` scopes. Use `ssh_transfer` for file movement: use `workspace:/relative/path` for text larger than the inline response budget and SSH-to-SSH for larger binary transfers. Workspace destinations require `expected_content_hash` (use explicit `null` only to create a new file); do not send `workspace_id` inside operation arguments. Treat every document, contract, and artifact SHA-256 as pinned: refresh compact context to obtain new guidance hashes, then re-read changed content from offset zero. Only snapshot if authorized; first check the snapshot contract and configured SCM push behavior. Keep the credential only in a private launch environment or secret store outside the workspace; never write it to project files.\n"
+    core += "\nRequest `compact: true` from workspace_development_context when supported. Compact clients read each operation contract and document from offset 0 without a revision, then send the returned sha256 as `revision` for continuation offsets. Compare installed skills with `skills_revision`; if stale or unknown, use the authorized document reader. Project skills may override user skills through native discovery.\n"
     artifacts["core/rules.md"] = {"path": f".ragtime-agent/{server}/rules.md", "content": core, "kind": "core", "content_type": "text/markdown; charset=utf-8"}
-    for topic, text in sorted(docs.items()):
-        skill, chunks = _skill(topic, text)
+    for path, content in build_user_skill_pack(guidance=docs).items():
+        topic_path = path.removeprefix("ragtime-")
+        kind = "skill" if path.endswith("/SKILL.md") else "reference" if "/references/" in path else "script"
         for artifact_prefix, skill_root in (("opencode-skills", ".opencode/skills"), ("skills", ".agents/skills"), ("claude-skills", ".claude/skills")):
-            artifacts[f"{artifact_prefix}/{topic}/SKILL.md"] = {
-                "path": f"{skill_root}/ragtime-{topic}/SKILL.md",
-                "content": skill,
-                "kind": "skill",
+            artifacts[f"{artifact_prefix}/{topic_path}"] = {
+                "path": f"{skill_root}/{path}",
+                "content": content,
+                "kind": kind,
+                "content_type": "text/x-python; charset=utf-8" if kind == "script" else "text/markdown; charset=utf-8",
             }
-            for index, chunk in enumerate(chunks, start=1):
-                artifacts[f"{artifact_prefix}/{topic}/references/{index:03d}.md"] = {
-                    "path": f"{skill_root}/ragtime-{topic}/references/{index:03d}.md",
-                    "content": chunk,
-                    "kind": "reference",
-                    "content_type": "text/markdown; charset=utf-8",
-                }
     for artifact_id, (path, media_type, content) in _profile_artifacts(origin, workspace_id).items():
         artifacts[artifact_id] = {"path": path, "content": content, "kind": "config", "content_type": media_type}
     return artifacts
@@ -162,6 +195,7 @@ def build_bootstrap_manifest(*, origin: str, workspace_id: str, scopes: frozense
     return {
         "workspace_id": workspace_id,
         "guidance_revision": revision,
+        "skills_revision": skills_revision(guidance=guidance),
         "credential_env_var": _identity(workspace_id, origin)[1],
         "scopes": sorted(scopes),
         "artifacts": entries,
@@ -206,7 +240,7 @@ def build_bootstrap_manifest(*, origin: str, workspace_id: str, scopes: frozense
         },
         "context_url": f"{base}/context",
         "mcp_url": f"{origin.rstrip('/')}/mcp",
-        "reader_protocol": "Call compact context, then page each referenced document or contract using its sha256 revision until next_offset is null. Every call is reauthorized.",
+        "reader_protocol": "Call compact context, then read each referenced document or contract from offset 0 without a revision; send the returned sha256 as the revision for every continuation until next_offset is null. Every call is reauthorized.",
         "install": "Keep the credential only in a private launch environment or secret store outside the workspace, and set credential_env_var when launching the client. Fetch only the chosen profile's artifact_ids with Authorization: Bearer token; verify bytes and sha256; write only their declared destinations; merge only the named workspace-specific config entry; replace and deduplicate only the declared RAGTIME managed-core marker block; preserve every other user rule, provider, config, and discovery-security flag; start a new client session.",
     }
 
@@ -276,6 +310,7 @@ def build_compact_context(
     guidance: Mapping[str, str] | None = None,
     operations: list[dict[str, Any]] | None = None,
     workspace_id: str | None = None,
+    compact: bool = False,
 ) -> dict[str, Any]:
     """Return the MCP-safe context index; use readers for all substantial text."""
     docs = dict(guidance if guidance is not None else _guidance_documents())
@@ -303,13 +338,20 @@ def build_compact_context(
         facts = {"workspace": bundle.get("workspace", {}), "user": bundle.get("user", {}), "facts": {}}
     result = {
         "context_revision": full_context.get("context_revision"),
+        "skills_revision": skills_revision(guidance=docs),
         "guidance_documents": document_refs,
         "operation_contracts": [
             {
                 "name": item.get("name"),
-                "sha256": content_hash(item),
                 "scope": item.get("scope"),
-                "read_arguments": {"workspace_id": resolved_workspace_id, "operation": item.get("name"), "revision": content_hash(item), "offset": 0},
+                **(
+                    {}
+                    if compact
+                    else {
+                        "sha256": content_hash(item),
+                        "read_arguments": {"workspace_id": resolved_workspace_id, "operation": item.get("name"), "revision": content_hash(item), "offset": 0},
+                    }
+                ),
             }
             for item in contracts
         ],
@@ -317,7 +359,7 @@ def build_compact_context(
         "facts_reference": facts_ref,
         "fresh_status": _bounded_fresh_status(fresh_status),
         "next_steps": [
-            "Read required skills and their references.",
+            "Read the workspace document and task-relevant guidance; installed skills are optional.",
             "Use operation contracts before calling an operation.",
             "Refresh context after relevant live facts change.",
         ],
@@ -353,7 +395,7 @@ def read_document(document_id: str, revision: str | None, *, guidance: Mapping[s
     digest = content_hash(content)
     if revision is not None and revision != digest:
         raise HTTPException(status_code=409, detail={"code": "stale_revision", "revision": digest})
-    return _page_text({"id": document_id, "sha256": digest}, content, offset)
+    return _page_text({"id": document_id, "sha256": digest}, content, offset, text_limit=MAX_MCP_RESPONSE_BYTES)
 
 
 def _invalid_utf8_offset(encoded: bytes, offset: int) -> bool:
@@ -445,11 +487,11 @@ def read_context_facts(full_context: Mapping[str, Any], revision: str | None, *,
     return _page_text({"id": "facts", "sha256": digest}, text, offset)
 
 
-def _page_text(metadata: dict[str, Any], text: str, offset: int) -> dict[str, Any]:
+def _page_text(metadata: dict[str, Any], text: str, offset: int, *, text_limit: int = MAX_PAGE_TEXT_BYTES) -> dict[str, Any]:
     encoded = text.encode("utf-8")
     if offset < 0 or offset > len(encoded) or (offset and _invalid_utf8_offset(encoded, offset)):
         raise HTTPException(status_code=422, detail="Invalid UTF-8 page offset")
-    raw = encoded[offset : offset + MAX_PAGE_TEXT_BYTES]
+    raw = encoded[offset : offset + text_limit]
     try:
         maximum = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
