@@ -64,6 +64,7 @@ class DevelopmentInstructionFidelityTests(unittest.TestCase):
         self.assertNotIn("enforced", workspace)
         self.assertNotIn("restore_recovery_required", workspace)
 
+    @unittest.skipUnless(README.is_file(), "README.md is not copied into the CI test image")
     def test_readme_byoh_section_documents_transport_and_coordination_limits(self) -> None:
         text = README.read_text(encoding="utf-8")
         section = text[text.index("##### Guidance, environment metadata, and runtime observation") : text.index("### Vector Store Abstraction")]
