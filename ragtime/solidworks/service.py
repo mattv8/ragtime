@@ -21,6 +21,7 @@ from ragtime.solidworks.guidance import read_guide
 from ragtime.solidworks.host_activity import HostBusyError, HostUpdatingError, host_activity, host_key
 from ragtime.solidworks.host_artifact import get_host_artifact
 from ragtime.solidworks.host_updater import host_updater, parse_host_version
+from ragtime.solidworks.pdm_vault_probe import probe_vaults
 from ragtime.solidworks.protocol import (
     SolidworksProtocolError,
     build_request,
@@ -454,8 +455,8 @@ class SolidworksService:
         if fetched and remaining < MIN_OPERATION_SECONDS:
             return self._error(operation, "operation_timeout", "The operation timed out; check the SolidWorks agent and the timeout.")
 
-        if operation == "pdm.status" and len(links) > 1 and link is None:
-            return await self._multi_pdm_status(config, arguments, connection, key, links, deadline, transport)
+        if operation == "pdm.status" and (link or links):
+            return await self._multi_pdm_status(config, arguments, connection, key, [link] if link else links, deadline, transport)
         request = build_request(operation, arguments, context())
         try:
             encode_request(request)
@@ -464,11 +465,7 @@ class SolidworksService:
             return self._error(operation, "invalid_arguments", "The request is invalid or too large.", details)
         response = await self._call(transport, key, request, remaining, config)
         if operation == "pdm.status" and response.get("ok"):
-            linked = response["result"].get("linked")
-            if link and isinstance(linked, dict):
-                linked = {**linked, "pdm_tool_id": link.tool_id, "tool_name": link.tool_name}
-                response["result"]["linked"] = linked
-            response["result"]["linked_vaults"] = [linked] if link and isinstance(linked, dict) else []
+            response["result"]["linked_vaults"] = []
         if operation in ("model.export", "model.preview"):
             if response.get("ok"):
                 return await self._fetch_artifacts(response, transport, config, deadline)
@@ -480,51 +477,69 @@ class SolidworksService:
 
     async def _multi_pdm_status(self, config, arguments, connection, key, links, deadline, transport):
         actor = await pdm_link.resolve_actor_label()
-        entries = [{"pdm_tool_id": link.tool_id, "tool_name": link.tool_name, "vault": link.vault, "problem": "unchecked"} for link in links]
-        result = None
         response = None
-        for index, link in enumerate(links):
+        attempted = False
+        first_failure = None
+        linked_succeeded = False
+        logged_in = set()
+        if len(links) > 1:
             remaining = self._remaining(deadline)
             if remaining <= 0:
-                if response is None:
-                    return self._error("pdm.status", "operation_timeout", "The operation timed out; check the SolidWorks agent and the timeout.")
-                break
-            budget = max(MIN_OPERATION_SECONDS, remaining / (len(links) - index))
+                return self._error("pdm.status", "operation_timeout", "The operation timed out; check the SolidWorks agent and the timeout.")
+            budget = min(remaining, max(MIN_OPERATION_SECONDS, remaining / (len(links) + 1)))
+            request = build_request("pdm.status", arguments, self._context(connection, False, budget))
+            response = await self._call(transport, key, request, budget, config)
+            if not response.get("ok"):
+                return self._json(response)
+            views = response.get("result", {}).get("views") or []
+            logged_in = {view["vault"] for view in views if isinstance(view, dict) and view.get("logged_in") is True and isinstance(view.get("vault"), str)}
+
+        async def call(link, budget):
+            nonlocal response, attempted, first_failure, linked_succeeded
+            attempted = True
             context = self._context(connection, bool(config.get("allow_write")) and link.allow_write, budget)
+            context["deadline_seconds"] = max(1, min(context["deadline_seconds"], int(budget) - 1))
             context["pdm"] = pdm_link.build_pdm_context(config, link, actor)
             request = build_request("pdm.status", arguments, context)
             try:
-                current = await self._call(transport, key, request, min(budget, remaining), config)
-            except SolidworksTransportError as exc:
-                if response is None:
-                    raise
-                entries[index]["problem"] = "timeout" if exc.kind == "timeout" else "error"
-                break
-            if not current.get("ok"):
-                if response is None:
-                    return self._json(current)
-                error = current.get("error") or {}
-                code = error.get("code")
-                entries[index]["problem"] = "timeout" if code in ("timeout", "operation_timeout") else "busy" if code in ("busy", "host_busy") else "error"
-                break
-            current_result = current.get("result") or {}
-            linked = current_result.get("linked")
-            if isinstance(linked, dict):
-                entries[index] = {**linked, "pdm_tool_id": link.tool_id, "tool_name": link.tool_name}
-            if result is None:
-                response, result = current, current_result
-            else:
+                current = await self._call(transport, key, request, budget, config)
+            except Exception as exc:
+                if first_failure is None:
+                    first_failure = exc
+                raise
+            if not current.get("ok") and first_failure is None:
+                first_failure = current
+            if current.get("ok"):
+                linked_succeeded = True
+            if current.get("ok") and response is None:
+                response = current
+            elif current.get("ok") and response is not None:
+                result = response["result"]
+                current_result = current.get("result") or {}
                 for view in current_result.get("views") or []:
                     if view.get("vault", "").casefold() != link.vault.casefold():
                         continue
                     for existing in result.get("views") or []:
                         if existing.get("vault", "").casefold() == view.get("vault", "").casefold():
                             existing.update({k: view.get(k) for k in ("logged_in", "user")})
-            if isinstance(linked, dict) and linked.get("problem") in ("busy", "timeout"):
-                break
+            return current
+
+        entries = await probe_vaults(config, links, call, deadline, logged_in, clock=self.clock, minimum_budget=MIN_OPERATION_SECONDS)
+        if not linked_succeeded and attempted:
+            if isinstance(first_failure, Exception):
+                raise first_failure
+            if isinstance(first_failure, dict):
+                return self._json(first_failure)
         if response is None:
-            return self._error("pdm.status", "operation_timeout", "The operation timed out; check the SolidWorks agent and the timeout.")
-        response["result"]["linked"] = None
+            remaining = self._remaining(deadline)
+            if attempted or remaining <= 0:
+                return self._error("pdm.status", "operation_timeout", "The operation timed out; check the SolidWorks agent and the timeout.")
+            else:
+                request = build_request("pdm.status", arguments, self._context(connection, False, remaining))
+                response = await self._call(transport, key, request, remaining, config)
+                if not response.get("ok"):
+                    return self._json(response)
+        response["result"]["linked"] = entries[0] if len(entries) == 1 else None
         response["result"]["linked_vaults"] = entries
         return self._json(response)
 

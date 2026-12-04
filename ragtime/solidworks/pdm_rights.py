@@ -9,6 +9,7 @@ from ragtime.indexer.repository import repository
 from ragtime.solidworks.host_activity import HostUpdatingError, host_activity, host_key
 from ragtime.solidworks.host_status import _MESSAGES, _host_context, _status_timeout_seconds
 from ragtime.solidworks.pdm_link import normalize_vault_folder, pdm_context_tool_id
+from ragtime.solidworks.pdm_vault_probe import login_backoff
 from ragtime.solidworks.protocol import SolidworksProtocolError, build_request, encode_request
 from ragtime.solidworks.transport import SolidworksTransport, SolidworksTransportError, SshSolidworksTransport
 
@@ -19,7 +20,7 @@ _ERRORS = {
     "ssh_unreachable": _MESSAGES["ssh_unreachable"],
     "host_not_running": _MESSAGES["host_not_running"],
     "no_interactive_session": _MESSAGES["no_interactive_session"],
-    "operation_timeout": "The SolidWorks agent did not answer in time. Try again.",
+    "operation_timeout": "The SolidWorks agent did not answer in time. PDM may be waiting for a login on the agent computer.",
     "host_updating": "The SolidWorks agent is being updated. Try again in a few minutes.",
     "host_update_required": "Update the SolidWorks agent to 0.4.0 or later to check vault access.",
     "pdm_not_found": "That vault folder no longer exists.",
@@ -31,8 +32,8 @@ _ERRORS = {
 _PDM_REASONS = {
     "client_missing": "The PDM client is not installed on this machine.",
     "view_missing": "This machine has no vault view for the linked vault.",
-    "login_failed": "Logging in to the vault view failed. Log in once in the PDM client on this machine.",
-    "busy": "The PDM client is busy with an earlier request. Try again in a moment.",
+    "login_failed": "Automatic login to the vault failed. Log in to the vault view once as the agent's Windows account.",
+    "busy": "PDM on the agent computer is still busy with an earlier request. It may be waiting for a login; check the agent computer's screen.",
 }
 _RIGHTS = ("read", "add_files", "check_out", "add_folders")
 
@@ -43,11 +44,20 @@ class PdmToolNotFound(Exception):
 
 def _error(code: str, reason: object = None) -> dict:
     code = {"timeout": "operation_timeout", "no_response": "host_not_running", "unknown_operation": "host_update_required"}.get(code, code)
-    if code == "pdm_unavailable" and isinstance(reason, str) and reason in _PDM_REASONS:
-        return {"code": code, "message": _PDM_REASONS[reason]}
+    if code == "pdm_unavailable":
+        agent_reason = reason if isinstance(reason, str) else None
+        return {"code": code, "message": _PDM_REASONS.get(agent_reason or "", "The PDM vault is unavailable."), "reason": agent_reason}
     if code not in _ERRORS:
         code = "internal_error"
-    return {"code": code, "message": _ERRORS[code]}
+    return {"code": code, "message": _ERRORS[code], "reason": "timeout" if code == "operation_timeout" else None}
+
+
+def _update_backoff(config: dict, context: dict, error: dict | None) -> None:
+    vault = context["pdm"]["vault"]
+    if error is None:
+        login_backoff.clear(config, vault)
+    elif error.get("reason") in ("login_failed", "timeout"):
+        login_backoff.record(config, vault, error["reason"])
 
 
 def _valid_rights(value: object) -> bool:
@@ -204,6 +214,8 @@ class PdmRightsService:
         checked = all(item["checked"] for item in items)
         if not checked and error is None:
             error = _error("timeout")
+        if context is not None:
+            _update_backoff(config, context, error)
         return {"checked": checked, "user": user, "root": items[0], "folders": items[1:], "error": error}
 
     async def folders(self, config: dict, pdm_tool_id: str, path: str, offset: int, snapshot: str | None) -> dict:
@@ -226,9 +238,12 @@ class PdmRightsService:
             return {**empty, "error": _error("host_updating")}
         if error is None:
             try:
-                return _folder_result(result)
+                output = _folder_result(result)
+                _update_backoff(config, context, None)
+                return output
             except (ValueError, TypeError, KeyError):
                 error = _error("internal_error")
+        _update_backoff(config, context, error)
         return {**empty, "error": error}
 
 

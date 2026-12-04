@@ -94,6 +94,9 @@ def response():
 
 class HostStatusTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        from ragtime.solidworks.pdm_vault_probe import login_backoff  # inline-import: keep
+
+        login_backoff.entries.clear()
         artifact = mock.patch("ragtime.solidworks.host_status.get_host_artifact", return_value=None)
         artifact.start()
         self.addCleanup(artifact.stop)
@@ -336,7 +339,7 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(status["warning"])
         self.assertIsNone(status["error"])
         self.assertEqual(status["pdm"]["views"], LIVE_VIEWS)
-        self.assertEqual(status["pdm"]["linked"], {**LIVE_LINKED, "pdm_tool_id": LINK.tool_id, "tool_name": LINK.tool_name})
+        self.assertEqual(status["pdm"]["linked"], {**LIVE_LINKED, "pdm_tool_id": LINK.tool_id, "tool_name": LINK.tool_name, "backoff": False})
         self.assertEqual(len(transport.calls), 3)
         request = transport.calls[2][1]
         self.assertEqual(request["operation"], "pdm.status")
@@ -365,7 +368,9 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["warning"], PDM_VIEWS_WARNING)
         self.assertIsNone(status["error"])
         self.assertTrue(status["running"])
-        self.assertEqual(status["pdm"], {"client_installed": True, "client_version": "32.3.1", "views": HOST_VIEWS, "linked": None, "linked_vaults": []})
+        self.assertEqual(status["pdm"]["views"], HOST_VIEWS)
+        self.assertEqual(status["pdm"]["linked"]["problem"], "timeout")
+        self.assertEqual(status["pdm"]["linked_vaults"], [status["pdm"]["linked"]])
         self.assertNotIn("secret", str(status))
 
     async def test_pdm_status_transport_failure_warns_and_keeps_existing_warning(self):
@@ -457,7 +462,19 @@ class HostStatusTests(unittest.IsolatedAsyncioTestCase):
             await SolidworksHostStatusService()._add_pdm_views({}, cast(Any, transport), {}, status, 30)
         self.assertEqual(status["warning"], PDM_VIEWS_WARNING)
         self.assertEqual(transport.call.await_count, 1)
-        self.assertEqual(status["pdm"]["linked_vaults"], [])
+        self.assertEqual([entry["problem"] for entry in status["pdm"]["linked_vaults"]], ["busy", "not_checked"])
+
+    async def test_timeout_backoff_skips_following_host_probe(self):
+        failure = {"operation": "pdm.status", "ok": False, "error": {"code": "operation_timeout"}}
+        transport = SimpleNamespace(call=mock.AsyncMock(return_value=failure))
+        config = {"connection_config": {"pairing_id": "host"}}
+        status = {"pdm": {**HOST_PDM, "linked": None, "linked_vaults": []}, "warning": None}
+        with mock.patch("ragtime.solidworks.host_status.resolve_pdm_links", new=mock.AsyncMock(return_value=[LINK])):
+            await SolidworksHostStatusService()._add_pdm_views(config, cast(Any, transport), {}, status, 30)
+            self.assertEqual(status["pdm"]["linked"]["problem"], "timeout")
+            await SolidworksHostStatusService()._add_pdm_views(config, cast(Any, transport), {}, status, 30)
+        self.assertEqual(transport.call.await_count, 1)
+        self.assertTrue(status["pdm"]["linked"]["backoff"])
 
     async def test_connection_reports_multiple_logged_in_vaults(self):
         vaults = [LIVE_LINKED, {**LIVE_LINKED, "vault": "Other"}]

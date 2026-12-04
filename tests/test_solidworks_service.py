@@ -79,6 +79,9 @@ class FakeTransport:
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        from ragtime.solidworks.pdm_vault_probe import login_backoff  # inline-import: keep
+
+        login_backoff.entries.clear()
         self.transport = FakeTransport()
         self.clock = FakeClock()
         self.service = SolidworksService(lambda config: self.transport, clock=self.clock)
@@ -136,7 +139,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.transport.result = {"views": [], "linked": {"vault": "VA", "logged_in": True}}
 
         def busy_on_second(request):
-            if request["operation"] == "pdm.status" and request["context"]["pdm"]["vault"] == "VB":
+            if request["operation"] == "pdm.status" and request["context"].get("pdm", {}).get("vault") == "VB":
                 self.transport.response_overrides = {"ok": False, "error": {"code": "host_busy"}}
 
         self.transport.on_call = busy_on_second
@@ -153,7 +156,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         def reply(request):
             if request["operation"] != "pdm.status":
                 return
-            vault = request["context"]["pdm"]["vault"]
+            vault = request["context"].get("pdm", {}).get("vault")
             self.transport.result = {
                 "views": [{"vault": name, "logged_in": name == vault and vault == "VA"} for name in ("VA", "VB", "VC")],
                 "linked": {"vault": vault, **({"problem": "busy"} if vault == "VB" else {"logged_in": True})},
@@ -163,15 +166,15 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=links)):
             response = await self.execute("pdm.status")
         self.assertTrue(response["result"]["views"][0]["logged_in"])
-        self.assertEqual([item.get("problem") for item in response["result"]["linked_vaults"]], [None, "busy", "unchecked"])
-        self.assertEqual(sum(request["operation"] == "pdm.status" for request, _ in self.transport.calls), 2)
+        self.assertEqual([item.get("problem") for item in response["result"]["linked_vaults"]], [None, "busy", "not_checked"])
+        self.assertEqual(sum(request["operation"] == "pdm.status" for request, _ in self.transport.calls), 3)
 
     async def test_multi_vault_status_first_failure_is_returned(self):
         links = [pdm_link.PdmLink(name, name, "", name) for name in ("VA", "VB")]
         self.transport.operations = [{"name": "pdm.status", "access": "read"}]
 
         def fail(request):
-            if request["operation"] == "pdm.status":
+            if request["operation"] == "pdm.status" and "pdm" in request["context"]:
                 self.transport.response_overrides = {"ok": False, "error": {"code": "host_busy"}}
 
         self.transport.on_call = fail
@@ -179,20 +182,102 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             response = await self.execute("pdm.status")
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["code"], "host_busy")
+        self.assertNotIn("linked_vaults", response.get("result") or {})
+
+    async def test_multi_status_probes_logged_in_views_first_and_preserves_link_order(self):
+        links = [pdm_link.PdmLink(name, name, "", name) for name in ("VA", "VB")]
+        self.transport.operations = [{"name": "pdm.status", "access": "read"}]
+        calls = []
+
+        def reply(request):
+            if request["operation"] != "pdm.status":
+                return
+            pdm = request["context"].get("pdm")
+            calls.append(pdm["vault"] if pdm else None)
+            self.transport.result = {
+                "views": [{"vault": "VA", "logged_in": False}, {"vault": "VB", "logged_in": True}],
+                "linked": {"vault": pdm["vault"], "logged_in": True} if pdm else None,
+            }
+
+        self.transport.on_call = reply
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=links)):
+            response = await self.execute("pdm.status")
+        self.assertEqual(calls, [None, "VB", "VA"])
+        self.assertEqual([entry["vault"] for entry in response["result"]["linked_vaults"]], ["VA", "VB"])
+
+    async def test_multi_status_uses_minimum_slice_and_deadline_below_timeout(self):
+        links = [pdm_link.PdmLink(str(i), str(i), "", str(i)) for i in range(5)]
+        self.transport.operations = [{"name": "pdm.status", "access": "read"}]
+        self.transport.result = {"views": [], "linked": {"logged_in": True}}
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=links)):
+            response = await self.execute("pdm.status", timeout=20)
+        self.assertTrue(response["ok"])
+        probes = [(request, timeout) for request, timeout in self.transport.calls if request["operation"] == "pdm.status" and "pdm" in request["context"]]
+        self.assertEqual(probes[0][1], 6)
+        for request, timeout in probes:
+            self.assertLess(request["context"]["deadline_seconds"], timeout)
+
+    async def test_multi_status_facts_error_stops_before_linked_probes(self):
+        links = [pdm_link.PdmLink(name, name, "", name) for name in ("VA", "VB")]
+        self.transport.operations = [{"name": "pdm.status", "access": "read"}]
+
+        def fail(request):
+            if request["operation"] == "pdm.status":
+                self.transport.response_overrides = {"ok": False, "error": {"code": "host_not_running"}}
+
+        self.transport.on_call = fail
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=links)):
+            response = await self.execute("pdm.status")
+        self.assertEqual(response["error"]["code"], "host_not_running")
+        requests = [request for request, _ in self.transport.calls if request["operation"] == "pdm.status"]
+        self.assertEqual(len(requests), 1)
+        self.assertNotIn("pdm", requests[0]["context"])
+
+    async def test_multi_vault_status_first_transport_timeout_is_returned(self):
+        links = [pdm_link.PdmLink(name, name, "", name) for name in ("VA", "VB")]
+        self.transport.operations = [{"name": "pdm.status", "access": "read"}]
+        original_call = self.transport.call
+
+        async def fail(request, *, timeout_seconds):
+            if request["operation"] == "pdm.status" and "pdm" in request["context"]:
+                raise SolidworksTransportError("timeout", "private")
+            return await original_call(request, timeout_seconds=timeout_seconds)
+
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=links)), patch.object(self.transport, "call", side_effect=fail):
+            response = await self.execute("pdm.status")
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"]["code"], "operation_timeout")
+
+    async def test_single_vault_status_backoff_omits_pdm_context(self):
+        from ragtime.solidworks.pdm_vault_probe import login_backoff  # inline-import: keep
+
+        link = pdm_link.PdmLink("vault", "Vault", "index", "VA")
+        login_backoff.record(self.config, link.vault, "login_failed")
+        self.transport.operations = [{"name": "pdm.status", "access": "read"}]
+        self.transport.result = {"views": [], "linked": None}
+        with patch.object(pdm_link, "resolve_pdm_links", AsyncMock(return_value=[link])):
+            response = await self.execute("pdm.status")
+        request = next(request for request, _ in self.transport.calls if request["operation"] == "pdm.status")
+        self.assertNotIn("pdm", request["context"])
+        self.assertEqual(response["result"]["linked"]["problem"], "login_failed")
+        self.assertTrue(response["result"]["linked"]["backoff"])
 
     async def test_multi_vault_status_stops_on_transport_and_host_failures(self):
         links = [pdm_link.PdmLink(name, name, name, name) for name in ("VA", "VB", "VC")]
         for failure in ("timeout", "no_response", "host_busy", "pdm_unavailable", "internal_error"):
             with self.subTest(failure=failure):
+                from ragtime.solidworks.pdm_vault_probe import login_backoff  # inline-import: keep
+
+                login_backoff.entries.clear()
                 self.service._contracts.clear()
                 self.transport.calls.clear()
                 self.transport.response_overrides = {}
                 self.transport.operations = [{"name": "pdm.status", "access": "read"}]
-                self.transport.result = {"views": [], "linked": {"vault": "VA"}}
+                self.transport.result = {"views": [], "linked": {"vault": "VA", "logged_in": True}}
                 original_call = self.transport.call
 
                 async def failing_call(request, *, timeout_seconds):
-                    if request["operation"] == "pdm.status" and request["context"]["pdm"]["vault"] == "VB":
+                    if request["operation"] == "pdm.status" and request["context"].get("pdm", {}).get("vault") == "VB":
                         if failure in ("timeout", "no_response"):
                             raise SolidworksTransportError(failure, "private")
                         self.transport.response_overrides = {"ok": False, "error": {"code": failure}}
@@ -202,9 +287,9 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
                     response = await self.execute("pdm.status")
                 self.assertEqual(response["result"]["linked_vaults"][0]["vault"], "VA")
                 expected = "timeout" if failure == "timeout" else "busy" if failure == "host_busy" else "error"
-                self.assertEqual([entry["problem"] for entry in response["result"]["linked_vaults"][1:]], [expected, "unchecked"])
+                self.assertEqual([entry["problem"] for entry in response["result"]["linked_vaults"][1:]], [expected, "not_checked"])
                 self.assertFalse(
-                    any(request["operation"] == "pdm.status" and request["context"]["pdm"]["vault"] == "VC" for request, _ in self.transport.calls)
+                    any(request["operation"] == "pdm.status" and request["context"].get("pdm", {}).get("vault") == "VC" for request, _ in self.transport.calls)
                 )
 
     async def test_describe_and_status_tolerate_settings_read_failure(self):
