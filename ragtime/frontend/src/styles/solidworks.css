@@ -491,10 +491,14 @@
 }
 .sw-review-dl dd {
   margin: 0;
+  font-size: var(--text-sm);
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: var(--space-sm);
+  gap: var(--space-xs) var(--space-sm);
+}
+.sw-review-dl dd code {
+  font-size: var(--text-sm);
 }
 .sw-review-sql-user {
   display: inline-flex;
@@ -507,7 +511,10 @@
   align-items: center;
   gap: var(--space-sm);
 }
-.sw-review-folders {
+.sw-review-vault-header h5 {
+  font-size: var(--text-sm);
+}
+.review-section .sw-review-folders {
   flex-basis: 100%;
   list-style: none;
   margin: var(--space-xs) 0 0;
@@ -520,6 +527,9 @@
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-sm);
+}
+.review-section .sw-review-folders code {
+  font-size: var(--text-sm);
 }
 @media (max-width: 40rem) {
   .sw-setup-grid {

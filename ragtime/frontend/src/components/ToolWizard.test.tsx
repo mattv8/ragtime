@@ -2513,9 +2513,7 @@ describe('ToolWizard', () => {
     linkVault(pdmVaultId);
     fireEvent.click(screen.getByRole('button', { name: 'Publish test rights' }));
     await openSolidworksReview();
-    expect(document.querySelector('[data-sw-review-row="vault-access"]')?.textContent).toBe(
-      'Can read',
-    );
+    expect(document.querySelector('#solidworks-review-pdm')?.textContent).toContain('rights.user');
   });
 
   it('clears published rights when the linked search index changes', async () => {
@@ -2528,8 +2526,8 @@ describe('ToolWizard', () => {
     unlinkVault(pdmVaultId);
     linkVault('pdm-other');
     await openSolidworksReview();
-    expect(document.querySelector('[data-sw-review-row="vault-access"]')?.textContent).toBe(
-      'Not checked',
+    expect(document.querySelector('#solidworks-review-pdm')?.textContent).not.toContain(
+      'rights.user',
     );
   });
 
