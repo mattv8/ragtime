@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { solidworksApi } from '../api/solidworks';
 import type { SolidworksHostStatus } from '../api/solidworks';
 import type { PdmIndexJob } from '../types/api';
 import {
@@ -11,7 +12,194 @@ import {
   describeWriteCheck,
   indexProgress,
   isWriteVerified,
+  IDLE_FILE_ACCESS,
+  describeFileAccess,
+  fileAccessDenied,
+  describeFixGuidance,
+  shouldOfferFix,
+  describeAccessError,
+  ACCESS_RIGHT_LABELS,
 } from './solidworksPdmAccess';
+
+describe('access HTTP conflicts', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it.each([
+    [{ detail: { code: 'write_scope_changed' } }, 'write_scope_changed'],
+    [{ detail: { code: 'write_scope_not_acknowledged' } }, 'write_scope_not_acknowledged'],
+  ])('handles %j', async (body, code) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status: 409 })),
+    );
+    await expect(
+      solidworksApi.applyPdmAccess('tool', {
+        pdm_tool_id: 'pdm',
+        admin_user: 'admin',
+        admin_password: 'secret',
+        plan_hash: 'hash',
+      }),
+    ).resolves.toEqual({
+      plan: null,
+      write_scope: null,
+      error: { code, message: describeAccessError({ code, message: 'unused' }, null) },
+    });
+  });
+  it('keeps non-409 failures as HTTP errors', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(JSON.stringify({ code: 'write_scope_changed' }), { status: 400 }),
+        ),
+    );
+    await expect(
+      solidworksApi.applyPdmAccess('tool', {
+        pdm_tool_id: 'pdm',
+        admin_user: 'admin',
+        admin_password: 'secret',
+        plan_hash: 'hash',
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+});
+
+describe('unknown membership outcome', () => {
+  it('uses the backend message for groups with other permissions', () => {
+    expect(
+      describeAccessError({ code: 'group_has_other_permissions', message: 'backend' }, null),
+    ).toBe('backend');
+  });
+  it.each([null, undefined])('does not claim a membership outcome for %s', (member_added) => {
+    expect(
+      describeAccessError({ code: 'apply_failed', message: 'failed', member_added }, 'User'),
+    ).toBe('failed');
+  });
+});
+
+describe('file access copy', () => {
+  const result = {
+    checked: true,
+    user: 'User',
+    folders: [],
+    summary: { total: 1, readable: 1, denied: 0, unknown: 0 },
+    error: null,
+  };
+  it('describes idle, checking and failures', () => {
+    expect(describeFileAccess(IDLE_FILE_ACCESS, null).text).toBe('');
+    expect(describeFileAccess({ ...IDLE_FILE_ACCESS, status: 'checking' }, null).text).toBe(
+      'Checking file access…',
+    );
+    expect(
+      describeFileAccess({ ...IDLE_FILE_ACCESS, status: 'error', error: 'network' }, null),
+    ).toMatchObject({ tone: 'warning', popover: 'network' });
+    for (const [code, text] of [
+      ['no_index', 'File access not checked yet'],
+      ['host_update_required', 'Update the agent to check file access'],
+      ['other', "Couldn't check file access"],
+    ]) {
+      expect(
+        describeFileAccess(
+          {
+            status: 'done',
+            result: { ...result, error: { code, message: 'detail' } },
+            error: null,
+          },
+          null,
+        ).text,
+      ).toBe(text);
+    }
+  });
+  it('describes readable, unknown and denied counts', () => {
+    const state = { status: 'done' as const, result, error: null };
+    expect(describeFileAccess(state, null)).toMatchObject({
+      text: 'Can see files in all 1 checked folder',
+      popover: 'Ragtime looked up one or two indexed files in each top-level folder as User.',
+    });
+    expect(
+      describeFileAccess(
+        {
+          ...state,
+          result: { ...result, summary: { total: 3, readable: 2, denied: 0, unknown: 1 } },
+        },
+        null,
+      ),
+    ).toMatchObject({
+      text: 'Can see files in all 2 checked folders',
+      popover: expect.stringContaining('1 folder had no file to test.'),
+    });
+    expect(
+      describeFileAccess(
+        {
+          ...state,
+          result: { ...result, summary: { total: 1, readable: 0, denied: 0, unknown: 1 } },
+        },
+        null,
+      ).text,
+    ).toBe('File access not known');
+    const denied = {
+      ...state,
+      result: { ...result, summary: { total: 1, readable: 0, denied: 1, unknown: 0 } },
+    };
+    expect(fileAccessDenied(denied)).toBe(true);
+    expect(describeFileAccess(denied, null).text).toBe("Can't see files in 1 of 1 folder");
+  });
+  it('offers a fix only for saved ready vaults with missing rights', () => {
+    const input = {
+      saved: true,
+      access: 'ready' as const,
+      unreadable: false,
+      denied: true,
+      writeNone: false,
+    };
+    expect(shouldOfferFix(input)).toBe(true);
+    expect(shouldOfferFix({ ...input, saved: false })).toBe(false);
+    expect(shouldOfferFix({ ...input, access: 'checking' })).toBe(false);
+    expect(shouldOfferFix({ ...input, denied: false })).toBe(false);
+    expect(describeFixGuidance({ ...input, pdmUser: 'User' })).toContain('Show working versions');
+    expect(
+      describeFixGuidance({ ...input, denied: false, unreadable: true, pdmUser: null }),
+    ).toContain('vault root');
+    expect(
+      describeFixGuidance({ ...input, denied: false, writeNone: true, pdmUser: null }),
+    ).toContain('approved folder');
+    expect(describeFixGuidance({ ...input, writeNone: true, pdmUser: null })).toContain(
+      'missing read and write rights',
+    );
+    expect(describeFixGuidance({ ...input, denied: false, pdmUser: null })).toBeNull();
+  });
+  it('maps access errors and right labels', () => {
+    for (const code of [
+      'pdm_admin_login_failed',
+      'pdm_admin_not_authorized',
+      'host_busy',
+      'plan_changed',
+      'write_scope_changed',
+      'outcome_unknown',
+      'write_scope_not_acknowledged',
+      'tool_disabled',
+      'pdm_link_not_saved',
+    ]) {
+      expect(describeAccessError({ code, message: 'backend' }, 'User')).not.toBe('backend');
+    }
+    for (const code of [
+      'host_update_required',
+      'group_has_other_members',
+      'group_name_too_long',
+      'operation_timeout',
+      'other',
+    ]) {
+      expect(describeAccessError({ code, message: 'backend' }, null)).toBe('backend');
+    }
+    expect(
+      describeAccessError({ code: 'apply_failed', message: 'failed', member_added: false }, 'User'),
+    ).toBe('failed User was not added to the group.');
+    expect(
+      describeAccessError({ code: 'apply_failed', message: 'failed', member_added: true }, 'User'),
+    ).toBe('failed User was added to the group.');
+    expect(ACCESS_RIGHT_LABELS.show_working_versions).toBe('Show working versions of files');
+  });
+});
 
 const ctx = { vault: 'Vault', root: 'C:\\Vault', account: 'Agent', pdmUser: 'User' };
 const verified = {

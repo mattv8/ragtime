@@ -19,7 +19,7 @@ class FakeTransport:
     def __init__(self):
         self.requests = []
 
-    async def call(self, request, *, timeout_seconds):
+    async def call(self, request, *, timeout_seconds, via_stdin=False):
         self.requests.append(request)
         rights = {"read": True, "add_files": True, "check_out": True, "add_folders": False}
         if request["operation"] == "pdm.folder.rights":
@@ -31,7 +31,7 @@ class FakeTransport:
             result = {"items": [{"name": "é", "vault_path": "\\é", "rights": rights}], "offset": 0, "next_offset": None, "total": 1, "snapshot": "a" * 64}
         return {"id": request["id"], "operation": request["operation"], "ok": True, "result": result}
 
-    async def run_powershell(self, script, *, timeout_seconds):
+    async def run_powershell(self, script, *, timeout_seconds, input_data=None):
         raise NotImplementedError
 
     async def upload_file(self, local_path, remote_path, *, timeout_seconds):
@@ -68,7 +68,7 @@ class PdmRightsTests(unittest.IsolatedAsyncioTestCase):
         login_backoff.clear({}, "vault")
         original = self.transport.call
 
-        async def failure(request, *, timeout_seconds):
+        async def failure(request, *, timeout_seconds, via_stdin=False):
             return {
                 "id": request["id"],
                 "operation": request["operation"],
@@ -135,7 +135,7 @@ class PdmRightsTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 held = False
 
-        async def call(request, *, timeout_seconds):
+        async def call(request, *, timeout_seconds, via_stdin=False):
             self.assertTrue(held)
             return await original(request, timeout_seconds=timeout_seconds)
 
@@ -158,7 +158,7 @@ class PdmRightsTests(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         original = self.transport.call
 
-        async def call(request, *, timeout_seconds):
+        async def call(request, *, timeout_seconds, via_stdin=False):
             if not self.transport.requests:
 
                 def block():
@@ -193,7 +193,7 @@ class PdmRightsTests(unittest.IsolatedAsyncioTestCase):
         original = self.transport.call
         calls = 0
 
-        async def call(request, *, timeout_seconds):
+        async def call(request, *, timeout_seconds, via_stdin=False):
             nonlocal calls
             calls += 1
             result = await original(request, timeout_seconds=timeout_seconds)
@@ -211,7 +211,7 @@ class PdmRightsTests(unittest.IsolatedAsyncioTestCase):
     async def test_unchecked_host_item_reports_timeout(self):
         original = self.transport.call
 
-        async def call(request, *, timeout_seconds):
+        async def call(request, *, timeout_seconds, via_stdin=False):
             response = await original(request, timeout_seconds=timeout_seconds)
             response["result"]["items"][1] = {"vault_path": "\\folder", "checked": False, "exists": None, "rights": None}
             return response

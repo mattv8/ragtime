@@ -194,6 +194,11 @@ namespace Ragtime.SolidWorks.Core
                 throw HostError.InvalidArguments(field, $"'{field}' must be an array.");
             }
 
+            if (WireJson.TryGetInteger(schema["minItems"], out var minItems) && array.Count < minItems)
+            {
+                throw HostError.InvalidArguments(field, $"'{field}' must have at least {minItems} items.");
+            }
+
             if (WireJson.TryGetInteger(schema["maxItems"], out var maxItems) && array.Count > maxItems)
             {
                 throw HostError.InvalidArguments(field, $"'{field}' must have at most {maxItems} items.");

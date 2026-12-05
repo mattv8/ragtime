@@ -12,6 +12,7 @@ namespace Ragtime.SolidWorks.Host
         public const string Uninstall = "uninstall";
         public const string Version = "version";
         public const string ScriptWorker = "script-worker";
+        public const string PdmAccess = "pdm-access";
     }
 
     /// <summary>
@@ -133,6 +134,7 @@ namespace Ragtime.SolidWorks.Host
 
         private static bool IsKnownWithoutOptions(string name) =>
             name == CommandNames.Serve
+            || name == CommandNames.PdmAccess
             || name == CommandNames.Install
             || name == CommandNames.Uninstall
             || name == CommandNames.Version;

@@ -18,6 +18,7 @@ namespace Ragtime.SolidWorks.Core
     {
         /// <summary>Most files one pdm.file.get_latest may fetch (contract 2.2).</summary>
         private const int MaxFetchedFiles = 500;
+        private static readonly TimeSpan ReadableDeadlineMargin = TimeSpan.FromSeconds(2);
 
         /// <summary>Configuration name of the file-level data card.</summary>
         private const string FileLevelConfiguration = "@";
@@ -30,10 +31,13 @@ namespace Ragtime.SolidWorks.Core
         private readonly string? _workFolder;
         private readonly Func<DateTime> _utcNow;
         private readonly Action<Exception> _reportUnexpected;
+        private readonly IPdmAccessAdmin? _accessAdmin;
+        private readonly Action<string>? _hostLog;
 
         /// <summary>Creates the operations for one request.</summary>
         public PdmOperations(IPdmGateway? gateway, RequestContext context, Deadline deadline, CancellationToken cancellationToken,
-            IPdmClaimStore claims, string? workFolder, Func<DateTime> utcNow, Action<Exception> reportUnexpected)
+            IPdmClaimStore claims, string? workFolder, Func<DateTime> utcNow, Action<Exception> reportUnexpected,
+            IPdmAccessAdmin? accessAdmin, Action<string>? hostLog)
         {
             _gateway = gateway;
             _context = context;
@@ -43,6 +47,8 @@ namespace Ragtime.SolidWorks.Core
             _workFolder = workFolder;
             _utcNow = utcNow;
             _reportUnexpected = reportUnexpected;
+            _accessAdmin = accessAdmin;
+            _hostLog = hostLog;
         }
 
         /// <summary>True for every operation this class serves.</summary>
@@ -80,13 +86,22 @@ namespace Ragtime.SolidWorks.Core
                 return await StatusAsync().ConfigureAwait(false);
             }
 
-            var link = _context.Pdm ?? throw HostError.Coded(
-                ErrorCodes.PdmNotLinked,
-                "No PDM tool is linked to this SolidWorks tool.",
-                new JObject { ["reason"] = WireJson.Value("no_link") });
+            var link = _context.Pdm;
+            if (link == null)
+            {
+                if (operation == "pdm.access.preview" || operation == "pdm.access.apply")
+                    _hostLog?.Invoke($"{operation}: vault , admin {(string?)arguments["admin_user"]}, group , 0 changes, outcome {ErrorCodes.PdmNotLinked}");
+                throw HostError.Coded(ErrorCodes.PdmNotLinked, "No PDM tool is linked to this SolidWorks tool.",
+                    new JObject { ["reason"] = WireJson.Value("no_link") });
+            }
 
             switch (operation)
             {
+                case "pdm.files.readable":
+                    return await FilesReadableAsync(link, arguments).ConfigureAwait(false);
+                case "pdm.access.preview":
+                case "pdm.access.apply":
+                    return await AccessAsync(link, arguments, operation == "pdm.access.apply").ConfigureAwait(false);
                 case "pdm.folder.list":
                     return await FolderListAsync(link, arguments).ConfigureAwait(false);
                 case "pdm.file.info":
@@ -113,6 +128,132 @@ namespace Ragtime.SolidWorks.Core
                     return await VariablesSetAsync(link, arguments).ConfigureAwait(false);
                 default:
                     throw new InvalidOperationException($"No handler is registered for operation '{operation}'.");
+            }
+        }
+
+        private async Task<JToken> FilesReadableAsync(PdmContext link, JObject arguments)
+        {
+            var paths = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var input = (JArray)arguments["paths"]!;
+            for (int i = 0; i < input.Count; i++)
+            {
+                var path = VaultPaths.Normalize((string?)input[i], ViewRootOf(link), $"paths[{i}]");
+                if (seen.Add(path)) paths.Add(path);
+            }
+            var reserve = TimeSpan.FromTicks(Math.Min(ReadableDeadlineMargin.Ticks, _deadline.Total.Ticks / 5));
+            var result = await RunVaultAsync(link.Vault, vault =>
+            {
+                var items = new JArray();
+                foreach (var path in paths)
+                {
+                    string status = "unchecked";
+                    if (_deadline.Remaining >= reserve)
+                    {
+                        try { vault.GetFile(path); status = "readable"; }
+                        catch (PdmGatewayException error)
+                        {
+                            if (error.Kind == PdmFailureKind.NotFound) status = "not_found";
+                            else if (error.Kind == PdmFailureKind.Api)
+                                status = error.HResultCode == unchecked((int)0x80040203) ? "denied" : "error";
+                            else throw;
+                        }
+                    }
+                    items.Add(new JObject { ["vault_path"] = path, ["status"] = status });
+                }
+                return new JObject { ["user"] = WireJson.Value(vault.User), ["items"] = items };
+            }).ConfigureAwait(false);
+            return Fits(result);
+        }
+
+        private async Task<JToken> AccessAsync(PdmContext link, JObject arguments, bool apply)
+        {
+            var admin = (string)arguments["admin_user"]!;
+            var group = "";
+            var outcome = "internal_error";
+            var count = 0;
+            try
+            {
+                var user = await RunVaultAsync(link.Vault, vault => vault.User).ConfigureAwait(false);
+                group = "Ragtime access (" + user + ")";
+                if (group.Length > 64)
+                    throw Conflict("group_name_too_long", "The PDM access group name is longer than 64 characters.");
+                if (_accessAdmin == null)
+                    throw MapGatewayError(new PdmGatewayException(PdmFailureKind.ClientMissing, ""), link.Vault);
+                var goal = new PdmAccessGoal
+                {
+                    Vault = link.Vault, ConnectedUser = user, GroupName = group,
+                    ApprovedFolders = link.ApprovedFolders, Write = _context.AllowWrite && link.ApprovedFolders.Count > 0,
+                };
+                PdmAccessResult result;
+                try
+                {
+                    result = await _accessAdmin.RunAsync(new PdmAccessRequest
+                    {
+                        Mode = apply ? PdmAccessMode.Apply : PdmAccessMode.Preview, Vault = link.Vault,
+                        AdminUser = admin, AdminPassword = (string)arguments["admin_password"]!,
+                        Goal = goal, PlanHash = (string?)arguments["plan_hash"],
+                    }, _deadline, _cancellationToken).ConfigureAwait(false);
+                }
+                catch (PdmGatewayException error)
+                {
+                    if (apply && error.Kind == PdmFailureKind.Timeout)
+                        throw HostError.Coded(ErrorCodes.PdmAccessOutcomeUnknown,
+                            "The change may be partly applied. Preview again to see what is in place.");
+                    if (error.Kind == PdmFailureKind.GroupConflict)
+                        throw Conflict("group_has_other_members", $"A PDM group named {group} already exists and has other members. Rename or remove it in PDM Administration.");
+                    if (error.Kind == PdmFailureKind.GroupHasOtherRights)
+                        throw Conflict("group_has_other_permissions", $"A PDM group named {group} already exists and has permissions Ragtime doesn't manage. Remove those permissions or rename the group in PDM Administration.");
+                    if (error.Kind == PdmFailureKind.UserNotFound)
+                        throw HostError.Coded(ErrorCodes.PdmError, $"The connected vault user {user} was not found in the vault's user list.",
+                            new JObject { ["reason"] = "user_not_found" });
+                    throw MapGatewayError(error, link.Vault);
+                }
+                if (apply && result.Applied) _gateway?.ReleaseSession(link.Vault);
+                count = result.Plan.Changes.Count;
+                if (!apply && count > 1000) throw HostError.Coded(ErrorCodes.ResultTooLarge, "The permission plan has more than 1000 changes.");
+                var changes = new JArray(result.Plan.Changes.Select(c => new JObject
+                {
+                    ["kind"] = c.Kind, ["target"] = c.Target,
+                    ["add"] = JArray.FromObject(c.Add), ["remove"] = JArray.FromObject(c.Remove),
+                }));
+                var output = new JObject
+                {
+                    ["vault"] = link.Vault, ["connected_user"] = user, ["admin_user"] = admin,
+                    ["group"] = new JObject { ["name"] = group, ["exists"] = result.Plan.GroupExists },
+                    ["write"] = goal.Write, ["write_activation"] = result.Plan.WriteActivation,
+                    ["changes"] = changes, ["unchanged"] = result.Plan.Unchanged,
+                    ["notes"] = JArray.FromObject(result.Plan.Notes), ["plan_hash"] = result.Plan.Hash,
+                    ["applied"] = result.Applied, ["verified"] = WireJson.Value(result.Verified),
+                };
+                JToken fitted;
+                if (apply && (count > 1000 || WireJson.ByteCount(WireJson.Compact(output)) > _context.MaxResultBytes))
+                {
+                    output["changes"] = new JArray();
+                    ((JArray)output["notes"]!).Add("The change list was too long to show.");
+                    fitted = output;
+                }
+                else
+                {
+                    fitted = apply ? output : Fits(output);
+                }
+                outcome = "ok";
+                return fitted;
+            }
+            catch (PdmGatewayException error)
+            {
+                var mapped = MapGatewayError(error, link.Vault);
+                outcome = mapped.Code;
+                throw mapped;
+            }
+            catch (HostErrorException error)
+            {
+                outcome = error.Code;
+                throw;
+            }
+            finally
+            {
+                _hostLog?.Invoke($"pdm.access.{(apply ? "apply" : "preview")}: vault {link.Vault}, admin {admin}, group {group}, {count} changes, outcome {outcome}");
             }
         }
 
@@ -869,6 +1010,20 @@ namespace Ragtime.SolidWorks.Core
 
             switch (error.Kind)
             {
+                case PdmFailureKind.AdminLoginFailed:
+                    return HostError.Coded(ErrorCodes.PdmAdminLoginFailed,
+                        "PDM refused the administrator login. Check the user name and password, and that the account may log in to this vault.",
+                        PdmErrorDetails(error));
+                case PdmFailureKind.AdminNotAuthorized:
+                    return HostError.Coded(ErrorCodes.PdmAdminNotAuthorized,
+                        "This PDM account cannot manage users and permissions. Use an account with Can administrate users.");
+                case PdmFailureKind.PlanChanged:
+                    return Conflict("plan_changed", "The vault changed since the preview. Preview again.");
+                case PdmFailureKind.AccessApplyFailed:
+                    var details = PdmErrorDetails(error);
+                    details["stage"] = WireJson.Value(error.Stage);
+                    details["member_added"] = WireJson.Value(error.MemberAdded);
+                    return HostError.Coded(ErrorCodes.PdmError, "The PDM permission change could not be completed.", details);
                 case PdmFailureKind.Timeout:
                     return HostError.Coded(
                         ErrorCodes.OperationTimeout,

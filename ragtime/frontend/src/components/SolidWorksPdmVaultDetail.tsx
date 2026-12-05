@@ -1,11 +1,20 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { AlertTriangle, CheckCircle, Circle, Info, RefreshCw, XCircle } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle,
+  Circle,
+  Info,
+  RefreshCw,
+  ShieldCheck,
+  XCircle,
+} from 'lucide-react';
 import type {
   PdmSandboxResponse,
   SolidworksHostStatus,
   SolidworksPdmLinkConfig,
 } from '../api/solidworks';
 import { usePdmRights } from '../hooks/usePdmRights';
+import { usePdmFileAccess } from '../hooks/usePdmFileAccess';
 import { usePdmWriteCapability } from '../hooks/usePdmWriteCapability';
 import type {
   PdmIndexStatusResponse,
@@ -26,11 +35,15 @@ import {
 import {
   allowChangesBlockReason,
   describeAgentColumn,
+  describeFileAccess,
+  describeFixGuidance,
   describeReadFailure,
   describeVaultAccess,
   describeWriteCheck,
   indexProgress,
+  fileAccessDenied,
   isWriteVerified,
+  shouldOfferFix,
   type VaultAccessState,
   type WriteCheckState,
 } from '../utils/solidworksPdmAccess';
@@ -40,6 +53,7 @@ import {
   type FolderSuggestionSource,
 } from './SolidWorksApprovedFolders';
 import { SolidWorksPdmSandboxSetup } from './SolidWorksPdmSandboxSetup';
+import { SolidWorksPdmAccessGrant } from './SolidWorksPdmAccessGrant';
 import { PdmPillIcon } from './shared/PdmPillIcon';
 import { InfoPopover } from './shared/InfoPopover';
 import { PdmMessage } from './shared/PdmMessage';
@@ -217,9 +231,16 @@ export function SolidWorksPdmVaultDetail({
       (path) => rights.state.folders[vaultFolderKey(path)] === 'write_ready',
     ),
   });
-  const refreshState = useRef({ access, machineState, selected, rights, write });
-  refreshState.current = { access, machineState, selected, rights, write };
+  const fileAccess = usePdmFileAccess({
+    toolId,
+    pdmToolId: pdmTool ? id : null,
+    enabled: Boolean(toolId && pdmTool) && access === 'ready',
+  });
+  const recheckFileAccess = fileAccess.recheck;
+  const refreshState = useRef({ access, machineState, selected, rights, write, fileAccess });
+  refreshState.current = { access, machineState, selected, rights, write, fileAccess };
   const lastRefresh = useRef(refreshNonce);
+  const pendingFileRefresh = useRef(false);
   useEffect(() => {
     if (lastRefresh.current === refreshNonce) return;
     lastRefresh.current = refreshNonce;
@@ -232,6 +253,8 @@ export function SolidWorksPdmVaultDetail({
     const run = () => {
       current.rights.recheck();
       current.write.recheck();
+      if (current.access === 'ready') current.fileAccess.recheck();
+      else pendingFileRefresh.current = true;
     };
     if (current.selected) run();
     else {
@@ -239,6 +262,12 @@ export function SolidWorksPdmVaultDetail({
       return () => clearTimeout(timer);
     }
   }, [refreshNonce]);
+  useEffect(() => {
+    if (access === 'ready' && pendingFileRefresh.current) {
+      pendingFileRefresh.current = false;
+      recheckFileAccess();
+    }
+  }, [access, recheckFileAccess]);
   const report = JSON.stringify({
     state: rights.state,
     loading: rights.loading,
@@ -257,6 +286,20 @@ export function SolidWorksPdmVaultDetail({
   }, [id, report]);
 
   const [confirming, setConfirming] = useState(false);
+  const [grantOpen, setGrantOpen] = useState(false);
+  const fixRef = useRef<HTMLButtonElement>(null);
+  const recheckRef = useRef<HTMLButtonElement>(null);
+  const loginHeadingRef = useRef<HTMLHeadingElement>(null);
+  const returnFixFocus = useRef(false);
+  useEffect(() => {
+    if (!grantOpen && returnFixFocus.current) {
+      returnFixFocus.current = false;
+      const target = [fixRef.current, recheckRef.current].find(
+        (button) => button && !button.disabled,
+      );
+      (target ?? loginHeadingRef.current)?.focus();
+    }
+  }, [grantOpen]);
   const unlinkRef = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef(false);
   useEffect(() => {
@@ -286,6 +329,32 @@ export function SolidWorksPdmVaultDetail({
   const writeCopy = describeWriteCheck(write, user);
   const readable = rights.state.root !== 'no_read';
   const readCopy = describeReadFailure(user);
+  const fileCopy = describeFileAccess(fileAccess.state, user);
+  const lastDenied = useRef(false);
+  if (fileAccess.state.status !== 'checking')
+    lastDenied.current = fileAccessDenied(fileAccess.state);
+  const denied = lastDenied.current;
+  const writeNone = link.allow_write && write.status === 'none';
+  const offerFix = shouldOfferFix({
+    saved: Boolean(toolId),
+    access,
+    unreadable: !readable,
+    denied,
+    writeNone,
+  });
+  const fixGuidance = describeFixGuidance({
+    unreadable: !readable,
+    denied,
+    writeNone,
+    pdmUser: user,
+  });
+  const checksRunning =
+    rights.loading || write.status === 'checking' || fileAccess.state.status === 'checking';
+  const recheckAll = () => {
+    rights.recheck();
+    write.recheck();
+    fileAccess.recheck();
+  };
   const blockReason = allowChangesBlockReason({
     saved: Boolean(toolId),
     allowWrite: link.allow_write,
@@ -650,7 +719,9 @@ export function SolidWorksPdmVaultDetail({
               </div>
               <div id={`solidworks-pdm-login-box-${id}`} className="sw-box" data-sw-box="login">
                 <div className="sw-box-head">
-                  <h5 className="sw-box-title">Vault login</h5>
+                  <h5 ref={loginHeadingRef} tabIndex={-1} className="sw-box-title">
+                    Vault login
+                  </h5>
                   <span className="sw-pill">
                     <Info size={12} aria-hidden="true" /> PDM user
                   </span>
@@ -707,6 +778,26 @@ export function SolidWorksPdmVaultDetail({
                       {writeCopy.text}
                     </Check>
                   )}
+                  {access === 'ready' && fileCopy.text && (
+                    <Check
+                      id={`solidworks-pdm-file-access-${id}`}
+                      name="file-access"
+                      tone={fileCopy.tone}
+                      loading={fileAccess.state.status === 'checking'}
+                      popover={
+                        fileCopy.popover && (
+                          <InfoPopover
+                            id={`solidworks-pdm-file-access-help-${id}`}
+                            label="About file access"
+                          >
+                            {fileCopy.popover}
+                          </InfoPopover>
+                        )
+                      }
+                    >
+                      {fileCopy.text}
+                    </Check>
+                  )}
                 </ul>
                 {accessCopy.guidance && (
                   <p
@@ -717,12 +808,17 @@ export function SolidWorksPdmVaultDetail({
                     {accessCopy.guidance}
                   </p>
                 )}
-                {access === 'ready' && readable && writeCopy.guidance && (
+                {offerFix && fixGuidance && (
+                  <p id={`solidworks-pdm-fix-guide-${id}`} className="sw-access-guide">
+                    {fixGuidance}
+                  </p>
+                )}
+                {!offerFix && access === 'ready' && readable && writeCopy.guidance && (
                   <p id={`solidworks-pdm-write-guide-${id}`} className="sw-access-guide">
                     {writeCopy.guidance}
                   </p>
                 )}
-                {access === 'ready' && !readable && (
+                {!offerFix && access === 'ready' && !readable && (
                   <p id={`solidworks-pdm-read-guide-${id}`} className="sw-access-guide">
                     {readCopy.guidance}
                   </p>
@@ -731,43 +827,73 @@ export function SolidWorksPdmVaultDetail({
                   <div className="sw-actions">
                     <button
                       id={`solidworks-pdm-rights-recheck-${id}`}
+                      ref={recheckRef}
                       type="button"
                       className="btn btn-secondary btn-sm"
                       disabled={locked}
                       aria-disabled={
-                        rights.loading ||
-                        write.status === 'checking' ||
-                        accessCopy.recheck === 'disabled'
-                          ? 'true'
-                          : undefined
+                        checksRunning || accessCopy.recheck === 'disabled' ? 'true' : undefined
                       }
                       aria-describedby={
                         [
                           accessCopy.guidance && `solidworks-pdm-access-guide-${id}`,
                           agentCopy.view.guidance && `solidworks-pdm-view-guide-${id}`,
-                          access === 'ready' &&
+                          offerFix && `solidworks-pdm-fix-guide-${id}`,
+                          !offerFix &&
+                            access === 'ready' &&
                             readable &&
                             writeCopy.guidance &&
                             `solidworks-pdm-write-guide-${id}`,
-                          access === 'ready' && !readable && `solidworks-pdm-read-guide-${id}`,
+                          !offerFix &&
+                            access === 'ready' &&
+                            !readable &&
+                            `solidworks-pdm-read-guide-${id}`,
                         ]
                           .filter(Boolean)
                           .join(' ') || undefined
                       }
                       onClick={() => {
-                        if (
-                          rights.loading ||
-                          write.status === 'checking' ||
-                          accessCopy.recheck === 'disabled'
-                        )
-                          return;
-                        rights.recheck();
-                        write.recheck();
+                        if (checksRunning || accessCopy.recheck === 'disabled') return;
+                        recheckAll();
                       }}
                     >
                       <RefreshCw size={14} aria-hidden="true" /> Check again
                     </button>
+                    {offerFix && (
+                      <button
+                        id={`solidworks-pdm-fix-access-${id}`}
+                        ref={fixRef}
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={locked}
+                        aria-haspopup="dialog"
+                        aria-disabled={checksRunning ? 'true' : undefined}
+                        aria-describedby={`solidworks-pdm-fix-guide-${id}`}
+                        onClick={() => {
+                          if (!checksRunning) setGrantOpen(true);
+                        }}
+                      >
+                        <ShieldCheck size={14} aria-hidden="true" /> Fix access…
+                      </button>
+                    )}
                   </div>
+                )}
+                {grantOpen && toolId && (
+                  <SolidWorksPdmAccessGrant
+                    toolId={toolId}
+                    pdmToolId={id}
+                    vault={displayName}
+                    pdmUser={user || 'the PDM user'}
+                    windowsAccount={hostStatus?.account?.name ?? null}
+                    hostKeyPinned={fileAccess.state.result?.host_key_pinned ?? null}
+                    changesOn={link.allow_write && link.approved_folders.length > 0}
+                    hostVersion={hostStatus?.host_version ?? null}
+                    onClose={(applied) => {
+                      returnFixFocus.current = true;
+                      setGrantOpen(false);
+                      if (applied) recheckAll();
+                    }}
+                  />
                 )}
               </div>
             </div>

@@ -136,35 +136,57 @@ class PdmRightsService:
         context["pdm"] = {"tool_id": pdm_context_tool_id(config), "vault": vault, "approved_folders": [], "comment_prefix": ""}
         return context, timeout
 
-    async def _call(self, transport: SolidworksTransport, request: dict, remaining: float) -> tuple[object, dict | None]:
+    async def _call(
+        self,
+        transport: SolidworksTransport,
+        request: dict,
+        remaining: float,
+        *,
+        via_stdin: bool = False,
+        error_mapper=None,
+        outcome_unknown_on_failure: bool = False,
+    ) -> tuple[object, dict | None]:
         if remaining <= 0:
             return None, _error("timeout")
         try:
-            response = await transport.call(request, timeout_seconds=remaining)
+            if via_stdin:
+                response = await transport.call(request, timeout_seconds=remaining, via_stdin=True)
+            else:
+                response = await transport.call(request, timeout_seconds=remaining)
             if (
                 not isinstance(response, dict)
                 or response.get("id") != request["id"]
                 or response.get("operation") != request["operation"]
                 or type(response.get("ok")) is not bool
             ):
-                return None, _error("internal_error")
+                return None, error_mapper("pdm_access_outcome_unknown", {}, None) if outcome_unknown_on_failure and error_mapper is not None else _error(
+                    "internal_error"
+                )
             if not response["ok"]:
                 host_error = response.get("error")
                 if not isinstance(host_error, dict):
-                    return None, _error("internal_error")
+                    return None, error_mapper("pdm_access_outcome_unknown", {}, None) if outcome_unknown_on_failure and error_mapper is not None else _error(
+                        "internal_error"
+                    )
                 details = host_error.get("details")
                 reason = details.get("reason") if isinstance(details, dict) else None
                 code = host_error.get("code")
+                if error_mapper is not None:
+                    return None, error_mapper(code, details, host_error.get("message"))
                 return None, _error(code if isinstance(code, str) else "internal_error", reason)
             return response.get("result"), None
         except SolidworksTransportError as exc:
             logger.warning("PDM host call failed: %s", type(exc).__name__)
+            if outcome_unknown_on_failure and error_mapper is not None and exc.kind != "ssh_auth_failed":
+                return None, error_mapper("pdm_access_outcome_unknown", {}, None)
             return None, _error(exc.kind)
         except Exception as exc:
             logger.warning("PDM host call failed: %s", type(exc).__name__)
+            if outcome_unknown_on_failure and error_mapper is not None:
+                return None, error_mapper("pdm_access_outcome_unknown", {}, None)
             return None, _error("internal_error")
 
-    async def rights(self, config: dict, pdm_tool_id: str, folders: list[str], *, tool: ToolConfig | None = None) -> dict:
+    async def rights(self, config: dict, pdm_tool_id: str, folders: list[str], *, tool: ToolConfig | None = None, update_backoff: bool = True) -> dict:
         paths = ["\\"]
         seen = {"\\"}
         for folder in folders:
@@ -214,11 +236,11 @@ class PdmRightsService:
         checked = all(item["checked"] for item in items)
         if not checked and error is None:
             error = _error("timeout")
-        if context is not None:
+        if context is not None and update_backoff:
             _update_backoff(config, context, error)
         return {"checked": checked, "user": user, "root": items[0], "folders": items[1:], "error": error}
 
-    async def folders(self, config: dict, pdm_tool_id: str, path: str, offset: int, snapshot: str | None) -> dict:
+    async def folders(self, config: dict, pdm_tool_id: str, path: str, offset: int, snapshot: str | None, *, update_backoff: bool = True) -> dict:
         empty = {"items": [], "offset": offset, "next_offset": None, "total": 0, "snapshot": None}
         context, timeout = await self.pdm_context(config, pdm_tool_id)
         if context is None:
@@ -239,11 +261,13 @@ class PdmRightsService:
         if error is None:
             try:
                 output = _folder_result(result)
-                _update_backoff(config, context, None)
+                if update_backoff:
+                    _update_backoff(config, context, None)
                 return output
             except (ValueError, TypeError, KeyError):
                 error = _error("internal_error")
-        _update_backoff(config, context, error)
+        if update_backoff:
+            _update_backoff(config, context, error)
         return {**empty, "error": error}
 
 

@@ -563,12 +563,13 @@ namespace Ragtime.SolidWorks.Core.Tests
 
         public string Root => RootPath;
 
-        public string User => UserName;
+        public string User { get; set; } = UserName;
 
         public List<string> Calls { get; } = new List<string>();
 
         /// <summary>Exceptions thrown instead of the named method's work (keyed by method name).</summary>
         public Dictionary<string, Exception> Failures { get; } = new Dictionary<string, Exception>();
+        public Dictionary<string, PdmGatewayException> FileFailures { get; } = new Dictionary<string, PdmGatewayException>(StringComparer.OrdinalIgnoreCase);
 
         public Action<string, int>? OnCall { get; set; }
 
@@ -660,6 +661,7 @@ namespace Ragtime.SolidWorks.Core.Tests
         public PdmFileState GetFile(string vaultPath)
         {
             Enter(nameof(GetFile), vaultPath);
+            if (FileFailures.TryGetValue(vaultPath, out var failure)) throw failure;
             return Find(vaultPath);
         }
 
@@ -876,6 +878,8 @@ namespace Ragtime.SolidWorks.Core.Tests
     /// <summary>Gateway over one <see cref="FakePdmVault"/>. Scripts the client facts and whole-run failures.</summary>
     internal sealed class FakePdmGateway : IPdmGateway
     {
+        public void ReleaseSession(string vault) { ReleasedVault = vault; }
+        public string? ReleasedVault { get; private set; }
         public FakePdmGateway()
         {
             Facts = new PdmClientFacts(true, "32.3.1", new[] { new PdmViewFacts(FakePdmVault.VaultName, FakePdmVault.RootPath, false, null) });
@@ -968,10 +972,26 @@ namespace Ragtime.SolidWorks.Core.Tests
     }
 
     /// <summary>Processor wired to the fakes. Sends request lines and parses the single response line.</summary>
+    internal sealed class FakePdmAccessAdmin : IPdmAccessAdmin
+    {
+        public PdmAccessRequest? Request { get; private set; }
+        public PdmAccessResult Result { get; set; } = new PdmAccessResult();
+        public PdmGatewayException? Failure { get; set; }
+        public Func<Task>? Wait { get; set; }
+
+        public async Task<PdmAccessResult> RunAsync(PdmAccessRequest request, Deadline deadline, CancellationToken cancellationToken)
+        {
+            Request = request;
+            if (Wait != null) await Wait();
+            if (Failure != null) throw Failure;
+            return Result;
+        }
+    }
+
     internal sealed class Harness
     {
         public Harness(OperationRegistry? registry = null, FakePdmGateway? pdm = null, string? workFolder = TestData.WorkFolder,
-            IScriptRunner? scriptRunner = null)
+            IScriptRunner? scriptRunner = null, IPdmAccessAdmin? accessAdmin = null, Action<string>? hostLog = null)
         {
             Clock = new FakeClock();
             Manager.Clock = Clock;
@@ -992,7 +1012,7 @@ namespace Ragtime.SolidWorks.Core.Tests
                 Claims,
                 workFolder,
                 () => UtcNow,
-                scriptRunner);
+                scriptRunner, hostLog, accessAdmin);
         }
 
         public FakeInstanceManager Manager { get; } = new FakeInstanceManager();

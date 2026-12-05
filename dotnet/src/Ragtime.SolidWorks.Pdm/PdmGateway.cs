@@ -80,6 +80,12 @@ namespace Ragtime.SolidWorks.Pdm
             }
         }
 
+        public void ReleaseSession(string vault)
+        {
+            try { _worker.Enqueue(() => { _sessions.Release(vault); return true; }, maintenance: true); }
+            catch (Exception) { }
+        }
+
         /// <summary>Stops the PDM thread after its current call; queued calls fail. Vault sessions are released on that thread.</summary>
         public void Dispose()
         {

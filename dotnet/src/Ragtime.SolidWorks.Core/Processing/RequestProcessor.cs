@@ -47,9 +47,12 @@ namespace Ragtime.SolidWorks.Core
         private readonly Func<DateTime> _utcNow;
         private readonly IScriptRunner? _scriptRunner;
         private readonly Action<string>? _hostLog;
+        private readonly IPdmAccessAdmin? _pdmAccessAdmin;
         private readonly DocumentRegistry _documents = new DocumentRegistry();
         private readonly object _activityLock = new object();
         private int _inFlight;
+        private int _scriptsRunning;
+        private bool _accessRunning;
         private long _lastWorkEndedMs;
         private long _activityGeneration;
         private bool _stopping;
@@ -69,6 +72,7 @@ namespace Ragtime.SolidWorks.Core
         /// <param name="utcNow">UTC clock for check-out claim expiry.</param>
         /// <param name="scriptRunner">Script worker runner; null means scripts are unavailable in this host.</param>
         /// <param name="hostLog">Optional informational host log sink.</param>
+        /// <param name="pdmAccessAdmin">PDM administration child for pdm.access.* operations. Null means client_missing.</param>
         public RequestProcessor(
             ISolidWorksInstanceManager instances,
             IHostFactsProvider hostFacts,
@@ -82,7 +86,8 @@ namespace Ragtime.SolidWorks.Core
             string? pdmWorkFolder = null,
             Func<DateTime>? utcNow = null,
             IScriptRunner? scriptRunner = null,
-            Action<string>? hostLog = null)
+            Action<string>? hostLog = null,
+            IPdmAccessAdmin? pdmAccessAdmin = null)
         {
             _instances = instances ?? throw new ArgumentNullException(nameof(instances));
             _hostFacts = hostFacts ?? throw new ArgumentNullException(nameof(hostFacts));
@@ -98,6 +103,7 @@ namespace Ragtime.SolidWorks.Core
             _utcNow = utcNow ?? (() => DateTime.UtcNow);
             _scriptRunner = scriptRunner;
             _hostLog = hostLog;
+            _pdmAccessAdmin = pdmAccessAdmin;
             _instances.InstanceStopped += OnInstanceStopped;
         }
 
@@ -159,6 +165,8 @@ namespace Ragtime.SolidWorks.Core
 
             var isWork = definition.Name != "describe" && definition.Name != "status"
                 && definition.Name != "pdm.status" && definition.Name != "host.shutdown";
+            var isScript = definition.Name == "script.run";
+            var isAccess = definition.Name == "pdm.access.preview" || definition.Name == "pdm.access.apply";
             if (isWork)
             {
                 lock (_activityLock)
@@ -167,6 +175,14 @@ namespace Ragtime.SolidWorks.Core
                     {
                         throw HostError.Coded(ErrorCodes.HostStopping, "The SolidWorks agent is stopping for an update or restart. Try again in a minute.");
                     }
+                    if ((isScript || isAccess) && _accessRunning)
+                        throw HostError.Coded(ErrorCodes.HostBusy, "A PDM permission change is running. Try again in a minute.",
+                            new JObject { ["reasons"] = new JArray("pdm_access_running") });
+                    if (isAccess && _scriptsRunning > 0)
+                        throw HostError.Coded(ErrorCodes.HostBusy, "A script is running on the SolidWorks agent. Try again when it finishes.",
+                            new JObject { ["reasons"] = new JArray("script_running") });
+                    if (isScript) _scriptsRunning++;
+                    if (isAccess) _accessRunning = true;
                     _inFlight++;
                     _activityGeneration++;
                 }
@@ -183,6 +199,8 @@ namespace Ragtime.SolidWorks.Core
                     lock (_activityLock)
                     {
                         _inFlight--;
+                        if (isScript) _scriptsRunning--;
+                        if (isAccess) _accessRunning = false;
                         _lastWorkEndedMs = _clock.ElapsedMilliseconds;
                         _activityGeneration++;
                     }
@@ -217,7 +235,7 @@ namespace Ragtime.SolidWorks.Core
             {
                 // PDM operations never start or use a SolidWorks instance, so they skip the version pin check.
                 var pdmDeadline = new Deadline(context.DeadlineSeconds, _clock);
-                var pdm = new PdmOperations(_pdm, context, pdmDeadline, cancellationToken, _pdmClaims, _pdmWorkFolder, _utcNow, ReportUnexpected);
+                var pdm = new PdmOperations(_pdm, context, pdmDeadline, cancellationToken, _pdmClaims, _pdmWorkFolder, _utcNow, ReportUnexpected, _pdmAccessAdmin, _hostLog);
                 return new Outcome(
                     await pdm.ExecuteAsync(definition.Name, request.Arguments).ConfigureAwait(false),
                     HostInfo.ForHost(_hostVersion));

@@ -45,6 +45,9 @@ namespace Ragtime.SolidWorks.Core.Tests
             yield return new object[] { "pdm.file.info", "{\"path\":\"\\\\A\"}" };
             yield return new object[] { "pdm.variables.get", "{\"path\":\"\\\\A\"}" };
             yield return new object[] { "pdm.folder.rights", "{\"paths\":[\"\\\\A\"]}" };
+            yield return new object[] { "pdm.files.readable", "{\"paths\":[\"\\\\A\"]}" };
+            yield return new object[] { "pdm.access.preview", "{\"admin_user\":\"Admin\",\"admin_password\":\"\"}" };
+            yield return new object[] { "pdm.access.apply", "{\"admin_user\":\"Admin\",\"admin_password\":\"\",\"plan_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}" };
             yield return new object[] { "pdm.folder.children", "{\"path\":\"\\\\A\",\"limit\":100}" };
             yield return new object[] { "pdm.file.get_latest", "{\"path\":\"\\\\A\"}" };
             yield return new object[] { "pdm.folder.create", "{\"path\":\"\\\\A\"}" };
@@ -95,6 +98,9 @@ namespace Ragtime.SolidWorks.Core.Tests
             yield return new object[] { "pdm.file.info", "{}", "path" };
             yield return new object[] { "pdm.variables.get", "{}", "path" };
             yield return new object[] { "pdm.folder.rights", "{}", "paths" };
+            yield return new object[] { "pdm.files.readable", "{\"paths\":[]}", "paths" };
+            yield return new object[] { "pdm.access.preview", "{\"admin_user\":\"Admin\",\"admin_password\":\"\",\"plan_hash\":\"x\"}", "plan_hash" };
+            yield return new object[] { "pdm.access.apply", "{\"admin_user\":\"Admin\",\"admin_password\":\"\"}", "plan_hash" };
             yield return new object[] { "pdm.folder.children", "{\"path\":\"\\\\A\",\"limit\":101}", "limit" };
             yield return new object[] { "pdm.file.get_latest", "{}", "path" };
             yield return new object[] { "pdm.folder.create", "{}", "path" };
@@ -232,9 +238,10 @@ namespace Ragtime.SolidWorks.Core.Tests
 
             Assert.Equal(1, result.Protocol);
             Assert.Equal(TestData.HostVersion, result.HostVersion);
-            Assert.Equal(33, result.Operations.Count);
+            Assert.Equal(36, result.Operations.Count);
             var writes = new[] { "pdm.folder.create", "pdm.file.add", "pdm.file.checkout", "pdm.file.undo_checkout", "pdm.file.checkin", "pdm.variables.set" };
-            Assert.All(result.Operations, op => Assert.Equal(op.Name == "script.run" ? "script" : writes.Contains(op.Name) ? "write" : "read", op.Access));
+            Assert.All(result.Operations, op => Assert.Equal(op.Name == "script.run" ? "script" :
+                op.Name.StartsWith("pdm.access.") ? "admin" : writes.Contains(op.Name) ? "write" : "read", op.Access));
             Assert.DoesNotContain(result.Operations, op => op.Name == "host.shutdown");
             Assert.All(new[] { "describe", "status", "document.open", "document.close", "model.summary", "feature.get", "mass_properties.get" },
                 name => Assert.Contains(result.Operations, op => op.Name == name));
@@ -326,7 +333,7 @@ namespace Ragtime.SolidWorks.Core.Tests
 
             var response = await h.CallAsync("describe");
 
-            Assert.Equal(33, ((JArray)response["result"]!["operations"]!).Count);
+            Assert.Equal(36, ((JArray)response["result"]!["operations"]!).Count);
         }
     }
 }

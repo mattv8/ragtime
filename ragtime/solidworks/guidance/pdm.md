@@ -45,7 +45,6 @@ Access: `index` reads the vault index, `read` asks the PDM client, `write` chang
 | `pdm.variables.set` | write | `path` (file), `variables` (name to string, number or bool; 1-50 entries), `configuration?` | `vault_path`, `configuration`, `updated` |
 
 Lists are paged like every other list: `limit`, `offset`, `next_offset` and `snapshot` (see `paging`).
-
 ## Examples
 
 ```json
@@ -63,7 +62,7 @@ the folder's local view is added in place; a source in the work folder is copied
 ## Read routine
 
 1. `pdm.search` with `query` (and `document_type`). Take `vault_paths[0]` of the wanted item.
-   If there are several paths, say so.
+    If there are several paths, say so. An empty `pdm.folder.list` may mean permissions hide files, not that the folder is empty; if the index lists files there, tell the user.
 2. `pdm.file.info` for that `path`: note `latest_version`, `local_version` and who has it checked out.
 3. `pdm.file.get_latest` for that `path`. Read `skipped` (see Get latest below).
 4. `document.open` with `path` set to `file.local_path`.
@@ -161,7 +160,8 @@ the copy's `path` from `document.copy`, or a native export of the open copy from
 | `pdm_conflict` `not_checked_out_by_tool` | The tool does not hold this check-out: it was made outside the tool, the 24-hour claim expired, or the file changed by hand. Leave it alone; the person who has it must finish the check-in (`checked_out_by`). |
 | `pdm_conflict` `not_checked_out_here` | The operation needs the file checked out here. Check `pdm.file.info`; `pdm.file.checkout` first if you must edit. |
 | `pdm_conflict` `never_checked_in` | A file added but never checked in cannot be undone. Check it in with a comment. |
-| `pdm_error` | The PDM API reported a failure (`hresult`, `pdm_error`). Report both. A write refused with `E_EDM_PERMISSION_DENIED` is a PDM rights problem; report it and do not retry. Otherwise retry only if the user asks. |
+| `pdm_error` `E_EDM_PERMISSION_DENIED` | On a read, the vault user cannot see that file because of folder or workflow-state permissions. Tell the user an admin can use **Fix access** in the SolidWorks tool's vault settings if the tool offers it, or grant the PDM user **Read file contents** and **Show working versions of files** on the folder and **Read file contents** on the file's workflow state. Do not retry or work around it with another account or file copies. On a write, it is a PDM rights problem; report it and do not retry. |
+| `pdm_error` | The PDM API reported a failure (`hresult`, `pdm_error`). Report both. Retry only if the user asks. |
 | `invalid_arguments` on `source` | The source is outside an approved folder's view and outside `work_folder`: "Add files from an approved vault folder or from the tool's work folder <work folder>." Save the file there first. |
 | `invalid_arguments` on `comment` or on a path or name | The comment has control characters or is empty; or a path or name uses non-ASCII characters ("Vault changes are limited to paths with plain ASCII characters."), is malformed, or goes through a symbolic link or junction. Fix it or report it; do not repeat the call. |
 | `operation_timeout` on a vault change | The outcome is unknown: the change may or may not have happened. Read the state with `pdm.file.info` or `pdm.folder.list` first, and retry only if the change is missing. |

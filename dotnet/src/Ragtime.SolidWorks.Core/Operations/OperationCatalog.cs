@@ -254,6 +254,20 @@ namespace Ragtime.SolidWorks.Core
                 }, true).Build(),
                 "user, items [{vault_path, checked, exists, rights {read, add_files, check_out, add_folders}}]."),
             new OperationDefinition(
+                "pdm.files.readable", "Checks file visibility for the logged-in user.", ProtocolInfo.Access.Read, false,
+                new ObjectSchema().Property("paths", new JObject
+                {
+                    ["type"] = "array", ["minItems"] = 1, ["maxItems"] = 50,
+                    ["items"] = new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 260 },
+                }, true).Build(),
+                "user, items [{vault_path, status}]."),
+            new OperationDefinition(
+                "pdm.access.preview", "Previews administrator permission changes.", ProtocolInfo.Access.Admin, false,
+                AccessArguments(false), "Permission change plan."),
+            new OperationDefinition(
+                "pdm.access.apply", "Applies a previously previewed permission plan.", ProtocolInfo.Access.Admin, false,
+                AccessArguments(true), "Permission change plan and verification."),
+            new OperationDefinition(
                 "pdm.folder.children", "Lists direct subfolders with folder rights.", ProtocolInfo.Access.Read, true,
                 new ObjectSchema().Property("path", SchemaTypes.Text("Vault folder path."), true)
                     .Property("offset", SchemaTypes.Integer(0, int.MaxValue, "Index of the first item; default 0."))
@@ -336,5 +350,16 @@ namespace Ragtime.SolidWorks.Core
                 result: "{stopping: true}, or host_busy with details.reasons when if_idle_seconds is given and the SolidWorks agent is in use.",
                 isInternal: true),
         };
+
+        private static JObject AccessArguments(bool apply)
+        {
+            var schema = new ObjectSchema()
+                .Property("admin_user", new JObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 128,
+                    ["pattern"] = @"^[^\p{Cc}]+$(?![\s\S])" }, true)
+                .Property("admin_password", new JObject { ["type"] = "string", ["maxLength"] = 256,
+                    ["pattern"] = @"^[^\x00]*$(?![\s\S])" }, true);
+            if (apply) schema.Property("plan_hash", SchemaTypes.Snapshot(), true);
+            return schema.Build();
+        }
     }
 }
