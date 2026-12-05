@@ -49,6 +49,33 @@ const show = (props: Partial<SolidWorksPdmReviewProps> = {}) =>
 describe('SolidWorksPdmReview', () => {
   afterEach(cleanup);
 
+  it('shows settled unknown status without a perpetual checking spinner', () => {
+    show({ links: [links[0]], targets: { a: { ...targets.a, status: null } } });
+    const vault = document.querySelector('#solidworks-review-pdm-vault-a')!;
+    expect(vault.textContent).not.toContain('Checking…');
+    expect(vault.textContent).toContain('Not checked');
+  });
+
+  it('retains a machine failure when index status is unknown', () => {
+    const noClient = { ...host, pdm: { ...host.pdm!, client_installed: false } };
+    show({
+      hostStatus: noClient,
+      links: [links[0]],
+      targets: { a: { ...targets.a, status: null } },
+    });
+    const vault = document.querySelector('#solidworks-review-pdm-vault-a')!;
+    expect(vault.textContent).toContain('No PDM client');
+    expect(vault.textContent).not.toContain('Checking…');
+  });
+
+  it('keeps the indexing indicator for a live job', () => {
+    const indexing = { ...status, current_job: { status: 'indexing' } } as unknown as typeof status;
+    show({ links: [links[0]], targets: { a: { ...targets.a, status: indexing } } });
+    expect(document.querySelector('#solidworks-review-pdm-vault-a')?.textContent).toContain(
+      'Indexing…',
+    );
+  });
+
   it('shows an empty review', () => {
     show();
     expect(document.querySelector('#solidworks-review-pdm')?.textContent).toBe(
@@ -132,8 +159,8 @@ describe('SolidWorksPdmReview', () => {
     expect(document.body.textContent).toContain(
       "Changes are on but can't be used until the vault login works.",
     );
-    expect(document.body.textContent).toContain(
-      'then go back to the SolidWorks step and use Check again.',
+    expect(document.querySelector('#solidworks-review-pdm-vault-b')?.textContent).toMatch(
+      /SolidWorks PDM step.*Check again/,
     );
   });
 
@@ -153,6 +180,41 @@ describe('SolidWorksPdmReview', () => {
     expect(document.body.textContent).not.toContain("Changes are on but can't be used");
   });
 
+  it('hides stale write success when read access becomes denied', () => {
+    const accessMap = {
+      b: {
+        access: 'ready' as const,
+        writeCheck: { ...IDLE_WRITE_CHECK, status: 'verified' as const, rootReady: true },
+      },
+    };
+    const { rerender } = show({ links: [links[1]], targets, rightsMap: { b: rights }, accessMap });
+    const vault = document.querySelector('#solidworks-review-pdm-vault-b')!;
+    expect(vault.textContent).toContain('Can add and check out in the vault root');
+    rerender(
+      <SolidWorksPdmReview
+        hostStatus={host}
+        links={[links[1]]}
+        targets={targets}
+        rightsMap={{ b: { ...rights, root: 'no_read' } }}
+        accessMap={accessMap}
+      />,
+    );
+    expect(vault.textContent).toContain('Cannot read vault');
+    expect(vault.textContent).not.toContain('Can add and check out in the vault root');
+  });
+
+  it('hides write guidance when read access is denied', () => {
+    show({
+      links: [links[1]],
+      targets,
+      rightsMap: { b: { ...rights, root: 'no_read' } },
+      accessMap: { b: { access: 'ready', writeCheck: { ...IDLE_WRITE_CHECK, status: 'none' } } },
+    });
+    const vault = document.querySelector('#solidworks-review-pdm-vault-b')!;
+    expect(vault.textContent).not.toContain('No folder with add and check-out rights');
+    expect(vault.textContent).not.toContain('Grant Add file and Check out');
+  });
+
   it.each(['none', 'error'] as const)('does not blame login for write status %s', (status) => {
     show({
       links: [links[1]],
@@ -169,8 +231,8 @@ describe('SolidWorksPdmReview', () => {
       expect(document.body.textContent).toContain(
         "Changes are on but windows.user can't add or check out in the approved folders. Changes will be refused.",
       );
-      expect(document.body.textContent).toContain(
-        'then go back to the SolidWorks step and use Check again.',
+      expect(document.querySelector('#solidworks-review-pdm-vault-b')?.textContent).toMatch(
+        /SolidWorks PDM step.*Check again/,
       );
     } else {
       expect(document.body.textContent).not.toContain('Changes will be refused');
@@ -185,8 +247,8 @@ describe('SolidWorksPdmReview', () => {
       accessMap: { b: { access: 'ready', writeCheck: IDLE_WRITE_CHECK } },
     });
     expect(document.body.textContent).toContain('Cannot read the vault');
-    expect(document.body.textContent).toContain(
-      'then go back to the SolidWorks step and use Check again.',
+    expect(document.querySelector('#solidworks-review-pdm-vault-b')?.textContent).toMatch(
+      /SolidWorks PDM step.*Check again/,
     );
     expect(document.body.textContent).not.toContain("Changes are on but can't be used");
     rerender(
@@ -219,8 +281,8 @@ describe('SolidWorksPdmReview', () => {
     );
     expect(document.body.textContent).toContain('via Custom tool');
     expect(document.body.textContent).toContain('Vault view root None');
-    expect(document.body.textContent).toContain(
-      'then go back to the SolidWorks step and use Check again.',
+    expect(document.querySelector('#solidworks-review-pdm-vault-a')?.textContent).toMatch(
+      /SolidWorks step.*Check again/,
     );
   });
 

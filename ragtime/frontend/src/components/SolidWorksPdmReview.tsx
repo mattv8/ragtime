@@ -85,7 +85,7 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
       linkedToolId: id,
       indexStatus: target?.status ?? null,
     });
-    const pill = resolveVaultRowPill({
+    const rowPill = resolveVaultRowPill({
       linkState,
       indexStatus: target?.status ?? null,
       machineState: access === 'checking' ? 'unknown' : (access ?? machineState),
@@ -96,7 +96,7 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
       allowChanges: link.allow_write,
       approvedFolders: link.approved_folders,
     });
-    const indexPill = resolveVaultRowPill({
+    const resolvedIndexPill = resolveVaultRowPill({
       linkState,
       indexStatus: target?.status ?? null,
       machineState: 'ready',
@@ -106,6 +106,10 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
       allowChanges: false,
       approvedFolders: [],
     });
+    const unavailableIndex = Boolean(target && !target.status && linkState === 'loading');
+    const notChecked = { label: 'Not checked', tone: 'muted' as const, needsAttention: false };
+    const pill = unavailableIndex && rowPill.label === 'Checking…' ? notChecked : rowPill;
+    const indexPill = unavailableIndex ? notChecked : resolvedIndexPill;
     return {
       link,
       id,
@@ -286,16 +290,18 @@ export function SolidWorksPdmReview(props: SolidWorksPdmReviewProps) {
                             {rights.root === 'no_read' && (
                               <span className="sw-muted">{readFailure.guidance}</span>
                             )}
-                            {access === 'ready' && writeCopy.text && (
+                            {access === 'ready' && rights.root !== 'no_read' && writeCopy.text && (
                               <Pill
                                 label={writeCopy.text}
                                 tone={writeCopy.tone}
                                 spinner={write.status === 'checking'}
                               />
                             )}
-                            {access === 'ready' && writeCopy.guidance && (
-                              <span className="sw-muted">{writeCopy.guidance}</span>
-                            )}
+                            {access === 'ready' &&
+                              rights.root !== 'no_read' &&
+                              writeCopy.guidance && (
+                                <span className="sw-muted">{writeCopy.guidance}</span>
+                              )}
                           </dd>
                         </div>
                         <div>

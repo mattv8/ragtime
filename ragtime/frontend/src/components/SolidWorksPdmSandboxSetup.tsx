@@ -23,6 +23,8 @@ export interface SolidWorksPdmSandboxSetupProps {
   target: SandboxTarget;
   parents: SandboxParent[];
   allowScripts: boolean;
+  onGoToAllowScripts?: () => void;
+  isNewSolidWorksTool?: boolean;
   disabled?: boolean;
   onBusyChange: (busy: boolean) => void;
   onCreated: (result: PdmSandboxResponse) => void;
@@ -70,7 +72,12 @@ function nameConflictMessage(error: unknown): string | null {
     : null;
 }
 
-function describeFailure(error: unknown, parent: string, eligibleCount: number): Failure {
+function describeFailure(
+  error: unknown,
+  parent: string,
+  eligibleCount: number,
+  isNewSolidWorksTool?: boolean,
+): Failure {
   if (!(error instanceof SolidworksApiError)) {
     const message = error instanceof Error ? error.message : String(error);
     return { tone: 'error', text: `Could not create the folder: ${message}` };
@@ -96,11 +103,23 @@ function describeFailure(error: unknown, parent: string, eligibleCount: number):
     case 'host_not_running':
       return {
         tone: 'warning',
-        text: "The SolidWorks agent isn't running. Start it in the agent panel above, then try again.",
+        text: "The SolidWorks agent isn't running. Go to the SolidWorks step to start it, then return and try again.",
       };
-    case 'sandbox_overlap':
     case 'pdm_link_not_saved':
+      return {
+        tone: 'error',
+        text: isNewSolidWorksTool
+          ? 'Finish Review & Save, then reopen the tool to set up the sandbox.'
+          : 'Go to the SolidWorks step and use Test Connection to save the link, then return to set up the sandbox.',
+      };
     case 'tool_disabled':
+      if (isNewSolidWorksTool)
+        return {
+          tone: 'error',
+          text: 'Finish Review & Save, then reopen the tool to set up the sandbox.',
+        };
+      return { tone: 'error', text: error.message };
+    case 'sandbox_overlap':
       return { tone: 'error', text: error.message };
     default:
       return { tone: 'error', text: `Could not create the folder: ${error.message}` };
@@ -118,6 +137,8 @@ export function SolidWorksPdmSandboxSetup({
   target,
   parents,
   allowScripts,
+  onGoToAllowScripts,
+  isNewSolidWorksTool,
   disabled,
   onBusyChange,
   onCreated,
@@ -283,7 +304,14 @@ export function SolidWorksPdmSandboxSetup({
           error.code === 'pdm_rights_missing' &&
           error.missing.includes('add_folders');
         if (denied) setDeniedParents((previous) => [...previous, vaultFolderKey(selectedPath)]);
-        setFailure(describeFailure(error, selectedPath, eligibleParents.length - (denied ? 1 : 0)));
+        setFailure(
+          describeFailure(
+            error,
+            selectedPath,
+            eligibleParents.length - (denied ? 1 : 0),
+            isNewSolidWorksTool,
+          ),
+        );
       }
     } finally {
       if (mountedRef.current) setBusyState(false);
@@ -474,7 +502,7 @@ export function SolidWorksPdmSandboxSetup({
                   type="button"
                   className="sw-inline-link"
                   disabled={locked}
-                  onClick={goToAllowScripts}
+                  onClick={onGoToAllowScripts ?? goToAllowScripts}
                 >
                   Go to Allow scripts
                 </button>

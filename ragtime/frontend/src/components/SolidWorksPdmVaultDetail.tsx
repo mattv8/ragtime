@@ -29,6 +29,7 @@ import {
   describeReadFailure,
   describeVaultAccess,
   describeWriteCheck,
+  IDLE_WRITE_CHECK,
   indexProgress,
   isWriteVerified,
   type VaultAccessState,
@@ -50,6 +51,8 @@ export interface VaultRightsReport {
   error: string | null;
   access: VaultAccessState;
   writeCheck: WriteCheckState;
+  linkKey: string;
+  toolAvailable: boolean;
 }
 
 export interface SolidWorksPdmVaultDetailProps {
@@ -65,6 +68,8 @@ export interface SolidWorksPdmVaultDetailProps {
   refreshNonce: number;
   singleVault: boolean;
   allowScripts: boolean;
+  onGoToAllowScripts?: () => void;
+  isNewSolidWorksTool?: boolean;
   disabled?: boolean;
   busy?: boolean;
   sandboxBusy: boolean;
@@ -144,6 +149,8 @@ export function SolidWorksPdmVaultDetail({
   refreshNonce,
   singleVault,
   allowScripts,
+  onGoToAllowScripts,
+  isNewSolidWorksTool,
   disabled,
   busy,
   sandboxBusy,
@@ -243,8 +250,10 @@ export function SolidWorksPdmVaultDetail({
     state: rights.state,
     loading: rights.loading,
     error: rights.error,
-    access,
-    writeCheck: write,
+    access: rights.error && access === 'ready' ? 'check_failed' : access,
+    writeCheck: rights.error && access === 'ready' ? IDLE_WRITE_CHECK : write,
+    linkKey: JSON.stringify([link.allow_write, link.approved_folders]),
+    toolAvailable: Boolean(pdmTool),
   });
   const lastReport = useRef<string | null>(null);
   const reportCallback = useRef(onRightsReport);
@@ -883,6 +892,8 @@ export function SolidWorksPdmVaultDetail({
                       canAddFolders: rights.state.addFolders[vaultFolderKey(path)] ?? null,
                     }))}
                     allowScripts={allowScripts}
+                    onGoToAllowScripts={onGoToAllowScripts}
+                    isNewSolidWorksTool={isNewSolidWorksTool}
                     disabled={locked}
                     onBusyChange={onSandboxBusyChange}
                     onCreated={(result) => onSandboxCreated(id, result)}

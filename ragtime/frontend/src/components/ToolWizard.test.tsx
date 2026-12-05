@@ -19,6 +19,84 @@ vi.mock('./SolidWorksPdmLinkPanel', async (importOriginal) => {
     SolidWorksPdmLinkPanel: (props: SolidWorksPdmLinkPanelProps) => (
       <>
         <div data-testid="pdm-wizard-tool-id">{props.toolId}</div>
+        <button type="button" onClick={props.onGoToAllowScripts}>
+          Go to scripts
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            props.onRightsMapChange?.({
+              'pdm-other': {
+                root: 'ok',
+                folders: {},
+                user: 'other.verified',
+                extraWriteInfo: false,
+                rootWriteReady: false,
+                addFolders: {},
+              },
+            })
+          }
+        >
+          Publish other rights
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            props.onLinksChange?.(
+              (props.links ?? []).map((link, index) =>
+                index === 0 ? { ...link, approved_folders: ['\\Changed'] } : link,
+              ),
+            )
+          }
+        >
+          Edit first vault
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const id = props.links?.[0]?.pdm_tool_id ?? '';
+            props.onAccessMapChange?.({
+              [id]: {
+                access: 'ready',
+                writeCheck: {
+                  status: 'verified',
+                  readyCount: 1,
+                  total: 1,
+                  partial: false,
+                  readyFolders: ['\\Approved'],
+                  rootReady: true,
+                  error: null,
+                  errorInfo: null,
+                },
+              },
+            });
+          }}
+        >
+          Publish verified check
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const id = props.links?.[0]?.pdm_tool_id ?? '';
+            props.onAccessMapChange?.({
+              [id]: {
+                access: 'ready',
+                writeCheck: {
+                  status: 'idle',
+                  readyCount: 0,
+                  total: 0,
+                  partial: false,
+                  readyFolders: [],
+                  rootReady: false,
+                  error: null,
+                  errorInfo: null,
+                },
+              },
+            });
+          }}
+        >
+          Publish settled idle check
+        </button>
         <button
           type="button"
           onClick={() =>
@@ -63,7 +141,10 @@ vi.mock('./SolidWorksHostPanel', () => ({
       pdm: {
         client_installed: true,
         client_version: '2024',
-        views: [{ vault: 'PDM', root: 'C:\\PDM', logged_in: true, user: 'rights.user' }],
+        views: [
+          { vault: 'PDM', root: 'C:\\PDM', logged_in: true, user: 'view.user' },
+          { vault: 'Other', root: 'C:\\Other', logged_in: true, user: 'other.view' },
+        ],
       },
       error: null,
     });
@@ -89,6 +170,16 @@ vi.mock('./SolidWorksHostPanel', () => ({
           Finish host action
         </button>
         <button onClick={() => onStatusChange?.(hostStatus(true))}>Report host running</button>
+        <button
+          onClick={() =>
+            onStatusChange?.({
+              ...hostStatus(true),
+              activity: { in_flight: 3, idle_seconds: 5, pdm_busy: false },
+            })
+          }
+        >
+          Report host activity
+        </button>
         <button onClick={() => onStatusChange?.(hostStatus(false))}>Report host stopped</button>
       </div>
     );
@@ -2312,6 +2403,11 @@ describe('ToolWizard', () => {
       apiMock.testSavedToolConnection.mock.invocationCallOrder[0],
     );
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByTestId('solidworks-pdm-link-panel');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(false),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     fireEvent.change(screen.getByPlaceholderText('e.g., Production Database, Staging Odoo'), {
       target: { value: 'CAD' },
     });
@@ -2424,6 +2520,10 @@ describe('ToolWizard', () => {
         screen.getByTestId('solidworks-pdm-link-panel').getAttribute('data-sw-pdm-state'),
       ).not.toBe('loading'),
     );
+  const openPdmStep = async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByTestId('solidworks-pdm-link-panel');
+  };
   const enablePdmWriteFixture = async () => {
     vi.spyOn(solidworksApi, 'checkPdmRights').mockResolvedValue({
       checked: true,
@@ -2438,7 +2538,6 @@ describe('ToolWizard', () => {
       },
       folders: [],
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Report host running' }));
     await waitFor(() => expect(allowChangesInput().getAttribute('aria-disabled')).not.toBe('true'));
   };
   const linkVault = (id: string) => {
@@ -2462,6 +2561,10 @@ describe('ToolWizard', () => {
       }),
     });
   const openSolidworksReview = async () => {
+    if (document.getElementById('solidworks-step')) await openPdmStep();
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(false),
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(false),
@@ -2490,6 +2593,7 @@ describe('ToolWizard', () => {
     };
     const onSave = vi.fn();
     await openSolidworksStep(tool, onSave);
+    await openPdmStep();
     await waitFor(() =>
       expect(document.querySelector('[data-sw-vault-detail="pdm-other"]')).toBeTruthy(),
     );
@@ -2508,6 +2612,7 @@ describe('ToolWizard', () => {
   it('keeps published rights for Review and passes the SolidWorks tool id', async () => {
     vi.spyOn(clientApi, 'listToolConfigs').mockResolvedValue([vaultTool()]);
     await openSolidworksStep();
+    await openPdmStep();
     expect(screen.getByTestId('pdm-wizard-tool-id').textContent).toBe('existing-sw');
     await waitForPdmReady();
     linkVault(pdmVaultId);
@@ -2516,10 +2621,118 @@ describe('ToolWizard', () => {
     expect(document.querySelector('#solidworks-review-pdm')?.textContent).toContain('rights.user');
   });
 
+  it('keeps published rights when reentering PDM and immediately continuing', async () => {
+    vi.spyOn(clientApi, 'listToolConfigs').mockResolvedValue([vaultTool()]);
+    await openSolidworksStep();
+    fireEvent.click(screen.getByRole('button', { name: 'Report host running' }));
+    await openPdmStep();
+    await waitForPdmReady();
+    linkVault(pdmVaultId);
+    fireEvent.click(screen.getByRole('button', { name: 'Publish test rights' }));
+    await openSolidworksReview();
+    vi.spyOn(solidworksApi, 'checkPdmRights').mockReturnValue(new Promise(() => undefined));
+    fireEvent.click(screen.getByRole('button', { name: /SolidWorks PDM/ }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(false),
+    );
+    await openSolidworksReview();
+    expect(document.querySelector('#solidworks-review-pdm')?.textContent).toContain('rights.user');
+  });
+
+  it('keeps vault evidence when only volatile host activity changes', async () => {
+    vi.spyOn(clientApi, 'listToolConfigs').mockResolvedValue([vaultTool()]);
+    await openSolidworksStep();
+    fireEvent.click(screen.getByRole('button', { name: 'Report host running' }));
+    await openPdmStep();
+    await waitForPdmReady();
+    linkVault(pdmVaultId);
+    fireEvent.click(screen.getByRole('button', { name: 'Publish test rights' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Report host activity' }));
+    vi.spyOn(solidworksApi, 'checkPdmRights').mockReturnValue(new Promise(() => undefined));
+    await openSolidworksReview();
+    expect(screen.getByTestId('solidworks-review-pdm').textContent).toContain('rights.user');
+  });
+
+  it('keeps the last settled index and rights visible while their reloads are pending', async () => {
+    vi.spyOn(clientApi, 'listToolConfigs').mockResolvedValue([vaultTool()]);
+    await openSolidworksStep();
+    fireEvent.click(screen.getByRole('button', { name: 'Report host running' }));
+    await openPdmStep();
+    await waitForPdmReady();
+    linkVault(pdmVaultId);
+    await waitFor(() => expect(clientApi.getPdmIndexStatus).toHaveBeenCalledWith(pdmVaultId));
+    await waitFor(() => expect(screen.getByText(/12 documents indexed/i)).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Publish test rights' }));
+    await openSolidworksReview();
+    const review = () => screen.getByTestId('solidworks-review-pdm').textContent;
+    expect(review()).toContain('rights.user');
+    expect(review()).toContain('12 documents indexed');
+
+    const index = createDeferredPromise<Awaited<ReturnType<typeof clientApi.getPdmIndexStatus>>>();
+    const rights =
+      createDeferredPromise<Awaited<ReturnType<typeof solidworksApi.checkPdmRights>>>();
+    vi.mocked(clientApi.getPdmIndexStatus).mockReturnValue(index.promise);
+    vi.spyOn(solidworksApi, 'checkPdmRights').mockReturnValue(rights.promise);
+    fireEvent.click(screen.getByRole('button', { name: /SolidWorks PDM/ }));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(false),
+    );
+    await openSolidworksReview();
+    expect(review()).toContain('rights.user');
+    expect(review()).not.toContain('view.user');
+    expect(review()).toContain('12 documents indexed');
+    expect(review()).not.toMatch(/checking|loading/i);
+  });
+
+  it('replaces an earlier verified write check with a settled idle result', async () => {
+    vi.spyOn(clientApi, 'listToolConfigs').mockResolvedValue([vaultTool()]);
+    await openSolidworksStep();
+    fireEvent.click(screen.getByRole('button', { name: 'Report host running' }));
+    await openPdmStep();
+    await waitForPdmReady();
+    linkVault(pdmVaultId);
+    fireEvent.click(screen.getByRole('button', { name: 'Publish verified check' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish settled idle check' }));
+    await openSolidworksReview();
+    expect(screen.getByTestId('solidworks-review-pdm').textContent).not.toMatch(
+      /can add and check out/i,
+    );
+  });
+
+  it('retains the other vault report when editing one vault', async () => {
+    const other = {
+      ...vaultTool(),
+      id: 'pdm-other',
+      connection_config: { host: 'sql', user: 'reader', database: 'Other' },
+    };
+    vi.spyOn(clientApi, 'listToolConfigs').mockResolvedValue([vaultTool(), other]);
+    const tool = savedSolidworksTool();
+    tool.connection_config = {
+      ...(tool.connection_config as SolidworksConnectionConfig),
+      pdm_links: [
+        { pdm_tool_id: pdmVaultId, allow_write: false, approved_folders: [] },
+        { pdm_tool_id: 'pdm-other', allow_write: false, approved_folders: [] },
+      ],
+    };
+    vi.spyOn(solidworksApi, 'checkPdmRights').mockReturnValue(new Promise(() => undefined));
+    await openSolidworksStep(tool);
+    fireEvent.click(screen.getByRole('button', { name: 'Report host running' }));
+    await openPdmStep();
+    await waitForPdmReady();
+    fireEvent.click(screen.getByRole('button', { name: 'Publish other rights' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit first vault' }));
+    await openSolidworksReview();
+    expect(document.getElementById('solidworks-review-pdm-vault-pdm-other')?.textContent).toContain(
+      'other.verified',
+    );
+  });
+
   it('clears published rights when the linked search index changes', async () => {
     const other = { ...vaultTool(), id: 'pdm-other', name: 'Other vault' };
     vi.spyOn(clientApi, 'listToolConfigs').mockResolvedValue([vaultTool(), other]);
     await openSolidworksStep();
+    await openPdmStep();
     await waitForPdmReady();
     linkVault(pdmVaultId);
     fireEvent.click(screen.getByRole('button', { name: 'Publish test rights' }));
@@ -2531,15 +2744,57 @@ describe('ToolWizard', () => {
     );
   });
 
-  it('renders scripts after PDM and before the test even without a linked vault', async () => {
+  it('keeps scripts and testing on SolidWorks while mounting PDM only on its step', async () => {
     await openSolidworksStep();
-    const pdm = screen.getByTestId('solidworks-pdm-link-panel');
     const scripts = screen.getByTestId('solidworks-scripts-panel');
     const test = document.getElementById('solidworks-test-section')!;
-    expect(pdm.compareDocumentPosition(scripts) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(scripts.compareDocumentPosition(test) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(document.getElementById('solidworks-pdm-changes')).toBeNull();
     expect((screen.getByLabelText('Allow scripts') as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByTestId('solidworks-pdm-link-panel')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(await screen.findByTestId('solidworks-pdm-link-panel')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /SolidWorks PDM/ })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'SolidWorks PDM' })).toBeTruthy();
+    expect(screen.queryByTestId('solidworks-scripts-panel')).toBeNull();
+  });
+
+  it('returns to SolidWorks and focuses the scripts control after it mounts', async () => {
+    await openSolidworksStep();
+    await openPdmStep();
+    fireEvent.click(screen.getByRole('button', { name: 'Go to scripts' }));
+    await waitFor(() => expect(document.activeElement?.id).toBe('solidworks-allow-scripts'));
+    expect(screen.queryByTestId('solidworks-pdm-link-panel')).toBeNull();
+  });
+
+  it('does not leave a passive host check blocking navigation after leaving SolidWorks', async () => {
+    await openSolidworksStep();
+    fireEvent.click(screen.getByRole('button', { name: 'Start host check' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByTestId('mock-sw-host');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(false),
+    );
+  });
+
+  it('blocks immediate continuation while an existing vault reloads and allows returning to SolidWorks', async () => {
+    vi.mocked(clientApi.listToolConfigs).mockResolvedValue([vaultTool()]);
+    const tool = savedSolidworksTool();
+    tool.connection_config = {
+      ...(tool.connection_config as SolidworksConnectionConfig),
+      pdm_links: [{ pdm_tool_id: pdmVaultId, allow_write: false, approved_folders: [] }],
+    };
+    await openSolidworksStep(tool);
+    await openPdmStep();
+    await waitForPdmReady();
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    const pending = createDeferredPromise<ToolConfig[]>();
+    vi.mocked(clientApi.listToolConfigs).mockReturnValue(pending.promise);
+    await openPdmStep();
+    expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(false);
+    await act(async () => pending.resolve([vaultTool()]));
   });
 
   it('clears a test result, shows the scripts review and saves the enabled flag independently of PDM', async () => {
@@ -2635,6 +2890,7 @@ describe('ToolWizard', () => {
       pdm_approved_folders: ['\\Existing'],
     };
     await openSolidworksStep(tool);
+    await openPdmStep();
     await waitForPdmReady();
     expect(
       document.getElementById(`solidworks-pdm-vault-detail-${pdmVaultId}`)?.hasAttribute('hidden'),
@@ -2651,6 +2907,8 @@ describe('ToolWizard', () => {
     vi.mocked(clientApi.listToolConfigs).mockResolvedValue([vaultTool()]);
     const onSave = vi.fn();
     await openSolidworksStep(savedSolidworksTool(), onSave);
+    fireEvent.click(screen.getByRole('button', { name: 'Report host running' }));
+    await openPdmStep();
     await waitForPdmReady();
     linkVault(pdmVaultId);
     await enablePdmWriteFixture();
@@ -2658,19 +2916,24 @@ describe('ToolWizard', () => {
     fireEvent.change(folderInput(), { target: { value: '\\13_Ragtime' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add folder' }));
     const payload = pdmPayload(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
     await screen.findByTestId('mock-sw-result');
     expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith('existing-sw', payload);
+    await openPdmStep();
     fireEvent.click(allowChangesInput());
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
     await screen.findByTestId('mock-sw-result');
     expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith('existing-sw', pdmPayload(false));
+    await openPdmStep();
+    await enablePdmWriteFixture();
     fireEvent.click(allowChangesInput());
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await screen.findByTestId('mock-sw-options');
     expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith('existing-sw', payload);
-    await waitForPdmReady();
     await openSolidworksReview();
     expect(screen.getByTestId('solidworks-review-pdm').textContent).toContain('Engineering vault');
     expect(screen.getByTestId('solidworks-review-pdm').textContent).toContain('\\13_Ragtime');
@@ -2690,8 +2953,10 @@ describe('ToolWizard', () => {
       pdm_approved_folders: ['\\Existing'],
     };
     await openSolidworksStep(tool);
+    await openPdmStep();
     await waitForPdmReady();
     unlinkVault(pdmVaultId);
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
     await screen.findByTestId('mock-sw-result');
     expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith(
@@ -2710,6 +2975,7 @@ describe('ToolWizard', () => {
       createDeferredPromise<Awaited<ReturnType<typeof clientApi.discoverMssqlDatabases>>>();
     vi.spyOn(clientApi, 'discoverMssqlDatabases').mockReturnValue(discovery.promise);
     await openSolidworksStep();
+    await openPdmStep();
     await screen.findByRole('button', { name: 'Set up a search index' });
     fireEvent.click(document.getElementById('solidworks-pdm-setup-open')!);
     for (const [field, value] of [
@@ -2724,45 +2990,28 @@ describe('ToolWizard', () => {
       expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(true),
     );
     expect(screen.getByRole('button', { name: 'Back' }).hasAttribute('disabled')).toBe(true);
-    expect(screen.getByRole('button', { name: 'Test Connection' }).hasAttribute('disabled')).toBe(
-      true,
-    );
     await act(async () => discovery.resolve({ success: true, databases: ['PDM'] }));
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(false),
     );
     expect(screen.getByRole('button', { name: 'Back' }).hasAttribute('disabled')).toBe(false);
-    expect(screen.getByRole('button', { name: 'Test Connection' }).hasAttribute('disabled')).toBe(
-      false,
-    );
   });
 
-  it('invalidates a passed connection test when the PDM link, folders or Allow changes change', async () => {
+  it('clears the connection result when navigating to edit a PDM link', async () => {
     vi.mocked(clientApi.listToolConfigs).mockResolvedValue([vaultTool()]);
     apiMock.testSavedToolConnection.mockResolvedValue({ success: true, message: 'Passed' });
     await openSolidworksStep();
+    fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
+    expect((await screen.findByTestId('mock-sw-result')).textContent).toBe('Passed');
+    await openPdmStep();
     await waitForPdmReady();
-    const pass = async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
-      expect((await screen.findByTestId('mock-sw-result')).textContent).toBe('Passed');
-    };
-    await pass();
     linkVault(pdmVaultId);
     expect(screen.queryByTestId('mock-sw-result')).toBeNull();
-    await enablePdmWriteFixture();
-    await pass();
-    fireEvent.click(allowChangesInput());
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     expect(screen.queryByTestId('mock-sw-result')).toBeNull();
-    await pass();
-    fireEvent.change(folderInput(), { target: { value: '\\Approved' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Add folder' }));
-    expect(screen.queryByTestId('mock-sw-result')).toBeNull();
-    await pass();
-    fireEvent.click(allowChangesInput());
-    expect(screen.queryByTestId('mock-sw-result')).toBeNull();
-    await pass();
-    unlinkVault(pdmVaultId);
-    expect(screen.queryByTestId('mock-sw-result')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
+    await screen.findByTestId('mock-sw-result');
+    expect(apiMock.updateToolConfig).toHaveBeenLastCalledWith('existing-sw', pdmPayload(false, []));
   });
 
   it('does not drop an unresolved existing PDM link on Review', async () => {
@@ -2775,6 +3024,7 @@ describe('ToolWizard', () => {
     };
     const onSave = vi.fn();
     await openSolidworksStep(tool, onSave);
+    await openPdmStep();
     // Continue waits for the existing link to resolve, so Review is never reached while loading.
     expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(true);
     await act(async () => tools.resolve([vaultTool()]));
@@ -2900,12 +3150,7 @@ describe('ToolWizard', () => {
   it('warns on Review with the warning icon when the agent is not running, and stays plain when it is running', async () => {
     await openSolidworksStep();
     fireEvent.click(screen.getByRole('button', { name: 'Report host stopped' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Continue' }).hasAttribute('disabled')).toBe(false),
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Save Changes' })).toBeTruthy());
+    await openSolidworksReview();
 
     const line = screen.getByText(/SolidWorks agent: not running yet\./);
     expect(line.closest('.sw-message')?.getAttribute('data-tone')).toBe('warning');
