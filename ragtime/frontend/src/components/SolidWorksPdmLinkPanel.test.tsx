@@ -997,8 +997,10 @@ describe('multi-vault panel integration', () => {
       />,
     );
     await waitFor(() => expect(solidworksApi.listPdmFolders).toHaveBeenCalled());
-    expect(onRightsMapChange).toHaveBeenLastCalledWith(
-      expect.objectContaining({ a: expect.any(Object) }),
+    await waitFor(() =>
+      expect(onRightsMapChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ a: expect.any(Object) }),
+      ),
     );
     expect(onAccessMapChange).toHaveBeenLastCalledWith({});
     await act(async () =>
