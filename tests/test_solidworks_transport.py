@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from ragtime.core.ssh import SSHResult
-from ragtime.solidworks.protocol import build_request, encode_request, error_response
+from ragtime.solidworks.protocol import SolidworksProtocolError, build_request, encode_request, error_response
 from ragtime.solidworks.transport import SolidworksTransportError, SshSolidworksTransport, build_ssh_config
 
 
@@ -67,6 +67,27 @@ class SolidworksTransportTests(unittest.IsolatedAsyncioTestCase):
                     await self.transport.call(build_request("status", {}, {}), timeout_seconds=5)
                 self.assertEqual(caught.exception.kind, kind)
                 self.assertNotIn("secret", str(caught.exception))
+
+    async def test_call_sends_sensitive_request_via_stdin(self):
+        request = build_request("pdm.access.preview", {"admin_password": "sëcret"}, {})
+        envelope = error_response("pdm.access.preview", "host_not_running", "no host")
+        result = SSHResult(json.dumps(envelope), "", 2, False)
+        with (
+            mock.patch("ragtime.solidworks.transport.execute_ssh_command", return_value=result) as execute,
+            mock.patch("ragtime.solidworks.transport.encode_request", side_effect=AssertionError("stdin must not be encoded")),
+        ):
+            self.assertEqual(await self.transport.call(request, timeout_seconds=30, via_stdin=True), envelope)
+        _, command, input_data = execute.call_args.args
+        self.assertNotIn("--request-b64", command)
+        self.assertNotIn("sëcret", command)
+        self.assertEqual(input_data, json.dumps(request, ensure_ascii=True, separators=(",", ":")) + "\n")
+
+    async def test_stdin_line_size_is_checked_after_ascii_encoding(self):
+        request = build_request("script.run", {"source": "é" * 11000}, {})
+        with mock.patch("ragtime.solidworks.transport.execute_ssh_command") as execute:
+            with self.assertRaises(SolidworksProtocolError):
+                await self.transport.call(request, timeout_seconds=30, via_stdin=True)
+        execute.assert_not_called()
 
     def test_config_sets_total_deadline_and_output_cap(self):
         config = build_ssh_config(self.connection, timeout=12)

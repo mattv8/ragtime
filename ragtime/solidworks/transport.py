@@ -1,6 +1,7 @@
 """SSH transport for the SolidWorks host."""
 
 import asyncio
+import json
 import threading
 import time
 from pathlib import Path
@@ -27,9 +28,9 @@ class SolidworksTransportError(Exception):
 
 
 class SolidworksTransport(Protocol):
-    async def call(self, request: dict, *, timeout_seconds: float) -> dict: ...
+    async def call(self, request: dict, *, timeout_seconds: float, via_stdin: bool = False) -> dict: ...
 
-    async def run_powershell(self, script: str, *, timeout_seconds: float) -> SSHResult: ...
+    async def run_powershell(self, script: str, *, timeout_seconds: float, input_data: str | None = None) -> SSHResult: ...
 
     async def upload_file(self, local_path: Path, remote_path: str, *, timeout_seconds: float) -> None: ...
 
@@ -79,15 +80,26 @@ class SshSolidworksTransport:
     def __init__(self, config: dict):
         self.connection_config = config.get("connection_config") or {}
 
-    async def run_powershell(self, script: str, *, timeout_seconds: float) -> SSHResult:
+    async def run_powershell(self, script: str, *, timeout_seconds: float, input_data: str | None = None) -> SSHResult:
         config = build_ssh_config(self.connection_config, timeout=timeout_seconds)
-        return await run_blocking(execute_ssh_command, config, script)
+        if input_data is None:
+            return await run_blocking(execute_ssh_command, config, script)
+        return await run_blocking(execute_ssh_command, config, script, input_data)
 
-    async def call(self, request: dict, *, timeout_seconds: float) -> dict:
-        encoded = encode_request(request)
-        command = f"& (Join-Path $env:LOCALAPPDATA 'RagtimeSolidWorks\\host\\ragtime-solidworks-host.exe') call --request-b64 '{encoded}'"
+    async def call(self, request: dict, *, timeout_seconds: float, via_stdin: bool = False) -> dict:
+        command = "& (Join-Path $env:LOCALAPPDATA 'RagtimeSolidWorks\\host\\ragtime-solidworks-host.exe') call"
+        input_data = None
+        if via_stdin:
+            input_data = json.dumps(request, ensure_ascii=True, separators=(",", ":")) + "\n"
+            if len(input_data) > 65536:
+                raise SolidworksProtocolError("Request is too large")
+        else:
+            command += f" --request-b64 '{encode_request(request)}'"
         try:
-            result = await self.run_powershell(command, timeout_seconds=timeout_seconds)
+            if input_data is None:
+                result = await self.run_powershell(command, timeout_seconds=timeout_seconds)
+            else:
+                result = await self.run_powershell(command, timeout_seconds=timeout_seconds, input_data=input_data)
         except paramiko.AuthenticationException:
             raise SolidworksTransportError("ssh_auth_failed", "SSH authentication failed; check the configured credentials.") from None
         except TimeoutError:

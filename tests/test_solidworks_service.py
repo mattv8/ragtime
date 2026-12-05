@@ -45,7 +45,7 @@ class FakeTransport:
         self.response_overrides: dict = {}
         self.on_call: Callable[[dict], None] | None = None
 
-    async def call(self, request: dict, *, timeout_seconds: float) -> dict:
+    async def call(self, request: dict, *, timeout_seconds: float, via_stdin: bool = False) -> dict:
         self.calls.append((request, timeout_seconds))
         if self.on_call:
             self.on_call(request)
@@ -64,7 +64,7 @@ class FakeTransport:
         response.update(self.response_overrides)
         return response
 
-    async def run_powershell(self, script: str, *, timeout_seconds: float) -> SSHResult:
+    async def run_powershell(self, script: str, *, timeout_seconds: float, input_data: str | None = None) -> SSHResult:
         raise AssertionError("run_powershell is not used by the service tests")
 
     async def upload_file(self, local_path: Path, remote_path: str, *, timeout_seconds: float) -> None:
@@ -470,7 +470,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
         original = self.transport.call
 
-        async def call(request, *, timeout_seconds):
+        async def call(request, *, timeout_seconds, via_stdin=False):
             def block():
                 loop.call_soon_threadsafe(started.set)
                 release.wait(5)
@@ -565,7 +565,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             self.transport.operations.clear()
             original = self.transport.call
 
-            async def old_call(request, *, timeout_seconds):
+            async def old_call(request, *, timeout_seconds, via_stdin=False):
                 response = await original(request, timeout_seconds=timeout_seconds)
                 if request["operation"] == "describe":
                     response["result"]["host_version"] = "1.0.0"

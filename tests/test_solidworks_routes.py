@@ -23,8 +23,15 @@ def client():
 
 def test_all_routes_require_admin():
     api_routes = [route for route in routes.router.routes if isinstance(route, APIRoute)]
-    assert len(routes.router.routes) == len(api_routes) == 8
+    assert len(api_routes) == 8
     assert all(any(dep.call is require_admin for dep in route.dependant.dependencies) for route in api_routes)
+    assert len(routes.access_router.routes) == 3
+    app = FastAPI()
+    app.include_router(routes.router)
+    client = TestClient(app)
+    for operation in ("check", "preview", "apply"):
+        response = client.post(f"/indexes/solidworks/tools/tool/pdm/access/{operation}", json={})
+        assert response.status_code in (401, 403)
 
 
 def test_absent_artifact(client, monkeypatch):

@@ -35,10 +35,10 @@ class Transport:
         self.deleted = []
         self.downloaded = []
 
-    async def call(self, request: dict, *, timeout_seconds: float) -> dict:
+    async def call(self, request: dict, *, timeout_seconds: float, via_stdin: bool = False) -> dict:
         raise AssertionError("call is not used")
 
-    async def run_powershell(self, script: str, *, timeout_seconds: float) -> SSHResult:
+    async def run_powershell(self, script: str, *, timeout_seconds: float, input_data: str | None = None) -> SSHResult:
         raise AssertionError("run_powershell is not used")
 
     async def upload_file(self, local_path: Path, remote_path: str, *, timeout_seconds: float) -> None:
@@ -140,7 +140,7 @@ async def _gate_is_held_during_download():
     config = {"id": "tool", "connection_config": {"host": "render", "user": "alice"}}
 
     class BlockingTransport(Transport):
-        async def call(self, request: dict, *, timeout_seconds: float) -> dict:
+        async def call(self, request: dict, *, timeout_seconds: float, via_stdin: bool = False) -> dict:
             if request["operation"] == "describe":
                 result = {"operations": [{"name": "model.preview", "access": "read"}]}
             else:
@@ -240,7 +240,7 @@ MISSING = object()
 
 def _agent_failure_output(error, operation="model.preview"):
     class FailingTransport(Transport):
-        async def call(self, request: dict, *, timeout_seconds: float) -> dict:
+        async def call(self, request: dict, *, timeout_seconds: float, via_stdin: bool = False) -> dict:
             if request["operation"] == "describe":
                 result = {"operations": [{"name": operation, "access": "read"}]}
                 return {"protocol": 1, "id": request["id"], "operation": "describe", "ok": True, "result": result, "host": {}}

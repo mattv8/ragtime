@@ -13,9 +13,10 @@ from slowapi import Limiter
 from slowapi.util import get_remote_address
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from ragtime.config.settings import settings
+from ragtime.core.request_body import RequestBodyDisconnected, read_bounded_request_body
 
 # Configure rate limiter using client IP address
 # In production behind a reverse proxy, ensure X-Forwarded-For is set
@@ -46,10 +47,6 @@ OAUTH_TOKEN_PASSWORD_BUCKET = OAuthTokenRateLimitBucket("oauth_token_password", 
 OAUTH_TOKEN_EXCHANGE_BUCKET = OAuthTokenRateLimitBucket("oauth_token_exchange", OAUTH_TOKEN_EXCHANGE_RATE_LIMIT)
 
 
-class _OAuthTokenRequestDisconnected(Exception):
-    """Stop processing when the client disconnects before sending a full body."""
-
-
 def oauth_token_rate_limit_bucket(content_type: str, body: bytes) -> OAuthTokenRateLimitBucket:
     """Classify only an unambiguous URL-encoded non-password grant as an exchange."""
     if content_type.split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
@@ -62,41 +59,6 @@ def oauth_token_rate_limit_bucket(content_type: str, body: bytes) -> OAuthTokenR
     if len(grant_types) != 1 or grant_types[0] == "password":
         return OAUTH_TOKEN_PASSWORD_BUCKET
     return OAUTH_TOKEN_EXCHANGE_BUCKET
-
-
-async def _read_oauth_token_request_body(receive: Receive, content_length: str | None) -> tuple[bytes, Receive]:
-    try:
-        declared_length = int(content_length) if content_length is not None else None
-    except ValueError:
-        declared_length = None
-    if declared_length is not None and declared_length > MAX_OAUTH_TOKEN_REQUEST_BODY_BYTES:
-        raise ValueError("OAuth token request body is too large")
-
-    chunks: list[bytes] = []
-    total_size = 0
-    while True:
-        message = await receive()
-        if message["type"] == "http.disconnect":
-            raise _OAuthTokenRequestDisconnected
-        chunk = message.get("body", b"")
-        total_size += len(chunk)
-        if total_size > MAX_OAUTH_TOKEN_REQUEST_BODY_BYTES:
-            raise ValueError("OAuth token request body is too large")
-        chunks.append(chunk)
-        if not message.get("more_body", False):
-            break
-
-    body = b"".join(chunks)
-    sent = False
-
-    async def replay_receive() -> Message:
-        nonlocal sent
-        if sent:
-            return {"type": "http.disconnect"}
-        sent = True
-        return {"type": "http.request", "body": body, "more_body": False}
-
-    return body, replay_receive
 
 
 def consume_oauth_token_rate_limit(scope: Scope, bucket: OAuthTokenRateLimitBucket) -> int | None:
@@ -133,8 +95,8 @@ class OAuthTokenRateLimitMiddleware:
 
         headers = Headers(scope=scope)
         try:
-            body, replay_receive = await _read_oauth_token_request_body(receive, headers.get("content-length"))
-        except _OAuthTokenRequestDisconnected:
+            body, replay_receive = await read_bounded_request_body(receive, headers.get("content-length"), MAX_OAUTH_TOKEN_REQUEST_BODY_BYTES)
+        except RequestBodyDisconnected:
             await JSONResponse(
                 status_code=400,
                 content={"error": "invalid_request", "error_description": "Incomplete token request body"},
