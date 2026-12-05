@@ -174,6 +174,34 @@ describe('sandbox setup', () => {
     expect(screen.getByRole('group', { name: 'Create sandbox folder' })).toBeTruthy();
   });
 
+  it('uses the navigation callback for the scripts setting', () => {
+    const onGoToAllowScripts = vi.fn();
+    render(
+      <SolidWorksPdmSandboxSetup {...props} allowScripts onGoToAllowScripts={onGoToAllowScripts} />,
+    );
+    open();
+    fireEvent.click(screen.getByRole('button', { name: 'About scripts' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Go to Allow scripts' }));
+    expect(onGoToAllowScripts).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['pdm_link_not_saved', false, /Test Connection/],
+    ['pdm_link_not_saved', true, /Review & Save/],
+    ['tool_disabled', true, /Review & Save/],
+    ['tool_disabled', false, /original error/],
+  ])('guides recovery for %s with new tool %s', async (code, isNewSolidWorksTool, guidance) => {
+    create.mockRejectedValueOnce(new SolidworksApiError('original error', 409, code));
+    render(<SolidWorksPdmSandboxSetup {...props} isNewSolidWorksTool={isNewSolidWorksTool} />);
+    open();
+    fireEvent.click(screen.getByRole('button', { name: 'Create folder' }));
+    await waitFor(() =>
+      expect(document.getElementById('solidworks-pdm-sandbox-error')?.textContent).toMatch(
+        guidance,
+      ),
+    );
+  });
+
   it('handles a name conflict and marks a parent ineligible after an add-folder failure', async () => {
     create.mockRejectedValueOnce(new SolidworksApiError('Already exists', 409, 'sandbox_exists'));
     render(<SolidWorksPdmSandboxSetup {...props} />);

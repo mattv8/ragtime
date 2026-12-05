@@ -212,23 +212,25 @@ const verified = {
 
 describe('vault access copy', () => {
   it.each(['logged_out', 'login_failed', 'pdm_busy', 'pdm_timeout'] as const)(
-    'directs review guidance for %s to the SolidWorks step',
+    'directs review guidance for %s to the SolidWorks PDM step',
     (state) => {
       const detail = describeVaultAccess(state, ctx);
       const review = describeVaultAccess(state, { ...ctx, backoff: true }, 'review');
-      expect(review.guidance).toContain('then go back to the SolidWorks step and use Check again.');
+      expect(review.guidance).toContain(
+        'then go back to the SolidWorks PDM step and use Check again.',
+      );
       expect(detail.guidance).toContain('then check again.');
       if (state !== 'pdm_busy') {
         expect(review.guidance).toContain('Automatic checks are paused for up to 10 minutes.');
         expect(review.popover).toContain(
-          'Go back to the SolidWorks step and use Check again to try right away.',
+          'Go back to the SolidWorks PDM step and use Check again to try right away.',
         );
       }
     },
   );
   it('directs review guidance without a view root', () => {
     expect(describeVaultAccess('logged_out', { ...ctx, root: null }, 'review').guidance).toBe(
-      'Open the vault view once in File Explorer as Agent on the agent computer, then go back to the SolidWorks step and use Check again.',
+      'Open the vault view once in File Explorer as Agent on the agent computer, then go back to the SolidWorks PDM step and use Check again.',
     );
   });
   it.each([
@@ -294,7 +296,7 @@ describe('vault access copy', () => {
       "Ragtime checks linked vaults one at a time and stopped when another vault was busy or didn't answer. Check again to check this vault now.",
     );
     expect(describeVaultAccess('check_failed', ctx).popover).toBe(
-      'Check again. If it keeps failing, check the SolidWorks agent in the agent panel above.',
+      'Check again. If it keeps failing, check the SolidWorks agent on the SolidWorks step.',
     );
   });
 });
@@ -319,12 +321,13 @@ describe('agent copy', () => {
     );
     expect(describeAgentColumn('no_views', agent).view.text).toBe('No vault view');
     expect(describeAgentColumn('no_views', agent).view.guidance).toBe(
-      'Create a vault view with PDM View Setup on the agent computer, then check again.',
+      'Create a vault view with PDM View Setup on the agent computer, then go back to the SolidWorks step and use Check again.',
     );
     expect(describeAgentColumn('vault_mismatch', agent).view).toMatchObject({
       text: 'No vault view for Vault',
       popover: 'Ragtime looks for a vault view whose vault name matches the database DB.',
-      guidance: 'Create one with PDM View Setup on the agent computer, then check again.',
+      guidance:
+        'Create one with PDM View Setup on the agent computer, then go back to the SolidWorks step and use Check again.',
     });
     expect(describeAgentColumn('ready', agent)).toMatchObject({
       client: { text: 'PDM client 1' },
@@ -334,7 +337,7 @@ describe('agent copy', () => {
   it.each([
     ['ssh_unreachable', "Ragtime can't reach the agent computer."],
     ['ssh_auth_failed', "Ragtime can't sign in to the agent computer over SSH."],
-    ['host_not_running', "The SolidWorks agent isn't running. Start it in the agent panel above."],
+    ['host_not_running', "The SolidWorks agent isn't running. Start it on the SolidWorks step."],
     ['no_interactive_session', 'No one is signed in to Windows on the agent computer.'],
     ['internal_error', 'host message'],
     ['version_not_installed', 'host message'],
@@ -364,14 +367,14 @@ describe('agent copy', () => {
         running: false,
         error: { code: 'ssh_auth_failed', message: '' },
       } as SolidworksHostStatus)?.popover,
-    ).toBe('Check the SSH credentials in the agent panel above.');
+    ).toBe('Check the SSH credentials on the SolidWorks step.');
     expect(
       describeAgentNotice({
         running: false,
         error: { code: 'no_interactive_session', message: '' },
       } as SolidworksHostStatus)?.popover,
     ).toBe(
-      "PDM needs a signed-in Windows desktop. Sign in as the agent's Windows account, then refresh the agent panel above.",
+      "PDM needs a signed-in Windows desktop. Sign in as the agent's Windows account, then refresh the agent on the SolidWorks step.",
     );
     expect(
       describeAgentNotice({
@@ -388,12 +391,12 @@ describe('agent copy', () => {
 });
 
 describe('write access and progress', () => {
-  it('directs read and write review guidance to the SolidWorks step', () => {
+  it('directs read and write review guidance to the SolidWorks PDM step', () => {
     expect(describeReadFailure(null, 'review').guidance).toBe(
-      'Grant Read file contents to the PDM user in PDM Administration, then go back to the SolidWorks step and use Check again.',
+      'Grant Read file contents to the PDM user in PDM Administration, then go back to the SolidWorks PDM step and use Check again.',
     );
     expect(describeWriteCheck({ ...verified, status: 'none' }, null, 'review').guidance).toBe(
-      'Grant Add file and Check out to the PDM user in PDM Administration, then go back to the SolidWorks step and use Check again.',
+      'Grant Add file and Check out to the PDM user in PDM Administration, then go back to the SolidWorks PDM step and use Check again.',
     );
   });
   it('describes every write check', () => {
