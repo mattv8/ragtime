@@ -210,7 +210,8 @@ describe('ToolsPanel', () => {
       'CAD workstation Changes off',
     );
     expect(row?.querySelector('[data-pdm-linked-note]')).toBeNull();
-    expect(within(row!).getByRole('button', { name: 'About vault changes' })).toBeTruthy();
+    expect(within(row!).queryByRole('button', { name: 'About vault changes' })).toBeNull();
+    expect(row?.querySelector('dt')?.textContent).toBe('Used by');
   });
 
   it.each([true, false])(
