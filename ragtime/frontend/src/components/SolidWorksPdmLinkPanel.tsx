@@ -41,6 +41,7 @@ export interface PdmLinkValue {
 export interface PdmTarget {
   tool: ToolConfig;
   status: PdmIndexStatusResponse | null;
+  indexStatusPending?: boolean;
 }
 export type PdmResolution = 'loading' | 'failed' | 'missing' | 'ready';
 export interface SolidWorksPdmLinkPanelProps {
@@ -62,6 +63,8 @@ export interface SolidWorksPdmLinkPanelProps {
   onRightsChange?: (state: RightsState | null) => void;
   onResolutionChange?: (state: PdmResolution) => void;
   allowScripts?: boolean;
+  onGoToAllowScripts?: () => void;
+  isNewSolidWorksTool?: boolean;
   disabled?: boolean;
   onBusyChange?: (busy: boolean) => void;
 }
@@ -211,7 +214,12 @@ export function SolidWorksPdmLinkPanel(props: SolidWorksPdmLinkPanelProps) {
     const resolutions: Record<string, PdmResolution> = {};
     for (const id of ids) {
       const tool = tools.find((item) => item.id === id);
-      if (tool) targets[id] = { tool, status: indexStatuses[id] ?? null };
+      if (tool)
+        targets[id] = {
+          tool,
+          status: indexStatuses[id] ?? null,
+          ...(!(id in indexStatuses) && !(id in statusErrors) ? { indexStatusPending: true } : {}),
+        };
       resolutions[id] = loading ? 'loading' : loadError ? 'failed' : tool ? 'ready' : 'missing';
     }
     callbacks.current.onTargetsChange?.(targets);
@@ -221,25 +229,39 @@ export function SolidWorksPdmLinkPanel(props: SolidWorksPdmLinkPanelProps) {
     callbacks.current.onResolutionChange?.(
       first ? resolutions[first] : loading ? 'loading' : loadError ? 'failed' : 'ready',
     );
-  }, [activeLinkIdsKey, tools, indexStatuses, loading, loadError]);
+  }, [activeLinkIdsKey, tools, indexStatuses, statusErrors, loading, loadError]);
+  const settledReports = activeLinks.filter((link) => {
+    const report = reports[link.pdm_tool_id];
+    return (
+      !loading &&
+      !loadError &&
+      tools.some((tool) => tool.id === link.pdm_tool_id) &&
+      report &&
+      report.toolAvailable &&
+      !report.loading &&
+      report.linkKey === JSON.stringify([link.allow_write, link.approved_folders])
+    );
+  });
+  const settledReportsKey = JSON.stringify(settledReports.map((link) => link.pdm_tool_id));
   useEffect(() => {
     const ids = JSON.parse(activeLinkIdsKey) as string[];
     const rights: Record<string, RightsState | null> = {};
-    for (const id of ids) rights[id] = reports[id]?.state ?? null;
+    for (const id of JSON.parse(settledReportsKey) as string[]) rights[id] = reports[id].state;
     callbacks.current.onRightsMapChange?.(rights);
-    callbacks.current.onRightsChange?.(ids[0] ? rights[ids[0]] : null);
-  }, [activeLinkIdsKey, reports]);
+    callbacks.current.onRightsChange?.(ids[0] ? (reports[ids[0]]?.state ?? null) : null);
+  }, [activeLinkIdsKey, settledReportsKey, reports]);
   useEffect(() => {
     const map: Record<string, { access: VaultAccessState; writeCheck: WriteCheckState }> = {};
-    for (const id of JSON.parse(activeLinkIdsKey) as string[]) {
+    for (const id of JSON.parse(settledReportsKey) as string[]) {
       const report = reports[id];
-      if (report) map[id] = { access: report.access, writeCheck: report.writeCheck };
+      if (report && report.writeCheck.status !== 'checking')
+        map[id] = { access: report.access, writeCheck: report.writeCheck };
     }
     const serialized = JSON.stringify(map);
     if (serialized === lastAccessMap.current) return;
     lastAccessMap.current = serialized;
     callbacks.current.onAccessMapChange?.(map);
-  }, [activeLinkIdsKey, reports]);
+  }, [settledReportsKey, reports]);
   useEffect(() => {
     callbacks.current.onBusyChange?.(setupBusy || sandboxBusy);
   }, [setupBusy, sandboxBusy]);
@@ -616,6 +638,8 @@ export function SolidWorksPdmLinkPanel(props: SolidWorksPdmLinkPanelProps) {
             refreshNonce={refreshNonce}
             singleVault={activeLinks.length === 1}
             allowScripts={allowScripts}
+            onGoToAllowScripts={props.onGoToAllowScripts}
+            isNewSolidWorksTool={props.isNewSolidWorksTool}
             disabled={disabled}
             busy={setupBusy || pending !== null}
             sandboxBusy={sandboxBusy}

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SolidworksPdmLinkConfig } from '../api/solidworks';
@@ -57,11 +57,15 @@ function Harness({
   hostStatus = null,
   toolId = 'sw',
   onAccessMapChange,
+  onRightsMapChange,
+  onTargetsChange,
 }: {
   initial?: SolidworksPdmLinkConfig[];
   hostStatus?: import('../api/solidworks').SolidworksHostStatus | null;
   toolId?: string | null;
   onAccessMapChange?: import('./SolidWorksPdmLinkPanel').SolidWorksPdmLinkPanelProps['onAccessMapChange'];
+  onRightsMapChange?: import('./SolidWorksPdmLinkPanel').SolidWorksPdmLinkPanelProps['onRightsMapChange'];
+  onTargetsChange?: import('./SolidWorksPdmLinkPanel').SolidWorksPdmLinkPanelProps['onTargetsChange'];
 }) {
   const [links, setLinks] = useState(initial);
   return (
@@ -71,6 +75,8 @@ function Harness({
       links={links}
       onLinksChange={setLinks}
       onAccessMapChange={onAccessMapChange}
+      onRightsMapChange={onRightsMapChange}
+      onTargetsChange={onTargetsChange}
     />
   );
 }
@@ -862,11 +868,188 @@ describe('multi-vault panel integration', () => {
         hostStatus={{ ...host, running: false, error: { code: 'host_not_running', message: '' } }}
       />,
     );
-    expect(
-      await screen.findAllByText(
-        "The SolidWorks agent isn't running. Start it in the agent panel above.",
+    await screen.findByTestId('solidworks-pdm-link-panel');
+    const notices = document.querySelectorAll('[data-sw-agent-notice="host_not_running"]');
+    expect(notices).toHaveLength(1);
+    expect(notices[0].textContent).toMatch(/start it.*SolidWorks step/i);
+  });
+
+  it('publishes pending index status until the first request settles', async () => {
+    let finish!: (value: typeof readyStatus) => void;
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    api.getPdmIndexStatus.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const onTargetsChange = vi.fn();
+    render(<Harness initial={[link('a')]} onTargetsChange={onTargetsChange} />);
+    await waitFor(() =>
+      expect(onTargetsChange).toHaveBeenLastCalledWith({
+        a: { tool: tool('a', 'Alpha'), status: null, indexStatusPending: true },
+      }),
+    );
+    await act(async () => finish(readyStatus));
+    await waitFor(() =>
+      expect(onTargetsChange).toHaveBeenLastCalledWith({
+        a: { tool: tool('a', 'Alpha'), status: readyStatus },
+      }),
+    );
+  });
+
+  it('treats a failed initial index request as settled', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    api.getPdmIndexStatus.mockRejectedValue(new Error('index unavailable'));
+    const onTargetsChange = vi.fn();
+    render(<Harness initial={[link('a')]} onTargetsChange={onTargetsChange} />);
+    await waitFor(() =>
+      expect(onTargetsChange).toHaveBeenLastCalledWith({
+        a: { tool: tool('a', 'Alpha'), status: null },
+      }),
+    );
+  });
+
+  it('omits reports while the linked tool list is pending or missing', async () => {
+    let finish!: (value: ToolConfig[]) => void;
+    api.listToolConfigs.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const onRightsMapChange = vi.fn();
+    const onAccessMapChange = vi.fn();
+    render(
+      <Harness
+        initial={[link('a')]}
+        hostStatus={host}
+        onRightsMapChange={onRightsMapChange}
+        onAccessMapChange={onAccessMapChange}
+      />,
+    );
+    expect(onRightsMapChange).toHaveBeenLastCalledWith({});
+    expect(onAccessMapChange).toHaveBeenLastCalledWith({});
+    await act(async () => finish([]));
+    expect(onRightsMapChange).toHaveBeenLastCalledWith({});
+    expect(onAccessMapChange).toHaveBeenLastCalledWith({});
+  });
+
+  it('does not publish a placeholder report after the tool list resolves', async () => {
+    let finish!: (value: ToolConfig[]) => void;
+    api.listToolConfigs.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    solidworksApi.checkPdmRights.mockReturnValue(new Promise(() => {}));
+    const onAccessMapChange = vi.fn();
+    const onRightsMapChange = vi.fn();
+    render(
+      <Harness
+        initial={[link('a')]}
+        hostStatus={host}
+        onRightsMapChange={onRightsMapChange}
+        onAccessMapChange={onAccessMapChange}
+      />,
+    );
+    await act(async () => finish([tool('a', 'Alpha')]));
+    await waitFor(() => expect(solidworksApi.checkPdmRights).toHaveBeenCalled());
+    expect(onRightsMapChange.mock.calls.every(([map]) => !('a' in map))).toBe(true);
+    expect(onAccessMapChange.mock.calls.every(([map]) => !('a' in map))).toBe(true);
+  });
+
+  it('publishes settled ready access with idle write when no probe is possible', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    const onAccessMapChange = vi.fn();
+    render(
+      <Harness
+        initial={[link('a')]}
+        toolId={null}
+        hostStatus={host}
+        onAccessMapChange={onAccessMapChange}
+      />,
+    );
+    await waitFor(() =>
+      expect(onAccessMapChange).toHaveBeenLastCalledWith({
+        a: expect.objectContaining({
+          access: 'ready',
+          writeCheck: expect.objectContaining({ status: 'idle' }),
+        }),
+      }),
+    );
+  });
+
+  it('waits for the write probe before publishing access', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    let finish!: (value: object) => void;
+    solidworksApi.listPdmFolders.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const onRightsMapChange = vi.fn();
+    const onAccessMapChange = vi.fn();
+    render(
+      <Harness
+        initial={[link('a')]}
+        hostStatus={host}
+        onRightsMapChange={onRightsMapChange}
+        onAccessMapChange={onAccessMapChange}
+      />,
+    );
+    await waitFor(() => expect(solidworksApi.listPdmFolders).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(onRightsMapChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ a: expect.any(Object) }),
       ),
-    ).toHaveLength(1);
+    );
+    expect(onAccessMapChange).toHaveBeenLastCalledWith({});
+    await act(async () =>
+      finish({ items: [], offset: 0, next_offset: null, total: 0, snapshot: null, error: null }),
+    );
+    await waitFor(() =>
+      expect(onAccessMapChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          a: expect.objectContaining({
+            access: 'ready',
+            writeCheck: expect.objectContaining({ status: 'none' }),
+          }),
+        }),
+      ),
+    );
+  });
+
+  it('omits unsettled vault reports and publishes a failed access after a rights error', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha'), tool('b', 'Beta')]);
+    let reject!: (reason: Error) => void;
+    solidworksApi.checkPdmRights.mockReturnValue(
+      new Promise((_, fail) => {
+        reject = fail;
+      }),
+    );
+    const onAccessMapChange = vi.fn();
+    const onRightsMapChange = vi.fn();
+    render(
+      <Harness
+        initial={[link('a'), link('b')]}
+        hostStatus={host}
+        onAccessMapChange={onAccessMapChange}
+        onRightsMapChange={onRightsMapChange}
+      />,
+    );
+    await waitFor(() => expect(solidworksApi.checkPdmRights).toHaveBeenCalled());
+    expect(onAccessMapChange).toHaveBeenLastCalledWith({});
+    expect(onRightsMapChange).toHaveBeenLastCalledWith({});
+    await act(async () => reject(new Error('probe failed')));
+    await waitFor(() =>
+      expect(onAccessMapChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          a: expect.objectContaining({
+            access: 'check_failed',
+            writeCheck: expect.objectContaining({ status: 'idle' }),
+          }),
+        }),
+      ),
+    );
   });
 
   it('guards a linked database and links an existing unlinked tool from the real setup form', async () => {

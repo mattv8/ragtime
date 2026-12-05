@@ -175,13 +175,14 @@ export interface AccessCopy extends CheckCopy {
 
 type GuidancePlace = 'detail' | 'review';
 
-function guidanceForPlace(text: string, place: GuidancePlace): string {
-  return place === 'review'
-    ? text.replace(
-        ', then check again.',
-        ', then go back to the SolidWorks step and use Check again.',
-      )
-    : text;
+function guidanceForPlace(
+  text: string,
+  place: GuidancePlace,
+  step: 'SolidWorks PDM' | 'SolidWorks' = 'SolidWorks PDM',
+): string {
+  return place === 'review' || step === 'SolidWorks'
+    ? `${text}, then go back to the ${step} step and use Check again.`
+    : `${text}, then check again.`;
 }
 
 export function describeVaultAccess(
@@ -200,7 +201,7 @@ export function describeVaultAccess(
         popover:
           "After a failed login, Ragtime stops trying this vault for 10 minutes so PDM isn't asked again and again. Refresh doesn't end the pause. " +
           (place === 'review'
-            ? 'Go back to the SolidWorks step and use Check again to try right away.'
+            ? 'Go back to the SolidWorks PDM step and use Check again to try right away.'
             : 'Check again tries right away.'),
         suffix: ' Automatic checks are paused for up to 10 minutes.',
       }
@@ -231,8 +232,8 @@ export function describeVaultAccess(
         guidance:
           guidanceForPlace(
             ctx.root
-              ? `Log in to ${ctx.root} once in File Explorer as ${ctx.account ?? "the agent's Windows account"} on the agent computer, then check again.`
-              : `Open the vault view once in File Explorer as ${ctx.account ?? "the agent's Windows account"} on the agent computer, then check again.`,
+              ? `Log in to ${ctx.root} once in File Explorer as ${ctx.account ?? "the agent's Windows account"} on the agent computer`
+              : `Open the vault view once in File Explorer as ${ctx.account ?? "the agent's Windows account"} on the agent computer`,
             place,
           ) + backoff.suffix,
         popover: backoff.popover,
@@ -244,7 +245,7 @@ export function describeVaultAccess(
         tone: 'warning',
         text: 'PDM may be waiting for a login',
         guidance: guidanceForPlace(
-          "Check the agent computer's screen for a PDM login window. Answer it, then check again.",
+          "Check the agent computer's screen for a PDM login window. Answer it",
           place,
         ),
         recheck: 'enabled',
@@ -256,7 +257,7 @@ export function describeVaultAccess(
         text: "PDM didn't answer in time",
         guidance:
           guidanceForPlace(
-            "It may be waiting for a login. Check the agent computer's screen, then check again.",
+            "It may be waiting for a login. Check the agent computer's screen",
             place,
           ) + backoff.suffix,
         popover: backoff.popover,
@@ -268,7 +269,10 @@ export function describeVaultAccess(
         text: 'Login not checked yet',
         recheck: 'enabled',
         popover:
-          "Ragtime checks linked vaults one at a time and stopped when another vault was busy or didn't answer. Check again to check this vault now.",
+          "Ragtime checks linked vaults one at a time and stopped when another vault was busy or didn't answer. " +
+          (place === 'review'
+            ? 'Go to the SolidWorks PDM step and use Check again to check this vault now.'
+            : 'Check again to check this vault now.'),
       };
     case 'check_failed':
       return {
@@ -277,7 +281,10 @@ export function describeVaultAccess(
         text: "Couldn't check the login",
         recheck: 'enabled',
         popover:
-          'Check again. If it keeps failing, check the SolidWorks agent in the agent panel above.',
+          (place === 'review'
+            ? 'Go to the SolidWorks PDM step and use Check again.'
+            : 'Check again.') +
+          ' If it keeps failing, check the SolidWorks agent on the SolidWorks step.',
       };
     case 'vault_mismatch':
     case 'no_views':
@@ -316,8 +323,9 @@ export function describeAgentColumn(
         text: 'No vault view',
         popover: null,
         guidance: guidanceForPlace(
-          'Create a vault view with PDM View Setup on the agent computer, then check again.',
+          'Create a vault view with PDM View Setup on the agent computer',
           place,
+          'SolidWorks',
         ),
       },
     };
@@ -329,8 +337,9 @@ export function describeAgentColumn(
         text: `No vault view for ${ctx.vault}`,
         popover: `Ragtime looks for a vault view whose vault name matches the database ${ctx.database}.`,
         guidance: guidanceForPlace(
-          'Create one with PDM View Setup on the agent computer, then check again.',
+          'Create one with PDM View Setup on the agent computer',
           place,
+          'SolidWorks',
         ),
       },
     };
@@ -371,13 +380,13 @@ export function describeAgentNotice(hostStatus: SolidworksHostStatus | null): Ag
       code,
       tone: 'error',
       text: "Ragtime can't sign in to the agent computer over SSH.",
-      popover: 'Check the SSH credentials in the agent panel above.',
+      popover: 'Check the SSH credentials on the SolidWorks step.',
     };
   if (code === 'host_not_running')
     return {
       code,
       tone: 'warning',
-      text: "The SolidWorks agent isn't running. Start it in the agent panel above.",
+      text: "The SolidWorks agent isn't running. Start it on the SolidWorks step.",
       popover: null,
     };
   if (code === 'no_interactive_session')
@@ -386,7 +395,7 @@ export function describeAgentNotice(hostStatus: SolidworksHostStatus | null): Ag
       tone: 'warning',
       text: 'No one is signed in to Windows on the agent computer.',
       popover:
-        "PDM needs a signed-in Windows desktop. Sign in as the agent's Windows account, then refresh the agent panel above.",
+        "PDM needs a signed-in Windows desktop. Sign in as the agent's Windows account, then refresh the agent on the SolidWorks step.",
     };
   return {
     code,
@@ -405,7 +414,7 @@ export function describeReadFailure(
     text: 'Cannot read the vault',
     popover: null,
     guidance: guidanceForPlace(
-      `Grant Read file contents to ${pdmUser ?? 'the PDM user'} in PDM Administration, then check again.`,
+      `Grant Read file contents to ${pdmUser ?? 'the PDM user'} in PDM Administration`,
       place,
     ),
   };
@@ -425,7 +434,7 @@ export function describeWriteCheck(
       tone: 'warning',
       text: 'No folder with add and check-out rights',
       guidance: guidanceForPlace(
-        `Grant Add file and Check out to ${pdmUser ?? 'the PDM user'} in PDM Administration, then check again.`,
+        `Grant Add file and Check out to ${pdmUser ?? 'the PDM user'} in PDM Administration`,
         place,
       ),
     };

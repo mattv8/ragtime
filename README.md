@@ -558,8 +558,10 @@ A **SolidWorks** tool lets AI agents read SolidWorks models on a Windows machine
 1. In **Tools**, click **Add Tool** and select **SolidWorks**.
 2. In **Configure Connection**, choose **Quick Connect** and run the installation command on the Windows machine as the account that uses SolidWorks, or enter an existing SSH connection manually.
 3. In the **SolidWorks** step, click **Install agent**. Ragtime uploads the agent package, verifies its SHA-256 hash, installs it in `%LOCALAPPDATA%\RagtimeSolidWorks\host` (the folder keeps its old name) for that account only, and registers a logon task that starts it. Wait until the **SolidWorks agent** panel shows **Running**. If the automatic install fails, follow **Install manually instead**.
-4. Set the [options](#solidworks-options). Optionally link a PDM vault ([PDM vault access](#pdm-vault-access)), create a [sandbox folder](#sandbox-folder) if agents should change vault files, and turn on **Allow scripts** ([Scripts](#scripts)).
-5. Click **Test Connection**, then complete the remaining wizard steps and save.
+4. In the same **SolidWorks** step, set the [options](#solidworks-options) and turn on **Allow scripts** if agents should run C# scripts ([Scripts](#scripts)).
+5. Click **Test Connection** in the **SolidWorks** step.
+6. In **SolidWorks PDM**, optionally link a [PDM vault](#pdm-vault-access) and check the machine's vault view and user. To let agents change vault files, set **Allow changes** and approve the folders they can use.
+7. Complete the remaining steps and save in **Review & Save**. To create a [sandbox folder](#sandbox-folder), reopen the saved tool and go to **SolidWorks PDM**. If you're editing an enabled tool, you can also save a new vault link by going back to **SolidWorks** and clicking **Test Connection**.
 
 When the Ragtime image includes a newer agent version than the installed one, Ragtime updates the agent by itself once it is idle: no request is running, none has run for five minutes, and no document is open in a SolidWorks instance the agent started. The **Keep the agent up to date** switch on the tool (on by default) turns this off. **Update agent** in the agent panel updates at once. Either way, the update closes the SolidWorks instances the agent started. A failed update restores the previous version and is retried later. Ragtime never installs an older agent. While the agent is running, **Uninstall agent** stops it, removes its logon task and deletes the agent folder; logs, the work folder and PDM check-out records under `%LOCALAPPDATA%\RagtimeSolidWorks` remain. Deleting the tool does not uninstall the agent, so uninstall it first if you want it removed from the machine.
 
@@ -573,7 +575,7 @@ When the Ragtime image includes a newer agent version than the installed one, Ra
 | **Timeout** | 15–3,600 seconds per call. Calls over about 120 seconds may be cut off by the web proxy. | 100 seconds |
 | **Close idle after** | 1–1,440 minutes without a call, for background instances. The next call starts a new instance in about 10 seconds. | 15 minutes |
 | **Allow scripts** | On or off ([Scripts](#scripts)) | Off |
-| **Allow vault changes** | On or off; needs a linked PDM tool and approved folders ([PDM vault access](#pdm-vault-access)). A [sandbox folder](#sandbox-folder) approves a folder and turns this on in one step | Off |
+| **Allow changes** | On or off; needs a linked PDM tool and approved folders ([PDM vault access](#pdm-vault-access)). A [sandbox folder](#sandbox-folder) approves a folder and turns this on in one step | Off |
 
 #### Agent operations
 
@@ -589,10 +591,10 @@ Each SolidWorks tool is one AI-agent tool, `solidworks_{tool}`, called with an `
 | `model.preview`, `model.export` | Render a PNG of the model; export it as STEP, STL, 3MF, GLB or the native SolidWorks file. Neither saves the document | An open document (attach mode) or `document.open` (background mode) |
 | `pdm.search`, `pdm.lookup` | Search the linked PDM tool's index; look up indexed documents by ID, file name or part number, with filters and paging ([lookup](#pdm-vault-access)) | A linked PDM tool |
 | `pdm.status`, `pdm.folder.list`, `pdm.file.info`, `pdm.variables.get`, `pdm.file.get_latest` | Read live vault state and data cards; copy the latest version of a file, and its references, to the local view | A linked PDM tool and the PDM client, except for `pdm.status` |
-| `pdm.folder.create`, `pdm.file.add`, `pdm.file.checkout`, `pdm.file.undo_checkout`, `pdm.file.checkin`, `pdm.variables.set` | Change files in approved vault folders | **Allow vault changes** and approved folders |
+| `pdm.folder.create`, `pdm.file.add`, `pdm.file.checkout`, `pdm.file.undo_checkout`, `pdm.file.checkin`, `pdm.variables.set` | Change files in approved vault folders | **Allow changes** and approved folders |
 | `script.run` | Compile and run a C# 5 script against SolidWorks | **Allow scripts** |
 
-A refused call says what to change and what still works: its `error.details` holds the `setting`, an `admin_action` and `still_available`. The refusals tied to a setting are `write_not_allowed` (**Allow vault changes**), `pdm_folder_not_approved` (no approved folder) and `scripts_not_allowed` (**Allow scripts**).
+A refused call says what to change and what still works: its `error.details` holds the `setting`, an `admin_action` and `still_available`. The refusals tied to a setting are `write_not_allowed` (**Allow changes**), `pdm_folder_not_approved` (no approved folder) and `scripts_not_allowed` (**Allow scripts**).
 
 **Copies.** `document.copy` writes its folder under the work folder's `copies` folder. The agent deletes copy folders older than 7 days when it starts and once an hour, and keeps a folder that holds a document open in an instance it started. A copy is refused above 2 GiB, when the `copies` folder would exceed 10 GiB, or when less than 5 GiB would stay free on the volume.
 
@@ -609,17 +611,17 @@ Ragtime ships SolidWorks skills with the code: how to find a model, repair an as
 A SolidWorks tool can link one **SolidWorks PDM** tool. The link gives agents two kinds of vault access, each with its own identity:
 
 - **Search index (SQL).** `pdm.search` and `pdm.lookup` read the PDM tool's index in Ragtime: file names, part numbers, data-card values, configurations, folders and assembly BOMs of checked-in files. Agents use it to find similar models before they build or change one. The PDM tool reads the vault database for the index with its own SQL Server login; a read-only login is enough, and vault access never uses it. The index is a snapshot and can lag the vault.
-- **Vault access (PDM client).** Every other `pdm.*` operation runs on the Windows machine through the SOLIDWORKS PDM client, as the PDM user logged in to the vault view there. This is the only PDM user the tool works as: it needs read rights, and with **Allow vault changes** on, rights to add files and check out in the approved folders. Ragtime uses the PDM tool's database name as the vault name, so the machine needs a vault view with that name.
+- **Vault access (PDM client).** Every other `pdm.*` operation runs on the Windows machine through the SOLIDWORKS PDM client, as the PDM user logged in to the vault view there. This is the only PDM user the tool works as: it needs read rights, and with **Allow changes** on, rights to add files and check out in the approved folders. Ragtime uses the PDM tool's database name as the vault name, so the machine needs a vault view with that name.
 
-The PDM section of the **SolidWorks** step shows both: the linked PDM tool with its index state, and the machine's PDM client, vault view and logged-in user. When the SolidWorks agent is running, the wizard also checks that user's rights: read access to the vault, and add and check-out rights in each approved folder. Folder rights do not include workflow-state permissions, so a file's state can still refuse a check-out or check-in.
+The **SolidWorks PDM** step shows both: the linked PDM tool with its index state, and the machine's PDM client, vault view and logged-in user. When the SolidWorks agent is running, the wizard also checks that user's rights: read access to the vault, and add and check-out rights in each approved folder. Folder rights do not include workflow-state permissions, so a file's state can still refuse a check-out or check-in.
 
-Everyone who can use the SolidWorks tool can search the linked vault, whatever the PDM tool's own access settings. A PDM tool set up from the SolidWorks step starts with chat and workspace access denied. Deleting or disabling the linked PDM tool turns off the SolidWorks tool's vault access.
+Everyone who can use the SolidWorks tool can search the linked vault, whatever the PDM tool's own access settings. A PDM tool set up from the SolidWorks PDM step starts with chat and workspace access denied. Deleting or disabling the linked PDM tool turns off the SolidWorks tool's vault access.
 
 When a caller can use a SolidWorks tool that links a PDM tool, the PDM tool is not listed to that caller, in chat or over MCP, and its `search_{tool}` and `lookup_{tool}` tools are not offered. The SolidWorks tool carries the PDM tool's description and skills instead, and its `pdm.search` and `pdm.lookup` operations cover the same index. Callers who cannot use the SolidWorks tool still see the PDM tool.
 
 **Lookup and search.** `pdm.lookup` takes `document_id`, `filename` or `part_number` (at least one), with optional `configuration`, `document_type` (`SLDPRT`, `SLDASM` or `SLDDRW`), `limit` (1–25, default 10), `offset` (0–1,000) and `detail` (`summary`, the default, or `full`). Results rank an exact file name first (with or without the extension), then names that start with the term, then other CAD files, then the rest. Each item has `matched_on` (`filename`, `part_number`, `properties` or `document_id`). `next_offset` is the offset of the next page, or null on the last page. `pdm.search` with a single word that contains a digit, such as a part number, returns up to five file-name matches first (`match: "filename"`), then semantic matches (`match: "semantic"`).
 
-**Allow vault changes** is off by default. When it is on, agents can create folders, add files, check out, set data-card values, check in and undo their own check-outs, only inside the approved folders. Type vault-relative paths such as `\Projects\Fixtures`, or pick folders in the wizard's vault browser. Each approved folder includes its subfolders; up to 25 are allowed. Paths must use plain ASCII characters, and the vault root itself cannot be approved.
+**Allow changes** is off by default. When it is on, agents can create folders, add files, check out, set data-card values, check in and undo their own check-outs, only inside the approved folders. Type vault-relative paths such as `\Projects\Fixtures`, or pick folders in the wizard's vault browser. Each approved folder includes its subfolders; up to 25 are allowed. Paths must use plain ASCII characters, and the vault root itself cannot be approved.
 
 The `pdm.*` operations follow these rules whatever the settings:
 
@@ -632,7 +634,7 @@ Scripts are not bound by these rules; see [Scripts](#scripts).
 
 #### Sandbox folder
 
-To let agents change vault files without approving a folder that already exists, an admin can create a sandbox folder once the PDM link is saved. In the SolidWorks step's PDM settings, choose **Create sandbox folder…**, pick the parent folder in the vault browser and enter a folder name. The default is **Ragtime Sandbox**; a name may use letters, digits, spaces, dots, hyphens and underscores, up to 64 characters, and must not end in a dot or a space. **Create folder** creates the folder in the vault through the SolidWorks agent, approves it and turns on **Allow changes**, in one step. It does not change **Allow scripts**.
+To let agents change vault files without approving a folder that already exists, an admin can create a sandbox folder once the PDM link is saved. In the **SolidWorks PDM** step, choose **Create sandbox folder…**, pick the parent folder in the vault browser and enter a folder name. The default is **Ragtime Sandbox**; a name may use letters, digits, spaces, dots, hyphens and underscores, up to 64 characters, and must not end in a dot or a space. **Create folder** creates the folder in the vault through the SolidWorks agent, approves it and turns on **Allow changes**, in one step. It does not change **Allow scripts**.
 
 - The PDM user on the machine needs read, add-folder, add-file and check-out rights on the parent folder. Otherwise nothing is created, and the form names the missing rights.
 - A name that already exists in the parent folder is refused, and so is a folder that contains an approved folder. A folder inside an approved folder is created without changing the approved list.

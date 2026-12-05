@@ -55,7 +55,12 @@ import {
 import { SolidWorksPdmReview } from './SolidWorksPdmReview';
 import type { RightsState } from '../utils/solidworksPdmRights';
 import type { VaultAccessState, WriteCheckState } from '../utils/solidworksPdmAccess';
-import { normalizePdmLinks } from '../utils/solidworksPdmLink';
+import {
+  findLinkedVaultStatus,
+  findMatchingView,
+  normalizePdmLinks,
+  resolveMachineState,
+} from '../utils/solidworksPdmLink';
 import { SolidWorksScriptsPanel, SolidWorksScriptsReview } from './SolidWorksScriptsPanel';
 import { DEFAULT_PDM_CONNECTION_CONFIG } from './pdm/pdmDefaults';
 import { SolidWorksTestResult } from './SolidWorksTestResult';
@@ -2221,6 +2226,7 @@ type WizardStep =
   | 'type'
   | 'connection'
   | 'solidworks'
+  | 'solidworks_pdm_links'
   | 'authentication'
   | 'api_details'
   | 'pdm_filtering'
@@ -2272,6 +2278,7 @@ const SOLIDWORKS_WIZARD_STEPS: WizardStep[] = [
   'type',
   'connection',
   'solidworks',
+  'solidworks_pdm_links',
   'description',
   'access',
   'review',
@@ -2303,6 +2310,12 @@ const FILESYSTEM_MOUNT_ONLY_WIZARD_STEPS: WizardStep[] = [
   'review',
 ];
 
+function omitPdmEntries<T>(entries: Record<string, T>, ids: string[]): Record<string, T> {
+  const next = { ...entries };
+  for (const id of ids) delete next[id];
+  return next;
+}
+
 function createDefaultToolAccessPolicy(toolId: string = ''): ToolAccessPolicy {
   return {
     tool_id: toolId,
@@ -2321,6 +2334,8 @@ function getStepTitle(step: WizardStep): string {
       return 'Configure Connection';
     case 'solidworks':
       return 'SolidWorks';
+    case 'solidworks_pdm_links':
+      return 'SolidWorks PDM';
     case 'authentication':
       return 'Configure Authentication';
     case 'api_details':
@@ -2434,6 +2449,8 @@ export function ToolWizard({
   >({});
   const [pdmResolutions, setPdmResolutions] = useState<Record<string, PdmResolution>>({});
   const [pdmBusy, setPdmBusy] = useState(false);
+  const [pdmPanelReady, setPdmPanelReady] = useState(false);
+  const focusScripts = useRef(false);
   const effectiveAllowWrite =
     toolType === 'solidworks' ? pdmLinks.some((link) => link.allow_write) : allowWrite;
   const [solidworksOptions, setSolidworksOptions] = useState<SolidworksOptions>(() => {
@@ -2630,6 +2647,16 @@ export function ToolWizard({
         : 'manual'
       : 'quick',
   );
+  const connectionEvidence = JSON.stringify({ sshConfig, connectionMode });
+  const previousConnectionEvidence = useRef(connectionEvidence);
+  useEffect(() => {
+    if (previousConnectionEvidence.current !== connectionEvidence) {
+      previousConnectionEvidence.current = connectionEvidence;
+      setSolidworksHostStatus(null);
+      setPdmRightsMap({});
+      setPdmAccessMap({});
+    }
+  }, [connectionEvidence]);
   const [remotePairingId, setRemotePairingId] = useState<string | null>(
     sshConfig.pairing_id ?? null,
   );
@@ -3693,6 +3720,16 @@ export function ToolWizard({
   const wizardSteps = getWizardSteps();
   const getCurrentStepIndex = () => wizardSteps.indexOf(currentStep);
 
+  useEffect(() => {
+    if (currentStep !== 'solidworks') {
+      setSolidworksHostBusy(false);
+    } else if (focusScripts.current) {
+      focusScripts.current = false;
+      document.getElementById('solidworks-allow-scripts')?.focus();
+    }
+    if (currentStep !== 'solidworks_pdm_links') setPdmPanelReady(false);
+  }, [currentStep]);
+
   const canNavigateToStep = (stepIndex: number): boolean => {
     if (toolType === 'solidworks' && (saving || testing || solidworksActionBusy || pdmBusy))
       return false;
@@ -3796,7 +3833,31 @@ export function ToolWizard({
 
   // A result describes the current setup: any change to it, or to the host status, clears it.
   const handleSolidworksHostStatus = (next: SolidworksHostStatus | null) => {
-    if (JSON.stringify(next) !== JSON.stringify(solidworksHostStatus)) setTestResult(null);
+    if (JSON.stringify(next) !== JSON.stringify(solidworksHostStatus)) {
+      setTestResult(null);
+      const changedIds = pdmLinks
+        .filter(({ pdm_tool_id: id }) => {
+          const database = (
+            pdmTargets[id]?.tool.connection_config as SolidworksPdmConnectionConfig | undefined
+          )?.database;
+          const evidence = (status: SolidworksHostStatus | null) => {
+            const view = findMatchingView(status?.pdm?.views ?? [], database);
+            const linked = findLinkedVaultStatus(status, id);
+            return JSON.stringify({
+              running: status?.running,
+              account: status?.account?.name,
+              interactive: status?.session?.interactive,
+              state: resolveMachineState(status, database, id),
+              view,
+              linked: linked && { user: linked.user, root: linked.root, problem: linked.problem },
+            });
+          };
+          return evidence(solidworksHostStatus) !== evidence(next);
+        })
+        .map((link) => link.pdm_tool_id);
+      setPdmRightsMap((previous) => omitPdmEntries(previous, changedIds));
+      setPdmAccessMap((previous) => omitPdmEntries(previous, changedIds));
+    }
     setSolidworksHostStatus(next);
   };
   const handleSolidworksOptionsChange = (next: SolidworksOptions) => {
@@ -3807,15 +3868,25 @@ export function ToolWizard({
     handleSolidworksOptionsChange({ ...solidworksOptions, allow_scripts });
   };
   const handlePdmLinksChange = (next: SolidworksPdmLinkConfig[]) => {
-    const previousIds = new Set(pdmLinks.map((link) => link.pdm_tool_id));
-    if (
-      next.length !== previousIds.size ||
-      next.some((link) => !previousIds.has(link.pdm_tool_id))
-    ) {
-      setPdmResolutions(Object.fromEntries(next.map((link) => [link.pdm_tool_id, 'loading'])));
-      setPdmTargets({});
-      setPdmRightsMap({});
-    }
+    const changedIds = pdmLinks
+      .filter(
+        (link) =>
+          JSON.stringify(link) !==
+          JSON.stringify(next.find((item) => item.pdm_tool_id === link.pdm_tool_id)),
+      )
+      .map((link) => link.pdm_tool_id);
+    const removedIds = changedIds.filter((id) => !next.some((link) => link.pdm_tool_id === id));
+    setPdmRightsMap((previous) => omitPdmEntries(previous, changedIds));
+    setPdmAccessMap((previous) => omitPdmEntries(previous, changedIds));
+    setPdmTargets((previous) => omitPdmEntries(previous, removedIds));
+    setPdmResolutions((previous) => {
+      const resolutions = omitPdmEntries(previous, removedIds);
+      for (const link of next) {
+        if (!pdmLinks.some((item) => item.pdm_tool_id === link.pdm_tool_id))
+          resolutions[link.pdm_tool_id] = 'loading';
+      }
+      return resolutions;
+    });
     setPdmLinks(next);
     setTestResult(null);
   };
@@ -4139,9 +4210,11 @@ export function ToolWizard({
       toolType === 'solidworks' &&
       (saving ||
         testing ||
-        solidworksHostBusy ||
+        (currentStep === 'solidworks' && solidworksHostBusy) ||
         pdmBusy ||
-        Object.values(pdmResolutions).includes('loading'))
+        (currentStep === 'solidworks_pdm_links' && !pdmPanelReady) ||
+        (currentStep === 'solidworks_pdm_links' &&
+          Object.values(pdmResolutions).includes('loading')))
     )
       return false;
     if (requiresHttpApiEditHydration && httpApiHydrationStatus !== 'loaded') {
@@ -4154,6 +4227,7 @@ export function ToolWizard({
       case 'connection':
         return validateConnection();
       case 'solidworks':
+      case 'solidworks_pdm_links':
         return true;
       case 'authentication':
         return validateHttpApiAuthentication();
@@ -7781,19 +7855,6 @@ export function ToolWizard({
               onTimeoutMaxSecondsChange={handleSolidworksTimeoutChange}
               disabled={saving || testing || solidworksActionBusy}
             />
-            <SolidWorksPdmLinkPanel
-              toolId={createdToolId ?? existingTool?.id ?? null}
-              links={pdmLinks}
-              onLinksChange={handlePdmLinksChange}
-              allowScripts={solidworksOptions.allow_scripts === true}
-              hostStatus={solidworksHostStatus}
-              disabled={saving || testing}
-              onBusyChange={setPdmBusy}
-              onTargetsChange={setPdmTargets}
-              onResolutionsChange={setPdmResolutions}
-              onRightsMapChange={setPdmRightsMap}
-              onAccessMapChange={setPdmAccessMap}
-            />
             <SolidWorksScriptsPanel
               value={solidworksOptions.allow_scripts === true}
               onChange={handleSolidworksScriptsChange}
@@ -7818,6 +7879,75 @@ export function ToolWizard({
               </button>
               <SolidWorksTestResult result={testResult} />
             </div>
+          </div>
+        );
+      case 'solidworks_pdm_links':
+        return (
+          <div
+            id="solidworks-pdm-links-step"
+            data-wizard-step="solidworks_pdm_links"
+            className="wizard-content sw-step"
+          >
+            <p className="wizard-help">
+              Link PDM vaults for this SolidWorks tool. Continue without linking a vault if you
+              don’t use PDM.
+            </p>
+            <SolidWorksPdmLinkPanel
+              toolId={createdToolId ?? existingTool?.id ?? null}
+              links={pdmLinks}
+              onLinksChange={handlePdmLinksChange}
+              allowScripts={solidworksOptions.allow_scripts === true}
+              hostStatus={solidworksHostStatus}
+              disabled={saving || testing}
+              onBusyChange={setPdmBusy}
+              onTargetsChange={(targets) => {
+                const database = (target: PdmTarget | undefined) =>
+                  (
+                    target?.tool.connection_config as SolidworksPdmConnectionConfig | undefined
+                  )?.database?.toLowerCase();
+                const changedIds = Object.entries(targets)
+                  .filter(
+                    ([id, target]) =>
+                      pdmTargets[id] && database(pdmTargets[id]) !== database(target),
+                  )
+                  .map(([id]) => id);
+                setPdmRightsMap((previous) => omitPdmEntries(previous, changedIds));
+                setPdmAccessMap((previous) => omitPdmEntries(previous, changedIds));
+                setPdmTargets((previous) => {
+                  const next = { ...previous };
+                  for (const [id, target] of Object.entries(targets)) {
+                    const pending = target.indexStatusPending;
+                    next[id] =
+                      pending && previous[id] && database(previous[id]) === database(target)
+                        ? { ...target, status: previous[id].status }
+                        : target;
+                  }
+                  return next;
+                });
+              }}
+              onResolutionsChange={(resolutions) => {
+                const failedIds = Object.entries(resolutions)
+                  .filter(([, resolution]) => resolution === 'missing' || resolution === 'failed')
+                  .map(([id]) => id);
+                setPdmTargets((previous) => omitPdmEntries(previous, failedIds));
+                setPdmRightsMap((previous) => omitPdmEntries(previous, failedIds));
+                setPdmAccessMap((previous) => omitPdmEntries(previous, failedIds));
+                setPdmResolutions(resolutions);
+                setPdmPanelReady(true);
+              }}
+              onRightsMapChange={(rights) =>
+                setPdmRightsMap((previous) => ({ ...previous, ...rights }))
+              }
+              onAccessMapChange={(access) =>
+                setPdmAccessMap((previous) => ({ ...previous, ...access }))
+              }
+              isNewSolidWorksTool={!isEditing}
+              onGoToAllowScripts={() => {
+                if (!canNavigateToStep(wizardSteps.indexOf('solidworks'))) return;
+                focusScripts.current = true;
+                goToStep('solidworks');
+              }}
+            />
           </div>
         );
       case 'authentication':

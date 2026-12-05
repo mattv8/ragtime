@@ -38,7 +38,6 @@ import { DeleteConfirmButton } from './DeleteConfirmButton';
 import { IndexingPill } from './IndexingPill';
 import { Popover } from './Popover';
 import { MiniLoadingSpinner } from './shared/MiniLoadingSpinner';
-import { InfoPopover } from './shared/InfoPopover';
 
 // Inline field being edited
 type EditingField = 'name' | 'description' | null;
@@ -853,16 +852,7 @@ export function ToolCard({
 
           {linkedFrom.length > 0 && (
             <div className="tool-card-schema-stats" data-testid={`pdm-linked-from-${tool.id}`}>
-              <dt className="schema-stats-label">
-                Used{' '}
-                <span style={{ whiteSpace: 'nowrap' }}>
-                  by{' '}
-                  <InfoPopover id={`tool-${tool.id}-pdm-used-by-help`} label="About vault changes">
-                    Vault changes from these tools log in to PDM as the Windows account the agent
-                    runs as on each agent computer. This SQL login only builds the search index.
-                  </InfoPopover>
-                </span>
-              </dt>
+              <dt className="schema-stats-label">Used by</dt>
               <dd className="schema-stats-value">
                 <ul>
                   {linkedFrom.map((relation) => (
