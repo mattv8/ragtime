@@ -66,14 +66,13 @@ def _access_error(code: object, details: object, agent_message: object = None, *
         code = details["reason"]
     if code == "pdm_access_outcome_unknown":
         code = "outcome_unknown"
-    if code == "pdm_error" and details.get("stage") in {
-        "create_group", "folder_permissions", "state_permissions", "add_member", "snapshot"
-    }:
+    if code == "pdm_error" and details.get("stage") in {"create_group", "folder_permissions", "state_permissions", "add_member", "snapshot"}:
         stage = details["stage"]
         message = (
             "PDM refused to create the group, so nothing was changed. You can create the Ragtime group "
             "with no members in PDM Administration, then preview again."
-            if stage == "create_group" else f"The PDM permission change failed during {stage}."
+            if stage == "create_group"
+            else f"The PDM permission change failed during {stage}."
         )
         member_added = details.get("member_added")
         return {"code": "apply_failed", "message": message, "stage": stage, "member_added": member_added if type(member_added) is bool else None}
@@ -82,13 +81,18 @@ def _access_error(code: object, details: object, agent_message: object = None, *
         if (
             code == "group_has_other_members"
             and isinstance(agent_message, str)
-            and re.fullmatch(r"A PDM group named [^\x00-\x1f\x7f]{1,64} already exists and has other members\. Rename or remove it in PDM Administration\.", agent_message)
+            and re.fullmatch(
+                r"A PDM group named [^\x00-\x1f\x7f]{1,64} already exists and has other members\. Rename or remove it in PDM Administration\.", agent_message
+            )
         ):
             message = agent_message
         if (
             code == "group_has_other_permissions"
             and isinstance(agent_message, str)
-            and re.fullmatch(r"A PDM group named [^\x00-\x1f\x7f]{1,64} already exists and has permissions Ragtime doesn't manage\. Remove those permissions or rename the group in PDM Administration\.", agent_message)
+            and re.fullmatch(
+                r"A PDM group named [^\x00-\x1f\x7f]{1,64} already exists and has permissions Ragtime doesn't manage\. Remove those permissions or rename the group in PDM Administration\.",
+                agent_message,
+            )
         ):
             message = agent_message
         if code == "pdm_error" and details.get("reason") == "user_not_found":
@@ -107,11 +111,7 @@ def _sample_items(result: object, paths: list[str]) -> tuple[str | None, list[di
     if not isinstance(items, list) or len(items) != len(paths):
         raise ValueError("Invalid items")
     for item, path in zip(items, paths, strict=True):
-        if (
-            not isinstance(item, dict)
-            or item.get("vault_path") != path
-            or item.get("status") not in _STATUSES
-        ):
+        if not isinstance(item, dict) or item.get("vault_path") != path or item.get("status") not in _STATUSES:
             raise ValueError("Invalid item")
     return result["user"], items
 
@@ -198,7 +198,13 @@ class PdmAccessService:
         samples = await sample_pdm_paths_by_top_folder(await resolve_link_index_name(link))
         samples = {folder: valid for folder, paths in samples.items() if (valid := [path for path in paths if valid_pdm_sample_path(path)])}
         pinned = bool((config.get("connection_config") or {}).get("host_keys"))
-        empty: dict = {"checked": False, "user": None, "folders": [], "summary": {"total": 0, "readable": 0, "denied": 0, "unknown": 0}, "host_key_pinned": pinned}
+        empty: dict = {
+            "checked": False,
+            "user": None,
+            "folders": [],
+            "summary": {"total": 0, "readable": 0, "denied": 0, "unknown": 0},
+            "host_key_pinned": pinned,
+        }
         if not samples:
             return {**empty, "error": {"code": "no_index", "message": "The search index has no files to test yet."}}
         context, timeout = await pdm_rights_service.pdm_context(config, pdm_tool_id)
@@ -230,7 +236,10 @@ class PdmAccessService:
             transport = pdm_rights_service.transport_factory(config)
             for request, batch in batches:
                 result, error = await pdm_rights_service._call(
-                    transport, request, deadline - time.monotonic(), error_mapper=lambda code, details, message: _access_error(code, details, message, check=True)
+                    transport,
+                    request,
+                    deadline - time.monotonic(),
+                    error_mapper=lambda code, details, message: _access_error(code, details, message, check=True),
                 )
                 if error:
                     return None, [], error
@@ -259,9 +268,7 @@ class PdmAccessService:
             folders.append({"folder": folder, "status": status, "samples": len(values), "denied": states.count("denied")})
         return {"checked": True, "user": user, "folders": folders, "summary": summary, "error": None, "host_key_pinned": pinned}
 
-    async def _scope(
-        self, config: dict, pdm_tool_id: str, approved: tuple[str, ...], plan_hash: str, *, progress: _ScopeProgress | None = None
-    ) -> dict:
+    async def _scope(self, config: dict, pdm_tool_id: str, approved: tuple[str, ...], plan_hash: str, *, progress: _ScopeProgress | None = None) -> dict:
         progress = progress if progress is not None else _ScopeProgress()
         rights = await pdm_rights_service.rights(config, pdm_tool_id, [], update_backoff=False)
         root_rights = rights["root"]["rights"]
@@ -290,8 +297,7 @@ class PdmAccessService:
                     folded = pdm_ordinal_key(path.rstrip("\\"))
                     casefolded = path.rstrip("\\").casefold()
                     covered = any(
-                        (folded == allowed or folded.startswith(allowed + "\\"))
-                        and (casefolded == alternate or casefolded.startswith(alternate + "\\"))
+                        (folded == allowed or folded.startswith(allowed + "\\")) and (casefolded == alternate or casefolded.startswith(alternate + "\\"))
                         for allowed, alternate in zip(approved_paths, approved_folded, strict=True)
                     )
                     if not covered and (child_rights["add_files"] or child_rights["check_out"]):
@@ -344,9 +350,11 @@ class PdmAccessService:
         context["pdm"]["approved_folders"] = list(link.approved_folders)
         password = admin_password.get_secret_value()
         arguments = {"admin_user": admin_user, "admin_password": password}
+
         async def call(operation, args):
             deadline = time.monotonic() + timeout
             dispatched = False
+
             async def work(ticket):
                 nonlocal dispatched
                 if self._login_blocked(login_key):
@@ -358,12 +366,17 @@ class PdmAccessService:
                 transport = pdm_rights_service.transport_factory(config)
                 dispatched = True
                 result, error = await pdm_rights_service._call(
-                    transport, request, remaining,
-                    via_stdin=True, error_mapper=_access_error, outcome_unknown_on_failure=operation == "pdm.access.apply",
+                    transport,
+                    request,
+                    remaining,
+                    via_stdin=True,
+                    error_mapper=_access_error,
+                    outcome_unknown_on_failure=operation == "pdm.access.apply",
                 )
                 if error and error.get("code") == "pdm_admin_login_failed":
                     self._record_login_failure(login_key)
                 return result, error
+
             try:
                 result, error = await host_activity.run_call(host_key(config), timeout, work)
             except HostUpdatingError:
@@ -373,9 +386,13 @@ class PdmAccessService:
                 if operation == "pdm.access.apply" and dispatched:
                     return None, _access_error("pdm_access_outcome_unknown", {})
                 return None, _error("internal_error")
-            if operation == "pdm.access.apply" and dispatched and error and error.get("code") in {
-                "operation_timeout", "host_not_running", "ssh_unreachable", "internal_error", "pdm_error", "pdm_unavailable", "invalid_arguments"
-            }:
+            if (
+                operation == "pdm.access.apply"
+                and dispatched
+                and error
+                and error.get("code")
+                in {"operation_timeout", "host_not_running", "ssh_unreachable", "internal_error", "pdm_error", "pdm_unavailable", "invalid_arguments"}
+            ):
                 return None, _access_error("pdm_access_outcome_unknown", {})
             if error is None:
                 try:
@@ -387,7 +404,17 @@ class PdmAccessService:
             return result, error
 
         admin_key = hashlib.sha256(admin_user.encode()).hexdigest()
-        key = (principal_id, config.get("id"), pdm_tool_id, link.vault, admin_key, plan_hash, context["allow_write"], tuple(link.approved_folders), host_key(config))
+        key = (
+            principal_id,
+            config.get("id"),
+            pdm_tool_id,
+            link.vault,
+            admin_key,
+            plan_hash,
+            context["allow_write"],
+            tuple(link.approved_folders),
+            host_key(config),
+        )
         if plan_hash is None:
             preview, error = await call("pdm.access.preview", arguments)
         else:
@@ -403,7 +430,17 @@ class PdmAccessService:
             if not isinstance(preview, dict):
                 return {**response_base, "plan": None, "write_scope": None, "error": _error("internal_error")}
             requires_scope = preview["write_activation"]
-            key = (principal_id, config.get("id"), pdm_tool_id, link.vault, admin_key, preview["plan_hash"], context["allow_write"], tuple(link.approved_folders), host_key(config))
+            key = (
+                principal_id,
+                config.get("id"),
+                pdm_tool_id,
+                link.vault,
+                admin_key,
+                preview["plan_hash"],
+                context["allow_write"],
+                tuple(link.approved_folders),
+                host_key(config),
+            )
             current_hash = preview["plan_hash"]
         else:
             assert cached is not None
@@ -433,7 +470,11 @@ class PdmAccessService:
         if error is None and plan_hash is not None and isinstance(result, dict):
             logger.info(
                 "PDM access granted: tool=%s pdm_tool=%s principal=%s changes=%d verified=%s",
-                config.get("id"), pdm_tool_id, principal_id, len(result["changes"]), result["verified"],
+                config.get("id"),
+                pdm_tool_id,
+                principal_id,
+                len(result["changes"]),
+                result["verified"],
             )
         return {**response_base, "plan": result, "write_scope": scope, "error": error}
 

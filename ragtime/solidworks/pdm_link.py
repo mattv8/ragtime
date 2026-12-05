@@ -178,9 +178,15 @@ async def resolve_actor_label() -> str:
     return "unknown"
 
 
-PDM_ADMIN_OPERATIONS = frozenset({
-    "pdm.folder.rights", "pdm.folder.children", "pdm.files.readable", "pdm.access.preview", "pdm.access.apply",
-})
+PDM_ADMIN_OPERATIONS = frozenset(
+    {
+        "pdm.folder.rights",
+        "pdm.folder.children",
+        "pdm.files.readable",
+        "pdm.access.preview",
+        "pdm.access.apply",
+    }
+)
 
 
 def pdm_context_tool_id(config: dict) -> str:

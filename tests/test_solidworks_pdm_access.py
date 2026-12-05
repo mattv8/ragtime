@@ -21,9 +21,13 @@ from ragtime.solidworks.service import SolidworksService
 from ragtime.solidworks.transport import SolidworksTransportError
 
 PASSWORD = "a-super-secret-password"
-CONFIG = {"id": "solidworks", "allow_write": True, "connection_config": {
-    "pdm_links": [{"pdm_tool_id": "pdm", "allow_write": False, "approved_folders": ["\\Approved\\Child"]}],
-}}
+CONFIG = {
+    "id": "solidworks",
+    "allow_write": True,
+    "connection_config": {
+        "pdm_links": [{"pdm_tool_id": "pdm", "allow_write": False, "approved_folders": ["\\Approved\\Child"]}],
+    },
+}
 CONTEXT = {"pdm": {"vault": "Vault", "approved_folders": []}, "allow_write": False}
 
 
@@ -37,10 +41,18 @@ def async_test(function):
 
 def plan(applied=False):
     return {
-        "vault": "Vault", "connected_user": "user", "admin_user": "Admin",
+        "vault": "Vault",
+        "connected_user": "user",
+        "admin_user": "Admin",
         "group": {"name": "Ragtime access (user)", "exists": True},
-        "write": False, "write_activation": False, "changes": [], "unchanged": 1, "notes": [],
-        "plan_hash": "a" * 64, "applied": applied, "verified": True if applied else None,
+        "write": False,
+        "write_activation": False,
+        "changes": [],
+        "unchanged": 1,
+        "notes": [],
+        "plan_hash": "a" * 64,
+        "applied": applied,
+        "verified": True if applied else None,
     }
 
 
@@ -68,9 +80,10 @@ class Transport:
             response["result"] = plan(request["operation"].endswith("apply"))
             response["result"]["changes"] = self.changes
             response["result"]["write_activation"] = (
-                self.write_activation if self.write_activation is not None else any(
-                    change["kind"] == "state" and any(right in change["add"] for right in ("check_out_file", "add_or_rename_file"))
-                    for change in self.changes
+                self.write_activation
+                if self.write_activation is not None
+                else any(
+                    change["kind"] == "state" and any(right in change["add"] for right in ("check_out_file", "add_or_rename_file")) for change in self.changes
                 )
             )
         return response
@@ -206,19 +219,22 @@ async def test_rejects_apply_without_verification(access, monkeypatch):
 
 
 @async_test
-@pytest.mark.parametrize(("code", "details", "expected"), [
-    ("pdm_admin_login_failed", {}, "pdm_admin_login_failed"),
-    ("pdm_admin_not_authorized", {}, "pdm_admin_not_authorized"),
-    ("pdm_conflict", {"reason": "plan_changed"}, "plan_changed"),
-    ("unknown_operation", {}, "host_update_required"),
-    ("pdm_error", {"reason": "user_not_found"}, "pdm_error"),
-    ("pdm_error", {"stage": "folder_permissions"}, "apply_failed"),
-    ("pdm_access_outcome_unknown", {}, "outcome_unknown"),
-    ("pdm_conflict", {"reason": "group_has_other_members"}, "group_has_other_members"),
-    ("pdm_conflict", {"reason": "group_has_other_permissions"}, "group_has_other_permissions"),
-    ("pdm_conflict", {"reason": "group_name_too_long"}, "group_name_too_long"),
-    ("host_busy", {}, "host_busy"),
-])
+@pytest.mark.parametrize(
+    ("code", "details", "expected"),
+    [
+        ("pdm_admin_login_failed", {}, "pdm_admin_login_failed"),
+        ("pdm_admin_not_authorized", {}, "pdm_admin_not_authorized"),
+        ("pdm_conflict", {"reason": "plan_changed"}, "plan_changed"),
+        ("unknown_operation", {}, "host_update_required"),
+        ("pdm_error", {"reason": "user_not_found"}, "pdm_error"),
+        ("pdm_error", {"stage": "folder_permissions"}, "apply_failed"),
+        ("pdm_access_outcome_unknown", {}, "outcome_unknown"),
+        ("pdm_conflict", {"reason": "group_has_other_members"}, "group_has_other_members"),
+        ("pdm_conflict", {"reason": "group_has_other_permissions"}, "group_has_other_permissions"),
+        ("pdm_conflict", {"reason": "group_name_too_long"}, "group_name_too_long"),
+        ("host_busy", {}, "host_busy"),
+    ],
+)
 async def test_admin_errors_are_safe(access, code, details, expected):
     service, transport = access
     transport.failure = {"code": code, "details": details, "message": PASSWORD}
@@ -247,10 +263,18 @@ async def test_scope_ancestor_and_acknowledgment(access, monkeypatch):
     transport.changes = [{"kind": "state", "target": "Workflow / State", "add": ["check_out_file"], "remove": []}]
     rights = {"read": True, "add_files": True, "check_out": False, "add_folders": False}
     monkeypatch.setattr(pdm_access.pdm_rights_service, "rights", AsyncMock(return_value={"error": None, "root": {"checked": True, "rights": rights}}))
-    monkeypatch.setattr(pdm_access.pdm_rights_service, "folders", AsyncMock(return_value={
-        "error": None, "items": [{"vault_path": "\\Approved", "rights": rights}, {"vault_path": "\\Leak", "rights": rights}],
-        "next_offset": None, "snapshot": "a" * 64,
-    }))
+    monkeypatch.setattr(
+        pdm_access.pdm_rights_service,
+        "folders",
+        AsyncMock(
+            return_value={
+                "error": None,
+                "items": [{"vault_path": "\\Approved", "rights": rights}, {"vault_path": "\\Leak", "rights": rights}],
+                "next_offset": None,
+                "snapshot": "a" * 64,
+            }
+        ),
+    )
     preview = await service.preview(CONFIG, "pdm", "Admin", SecretStr(PASSWORD))
     assert preview["write_scope"]["root"] is True
     assert preview["write_scope"]["folders"] == ["\\Approved", "\\Leak"]
@@ -367,12 +391,15 @@ async def test_apply_transport_timeout_is_unknown_outcome(access, monkeypatch):
 
 
 @async_test
-@pytest.mark.parametrize(("failure", "expected"), [
-    ("lost", "outcome_unknown"),
-    ("malformed_envelope", "outcome_unknown"),
-    ("malformed_success", "outcome_unknown"),
-    ("auth", "ssh_auth_failed"),
-])
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ("lost", "outcome_unknown"),
+        ("malformed_envelope", "outcome_unknown"),
+        ("malformed_success", "outcome_unknown"),
+        ("auth", "ssh_auth_failed"),
+    ],
+)
 async def test_unconfirmed_apply_results(access, monkeypatch, failure, expected):
     service, transport = access
     await service.preview(CONFIG, "pdm", "Admin", SecretStr(PASSWORD))
@@ -415,9 +442,18 @@ async def test_writable_ancestor_is_in_scope(access, monkeypatch):
     service, _ = access
     rights = {"read": True, "add_files": True, "check_out": False, "add_folders": False}
     monkeypatch.setattr(pdm_access.pdm_rights_service, "rights", AsyncMock(return_value={"error": None, "root": {"checked": True, "rights": rights}}))
-    monkeypatch.setattr(pdm_access.pdm_rights_service, "folders", AsyncMock(return_value={
-        "error": None, "items": [{"vault_path": "\\Engineering", "rights": rights}], "next_offset": None, "snapshot": "a" * 64,
-    }))
+    monkeypatch.setattr(
+        pdm_access.pdm_rights_service,
+        "folders",
+        AsyncMock(
+            return_value={
+                "error": None,
+                "items": [{"vault_path": "\\Engineering", "rights": rights}],
+                "next_offset": None,
+                "snapshot": "a" * 64,
+            }
+        ),
+    )
     scope = await service._scope(CONFIG, "pdm", ("\\Engineering\\Ragtime",), "a" * 64)
     assert scope["folders"] == ["\\Engineering"]
 
@@ -428,9 +464,18 @@ async def test_state_add_requires_ack_even_with_no_leaks(access, monkeypatch):
     transport.changes = [{"kind": "state", "target": "W / S", "add": ["add_or_rename_file"], "remove": []}]
     no_rights = {"read": True, "add_files": False, "check_out": False, "add_folders": False}
     monkeypatch.setattr(pdm_access.pdm_rights_service, "rights", AsyncMock(return_value={"error": None, "root": {"checked": True, "rights": no_rights}}))
-    monkeypatch.setattr(pdm_access.pdm_rights_service, "folders", AsyncMock(return_value={
-        "error": None, "items": [], "next_offset": None, "snapshot": "a" * 64,
-    }))
+    monkeypatch.setattr(
+        pdm_access.pdm_rights_service,
+        "folders",
+        AsyncMock(
+            return_value={
+                "error": None,
+                "items": [],
+                "next_offset": None,
+                "snapshot": "a" * 64,
+            }
+        ),
+    )
     preview = await service.preview(CONFIG, "pdm", "Admin", SecretStr(PASSWORD))
     assert preview["write_scope"]["root"] is False and preview["write_scope"]["folders"] == []
     with pytest.raises(HTTPException):
@@ -590,7 +635,9 @@ async def test_two_previews_bind_root_and_admin(access, monkeypatch):
     transport.changes = [{"kind": "state", "target": "W / S", "add": ["check_out_file"], "remove": []}]
     rights = {"read": True, "add_files": False, "check_out": False, "add_folders": False}
     monkeypatch.setattr(pdm_access.pdm_rights_service, "rights", AsyncMock(return_value={"error": None, "root": {"checked": True, "rights": rights}}))
-    monkeypatch.setattr(pdm_access.pdm_rights_service, "folders", AsyncMock(return_value={"error": None, "items": [], "next_offset": None, "snapshot": "a" * 64}))
+    monkeypatch.setattr(
+        pdm_access.pdm_rights_service, "folders", AsyncMock(return_value={"error": None, "items": [], "next_offset": None, "snapshot": "a" * 64})
+    )
     first = await service.preview(CONFIG, "pdm", "Admin", SecretStr(PASSWORD), principal_id="admin-1")
     rights["add_files"] = True
     second = await service.preview(CONFIG, "pdm", "Admin", SecretStr(PASSWORD), principal_id="admin-1")
@@ -609,7 +656,11 @@ async def test_ordinal_approval_keeps_ambiguous_sibling(access, monkeypatch, app
     service, _ = access
     rights = {"read": True, "add_files": True, "check_out": False, "add_folders": False}
     monkeypatch.setattr(pdm_access.pdm_rights_service, "rights", AsyncMock(return_value={"error": None, "root": {"checked": True, "rights": rights}}))
-    monkeypatch.setattr(pdm_access.pdm_rights_service, "folders", AsyncMock(return_value={"error": None, "items": [{"vault_path": sibling, "rights": rights}], "next_offset": None, "snapshot": "a" * 64}))
+    monkeypatch.setattr(
+        pdm_access.pdm_rights_service,
+        "folders",
+        AsyncMock(return_value={"error": None, "items": [{"vault_path": sibling, "rights": rights}], "next_offset": None, "snapshot": "a" * 64}),
+    )
     scope = await service._scope(CONFIG, "pdm", (approved,), "a" * 64)
     assert scope["folders"] == [sibling]
 
@@ -707,9 +758,18 @@ async def test_root_rights_change_invalidates_acknowledgment(access, monkeypatch
     transport.changes = [{"kind": "state", "target": "W / S", "add": ["check_out_file"], "remove": []}]
     root = {"read": True, "add_files": False, "check_out": False, "add_folders": False}
     monkeypatch.setattr(pdm_access.pdm_rights_service, "rights", AsyncMock(return_value={"error": None, "root": {"checked": True, "rights": root}}))
-    monkeypatch.setattr(pdm_access.pdm_rights_service, "folders", AsyncMock(return_value={
-        "error": None, "items": [], "next_offset": None, "snapshot": "a" * 64,
-    }))
+    monkeypatch.setattr(
+        pdm_access.pdm_rights_service,
+        "folders",
+        AsyncMock(
+            return_value={
+                "error": None,
+                "items": [],
+                "next_offset": None,
+                "snapshot": "a" * 64,
+            }
+        ),
+    )
     preview = await service.preview(CONFIG, "pdm", "Admin", SecretStr(PASSWORD))
     root["add_files"] = True
     with pytest.raises(HTTPException) as changed:
@@ -731,7 +791,9 @@ async def test_describe_hides_all_access_operations():
     class DescribeTransport:
         async def call(self, request, *, timeout_seconds):
             return {
-                "id": request["id"], "operation": "describe", "ok": True,
+                "id": request["id"],
+                "operation": "describe",
+                "ok": True,
                 "result": {"operations": [{"name": name} for name in operations]},
             }
 
@@ -747,16 +809,25 @@ def test_validation_never_echoes_password(caplog):
     app.dependency_overrides[require_admin] = lambda: SimpleNamespace(id="admin-1")
     client = TestClient(app)
     with caplog.at_level("DEBUG"):
-        response = client.post("/indexes/solidworks/tools/test/pdm/access/apply", json={
-            "pdm_tool_id": "pdm", "admin_user": "", "admin_password": PASSWORD,
-            "plan_hash": "invalid",
-        })
+        response = client.post(
+            "/indexes/solidworks/tools/test/pdm/access/apply",
+            json={
+                "pdm_tool_id": "pdm",
+                "admin_user": "",
+                "admin_password": PASSWORD,
+                "plan_hash": "invalid",
+            },
+        )
     assert response.status_code == 422
     assert response.headers["cache-control"] == "no-store"
     assert PASSWORD not in response.text
     assert PASSWORD not in caplog.text
-    malformed = client.post("/indexes/solidworks/tools/test/pdm/access/preview", content='{"admin_password":"secret",', headers={"content-type": "application/json"})
-    invalid = client.post("/indexes/solidworks/tools/test/pdm/access/preview", json={"pdm_tool_id": "pdm", "admin_user": "Admin", "admin_password": PASSWORD * 20})
+    malformed = client.post(
+        "/indexes/solidworks/tools/test/pdm/access/preview", content='{"admin_password":"secret",', headers={"content-type": "application/json"}
+    )
+    invalid = client.post(
+        "/indexes/solidworks/tools/test/pdm/access/preview", json={"pdm_tool_id": "pdm", "admin_user": "Admin", "admin_password": PASSWORD * 20}
+    )
     assert malformed.status_code == invalid.status_code == 422
     global_handler.assert_not_awaited()
     assert PASSWORD not in invalid.text and "secret" not in malformed.text
@@ -772,7 +843,8 @@ def test_declared_oversized_access_body_is_rejected_before_auth(operation, monke
     monkeypatch.setattr(routes.pdm_access_service, operation, service)
     response = TestClient(app).post(
         f"/indexes/solidworks/tools/test/pdm/access/{operation}",
-        content=b"{}", headers={"content-type": "application/json", "content-length": "16385"},
+        content=b"{}",
+        headers={"content-type": "application/json", "content-length": "16385"},
     )
     assert response.status_code == 413
     assert response.json() == {"code": "request_too_large"}
@@ -823,13 +895,24 @@ async def test_chunked_access_stream_stops_reading_at_limit(monkeypatch):
     async def send(message):
         sent.append(message)
 
-    await app({
-        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
-        "scheme": "http", "path": "/indexes/solidworks/tools/test/pdm/access/preview",
-        "raw_path": b"/indexes/solidworks/tools/test/pdm/access/preview", "root_path": "", "query_string": b"",
-        "headers": [(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")],
-        "client": ("127.0.0.1", 1), "server": ("localhost", 80),
-    }, receive, send)
+    await app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/indexes/solidworks/tools/test/pdm/access/preview",
+            "raw_path": b"/indexes/solidworks/tools/test/pdm/access/preview",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json"), (b"transfer-encoding", b"chunked")],
+            "client": ("127.0.0.1", 1),
+            "server": ("localhost", 80),
+        },
+        receive,
+        send,
+    )
     assert sent[0]["status"] == 413
     assert len(chunks) == 1
     auth.assert_not_awaited()
@@ -840,9 +923,14 @@ def test_invalid_control_character_does_not_echo_password():
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[require_admin] = lambda: SimpleNamespace(id="admin-1")
-    response = TestClient(app).post("/indexes/solidworks/tools/test/pdm/access/preview", json={
-        "pdm_tool_id": "pdm", "admin_user": "bad\u0085name", "admin_password": PASSWORD,
-    })
+    response = TestClient(app).post(
+        "/indexes/solidworks/tools/test/pdm/access/preview",
+        json={
+            "pdm_tool_id": "pdm",
+            "admin_user": "bad\u0085name",
+            "admin_password": PASSWORD,
+        },
+    )
     assert response.status_code == 422
     assert PASSWORD not in response.text
 
@@ -852,13 +940,18 @@ def test_apply_acknowledgment_409_shape(monkeypatch):
     app.include_router(router)
     app.dependency_overrides[require_admin] = lambda: SimpleNamespace(id="admin-1")
     monkeypatch.setattr(routes, "_tool_config", AsyncMock(return_value=CONFIG))
-    monkeypatch.setattr(routes.pdm_access_service, "apply", AsyncMock(
-        side_effect=HTTPException(status_code=409, detail={"code": "write_scope_not_acknowledged"})
-    ))
-    response = TestClient(app).post("/indexes/solidworks/tools/test/pdm/access/apply", json={
-        "pdm_tool_id": "pdm", "admin_user": "Admin", "admin_password": PASSWORD,
-        "plan_hash": "a" * 64,
-    })
+    monkeypatch.setattr(
+        routes.pdm_access_service, "apply", AsyncMock(side_effect=HTTPException(status_code=409, detail={"code": "write_scope_not_acknowledged"}))
+    )
+    response = TestClient(app).post(
+        "/indexes/solidworks/tools/test/pdm/access/apply",
+        json={
+            "pdm_tool_id": "pdm",
+            "admin_user": "Admin",
+            "admin_password": PASSWORD,
+            "plan_hash": "a" * 64,
+        },
+    )
     assert response.status_code == 409
     assert response.headers["cache-control"] == "no-store"
     assert response.json() == {"detail": {"code": "write_scope_not_acknowledged"}}
@@ -891,9 +984,14 @@ def test_successful_preview_is_not_cached_by_browser(monkeypatch):
     monkeypatch.setattr(routes, "_tool_config", AsyncMock(return_value=CONFIG))
     preview = AsyncMock(return_value={"plan": plan(), "write_scope": None, "error": None, "host_key_pinned": False})
     monkeypatch.setattr(routes.pdm_access_service, "preview", preview)
-    response = TestClient(app).post("/indexes/solidworks/tools/test/pdm/access/preview", json={
-        "pdm_tool_id": "pdm", "admin_user": "Admin", "admin_password": PASSWORD,
-    })
+    response = TestClient(app).post(
+        "/indexes/solidworks/tools/test/pdm/access/preview",
+        json={
+            "pdm_tool_id": "pdm",
+            "admin_user": "Admin",
+            "admin_password": PASSWORD,
+        },
+    )
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     assert PASSWORD not in response.text
@@ -907,9 +1005,14 @@ def test_unexpected_failure_logs_only_phase_and_type(monkeypatch, caplog):
     monkeypatch.setattr(routes, "_tool_config", AsyncMock(return_value=CONFIG))
     monkeypatch.setattr(routes.pdm_access_service, "preview", AsyncMock(side_effect=RuntimeError(PASSWORD)))
     with caplog.at_level("ERROR"):
-        response = TestClient(app).post("/indexes/solidworks/tools/test/pdm/access/preview", json={
-            "pdm_tool_id": "pdm", "admin_user": "Admin", "admin_password": PASSWORD,
-        })
+        response = TestClient(app).post(
+            "/indexes/solidworks/tools/test/pdm/access/preview",
+            json={
+                "pdm_tool_id": "pdm",
+                "admin_user": "Admin",
+                "admin_password": PASSWORD,
+            },
+        )
     assert response.status_code == 500
     assert "phase=handler exception=RuntimeError" in caplog.text
     assert PASSWORD not in caplog.text and PASSWORD not in response.text
@@ -917,11 +1020,15 @@ def test_unexpected_failure_logs_only_phase_and_type(monkeypatch, caplog):
 
 @async_test
 async def test_sample_paths_uses_bounded_query_and_groups_root(monkeypatch):
-    db = SimpleNamespace(query_raw=AsyncMock(return_value=[
-        {"filename": "one.SLDPRT", "folder_paths": ["\\Folder"]},
-        {"filename": "root.txt", "folder_paths": ["\\"]},
-        {"filename": "two.SLDASM", "folder_paths": ["\\Folder\\Sub"]},
-    ]))
+    db = SimpleNamespace(
+        query_raw=AsyncMock(
+            return_value=[
+                {"filename": "one.SLDPRT", "folder_paths": ["\\Folder"]},
+                {"filename": "root.txt", "folder_paths": ["\\"]},
+                {"filename": "two.SLDASM", "folder_paths": ["\\Folder\\Sub"]},
+            ]
+        )
+    )
     monkeypatch.setattr(pdm_service, "get_db", AsyncMock(return_value=db))
     result = await pdm_service.sample_pdm_paths_by_top_folder("idx")
     assert result == {"\\Folder": ["\\Folder\\one.SLDPRT", "\\Folder\\Sub\\two.SLDASM"], "\\": ["\\root.txt"]}

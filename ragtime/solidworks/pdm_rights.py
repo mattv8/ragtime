@@ -137,7 +137,13 @@ class PdmRightsService:
         return context, timeout
 
     async def _call(
-        self, transport: SolidworksTransport, request: dict, remaining: float, *, via_stdin: bool = False, error_mapper=None,
+        self,
+        transport: SolidworksTransport,
+        request: dict,
+        remaining: float,
+        *,
+        via_stdin: bool = False,
+        error_mapper=None,
         outcome_unknown_on_failure: bool = False,
     ) -> tuple[object, dict | None]:
         if remaining <= 0:
@@ -153,11 +159,15 @@ class PdmRightsService:
                 or response.get("operation") != request["operation"]
                 or type(response.get("ok")) is not bool
             ):
-                return None, error_mapper("pdm_access_outcome_unknown", {}, None) if outcome_unknown_on_failure and error_mapper is not None else _error("internal_error")
+                return None, error_mapper("pdm_access_outcome_unknown", {}, None) if outcome_unknown_on_failure and error_mapper is not None else _error(
+                    "internal_error"
+                )
             if not response["ok"]:
                 host_error = response.get("error")
                 if not isinstance(host_error, dict):
-                    return None, error_mapper("pdm_access_outcome_unknown", {}, None) if outcome_unknown_on_failure and error_mapper is not None else _error("internal_error")
+                    return None, error_mapper("pdm_access_outcome_unknown", {}, None) if outcome_unknown_on_failure and error_mapper is not None else _error(
+                        "internal_error"
+                    )
                 details = host_error.get("details")
                 reason = details.get("reason") if isinstance(details, dict) else None
                 code = host_error.get("code")

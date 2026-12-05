@@ -121,7 +121,9 @@ class _SensitiveValidationRoute(APIRoute):
                 )
             except Exception as exc:
                 logger.error("PDM access route failed: phase=handler exception=%s", type(exc).__name__)
-                response = JSONResponse(status_code=500, content={"detail": "The request could not be completed.", **({"host_key_pinned": False} if is_check else {})})
+                response = JSONResponse(
+                    status_code=500, content={"detail": "The request could not be completed.", **({"host_key_pinned": False} if is_check else {})}
+                )
             if request.url.path.endswith(("/preview", "/apply")):
                 response.headers["Cache-Control"] = "no-store"
             return response
