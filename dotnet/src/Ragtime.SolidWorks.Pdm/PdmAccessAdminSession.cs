@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using EPDM.Interop.epdm;
 using Ragtime.SolidWorks.Core;
@@ -303,9 +302,9 @@ namespace Ragtime.SolidWorks.Pdm
             int? hresult = null;
             try
             {
-                var args = new object[] { groups };
-                _users.GetType().InvokeMember("AddGroups2", BindingFlags.InvokeMethod, null, _users, args, new[] { new ParameterModifier(1) { [0] = true } }, null, null);
-                var result = (EdmGroupData2[])args[0];
+                // Typed only: the user manager is the vault object, whose IDispatch describes IEdmVault22, so late binding cannot find AddGroups2.
+                _users.AddGroups2(ref groups);
+                var result = groups ?? new EdmGroupData2[0];
                 try
                 {
                     if (result.Length == 1 && result[0].mhStatus == 0 && result[0].mlGroupID != 0) { createdNew = true; return result[0].mlGroupID; }
@@ -313,11 +312,7 @@ namespace Ragtime.SolidWorks.Pdm
                 }
                 finally { foreach (var item in result) Release(item.mpoGroup); }
             }
-            catch (Exception error)
-            {
-                while (error is TargetInvocationException && error.InnerException != null) error = error.InnerException;
-                hresult = error.HResult;
-            }
+            catch (Exception error) { hresult = error.HResult; }
             try
             {
                 object name = goal.GroupName;
