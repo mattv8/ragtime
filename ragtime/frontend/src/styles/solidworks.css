@@ -334,6 +334,10 @@
   overflow-wrap: anywhere;
 }
 @media (max-width: 40rem) {
+  .sw-access-overlay {
+    padding: 0;
+  }
+
   .sw-facts {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1231,5 +1235,123 @@ button.sw-inline-link {
     content: '';
     position: absolute;
     inset: -12px;
+  }
+}
+.sw-access-overlay .sw-access-dialog {
+  width: min(40rem, 100%);
+  max-width: 40rem;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.sw-access-dialog .modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+}
+
+.sw-access-body {
+  overflow-y: auto;
+}
+
+.sw-access-body code {
+  overflow-wrap: anywhere;
+}
+
+.sw-access-intro {
+  margin-bottom: 1rem;
+}
+
+.sw-access-body section {
+  margin-top: 0.75rem;
+}
+
+.sw-access-body section h5 {
+  margin-bottom: 0.25rem;
+}
+
+.sw-access-body [data-sw-access-change='folder'] {
+  margin-bottom: 4px;
+}
+
+.sw-access-body [data-sw-access-notes],
+.sw-access-scope-folders {
+  padding-left: 1.25rem;
+}
+
+.sw-access-ack {
+  margin-top: 0.5rem;
+}
+
+.sw-access-ack-hint {
+  font-size: var(--text-sm);
+}
+
+.sw-access-alert {
+  padding: 0.75rem;
+  margin: 0.75rem 0;
+  border: 1px solid var(--color-warning-border);
+  background: var(--color-warning-light);
+  border-radius: 0.4rem;
+}
+
+.sw-access-success {
+  padding: 0.75rem;
+  margin: 0.75rem 0;
+  border: 1px solid var(--color-success-border);
+  border-radius: 0.4rem;
+  background: var(--color-success-light);
+}
+
+.sw-access-rights {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+.sw-access-chip {
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.3rem;
+  background: var(--color-success-light);
+}
+
+.sw-access-chip[data-tone='warning'] {
+  background: var(--color-warning-light);
+}
+
+.sw-access-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 40rem) {
+  .modal-overlay.sw-access-overlay {
+    padding: 0;
+  }
+
+  .sw-access-overlay .modal-content.sw-access-dialog {
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: 100vh;
+    margin: 0;
+    border-radius: 0;
+  }
+
+  .sw-access-dialog .modal-footer {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sw-access-dialog .modal-footer button {
+    width: 100%;
   }
 }

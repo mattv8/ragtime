@@ -4,10 +4,12 @@ export function getFocusableElements(container: HTMLElement | null): HTMLElement
   if (!container) return [];
   return Array.from(
     container.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary:not([aria-disabled="true"]), [tabindex]:not([tabindex="-1"])',
     ),
   ).filter((element) => {
-    if (element.tabIndex < 0) return false;
+    if (element.matches('summary[aria-disabled="true"]')) return false;
+    if (element.tabIndex < 0 && !(element.matches('summary') && !element.hasAttribute('tabindex')))
+      return false;
     return !element.closest('[hidden], [inert], [aria-hidden="true"]');
   });
 }

@@ -1,4 +1,66 @@
 import type { SolidworksHostAutoUpdate, SSHShellConnectionConfig } from '../types/api';
+import { describeAccessError } from '../utils/solidworksPdmAccess';
+
+export type PdmFileAccessFolderStatus = 'readable' | 'denied' | 'unknown';
+export interface PdmFileAccessFolder {
+  folder: string;
+  status: PdmFileAccessFolderStatus;
+  samples: number;
+  denied: number;
+}
+export interface PdmAccessError {
+  code: string;
+  message: string;
+  stage?: string;
+  member_added?: boolean | null;
+  reason?: string | null;
+}
+export interface PdmFileAccessResponse {
+  checked: boolean;
+  host_key_pinned?: boolean;
+  user: string | null;
+  folders: PdmFileAccessFolder[];
+  summary: { total: number; readable: number; denied: number; unknown: number };
+  error: PdmAccessError | null;
+}
+export type PdmAccessRight =
+  | 'read_file_contents'
+  | 'check_out_file'
+  | 'add_or_rename_file'
+  | 'show_working_versions'
+  | 'add_or_rename_folder';
+export interface PdmAccessChange {
+  kind: 'create_group' | 'folder' | 'state' | 'add_member';
+  target: string;
+  add: PdmAccessRight[];
+  remove: PdmAccessRight[];
+}
+export interface PdmAccessPlan {
+  vault: string;
+  connected_user: string;
+  admin_user: string;
+  group: { name: string; exists: boolean };
+  write: boolean;
+  write_activation: boolean;
+  changes: PdmAccessChange[];
+  unchanged: number;
+  notes: string[];
+  plan_hash: string;
+  applied: boolean;
+  verified: boolean | null;
+}
+export interface PdmAccessWriteScope {
+  root: boolean;
+  folders: string[];
+  complete: boolean;
+  hash: string;
+}
+export interface PdmAccessGrantResponse {
+  plan: PdmAccessPlan | null;
+  write_scope: PdmAccessWriteScope | null;
+  host_key_pinned?: boolean;
+  error: PdmAccessError | null;
+}
 
 export type SolidworksInstanceMode = 'background' | 'attach';
 export interface SolidworksOptions {
@@ -230,7 +292,66 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 }
 
 const hostPath = (toolId: string) => `/tools/${encodeURIComponent(toolId)}/host`;
+async function accessRequest<T>(
+  toolId: string,
+  action: string,
+  body: object,
+  signal?: AbortSignal,
+): Promise<T | PdmAccessError> {
+  try {
+    return await request<T>(`/tools/${encodeURIComponent(toolId)}/pdm/access/${action}`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (error) {
+    if (error instanceof SolidworksApiError && error.status === 409 && error.code) {
+      const info = { code: error.code, message: error.message };
+      return { ...info, message: describeAccessError(info, null) };
+    }
+    throw error;
+  }
+}
+
 export const solidworksApi = {
+  checkPdmFileAccess: async (
+    toolId: string,
+    body: { pdm_tool_id: string },
+    signal?: AbortSignal,
+  ): Promise<PdmFileAccessResponse> => {
+    const result = await accessRequest<PdmFileAccessResponse>(toolId, 'check', body, signal);
+    if ('code' in result)
+      return {
+        checked: false,
+        user: null,
+        folders: [],
+        summary: { total: 0, readable: 0, denied: 0, unknown: 0 },
+        error: result,
+      };
+    return result;
+  },
+  previewPdmAccess: async (
+    toolId: string,
+    body: { pdm_tool_id: string; admin_user: string; admin_password: string },
+    signal?: AbortSignal,
+  ): Promise<PdmAccessGrantResponse> => {
+    const result = await accessRequest<PdmAccessGrantResponse>(toolId, 'preview', body, signal);
+    return 'code' in result ? { plan: null, write_scope: null, error: result } : result;
+  },
+  applyPdmAccess: async (
+    toolId: string,
+    body: {
+      pdm_tool_id: string;
+      admin_user: string;
+      admin_password: string;
+      plan_hash: string;
+      write_scope_hash?: string | null;
+    },
+    signal?: AbortSignal,
+  ): Promise<PdmAccessGrantResponse> => {
+    const result = await accessRequest<PdmAccessGrantResponse>(toolId, 'apply', body, signal);
+    return 'code' in result ? { plan: null, write_scope: null, error: result } : result;
+  },
   checkPdmRights: (
     toolId: string,
     body: { pdm_tool_id: string; folders: string[] },
