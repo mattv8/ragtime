@@ -17,10 +17,25 @@ const api = vi.hoisted(() => ({
 vi.mock('../api/client', () => ({ api }));
 const solidworksApi = vi.hoisted(() => ({
   checkPdmRights: vi.fn(),
+  checkPdmFileAccess: vi.fn(),
   createPdmSandbox: vi.fn(),
   listPdmFolders: vi.fn(),
 }));
 vi.mock('../api/solidworks', () => ({ solidworksApi }));
+vi.mock('./SolidWorksPdmAccessGrant', () => ({
+  SolidWorksPdmAccessGrant: ({
+    onClose,
+    hostKeyPinned,
+  }: {
+    onClose: (applied: boolean) => void;
+    hostKeyPinned: boolean | null;
+  }) => (
+    <div role="dialog" data-host-key-pinned={String(hostKeyPinned)}>
+      <button onClick={() => onClose(false)}>Cancel fix</button>
+      <button onClick={() => onClose(true)}>Apply fix</button>
+    </div>
+  ),
+}));
 
 function tool(id: string, database = id): ToolConfig {
   return {
@@ -95,6 +110,13 @@ function element(id: string): HTMLElement {
 }
 
 beforeEach(() => {
+  solidworksApi.checkPdmFileAccess.mockResolvedValue({
+    checked: true,
+    user: 'windows.user',
+    folders: [],
+    summary: { total: 0, readable: 0, denied: 0, unknown: 0 },
+    error: { code: 'no_index', message: 'No indexed files' },
+  });
   solidworksApi.checkPdmRights.mockImplementation(async (_id, request: { folders: string[] }) => ({
     checked: true,
     user: 'windows.user',
@@ -125,6 +147,60 @@ beforeEach(() => {
 });
 
 describe('multi-vault panel integration', () => {
+  it('returns focus to Check again after applying a write-only fix', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    render(<Harness initial={[{ ...link('a'), allow_write: true }]} hostStatus={host} />);
+    await waitFor(() =>
+      expect(element('solidworks-pdm-fix-access-a').getAttribute('aria-disabled')).toBeNull(),
+    );
+    fireEvent.click(element('solidworks-pdm-fix-access-a'));
+    fireEvent.click(screen.getByText('Apply fix'));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(element('solidworks-pdm-rights-recheck-a')),
+    );
+  });
+
+  it('offers a fix for denied files, returns focus, and rechecks all access after apply', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    solidworksApi.checkPdmFileAccess.mockResolvedValue({
+      checked: true,
+      user: 'windows.user',
+      folders: [{ folder: '\\Secret', status: 'denied', samples: 1, denied: 1 }],
+      summary: { total: 1, readable: 0, denied: 1, unknown: 0 },
+      host_key_pinned: false,
+      error: null,
+    });
+    render(<Harness initial={[link('a')]} hostStatus={host} />);
+    await waitFor(() =>
+      expect(element('solidworks-pdm-file-access-a').textContent).toContain("Can't see"),
+    );
+    const fix = element('solidworks-pdm-fix-access-a');
+    expect(element('solidworks-pdm-login-box-a').querySelectorAll('.sw-access-guide')).toHaveLength(
+      1,
+    );
+    expect(fix.getAttribute('aria-describedby')).toBe('solidworks-pdm-fix-guide-a');
+    fireEvent.click(fix);
+    expect(screen.getByRole('dialog').getAttribute('data-host-key-pinned')).toBe('false');
+    fireEvent.click(screen.getByText('Cancel fix'));
+    await waitFor(() => expect(document.activeElement).toBe(fix));
+    solidworksApi.checkPdmRights.mockClear();
+    solidworksApi.listPdmFolders.mockClear();
+    solidworksApi.checkPdmFileAccess.mockClear();
+    fireEvent.click(element('solidworks-pdm-rights-recheck-a'));
+    await waitFor(() => expect(solidworksApi.checkPdmFileAccess).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(solidworksApi.listPdmFolders).toHaveBeenCalled());
+    expect(solidworksApi.checkPdmRights).toHaveBeenCalled();
+    await waitFor(() => expect(fix.getAttribute('aria-disabled')).toBeNull());
+    solidworksApi.checkPdmRights.mockClear();
+    solidworksApi.listPdmFolders.mockClear();
+    solidworksApi.checkPdmFileAccess.mockClear();
+    fireEvent.click(fix);
+    fireEvent.click(screen.getByText('Apply fix'));
+    await waitFor(() => expect(solidworksApi.checkPdmFileAccess).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(solidworksApi.listPdmFolders).toHaveBeenCalled());
+    expect(solidworksApi.checkPdmRights).toHaveBeenCalled();
+  });
+
   it('lets a newer login failure supersede a successful rights result and blocks Refresh', async () => {
     api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
     const { rerender } = render(<Harness initial={[link('a')]} hostStatus={host} />);
@@ -345,10 +421,11 @@ describe('multi-vault panel integration', () => {
     expect(Array.from(checks).map((item) => item.getAttribute('data-sw-check'))).toEqual([
       'login',
       'vault-rights',
+      'file-access',
     ]);
-    expect(element('solidworks-pdm-read-guide-a').textContent).toContain(
-      'Grant Read file contents',
-    );
+    expect(element('solidworks-pdm-fix-guide-a').textContent).toContain('Read file contents');
+    expect(element('solidworks-pdm-fix-access-a')).toBeTruthy();
+    expect(document.getElementById('solidworks-pdm-read-guide-a')).toBeNull();
     expect(document.getElementById('solidworks-pdm-write-guide-a')).toBeNull();
     expect(element('solidworks-allow-changes-reason-a').textContent).toContain(
       'can read the vault',

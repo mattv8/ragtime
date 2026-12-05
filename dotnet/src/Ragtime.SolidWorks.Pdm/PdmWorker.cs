@@ -38,7 +38,7 @@ namespace Ragtime.SolidWorks.Pdm
 
         /// <summary>Queues work for the PDM thread, starting that thread on first use.</summary>
         /// <exception cref="PdmGatewayException">Busy while an earlier item that its caller gave up on still runs.</exception>
-        public PdmWorkItem<T> Enqueue<T>(Func<T> body, Action<Exception?>? lateCompletion = null)
+        public PdmWorkItem<T> Enqueue<T>(Func<T> body, Action<Exception?>? lateCompletion = null, bool maintenance = false)
         {
             var item = new PdmWorkItem<T>(body, lateCompletion);
             lock (_gate)
@@ -48,7 +48,7 @@ namespace Ragtime.SolidWorks.Pdm
                     throw new ObjectDisposedException(nameof(PdmGateway));
                 }
 
-                if (_current != null && _current.TimedOut)
+                if (!maintenance && _current != null && _current.TimedOut)
                 {
                     throw PdmErrors.Busy();
                 }

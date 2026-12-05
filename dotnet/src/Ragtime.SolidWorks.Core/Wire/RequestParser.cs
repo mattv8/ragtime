@@ -45,7 +45,7 @@ namespace Ragtime.SolidWorks.Core
 
             try
             {
-                var root = JToken.Parse(line) as JObject;
+                var root = ParseJson(line) as JObject;
                 if (root == null)
                 {
                     return null;
@@ -65,7 +65,7 @@ namespace Ragtime.SolidWorks.Core
             JToken root;
             try
             {
-                root = JToken.Parse(line);
+                root = ParseJson(line);
             }
             catch (JsonException)
             {
@@ -74,6 +74,13 @@ namespace Ragtime.SolidWorks.Core
 
             return root as JObject ?? throw HostError.InvalidRequest("The request must be a JSON object.");
         }
+
+        private static JToken ParseJson(string line) =>
+            JsonConvert.DeserializeObject<JToken>(line, new JsonSerializerSettings
+            {
+                DateParseHandling = DateParseHandling.None,
+                CheckAdditionalContent = true,
+            }) ?? JValue.CreateNull();
 
         private static void CheckProtocol(JObject root)
         {

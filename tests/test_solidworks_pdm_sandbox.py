@@ -26,7 +26,7 @@ class FakeTransport:
         self.create_error = None
         self.rights = dict.fromkeys(("read", "add_folders", "add_files", "check_out"), True)
 
-    async def call(self, request, timeout_seconds):
+    async def call(self, request, timeout_seconds, *, via_stdin=False):
         self.requests.append(request)
         operation = request["operation"]
         response = {"id": request["id"], "operation": operation, "ok": True}

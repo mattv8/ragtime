@@ -35,7 +35,7 @@ class FakeTransport:
         self.calls = []
         self.timeouts = []
 
-    async def run_powershell(self, script, *, timeout_seconds) -> SSHResult:
+    async def run_powershell(self, script, *, timeout_seconds, input_data=None) -> SSHResult:
         self.calls.append(("probe", script))
         self.timeouts.append(timeout_seconds)
         if isinstance(self.probe, Exception):
@@ -43,7 +43,7 @@ class FakeTransport:
         assert isinstance(self.probe, SSHResult), "the test expected a probe result"
         return self.probe
 
-    async def call(self, request, *, timeout_seconds) -> dict:
+    async def call(self, request, *, timeout_seconds, via_stdin=False) -> dict:
         self.calls.append(("call", request))
         self.timeouts.append(timeout_seconds)
         if isinstance(self.response, list):

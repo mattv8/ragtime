@@ -42,7 +42,7 @@ class Transport:
         self.calls = []
         self.timeouts = []
 
-    async def run_powershell(self, script, *, timeout_seconds):
+    async def run_powershell(self, script, *, timeout_seconds, input_data=None):
         self.calls.append(("script", script))
         self.timeouts.append(timeout_seconds)
         return next(self.responses)
@@ -53,7 +53,7 @@ class Transport:
         if self.upload_error:
             raise OSError("secret")
 
-    async def call(self, request, *, timeout_seconds):
+    async def call(self, request, *, timeout_seconds, via_stdin=False):
         self.calls.append(("call", request))
         return {"ok": False}
 

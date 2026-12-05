@@ -1,4 +1,10 @@
-import type { PdmApiError, SolidworksHostStatus } from '../api/solidworks';
+import type {
+  PdmAccessError,
+  PdmAccessRight,
+  PdmApiError,
+  PdmFileAccessResponse,
+  SolidworksHostStatus,
+} from '../api/solidworks';
 import type { PdmIndexJob } from '../types/api';
 import type { PdmMachineState } from './solidworksPdmLink';
 
@@ -32,6 +38,134 @@ export interface CheckCopy {
   tone: 'success' | 'warning' | 'muted';
   text: string;
   popover: string | null;
+}
+
+export type FileAccessStatus = 'idle' | 'checking' | 'done' | 'error';
+export interface FileAccessState {
+  status: FileAccessStatus;
+  result: PdmFileAccessResponse | null;
+  error: string | null;
+}
+export const IDLE_FILE_ACCESS: FileAccessState = { status: 'idle', result: null, error: null };
+export const ACCESS_RIGHT_LABELS: Record<PdmAccessRight, string> = {
+  read_file_contents: 'Read file contents',
+  check_out_file: 'Check out file',
+  add_or_rename_file: 'Add or rename file',
+  show_working_versions: 'Show working versions of files',
+  add_or_rename_folder: 'Add or rename folder',
+};
+
+export function describeAccessError(error: PdmAccessError, pdmUser: string | null): string {
+  switch (error.code) {
+    case 'pdm_admin_login_failed':
+      return 'PDM refused the administrator login. Check the user name and password, and that the account may log in to this vault.';
+    case 'pdm_admin_not_authorized':
+      return "This account can't manage users and permissions. Use an account with Can administrate users.";
+    case 'host_busy':
+      return 'The SolidWorks agent is busy with a script or another permission change. Try again in a minute.';
+    case 'plan_changed':
+    case 'write_scope_changed':
+      return 'The vault changed since the preview. Preview again.';
+    case 'outcome_unknown':
+      return 'The change may be partly applied. Preview again to see what is in place.';
+    case 'write_scope_not_acknowledged':
+      return 'Confirm that you understand the changes may reach beyond the approved folders.';
+    case 'tool_disabled':
+      return 'Enable the SolidWorks tool before fixing access.';
+    case 'pdm_link_not_saved':
+      return 'Save the PDM link before fixing access.';
+    case 'apply_failed':
+      if (typeof error.member_added !== 'boolean') return error.message;
+      return `${error.message} ${pdmUser ?? 'The PDM user'} was ${error.member_added ? '' : 'not '}added to the group.`;
+    default:
+      return error.message;
+  }
+}
+
+export function describeFileAccess(state: FileAccessState, pdmUser: string | null): CheckCopy {
+  const base: CheckCopy = { tone: 'muted', text: '', popover: null };
+  if (state.status === 'idle') return base;
+  if (state.status === 'checking') return { ...base, text: 'Checking file access…' };
+  if (state.status === 'error')
+    return { tone: 'warning', text: "Couldn't check file access", popover: state.error };
+  const result = state.result;
+  if (!result) return base;
+  if (result.error) {
+    if (result.error.code === 'no_index')
+      return {
+        ...base,
+        text: 'File access not checked yet',
+        popover: 'The search index has no files to test yet.',
+      };
+    if (result.error.code === 'host_update_required')
+      return {
+        ...base,
+        text: 'Update the agent to check file access',
+        popover: result.error.message,
+      };
+    return { tone: 'warning', text: "Couldn't check file access", popover: result.error.message };
+  }
+  const { readable, denied, unknown } = result.summary;
+  const tested = readable + denied;
+  if (denied) {
+    const folders = result.folders
+      .filter((folder) => folder.status === 'denied')
+      .map((folder) => folder.folder);
+    const shown = folders.slice(0, 8);
+    if (folders.length > 8) shown.push(`and ${folders.length - 8} more`);
+    return {
+      tone: 'warning',
+      text: `Can't see files in ${denied} of ${tested} ${tested === 1 ? 'folder' : 'folders'}`,
+      popover: shown.join('\n'),
+    };
+  }
+  if (!tested)
+    return {
+      ...base,
+      text: 'File access not known',
+      popover: 'Ragtime found no file it could test in these folders.',
+    };
+  return {
+    tone: 'success',
+    text: `Can see files in all ${tested} checked ${tested === 1 ? 'folder' : 'folders'}`,
+    popover: `Ragtime looked up one or two indexed files in each top-level folder as ${pdmUser ?? result.user ?? 'the PDM user'}.${unknown ? ` ${unknown} ${unknown === 1 ? 'folder had' : 'folders had'} no file to test.` : ''}`,
+  };
+}
+
+export function fileAccessDenied(state: FileAccessState): boolean {
+  return (state.result?.summary.denied ?? 0) > 0;
+}
+
+export function shouldOfferFix(input: {
+  saved: boolean;
+  access: VaultAccessState;
+  unreadable: boolean;
+  denied: boolean;
+  writeNone: boolean;
+}): boolean {
+  return (
+    input.saved && input.access === 'ready' && (input.unreadable || input.denied || input.writeNone)
+  );
+}
+
+export function describeFixGuidance(input: {
+  unreadable: boolean;
+  denied: boolean;
+  writeNone: boolean;
+  pdmUser: string | null;
+}): string | null {
+  const { unreadable, denied, writeNone } = input;
+  if (!unreadable && !denied && !writeNone) return null;
+  const user = input.pdmUser ?? 'the PDM user';
+  let rights: string;
+  if (Number(unreadable) + Number(denied) + Number(writeNone) > 1)
+    rights = 'the missing read and write rights';
+  else if (unreadable) rights = 'Read file contents on the vault root';
+  else if (denied)
+    rights =
+      'Read file contents and Show working versions of files on those folders and Read file contents on their workflow states';
+  else rights = 'Add file and Check out in an approved folder and its first workflow state';
+  return `Use Fix access, or in PDM Administration grant ${user} ${rights}. Then check again.`;
 }
 
 export interface AccessCopy extends CheckCopy {

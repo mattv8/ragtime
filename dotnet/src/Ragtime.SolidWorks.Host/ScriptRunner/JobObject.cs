@@ -51,6 +51,12 @@ namespace Ragtime.SolidWorks.Host
             }
         }
 
+        public static void Assign(SafeJobHandle job, IntPtr process)
+        {
+            if (!AssignProcessHandleToJobObject(job, process))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "AssignProcessToJobObject failed.");
+        }
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr CreateJobObject(IntPtr attributes, string? name);
 
@@ -59,6 +65,9 @@ namespace Ragtime.SolidWorks.Host
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool AssignProcessToJobObject(SafeJobHandle job, SafeKernelHandle process);
+
+        [DllImport("kernel32.dll", EntryPoint = "AssignProcessToJobObject", SetLastError = true)]
+        private static extern bool AssignProcessHandleToJobObject(SafeJobHandle job, IntPtr process);
     }
 
     /// <summary>Owns a job handle; disposing it closes the handle, which kills the job's processes.</summary>

@@ -29,6 +29,13 @@ describe('getFocusableElements', () => {
 
     expect(getFocusableElements(container).map((element) => element.id)).toEqual(['active']);
   });
+
+  it('includes enabled disclosure summaries and excludes disabled ones', () => {
+    const container = document.createElement('div');
+    container.innerHTML =
+      '<details><summary id="enabled">Enabled</summary></details><details><summary id="disabled" aria-disabled="true" tabindex="0">Disabled</summary></details>';
+    expect(getFocusableElements(container).map((element) => element.id)).toEqual(['enabled']);
+  });
 });
 
 describe('useDialogFocusTrap', () => {

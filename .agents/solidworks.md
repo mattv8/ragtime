@@ -56,8 +56,9 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
 
 ## Request path and contract
 
-- Each call runs `ragtime-solidworks-host.exe call --request-b64 <base64>`
-  over SSH. `call` checks that the per-user pipe's server runs as the same
+- Ordinary calls run `ragtime-solidworks-host.exe call --request-b64 <base64>`
+  over SSH; secret-bearing access calls use stdin (see "Vault file access and
+  Fix access"). `call` checks that the per-user pipe's server runs as the same
   account (`PipeServerIdentity`), sends one request line and prints one
   response line. The `serve` process answers with `RequestProcessor`, on one
   STA thread per SolidWorks instance or on the single PDM STA thread.
@@ -73,8 +74,8 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   from `OperationCatalog.cs`, so a documented operation must exist there. Bump `Version` and
   `InformationalVersion` in `dotnet/Directory.Build.props`, the only place the
   agent version is written; Ragtime then updates installed agents when they
-  are idle, or the wizard offers **Update agent**. Do not copy the version
-  number into docs or guidance. A write operation also goes in
+  are idle, or the wizard offers **Update agent**. Document a version only
+  when a feature has an explicit compatibility gate. A write operation also goes in
   `PDM_WRITE_OPERATIONS`, an admin-only one in `PDM_ADMIN_OPERATIONS`.
 - Error codes in `Wire/ErrorCodes.cs` are wire contract; guidance tables and
   tests name them. Never rename one.
@@ -541,11 +542,71 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   The sandbox appears only when changes are on and verified ("Sandbox folders").
 - Wizard checks never start a login on their own for a vault in a login problem
   (`logged_out`, `login_failed`, PDM busy or timed out): only that vault's
-  **Check again** does. The panel's **Refresh** re-runs the rights and write
-  checks only for vaults that are ready, `not_checked` or `check_failed`. A
+  **Check again** does. The panel's **Refresh** re-runs the rights, write and
+  file-access checks only for vaults that are ready, `not_checked` or `check_failed`. A
   successful Check again counts until a newer agent status reports a login
   problem for that vault. The review step and the chat `pdm.status` card use
   the same per-vault states as the vault detail.
+
+## Vault file access and Fix access
+
+- `pdm.files.readable` samples PDM visibility by looking up indexed files as
+  the connected vault user; it does not open their contents.
+  `pdm.access.preview` and `pdm.access.apply` plan and change permissions as a
+  PDM administrator. Ragtime treats all three as admin-only, hiding and
+  refusing them for chat via `PDM_ADMIN_OPERATIONS`. The latter two use the
+  agent's `admin` access level, independent of write and script settings.
+- The admin-only backend routes are `POST /indexes/solidworks/tools/{tool_id}/pdm/access/check`,
+  `/preview` and `/apply` (the latter two share the same prefix). Check samples
+  visibility of up to two indexed, checked-in files per top-level folder, at most 40 folders,
+  preferring SolidWorks files and recent entries. A folder is `readable` if any
+  sample is readable, `denied` if none is readable and at least one is denied,
+  otherwise `unknown`. Individual samples can also be `not_found`, `error` or
+  `unchecked`; no indexed samples means the check cannot run.
+- Preview and apply require agent 0.7.0 or later. Ragtime checks the version
+  without credentials before sending them. It sends the request over SSH on
+  stdin, never `--request-b64` for secrets. Responses use `Cache-Control:
+  no-store`; passwords are not stored or logged.
+- The host runs `pdm-access` as a killable child process, with the request on
+  stdin. The PDM administrator password is not kept in the long-lived host.
+  Access operations and `script.run` exclude each other; concurrent access
+  operations are refused too. A successful apply releases the connected-user
+  vault session so the next call logs in and reads the new rights.
+- The agent creates or reuses `Ragtime access (<connected user>)`. Reuse is
+  allowed only if the existing group has no members other than that user.
+  Names over 64 characters and groups with other members cause a conflict.
+  Only the managed rights below change; other group rights are preserved.
+
+| Target | Managed rights |
+|---|---|
+| Vault root | Read file contents, Show working versions of files; remove managed write rights |
+| Existing approved folders, when changes are enabled | Read file contents, Show working versions of files, Add or rename file, Check out file, Add or rename folder |
+| Other explicit folder rows with managed write rights | Remove Add or rename file, Check out file and Add or rename folder; keep read rights |
+| Every workflow state | Read file contents |
+| Initial workflow states, when changes are enabled | Add or rename file and Check out file |
+| All other workflow states, and initial states when changes are off | Remove Add or rename file and Check out file |
+
+- Changes are enabled for this plan only when the saved link's effective write
+  setting is on and it has an approved folder. Preview binds the plan hash to
+  the vault, user, group, membership, write setting, approved folders and every
+  folder and state row's current and desired rights. Apply refuses a changed
+  plan. If the plan adds Add or rename file or Check out file to any state,
+  the admin must acknowledge the write scope using its hash; Ragtime scans
+  root and relevant folder rights and refuses a missing or changed
+  acknowledgment.
+- Apply creates the group first, sets folder and state rights, and adds the
+  connected user last. If existing explicit folder rows cannot be listed,
+  apply fails before changes. `apply_failed` reports the failed stage and
+  whether the member was added; an apply timeout returns
+  `pdm_access_outcome_unknown` because changes may be partial; the UI receives
+  `outcome_unknown`. Never auto-retry apply; preview again. A `verified: false`
+  result is a warning.
+- Residual risks: CI uses fakes and does not verify Windows or PDM live; run the
+  PDM access spike script on a real Windows installation before release. An
+  unpinned SSH host key weakens server identity verification. Programs running
+  as the same Windows account can access the credentials in transit. File-level
+  group restrictions can still block files, and Windows-login vaults may not
+  expose the connected identity as a PDM user.
 
 ## Verification
 

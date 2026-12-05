@@ -17,7 +17,9 @@ namespace Ragtime.SolidWorks.Pdm
         public static bool IsNotFound(COMException error) => error.ErrorCode == ItemNotInDatabase;
 
         public static PdmGatewayException Api(string operation, COMException error) =>
-            new PdmGatewayException(PdmFailureKind.Api, $"PDM could not {operation}: {error.Message}", null, error.ErrorCode, null, error);
+            error.ErrorCode == unchecked((int)0x80040203)
+                ? new PdmGatewayException(PdmFailureKind.Api, $"Permission denied while trying to {operation}: {error.Message}", null, error.ErrorCode, "E_EDM_PERMISSION_DENIED", error)
+                : new PdmGatewayException(PdmFailureKind.Api, $"PDM could not {operation}: {error.Message}", null, error.ErrorCode, null, error);
 
         public static PdmGatewayException ClientMissing(Exception? inner = null) =>
             new PdmGatewayException(PdmFailureKind.ClientMissing, "The SOLIDWORKS PDM client is not installed on this computer.", null, null, null, inner);

@@ -1422,6 +1422,70 @@ async def _lookup_pdm_rows(
     return await db.query_raw(query, *params)
 
 
+def pdm_ordinal_key(value: str) -> str:
+    """Conservatively approximate .NET's ordinal ignore-case comparison."""
+    return "".join(upper if len(upper := char.upper()) == 1 else char for char in value)
+
+
+def valid_pdm_sample_path(path: str) -> bool:
+    """Match the agent's vault-relative path validation."""
+    try:
+        if not path or len(path.encode("utf-16-le")) // 2 > 260:
+            return False
+    except UnicodeEncodeError:
+        return False
+    path = path.replace("/", "\\")
+    if not path.startswith("\\") or path.startswith("\\\\") or any(ord(c) < 32 or ord(c) == 127 or c in ':*?"<>|' for c in path):
+        return False
+    if path == "\\":
+        return True
+    if path.endswith("\\"):
+        path = path[:-1]
+    return all(segment and segment not in (".", "..") and not segment.startswith(" ") and not segment.endswith((" ", ".")) for segment in path[1:].split("\\"))
+
+
+async def sample_pdm_paths_by_top_folder(index_name: str) -> dict[str, list[str]]:
+    """Sample indexed vault paths without loading the entire index."""
+    db: Any = await get_db()
+    rows = await db.query_raw(
+        "SELECT filename, state_json->'folder_paths' AS folder_paths FROM pdm_document_state WHERE index_name = $1 "
+        "ORDER BY CASE WHEN lower(filename) ~ '\\.(sldprt|sldasm|slddrw)$' THEN 0 ELSE 1 END, "
+        "extracted_at DESC NULLS LAST LIMIT 10000",
+        index_name,
+    )
+    folders: dict[tuple[str, str], tuple[str, list[str]]] = {}
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        filename, folder_paths = row.get("filename"), row.get("folder_paths")
+        if isinstance(folder_paths, str):
+            try:
+                folder_paths = json.loads(folder_paths)
+            except ValueError:
+                continue
+        if not isinstance(filename, str) or not isinstance(folder_paths, list):
+            continue
+        for folder_path in folder_paths:
+            if not isinstance(folder_path, str):
+                continue
+            base = folder_path.replace("/", "\\")
+            if base and not base.startswith("\\"):
+                base = "\\" + base
+            path = (base + ("" if base.endswith("\\") else "\\") + filename.replace("/", "\\")) if base else "\\" + filename.replace("/", "\\")
+            if not valid_pdm_sample_path(path):
+                continue
+            parts = path.strip("\\").split("\\")
+            folder = "\\" + parts[0] if len(parts) > 1 else "\\"
+            key = (pdm_ordinal_key(folder), folder.casefold())
+            if key not in folders and len(folders) >= 40:
+                continue
+            items = folders.setdefault(key, (folder, []))[1]
+            path_key = (pdm_ordinal_key(path), path.casefold())
+            if path_key not in seen and len(items) < 2:
+                items.append(path)
+                seen.add(path_key)
+    return {folder: items for folder, items in folders.values()}
+
+
 def _lookup_order_by(filename: str | None, params: list[Any]) -> str:
     """Rank exact filename (with or without extension), then prefix, then CAD files, then the rest.
 

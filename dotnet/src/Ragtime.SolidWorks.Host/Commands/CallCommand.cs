@@ -28,7 +28,9 @@ namespace Ragtime.SolidWorks.Host
             {
                 text = ReadRequestText(command.RequestBase64);
                 parsed = RequestParser.Parse(text);
-                root = JObject.Parse(text);
+                using (var input = new System.IO.StringReader(text))
+                using (var reader = new Newtonsoft.Json.JsonTextReader(input) { DateParseHandling = Newtonsoft.Json.DateParseHandling.None })
+                    root = JObject.Load(reader);
             }
             catch (HostErrorException error)
             {
