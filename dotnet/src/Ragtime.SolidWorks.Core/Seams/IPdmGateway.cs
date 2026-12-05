@@ -32,20 +32,25 @@ namespace Ragtime.SolidWorks.Core
         ClientMissing, ViewMissing, LoginFailed, Busy, Timeout,
         NotFound, LinkInPath, InvalidSource, UnknownVariable, TooManyFiles, Api,
         LocalFileExists,
+        AdminLoginFailed, AdminNotAuthorized, PlanChanged, UserNotFound, AccessApplyFailed, GroupConflict, GroupHasOtherRights,
     }
 
     /// <summary>The only exception type a gateway or vault session throws on purpose.</summary>
     public sealed class PdmGatewayException : Exception
     {
-        public PdmGatewayException(PdmFailureKind kind, string message, string? subject = null, int? hresult = null, string? pdmError = null, Exception? inner = null)
+        public PdmGatewayException(PdmFailureKind kind, string message, string? subject = null, int? hresult = null, string? pdmError = null, Exception? inner = null, string? stage = null, bool? memberAdded = null)
             : base(message, inner)
-        { Kind = kind; Subject = subject; HResultCode = hresult; PdmError = pdmError; }
+        { Kind = kind; Subject = subject; HResultCode = hresult; PdmError = pdmError; Stage = stage; MemberAdded = memberAdded; }
         public PdmFailureKind Kind { get; }
         /// <summary>Vault path (NotFound, LinkInPath), variable name (UnknownVariable) or source path (InvalidSource).</summary>
         public string? Subject { get; }
         public int? HResultCode { get; }
         /// <summary>Symbolic PDM error name when known, e.g. E_EDM_PERMISSION_DENIED.</summary>
         public string? PdmError { get; }
+        /// <summary>Access apply step that failed (create_group, folder_permissions, state_permissions, add_member, snapshot); null otherwise.</summary>
+        public string? Stage { get; }
+        /// <summary>For access apply failures: true when the connected user was already added to the group before the failure.</summary>
+        public bool? MemberAdded { get; }
     }
 
     public sealed class PdmFileState
@@ -230,6 +235,9 @@ namespace Ragtime.SolidWorks.Core
 
         /// <summary>No login, no network wait; safe on every status request. Never throws.</summary>
         PdmClientFacts GetClientFacts();
+
+        /// <summary>Release a cached vault session; the next call logs in again. Never throws.</summary>
+        void ReleaseSession(string vault);
 
         /// <summary>
         /// Runs work on the gateway's single STA thread against the named vault, logging in with the machine's

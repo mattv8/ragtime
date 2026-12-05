@@ -78,6 +78,13 @@ namespace Ragtime.SolidWorks.Core
         public const string PdmConflict = "pdm_conflict";
         public const string PdmError = "pdm_error";
 
+        /// <summary>The PDM administrator login was refused.</summary>
+        public const string PdmAdminLoginFailed = "pdm_admin_login_failed";
+
+        /// <summary>The PDM administrator cannot manage users and permissions.</summary>
+        public const string PdmAdminNotAuthorized = "pdm_admin_not_authorized";
+        public const string PdmAccessOutcomeUnknown = "pdm_access_outcome_unknown";
+
         /// <summary>Scripts are disabled for this tool.</summary>
         public const string ScriptsNotAllowed = "scripts_not_allowed";
         public const string ScriptCompileFailed = "script_compile_failed";
@@ -107,6 +114,7 @@ namespace Ragtime.SolidWorks.Core
             OperationTimeout, DocumentNotFound, DocumentNotOpen, NotSupportedForDocumentType,
             EntityNotFound, StaleSnapshot, ResultTooLarge, SolidworksError, InternalError,
             PdmNotLinked, PdmUnavailable, PdmFolderNotApproved, PdmNotFound, PdmConflict, PdmError,
+            PdmAdminLoginFailed, PdmAdminNotAuthorized, PdmAccessOutcomeUnknown,
             ScriptsNotAllowed, ScriptCompileFailed, ScriptCompileUnavailable, ScriptInvalid, ScriptFailed, SolidworksUnavailable,
             HostBusy, HostStopping, ExportFailed, PreviewUnavailable,
         };

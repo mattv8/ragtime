@@ -91,7 +91,8 @@ namespace Ragtime.SolidWorks.Host
                     pdmClaims: FilePdmClaimStore.ForCurrentUser(log.Write),
                     pdmWorkFolder: workFolder,
                     scriptRunner: CreateScriptRunner(env, scriptsRoot),
-                    hostLog: log.Write);
+                    hostLog: log.Write,
+                    pdmAccessAdmin: new ProcessPdmAccessAdmin(env.ExePath));
 
                 using (var server = new PipeServer(env.PipeName, PipeAccess.ForUser(env.Sid), processor, env.HostVersion, log))
                 {

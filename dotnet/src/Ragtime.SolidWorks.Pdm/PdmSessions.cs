@@ -63,6 +63,16 @@ namespace Ragtime.SolidWorks.Pdm
             }
         }
 
+        public void Release(string vault)
+        {
+            if (_vaults.TryGetValue(vault, out var session))
+            {
+                _vaults.Remove(vault);
+                try { session.Release(); }
+                finally { Publish(); }
+            }
+        }
+
         /// <summary>Releases every session. Runs on the PDM thread when it ends.</summary>
         public void ReleaseAll()
         {

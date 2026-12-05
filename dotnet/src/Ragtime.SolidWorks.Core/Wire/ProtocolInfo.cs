@@ -72,6 +72,9 @@ namespace Ragtime.SolidWorks.Core
 
             /// <summary>Operation that changes state; refused unless allow_write is set.</summary>
             public const string Write = "write";
+
+            /// <summary>PDM administration; never gated on allow_write or allow_scripts.</summary>
+            public const string Admin = "admin";
         }
 
         /// <summary>Document type values reported by documents.list and model.summary.</summary>
