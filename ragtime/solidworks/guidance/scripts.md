@@ -33,6 +33,11 @@ vault's local view, or any view listed by `pdm.status`), and never save over a s
 the copy path in `arguments` and read it with `(string)ctx.Arguments["path"]`. The complete repair
 scripts are in `repair-assembly`.
 
+For assembly edits, first follow the full-copy verification gate in `repair-assembly`: only an
+explicit `references_verified: true` permits edits. A missing or false field permits diagnosis only,
+not edits or PDM add or checkout through the repair flow. A top-only copy cannot carry dependencies.
+This gate does not prevent diagnostic, nonsaving reads.
+
 Activate the copy with `ctx.App.ActivateDoc3` after `OpenDoc6`, and close it with `ctx.App.CloseDoc` in a
 `finally` block, so a failed run leaves no open copy behind.
 

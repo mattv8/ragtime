@@ -272,6 +272,8 @@ namespace Ragtime.SolidWorks.Core.Tests
         /// <summary>Warnings the next copy reports.</summary>
         public List<string> CopyWarnings { get; } = new List<string>();
 
+        public bool CopyReferencesVerified { get; set; }
+
         /// <summary>Writes the copy files into the requested folder, as Pack and Go does; never touches the source.</summary>
         public DocumentCopyOutcome CopyDocument(DocumentCopyRequest request)
         {
@@ -303,7 +305,7 @@ namespace Ragtime.SolidWorks.Core.Tests
                 throw HostError.Coded(ErrorCodes.SolidworksError, "Pack and Go failed.");
             }
 
-            return new DocumentCopyOutcome(topPath, files, CopyWarnings.ToList());
+            return new DocumentCopyOutcome(topPath, files, CopyWarnings.ToList(), CopyReferencesVerified);
         }
 
         /// <summary>Export requests received, in call order.</summary>

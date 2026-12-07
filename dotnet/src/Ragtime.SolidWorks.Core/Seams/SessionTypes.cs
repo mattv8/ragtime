@@ -201,11 +201,12 @@ namespace Ragtime.SolidWorks.Core
     public sealed class DocumentCopyOutcome
     {
         /// <summary>Creates the outcome.</summary>
-        public DocumentCopyOutcome(string topPath, IReadOnlyList<CopiedFile> files, IReadOnlyList<string> warnings)
+        public DocumentCopyOutcome(string topPath, IReadOnlyList<CopiedFile> files, IReadOnlyList<string> warnings, bool referencesVerified = false)
         {
             TopPath = topPath;
             Files = files;
             Warnings = warnings;
+            ReferencesVerified = referencesVerified;
         }
 
         /// <summary>Path of the copied top document.</summary>
@@ -216,6 +217,9 @@ namespace Ragtime.SolidWorks.Core
 
         /// <summary>Human-readable notes for the chat agent.</summary>
         public IReadOnlyList<string> Warnings { get; }
+
+        /// <summary>True only after complete reference verification by the session.</summary>
+        public bool ReferencesVerified { get; }
     }
 
     /// <summary>One file the session wrote.</summary>

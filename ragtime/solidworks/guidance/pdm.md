@@ -129,18 +129,18 @@ and `linked.approved_folders` in `pdm.status`, and `in_approved_folder` in `pdm.
 
 ### Existing file
 
-No operation replaces an existing vault file with a copy, so never overwrite the local file with a
-repaired copy. To set data-card values: `pdm.file.checkout`, `pdm.variables.set`, then `pdm.file.checkin`
-with a comment. To change geometry, add the repaired copy under a new name (`pdm.file.add`, then check
-it in as a new file) and say the original is unchanged, or deliver the copy and ask the user (`repair-assembly`).
+No operation replaces an existing vault file with a copy; never overwrite the local file with a repaired copy.
+For data-card values, use `pdm.file.checkout`, `pdm.variables.set`, then `pdm.file.checkin` with a comment.
+For geometry, `pdm.file.add` the copy under a new name and check in, or deliver it and ask the user. For assembly repair,
+the full-copy gate in `repair-assembly` requires explicit `references_verified: true` for edits or PDM add or checkout; missing or false permits diagnosis only.
+A top-only copy cannot carry dependencies; adding the top file does not move dependencies into PDM, even if verified locally.
 
 ## When vault changes are off
 
-Reads work, and so does editing a copy with a script when scripts are on (`repair-assembly`). Every
-vault write is refused with `write_not_allowed` or `pdm_folder_not_approved`; do not retry. An admin
-can turn on "PDM vault: Allow changes" and approve a folder, or create a sandbox folder, in the tool's
-PDM settings (`error.details.admin_action`). Until then, the work stays on the machine: give the user
-the copy's `path` from `document.copy`, or a native export of the open copy from `model.export`.
+Reads work. Assembly edits require the full-copy gate in `repair-assembly`; otherwise report diagnosis only.
+Vault writes are refused with `write_not_allowed` or `pdm_folder_not_approved`; do not retry. An admin can enable
+"PDM vault: Allow changes" and approve or create a sandbox folder in PDM settings (`error.details.admin_action`).
+Deliver the repaired copy's `path` or native `model.export` only after the applicable gate passes; do not present a diagnostic copy as repaired.
 
 ## Errors and what to do
 

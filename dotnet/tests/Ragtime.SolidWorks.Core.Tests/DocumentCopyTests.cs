@@ -59,6 +59,7 @@ namespace Ragtime.SolidWorks.Core.Tests
             Assert.Equal((string?)result["path"], (string?)files[0]["path"]);
             Assert.All(files, file => Assert.True(File.Exists((string?)file["path"])));
             Assert.Empty((JArray)result["warnings"]!);
+            Assert.False((bool)result["references_verified"]!);
         }
 
         [Fact]
@@ -69,7 +70,18 @@ namespace Ragtime.SolidWorks.Core.Tests
             var result = Copy(h, Harness.Args(("document", Harness.S("doc-1")), ("include_references", Harness.B(false))))["result"]!;
 
             Assert.Equal(1, (int)result["count"]!);
+            Assert.False((bool)result["references_verified"]!);
             Assert.False(h.Manager.SessionFor("i1").CopyRequests.Single().IncludeReferences);
+        }
+
+        [Theory]
+        [InlineData(true, true)]
+        [InlineData(false, false)]
+        public async Task VerifiedOutcomeRequiresIncludeReferences(bool includeReferences, bool expected)
+        {
+            var h = await OpenedHarness(seed: session => session.CopyReferencesVerified = true);
+            var result = Copy(h, Harness.Args(("document", Harness.S("doc-1")), ("include_references", Harness.B(includeReferences))))["result"]!;
+            Assert.Equal(expected, (bool)result["references_verified"]!);
         }
 
         [Fact]

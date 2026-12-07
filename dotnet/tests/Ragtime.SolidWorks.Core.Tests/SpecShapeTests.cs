@@ -307,6 +307,7 @@ namespace Ragtime.SolidWorks.Core.Tests
             Assert.Equal(0, (int)root["count"]!);
             Assert.Equal(JTokenType.Boolean, root["files_truncated"]!.Type);
             Assert.False((bool)root["files_truncated"]!);
+            Assert.False((bool)root["references_verified"]!);
         }
     }
 
