@@ -26,12 +26,17 @@ paths that are not on disk. A document with missing references still opens. Read
 trust a mate or component list.
 
 **`document.copy`** `document` (an open document: `doc-N` or its full path), `include_references`
-(default true). Packs the open document and its references into a new folder under the work folder
-(`<work folder>\copies\<id>\`) and returns `{folder, path, files, count, warnings}`. `path` is the
-copy of the top file; `files` lists each `source` and its copied `path`. The source is never saved or
-changed. Use the copy when you need to edit a model: see `repair-assembly`. `warnings` lists missing
-source files and references that were left outside the copy. More than 500 files fails with
-`result_too_large`. Copies older than 7 days are removed automatically.
+(default true). Copies into a new folder under the work folder (`<work folder>\copies\<id>\`) and
+returns `{folder, path, files, count, warnings}`. `path` is the copy of the top file; `files` lists
+each `source` and its copied `path`. With `include_references` false, only the top file is copied.
+Missing dependencies remain missing, and `warnings` can report missing source files or references
+left outside the copy. More than 500 files fails with `result_too_large`. Copies older than 7 days
+are removed automatically.
+
+For repair, require a full copy (`include_references` true) whose result explicitly reports
+`references_verified: true`. If the field is missing or false, use the result for diagnosis only:
+do not edit it or use the repair flow to add or check out files in PDM. This is a required gate,
+not a claim that the current host returns true or checks references at save. See `repair-assembly`.
 
 **`document.close`** `document`. Closes a document the SolidWorks agent (the Ragtime program on the
 Windows machine) opened (`opened_by_host` true) and returns `{closed: true}`. It never saves. Use it

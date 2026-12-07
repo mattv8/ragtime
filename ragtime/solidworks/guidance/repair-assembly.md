@@ -1,7 +1,7 @@
 # Repair an assembly on a copy
 
-Diagnose first, without writing. Repair only a copy in the work folder. The source files, on disk
-and in the vault, are never changed by this routine.
+Diagnose first, without writing. Repair only a full copy in the work folder that passes the
+verification gate below. Do not assume copying or repair preserves the source files.
 
 ## 1. Diagnose (read only)
 
@@ -32,9 +32,14 @@ Report the diagnosis.
 
 ## 2. Copy the model
 
-`document.copy` with `document` set to the open assembly. The result has `path`, the copy's top
-file in `<work folder>\copies\...`, and `warnings`. Work on that `path`. A missing reference is still
-missing in the copy, so report every warning.
+Call `document.copy` with `document` set to the open assembly and `include_references` true. The
+result has `path`, the copy's top file in `<work folder>\copies\...`, and `warnings`. Report every
+warning. A missing reference remains missing; a top-only copy does not include dependencies.
+
+Proceed to edits only if this full copy explicitly reports `references_verified: true`. If the field
+is missing or false, stop at diagnosis: do not edit the copy or add or check out files in PDM through
+this repair flow. This gate is future-compatible; it does not establish that the current host can
+return true or that references are checked at save.
 
 ## 3. Repair the copy with scripts
 
@@ -43,9 +48,10 @@ Call `script.run` with `source` (the snippet text), `purpose` (one sentence), `a
 2 to 3 s on a small assembly. Opening a large assembly read-write can take far longer: a 37-component
 assembly took 16.5 s just to open read-only. Use `timeout` 60 to 90 for assembly scripts.
 
-Each snippet below is a full script. It works only on a copy under the work folder's `copies` folder,
-and it closes the copy in a `finally` block. The first only reads. The other two change the copy,
-rebuild it and save it. Scripts do not save into the vault.
+Each snippet below is a full script and closes the opened document in a `finally` block. The path
+check only checks that the top file is under the work folder's `copies` folder; it does not verify
+dependencies. The first only reads. The other two edit, rebuild and save; do not run them without
+the gate above. Their checks do not establish that references remain isolated at save.
 
 List the mates with feature errors (`arguments`: `path`). It opens the copy read-only, walks the
 `MateGroup` features and reads each mate's `GetErrorCode2`:
@@ -250,17 +256,19 @@ failure. After a repair, check the copy again: `document.open` on `path`, then `
 
 ## 4. Deliver
 
+Only deliver through this repair flow after the full copy passes the verification gate.
 No operation replaces an existing vault file with a copy. Never overwrite the checked-out or local
 source file with the repaired copy. Give the user one of these choices:
 
 - Add the copy to an approved folder under a new name: `pdm.file.add` with `source` set to the copy in
   the work folder and a `name` that differs from the original. Check it in as a new file (see `pdm`).
-  Say the original is unchanged.
+  Adding the top file does not move its dependencies into PDM, even if they were verified locally.
 - Keep the copy on this machine and ask the user what goes into the vault.
 
-Show the user the copy with `model.preview`, then list the mates that are still in error. When the
-vault refuses the change, the copy's `path` from `document.copy` is the deliverable on this machine.
+After a repair, show the user the copy with `model.preview`, then list the mates that are still in
+error. When the vault refuses the change, the repaired copy's `path` from `document.copy` is the
+deliverable on this machine. Do not present a diagnostic-only copy or export as repaired.
 A native export needs the copy open: `document.open` on `path`, then `model.export` with format
-`native`. For an assembly that export is a zip with every referenced file. Tell the user which setting
+`native`. For an assembly that export is a zip; report any missing or excluded references. Tell the user which setting
 would allow check-in: "PDM vault: Allow changes", or an approved folder. Report what you did not fix,
 and why.
