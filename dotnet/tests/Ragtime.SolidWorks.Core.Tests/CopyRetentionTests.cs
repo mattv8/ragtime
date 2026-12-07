@@ -6,7 +6,7 @@ using Xunit;
 namespace Ragtime.SolidWorks.Core.Tests
 {
     /// <summary>An in-memory file system for the retention sweep. Failures are configured per path.</summary>
-    internal sealed class FakeCopyFileSystem : ICopyFileSystem
+    internal class FakeCopyFileSystem : ICopyFileSystem
     {
         public const string Root = @"C:\Work\copies";
 
@@ -23,6 +23,8 @@ namespace Ragtime.SolidWorks.Core.Tests
         /// <summary>When set, listing a folder's files throws.</summary>
         public bool FailListFiles { get; set; }
 
+        public Action? OnFolderOperation { get; set; }
+
         public IReadOnlyList<CopyFolder> ListFolders(string root)
         {
             if (FailListFolders)
@@ -36,6 +38,7 @@ namespace Ragtime.SolidWorks.Core.Tests
 
         public IReadOnlyList<string> ListFiles(string folder)
         {
+            OnFolderOperation?.Invoke();
             if (FailListFiles)
             {
                 throw new System.IO.IOException("Access denied.");
@@ -46,6 +49,7 @@ namespace Ragtime.SolidWorks.Core.Tests
 
         public void DeleteFile(string path)
         {
+            OnFolderOperation?.Invoke();
             if (LockedFiles.Contains(path))
             {
                 throw new System.IO.IOException("The file is in use.");
@@ -56,6 +60,7 @@ namespace Ragtime.SolidWorks.Core.Tests
 
         public void DeleteFolder(string folder)
         {
+            OnFolderOperation?.Invoke();
             if (Files.Any(file => file.StartsWith(folder + "\\", StringComparison.OrdinalIgnoreCase)))
             {
                 throw new System.IO.IOException("The folder is not empty.");
@@ -89,6 +94,83 @@ namespace Ragtime.SolidWorks.Core.Tests
     public class CopyRetentionTests
     {
         private static readonly DateTime Now = new DateTime(2026, 11, 25, 12, 0, 0, DateTimeKind.Utc);
+
+        private sealed class TestLease : IDisposable
+        {
+            public bool Disposed { get; private set; }
+            public void Dispose() => Disposed = true;
+        }
+
+        private sealed class RefusingWholeFolderFileSystem : FakeCopyFileSystem, ICopyFolderRemoval
+        {
+            public Action? OnRemove { get; set; }
+            public void RemoveCopyFolder(string folder)
+            {
+                OnRemove?.Invoke();
+                throw new System.IO.IOException("Unverified entry.");
+            }
+        }
+
+        [Fact]
+        public void RefusedWholeFolderRemainsUntouchedUnderLease()
+        {
+            var fs = new RefusingWholeFolderFileSystem();
+            fs.AddCopy("old", Now.AddDays(-9), "Asm.sldasm");
+            var lease = new TestLease();
+            var operations = 0;
+            var held = false;
+            fs.OnFolderOperation = () => operations++;
+            fs.OnRemove = () => held = !lease.Disposed;
+            var result = new CopyRetention(fs, _ => lease).Sweep(FakeCopyFileSystem.Root, Now, Array.Empty<string>());
+            Assert.Equal(0, operations);
+            Assert.Single(fs.Files);
+            Assert.Single(fs.Folders);
+            Assert.Single(result.FailedPaths);
+            Assert.True(held);
+            Assert.True(lease.Disposed);
+        }
+
+        [Fact]
+        public void BusyFolderIsNotEnumeratedOrDeleted()
+        {
+            var fs = new FakeCopyFileSystem();
+            fs.AddCopy("old", Now.AddDays(-9), "Asm.sldasm");
+            var calls = 0;
+            fs.OnFolderOperation = () => calls++;
+            var result = new CopyRetention(fs, _ => null).Sweep(FakeCopyFileSystem.Root, Now, Array.Empty<string>());
+            Assert.Equal(0, result.DeletedFolders);
+            Assert.Equal(0, calls);
+            Assert.Single(fs.Folders);
+            Assert.Single(result.FailedPaths);
+        }
+
+        [Fact]
+        public void LeaseAcquisitionFailureKeepsFolder()
+        {
+            var fs = new FakeCopyFileSystem();
+            fs.AddCopy("old", Now.AddDays(-9), "Asm.sldasm");
+            var result = new CopyRetention(fs, _ => throw new InvalidOperationException())
+                .Sweep(FakeCopyFileSystem.Root, Now, Array.Empty<string>());
+            Assert.Equal(0, result.DeletedFolders);
+            Assert.Single(fs.Folders);
+            Assert.Single(result.FailedPaths);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void LeaseCoversAllFolderOperationsAndIsDisposedAfterFailure(bool failListing)
+        {
+            var fs = new FakeCopyFileSystem { FailListFiles = failListing };
+            fs.AddCopy("old", Now.AddDays(-9), "Asm.sldasm");
+            var lease = new TestLease();
+            var calls = 0;
+            fs.OnFolderOperation = () => { Assert.False(lease.Disposed); calls++; };
+            var result = new CopyRetention(fs, _ => lease).Sweep(FakeCopyFileSystem.Root, Now, Array.Empty<string>());
+            Assert.Equal(failListing ? 1 : 3, calls);
+            Assert.Equal(failListing ? 0 : 1, result.DeletedFolders);
+            Assert.True(lease.Disposed);
+        }
 
         [Fact]
         public void TheRetentionAgeIsSevenDays()
