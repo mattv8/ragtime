@@ -30,6 +30,9 @@ namespace Ragtime.SolidWorks.Core
         /// <summary>True when <see cref="Count"/> is more than the entries listed in <see cref="Files"/>. Always serialized.</summary>
         public bool FilesTruncated { get; set; }
 
+        /// <summary>True only when the session verified the complete copied reference closure.</summary>
+        public bool ReferencesVerified { get; set; }
+
         /// <summary>Notes for the chat agent: missing source files and references Pack and Go left outside the copy.</summary>
         public List<string> Warnings { get; set; } = new List<string>();
     }

@@ -47,7 +47,7 @@ namespace Ragtime.SolidWorks.Core
             try
             {
                 var outcome = session.CopyDocument(new DocumentCopyRequest(document.ToRef(), folder, includeReferences, MaxFiles));
-                return Pager.RequireFits(WireJson.ToToken(ToResult(outcome, folder)), context.MaxResultBytes);
+                return Pager.RequireFits(WireJson.ToToken(ToResult(outcome, folder, includeReferences)), context.MaxResultBytes);
             }
             catch (Exception)
             {
@@ -56,7 +56,7 @@ namespace Ragtime.SolidWorks.Core
             }
         }
 
-        private static DocumentCopyResult ToResult(DocumentCopyOutcome outcome, string folder)
+        private static DocumentCopyResult ToResult(DocumentCopyOutcome outcome, string folder, bool includeReferences)
         {
             if (outcome.Files.Count > MaxFiles)
             {
@@ -95,6 +95,7 @@ namespace Ragtime.SolidWorks.Core
                 Files = files,
                 Count = outcome.Files.Count,
                 FilesTruncated = outcome.Files.Count > MaxListedFiles,
+                ReferencesVerified = includeReferences && outcome.ReferencesVerified,
                 Warnings = outcome.Warnings.ToList(),
             };
         }
