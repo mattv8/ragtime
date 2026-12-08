@@ -24,7 +24,7 @@ TOPIC_IDS = (
 GUIDANCE_DIR = Path(guidance.__file__).parent / "guidance"
 MAX_LINES = 150
 # The PDM topic carries the full operation table and error table; amendment 3 caps it at 170 lines.
-# repair-assembly carries three complete C# scripts (with a using block, class header and try/finally each),
+# repair-assembly carries three complete C# scripts,
 # the reference-plane helper and the verification prose.
 MAX_LINES_BY_TOPIC = {"pdm": 170, "scripts": 170, "repair-assembly": 280}
 
@@ -197,7 +197,7 @@ MATE_ERROR_NAMES = {
     48: "swFeatureErrorMateBroken",
 }
 # Member names of ScriptContext that snippets may use (ScriptContext.cs declares each one).
-SCRIPT_CONTEXT_MEMBERS = ("App", "Arguments", "WorkFolder", "Log", "NewWorkPath", "DefaultTemplate")
+SCRIPT_CONTEXT_MEMBERS = ("App", "Arguments", "WorkFolder", "Log", "NewWorkPath", "DefaultTemplate", "OpenVerifiedCopy")
 LIVE_CHECK_MARKER = "<!-- live-check: verified on SolidWorks 2024 SP5 -->"
 # SolidWorks feature-walk calls return object; each call must be cast to Feature (CS0266 otherwise).
 FEATURE_WALK_CALL = re.compile(r"\.(?:FirstFeature|GetFirstSubFeature|GetNextSubFeature|GetNextFeature)\(\)")
@@ -588,10 +588,11 @@ class RepairAssemblyTests(unittest.TestCase):
         self.text = _topic_text("repair-assembly")
         self.snippets = _csharp_snippets("repair-assembly")
 
-    def test_every_snippet_is_marked_as_verified_on_render_pc_sw_version(self) -> None:
+    def test_only_unchanged_diagnostic_snippet_has_live_marker(self) -> None:
         self.assertEqual(len(self.snippets), 3)
         marked = re.findall(re.escape(LIVE_CHECK_MARKER) + r"\n```csharp\n", self.text)
-        self.assertEqual(len(marked), len(self.snippets))
+        self.assertEqual(len(marked), 1)
+        self.assertIn(LIVE_CHECK_MARKER + "\n```csharp\n" + self.snippets[0], self.text)
 
     def test_every_feature_walk_call_is_cast_to_feature(self) -> None:
         walks = 0
@@ -604,7 +605,7 @@ class RepairAssemblyTests(unittest.TestCase):
             walks += len(FEATURE_WALK_CALL.findall(snippet))
         self.assertGreater(walks, 0)
 
-    def test_snippets_use_the_silent_read_write_open_and_the_mate_apis(self) -> None:
+    def test_snippets_use_the_diagnostic_open_and_the_mate_apis(self) -> None:
         joined = "\n".join(self.snippets)
         for token in (
             "OpenDoc6(",
@@ -614,8 +615,6 @@ class RepairAssemblyTests(unittest.TestCase):
             "EditSuppress2(",
             "SelectByID2(",
             "AddMate5(",
-            "ForceRebuild3(",
-            "Save3(",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, joined)
@@ -629,23 +628,23 @@ class RepairAssemblyTests(unittest.TestCase):
             used = set(re.findall(r"\bctx\.([A-Za-z]+)", snippet))
             self.assertLessEqual(used, set(SCRIPT_CONTEXT_MEMBERS))
 
-    def test_every_snippet_works_only_on_a_copy_under_the_copies_folder(self) -> None:
-        for snippet in self.snippets:
+    def test_editing_snippets_enter_verified_helper_before_mutation_and_save_through_it(self) -> None:
+        for snippet in self.snippets[1:]:
             with self.subTest(snippet=snippet[:60]):
-                self.assertRegex(snippet, r"Path\.GetFullPath\(Path\.Combine\(ctx\.WorkFolder, \"copies\"\)\) \+ \"\\\\\"")
-                self.assertIn("StartsWith(copies, StringComparison.OrdinalIgnoreCase)", snippet)
-                self.assertIn("using System.IO;", snippet)
+                opened = snippet.index("ctx.OpenVerifiedCopy(")
+                mutation = min(snippet.index(token) for token in ("model.ClearSelection2(",))
+                self.assertLess(opened, mutation)
+                self.assertIn("using (VerifiedCopyEdit", snippet)
+                self.assertIn("repair.RebuildAndSave()", snippet)
+                self.assertIn("ModelDoc2 model = repair.Model;", snippet)
+                for forbidden in ("Save3(", "OpenDoc6(", "ForceRebuild3(", "CloseDoc(", "StartsWith("):
+                    self.assertNotIn(forbidden, snippet)
+                self.assertEqual(snippet.count("repair.RebuildAndSave()"), 1)
 
-    def test_every_snippet_opens_activates_then_closes_in_finally(self) -> None:
-        for snippet in self.snippets:
-            with self.subTest(snippet=snippet[:60]):
-                try_block = snippet.index("try\n")
-                opened = snippet.index("OpenDoc6(")
-                activated = snippet.index("ActivateDoc3(")
-                self.assertGreater(opened, try_block)
-                self.assertLess(opened, activated)
-                self.assertGreater(snippet.index("finally\n"), activated)
-                self.assertIn("ctx.App.CloseDoc(model.GetTitle())", snippet)
+    def test_copy_requires_fresh_full_proof_and_closed_exact_source_path(self) -> None:
+        copy = self.text.split("## 2. Copy the model", 1)[1].split("## 3.", 1)[0]
+        for token in ("`document.close`", "exact", "`references_verified: true`", "fresh"):
+            self.assertIn(token, copy)
 
     def test_only_the_list_snippet_opens_read_only(self) -> None:
         read_only = [snippet for snippet in self.snippets if "swOpenDocOptions_ReadOnly" in snippet]
@@ -690,11 +689,11 @@ class RepairAssemblyTests(unittest.TestCase):
         self.assertIn("No operation replaces an existing vault file with a copy", self.text)
         self.assertIn("`document.close`", self.text)
 
-    def test_routine_delivers_the_copy_when_the_vault_refuses(self) -> None:
+    def test_routine_keeps_the_copy_local_without_pdm_changes(self) -> None:
         self.assertIn("`model.export`", self.text)
         self.assertIn("native", self.text)
         self.assertIn("zip", self.text)
-        self.assertIn("PDM vault: Allow changes", self.text)
+        self.assertIn("do not make PDM changes", self.text)
 
 
 class CSharpSnippetTests(unittest.TestCase):
@@ -783,6 +782,13 @@ class ScriptsAndOverviewTests(unittest.TestCase):
     def test_scripts_allow_only_a_work_folder_copy_read_write(self) -> None:
         text = _topic_text("scripts")
         for phrase in ("work_folder", "read-write", "never save", "vault view"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text.lower())
+
+    def test_verified_copy_helper_is_optional_and_task_neutral(self) -> None:
+        text = _topic_text("scripts")
+        for phrase in ("OpenVerifiedCopy", "design revisions", "variants", "repair", "read-only",
+                       "new-model", "unrelated", "top document", "assembl"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
 

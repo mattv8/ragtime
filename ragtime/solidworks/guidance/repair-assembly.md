@@ -32,14 +32,14 @@ Report the diagnosis.
 
 ## 2. Copy the model
 
-Call `document.copy` with `document` set to the open assembly and `include_references` true. The
-result has `path`, the copy's top file in `<work folder>\copies\...`, and `warnings`. Report every
+Close the source you opened using `document.close`. Do not close another user's documents. While the
+source and its dependencies are quiet, call `document.copy` with `document` set to the exact saved
+local source path and `include_references` true, in a clean owned SolidWorks session. Report every
 warning. A missing reference remains missing; a top-only copy does not include dependencies.
 
-Proceed to edits only if this full copy explicitly reports `references_verified: true`. If the field
-is missing or false, stop at diagnosis: do not edit the copy or add or check out files in PDM through
-this repair flow. This gate is future-compatible; it does not establish that the current host can
-return true or that references are checked at save.
+Proceed only with a fresh full copy that explicitly reports `references_verified: true` and has its
+valid verification receipt. If verification is missing or false, or the receipt is invalid, stop at
+diagnosis. Do not edit the copy or make PDM changes through this repair flow.
 
 ## 3. Repair the copy with scripts
 
@@ -48,10 +48,10 @@ Call `script.run` with `source` (the snippet text), `purpose` (one sentence), `a
 2 to 3 s on a small assembly. Opening a large assembly read-write can take far longer: a 37-component
 assembly took 16.5 s just to open read-only. Use `timeout` 60 to 90 for assembly scripts.
 
-Each snippet below is a full script and closes the opened document in a `finally` block. The path
-check only checks that the top file is under the work folder's `copies` folder; it does not verify
-dependencies. The first only reads. The other two edit, rebuild and save; do not run them without
-the gate above. Their checks do not establish that references remain isolated at save.
+The first snippet only reads and closes its document. The editing snippets enter
+`OpenVerifiedCopy` before editing; it verifies the receipt and references and owns the open,
+rebuild, single save and close. The receipt is consumed for one save attempt. Do not automatically
+retry a failed or uncertain repair; obtain a fresh verified copy after investigating.
 
 List the mates with feature errors (`arguments`: `path`). It opens the copy read-only, walks the
 `MateGroup` features and reads each mate's `GetErrorCode2`:
@@ -112,45 +112,25 @@ public static class RagtimeScript
 
 Suppress a mate that cannot be solved (`arguments`: `path`, `suppress` set to the mate name):
 
-<!-- live-check: verified on SolidWorks 2024 SP5 -->
 ```csharp
 using System;
-using System.IO;
 using Ragtime.SolidWorks.Scripting;
 using SolidWorks.Interop.sldworks;
-using SolidWorks.Interop.swconst;
 
 public static class RagtimeScript
 {
     public static object Run(ScriptContext ctx)
     {
-        string path = Path.GetFullPath((string)ctx.Arguments["path"]);
-        string copies = Path.GetFullPath(Path.Combine(ctx.WorkFolder, "copies")) + "\\";
-        if (!path.StartsWith(copies, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Work only on a copy under the work folder's copies folder.");
-        int errors = 0;
-        int warnings = 0;
-        ModelDoc2 model = null;
-        try
+        using (VerifiedCopyEdit repair = ctx.OpenVerifiedCopy((string)ctx.Arguments["path"]))
         {
-            int options = (int)swOpenDocOptions_e.swOpenDocOptions_Silent;
-            model = ctx.App.OpenDoc6(path, (int)swDocumentTypes_e.swDocASSEMBLY, options, "", ref errors, ref warnings);
-            if (model == null) throw new InvalidOperationException("Open failed: " + errors);
-            int activationError = 0;
-            ctx.App.ActivateDoc3(model.GetTitle(), false, 0, ref activationError);
+            ModelDoc2 model = repair.Model;
             string mateName = (string)ctx.Arguments["suppress"];
             model.ClearSelection2(true);
             if (!model.Extension.SelectByID2(mateName, "MATE", 0, 0, 0, false, 0, null, 0))
                 throw new InvalidOperationException("Mate not found: " + mateName);
             model.EditSuppress2();
-            model.ForceRebuild3(false);
-            bool saved = model.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref errors, ref warnings);
-            if (!saved) throw new InvalidOperationException("Save failed: " + errors + " " + warnings);
+            repair.RebuildAndSave();
             return mateName + " suppressed.";
-        }
-        finally
-        {
-            if (model != null) ctx.App.CloseDoc(model.GetTitle());
         }
     }
 }
@@ -160,10 +140,8 @@ Re-create a coincident mate between reference planes (`arguments`: `path`, `repl
 name, `first_component` and `second_component` set to component names, `plane_index` set to the plane
 position). Component names come from `components.list` (`name`, for example `box-1`).
 
-<!-- live-check: verified on SolidWorks 2024 SP5 -->
 ```csharp
 using System;
-using System.IO;
 using Ragtime.SolidWorks.Scripting;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swconst;
@@ -172,20 +150,9 @@ public static class RagtimeScript
 {
     public static object Run(ScriptContext ctx)
     {
-        string path = Path.GetFullPath((string)ctx.Arguments["path"]);
-        string copies = Path.GetFullPath(Path.Combine(ctx.WorkFolder, "copies")) + "\\";
-        if (!path.StartsWith(copies, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Work only on a copy under the work folder's copies folder.");
-        int errors = 0;
-        int warnings = 0;
-        ModelDoc2 model = null;
-        try
+        using (VerifiedCopyEdit repair = ctx.OpenVerifiedCopy((string)ctx.Arguments["path"]))
         {
-            int options = (int)swOpenDocOptions_e.swOpenDocOptions_Silent;
-            model = ctx.App.OpenDoc6(path, (int)swDocumentTypes_e.swDocASSEMBLY, options, "", ref errors, ref warnings);
-            if (model == null) throw new InvalidOperationException("Open failed: " + errors);
-            int activationError = 0;
-            ctx.App.ActivateDoc3(model.GetTitle(), false, 0, ref activationError);
+            ModelDoc2 model = repair.Model;
             AssemblyDoc assembly = (AssemblyDoc)model;
             model.ClearSelection2(true);
             if (!model.Extension.SelectByID2((string)ctx.Arguments["replace"], "MATE", 0, 0, 0, false, 0, null, 0))
@@ -205,14 +172,8 @@ public static class RagtimeScript
             model.ClearSelection2(true);
             if (mate == null || mateError != (int)swAddMateError_e.swAddMateError_NoError)
                 throw new InvalidOperationException("Mate failed: " + mateError);
-            model.ForceRebuild3(false);
-            bool saved = model.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref errors, ref warnings);
-            if (!saved) throw new InvalidOperationException("Save failed: " + errors + " " + warnings);
+            repair.RebuildAndSave();
             return "Mate re-created.";
-        }
-        finally
-        {
-            if (model != null) ctx.App.CloseDoc(model.GetTitle());
         }
     }
 
@@ -249,8 +210,7 @@ This snippet does not do either. `mates.list` gives component and entity type on
 `AddMate5` is marked obsolete in the SolidWorks 2026 API help; `IAssemblyDoc::CreateMate` replaces it
 in newer APIs. The gear ratios are `1, 1`, which the coincident mate ignores.
 
-The repair scripts rebuild with `ForceRebuild3` and save with `Save3`; a save that returns false is a
-failure. After a repair, check the copy again: `document.open` on `path`, then `mates.list` with
+The helper rebuilds and makes exactly one top-only save attempt. After a repair, check the copy again: `document.open` on `path`, then `mates.list` with
 `only_problems` true. The scripts close the copy they open. Close any document you opened with
 `document.open` (`document.close`) when you finish.
 
@@ -258,17 +218,12 @@ failure. After a repair, check the copy again: `document.open` on `path`, then `
 
 Only deliver through this repair flow after the full copy passes the verification gate.
 No operation replaces an existing vault file with a copy. Never overwrite the checked-out or local
-source file with the repaired copy. Give the user one of these choices:
-
-- Add the copy to an approved folder under a new name: `pdm.file.add` with `source` set to the copy in
-  the work folder and a `name` that differs from the original. Check it in as a new file (see `pdm`).
-  Adding the top file does not move its dependencies into PDM, even if they were verified locally.
-- Keep the copy on this machine and ask the user what goes into the vault.
+source file with the repaired copy. Keep the copy on this machine and ask the user what goes into the
+vault; do not make PDM changes as part of this repair flow.
 
 After a repair, show the user the copy with `model.preview`, then list the mates that are still in
-error. When the vault refuses the change, the repaired copy's `path` from `document.copy` is the
-deliverable on this machine. Do not present a diagnostic-only copy or export as repaired.
+error. The repaired copy's `path` from `document.copy` is the deliverable on this machine. Do not
+present a diagnostic-only copy or export as repaired.
 A native export needs the copy open: `document.open` on `path`, then `model.export` with format
-`native`. For an assembly that export is a zip; report any missing or excluded references. Tell the user which setting
-would allow check-in: "PDM vault: Allow changes", or an approved folder. Report what you did not fix,
-and why.
+`native`. For an assembly that export is a zip; report any missing or excluded references. Report what
+you did not fix, and why.
