@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 
 namespace Ragtime.SolidWorks.Core
@@ -153,15 +154,16 @@ namespace Ragtime.SolidWorks.Core
     public sealed class DocumentCopyRequest
     {
         /// <summary>Creates the request.</summary>
-        public DocumentCopyRequest(DocumentRef document, string folderPath, bool includeReferences, int maxFiles)
+        public DocumentCopyRequest(DocumentRef document, string folderPath, bool includeReferences, int maxFiles, Deadline? deadline = null)
         {
             Document = document;
             FolderPath = folderPath;
             IncludeReferences = includeReferences;
             MaxFiles = maxFiles;
+            Deadline = deadline;
         }
 
-        /// <summary>The open document to copy.</summary>
+        /// <summary>The full source path, or the reference to a document already registered with the session.</summary>
         public DocumentRef Document { get; }
 
         /// <summary>Full path of the copy folder to create (inside the work folder's copies tree).</summary>
@@ -171,10 +173,23 @@ namespace Ragtime.SolidWorks.Core
         public bool IncludeReferences { get; }
 
         /// <summary>
-        /// Largest file count the copy may write. Before writing anything, the session counts the files Pack and Go would
-        /// copy and throws result_too_large (details reason file_count, limit, count) when that is more.
+        /// Largest file count the copy may write. The session checks the complete input list before writing.
         /// </summary>
         public int MaxFiles { get; }
+
+        /// <summary>The original request deadline, when supplied by Core.</summary>
+        public Deadline? Deadline { get; }
+
+        internal string? CreatedFolderIdentity { get; private set; }
+
+        /// <summary>Records the handle identity of the folder the session created exclusively for this request.</summary>
+        public void ClaimFolder(string identity)
+        {
+            if (string.IsNullOrEmpty(identity) || CreatedFolderIdentity != null)
+                throw new InvalidOperationException("The copy folder identity can only be recorded once.");
+
+            CreatedFolderIdentity = identity;
+        }
     }
 
     /// <summary>One file the copy wrote, with the source it came from.</summary>
@@ -196,7 +211,7 @@ namespace Ragtime.SolidWorks.Core
 
     /// <summary>
     /// What the session copied: the top document's copy path, every copied file (top document first) and warnings for
-    /// missing sources and references Pack and Go left outside the copy folder.
+    /// any diagnostic limitations.
     /// </summary>
     public sealed class DocumentCopyOutcome
     {

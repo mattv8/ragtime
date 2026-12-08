@@ -65,11 +65,11 @@ namespace Ragtime.SolidWorks.Core
 
             new OperationDefinition(
                 "document.copy",
-                "Copies an open document and the files it references into a new folder in the agent work folder (copies\\<id>). Read-only: the source is not modified or saved.",
+                "Copies a document and its references into a new folder in the agent work folder (copies\\<id>). Read-only: the source is not modified or saved.",
                 ProtocolInfo.Access.Read,
                 paged: false,
                 argumentsSchema: new ObjectSchema()
-                    .Property("document", SchemaTypes.Document(DocumentArgument), required: true)
+                    .Property("document", SchemaTypes.Document(DocumentArgument + " For a full copy in background mode, an absolute local part or assembly path may be closed."), required: true)
                     .Property("include_references", SchemaTypes.Boolean("Copy the referenced files too; default true."))
                     .Build(),
                 result: "folder (the new copy folder), path (the copied document), files [{source, path}] (the document first; at most the first 50), count (every copied file), files_truncated (true when count is more than the listed files), warnings. More than 500 files is refused with result_too_large."),

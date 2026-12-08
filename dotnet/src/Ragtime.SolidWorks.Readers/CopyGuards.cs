@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using Ragtime.SolidWorks.Core;
 
 namespace Ragtime.SolidWorks.Readers
@@ -13,6 +15,26 @@ namespace Ragtime.SolidWorks.Readers
     /// </summary>
     internal static class CopyGuards
     {
+        /// <summary>Creates a new generated folder without accepting an existing path as a successful creation.</summary>
+        public static string CreateOwnedFolder(string folder)
+        {
+            var copies = Path.GetDirectoryName(folder) ?? throw new IOException("Missing copies folder.");
+            var work = Path.GetDirectoryName(copies) ?? throw new IOException("Missing work folder.");
+            using (CopyFileIdentity.PinDirectoryChain(work))
+            {
+                Directory.CreateDirectory(copies);
+                using (CopyFileIdentity.PinDirectoryChain(copies))
+                {
+                    if (!CreateDirectory(folder, IntPtr.Zero))
+                        throw new IOException("Could not create a fresh copy folder.", new Win32Exception(Marshal.GetLastWin32Error()));
+                    return CopyFileIdentity.ReadDirectoryIdentity(folder);
+                }
+            }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateDirectoryW")]
+        private static extern bool CreateDirectory(string path, IntPtr securityAttributes);
+
         /// <summary>
         /// Refuses a copy folder when the folder itself, the copies folder, the work folder or the application folder
         /// (RagtimeSolidWorks) is a junction or link. A folder that does not exist yet has no attributes and is not a link.

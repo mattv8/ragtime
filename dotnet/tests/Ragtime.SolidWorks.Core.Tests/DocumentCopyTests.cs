@@ -40,6 +40,44 @@ namespace Ragtime.SolidWorks.Core.Tests
             h.CallAsync("document.copy", arguments ?? Harness.Args(("document", Harness.S("doc-1")))).GetAwaiter().GetResult();
 
         [Fact]
+        public async Task FullCopyOfClosedPathUsesBackgroundSessionWithoutOpeningDocument()
+        {
+            var path = AssemblyPath;
+            var h = new Harness(workFolder: _work);
+            h.Manager.AddBackground("i1");
+
+            var result = await h.CallAsync("document.copy", Harness.Args(("document", Harness.S(path))));
+
+            Assert.True((bool)result["ok"]!);
+            var session = h.Manager.SessionFor("i1");
+            Assert.Equal(path, session.CopyRequests.Single().Document.Path);
+            Assert.Same(h.Manager.Deadlines.Last(), session.CopyRequests.Single().Deadline);
+            Assert.DoesNotContain("OpenReadOnlySilent", session.Calls);
+        }
+
+        [Theory]
+        [InlineData(@"\\server\share\model.sldasm")]
+        [InlineData(@"C:\Models\model.slddrw")]
+        [InlineData("relative.sldprt")]
+        public async Task InvalidClosedPathsAreRejectedBeforeInstanceCall(string path)
+        {
+            var h = new Harness(workFolder: _work);
+            var result = await h.CallAsync("document.copy", Harness.Args(("document", Harness.S(path))));
+            Assert.Equal("invalid_arguments", (string?)result["error"]!["code"]);
+            Assert.Empty(h.Manager.Deadlines);
+        }
+
+        [Fact]
+        public async Task ClosedPathInAttachModeDoesNotAttach()
+        {
+            var h = new Harness(workFolder: _work);
+            var result = await h.CallAsync("document.copy", Harness.Args(("document", Harness.S(AssemblyPath))),
+                TestData.Context(mode: "attach"));
+            Assert.Equal("document_not_open", (string?)result["error"]!["code"]);
+            Assert.Empty(h.Manager.Deadlines);
+        }
+
+        [Fact]
         public async Task CopyReturnsTheFolderTopPathAndEveryFileInsideTheCopiesTree()
         {
             var h = await OpenedHarness();
@@ -96,6 +134,7 @@ namespace Ragtime.SolidWorks.Core.Tests
             Assert.Equal(500, request.MaxFiles);
             Assert.True(request.IncludeReferences);
             Assert.Equal(AssemblyPath, request.Document.Path);
+            Assert.Same(h.Manager.Deadlines.Last(), request.Deadline);
         }
 
         [Theory]
@@ -183,11 +222,11 @@ namespace Ragtime.SolidWorks.Core.Tests
         }
 
         [Fact]
-        public async Task CopyNeedsAnOpenDocument()
+        public async Task TopOnlyCopyNeedsAnOpenDocument()
         {
             var h = await OpenedHarness();
 
-            var response = await h.CallAsync("document.copy", Harness.Args(("document", Harness.S(@"C:\Models\Other.sldasm"))));
+            var response = await h.CallAsync("document.copy", Harness.Args(("document", Harness.S(@"C:\Models\Other.sldasm")), ("include_references", Harness.B(false))));
 
             Assert.Equal("document_not_open", (string?)response["error"]!["code"]);
             Assert.Empty(h.Manager.SessionFor("i1").CopyRequests);
