@@ -132,7 +132,7 @@ and `linked.approved_folders` in `pdm.status`, and `in_approved_folder` in `pdm.
 No operation replaces an existing vault file with a copy; never overwrite the local file with a repaired copy.
 For data-card values, use `pdm.file.checkout`, `pdm.variables.set`, then `pdm.file.checkin` with a comment.
 For geometry, `pdm.file.add` the copy under a new name and check in, or deliver it and ask the user. For assembly repair,
-the full-copy gate in `repair-assembly` requires explicit `references_verified: true` for edits or PDM add or checkout; missing or false permits diagnosis only.
+the full-copy gate in `repair-assembly` requires a fresh full copy with `references_verified: true` and its receipt before editing, and a `RebuildAndSave` that finished without an error (its post-save check passed) before any PDM add or checkout of the result; missing or false, or a refused copy, permits diagnosis only.
 A top-only copy cannot carry dependencies; adding the top file does not move dependencies into PDM, even if verified locally.
 
 ## When vault changes are off

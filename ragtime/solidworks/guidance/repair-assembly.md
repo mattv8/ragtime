@@ -35,11 +35,12 @@ Report the diagnosis.
 Close the source you opened using `document.close`. Do not close another user's documents. While the
 source and its dependencies are quiet, call `document.copy` with `document` set to the exact saved
 local source path and `include_references` true, in a clean owned SolidWorks session. Report every
-warning. A missing reference remains missing; a top-only copy does not include dependencies.
+warning. A missing reference refuses a full copy; a top-only copy does not include dependencies.
 
 Proceed only with a fresh full copy that explicitly reports `references_verified: true` and has its
-valid verification receipt. If verification is missing or false, or the receipt is invalid, stop at
-diagnosis. Do not edit the copy or make PDM changes through this repair flow.
+valid verification receipt. If the copy is refused, or verification is missing or false, or the
+receipt is invalid, stop at diagnosis and report the reason. Do not edit the copy or make PDM changes
+through this repair flow.
 
 ## 3. Repair the copy with scripts
 
@@ -210,7 +211,8 @@ This snippet does not do either. `mates.list` gives component and entity type on
 `AddMate5` is marked obsolete in the SolidWorks 2026 API help; `IAssemblyDoc::CreateMate` replaces it
 in newer APIs. The gear ratios are `1, 1`, which the coincident mate ignores.
 
-The helper rebuilds and makes exactly one top-only save attempt. After a repair, check the copy again: `document.open` on `path`, then `mates.list` with
+The helper rebuilds and saves only the top assembly, with exactly one save attempt; edits that need
+components or subassemblies rebuilt are outside this flow. After a repair, check the copy again: `document.open` on `path`, then `mates.list` with
 `only_problems` true. The scripts close the copy they open. Close any document you opened with
 `document.open` (`document.close`) when you finish.
 

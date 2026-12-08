@@ -756,6 +756,30 @@ class DocumentFieldTests(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, self.text)
 
+    def test_copy_argument_text_splits_full_and_top_only_copies(self) -> None:
+        self.assertIn("takes the exact saved local path of a closed source", self.text)
+        self.assertIn("takes an open document", self.text)
+        self.assertIn("not attach mode", self.text)
+
+    def test_copy_gate_names_the_receipt_and_the_envelope(self) -> None:
+        for phrase in (
+            "`references_verified: true` means every check passed",
+            "`.ragtime-verified-copy.json`",
+            "`OpenVerifiedCopy`",
+            "SolidWorks 2024 SP5 (revision 32.5.0)",
+            "at most 500",
+            "no Toolbox parts",
+            "mirrored or in-context parts are refused",
+            "`solidworks_error`",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.text)
+
+    def test_missing_or_false_still_means_diagnosis_only(self) -> None:
+        self.assertIn("missing or false, use the result for diagnosis only", self.text)
+        self.assertNotIn("This is a required gate", self.text)
+        self.assertNotIn("not a claim that the current host", self.text)
+
 
 class PdmVaultOffTests(unittest.TestCase):
     def setUp(self) -> None:

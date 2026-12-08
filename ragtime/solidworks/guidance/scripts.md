@@ -28,9 +28,10 @@ Build flow: run the script, save into `work_folder`, then use `pdm.file.add` and
 
 For design revisions, variants or repair of an existing verified copy in `work_folder`, scripts can
 opt into `ctx.OpenVerifiedCopy(path)` for read-write access. Initially it supports assemblies and writes only the verified
-top document; it owns opening, rebuilding, one save attempt and closing. Follow the full-copy gate and
+top document; it owns opening, closing, and the rebuild and one save attempt of the top assembly only. Edits that
+need components or subassemblies rebuilt are outside this flow. Follow the full-copy gate and
 examples in `repair-assembly`: a fresh copy must report `references_verified: true` and have a valid
-receipt. Never save a file under a vault view or over a source file. Do not automatically retry a failed
+receipt; a refused copy means stop at diagnosis. Never save a file under a vault view or over a source file. Do not automatically retry a failed
 or uncertain save. A top-only copy cannot carry dependencies.
 
 This helper is optional and adds no prerequisite to read-only inspection, new-model creation or
