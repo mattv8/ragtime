@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from ragtime.core.ssh import SSHConfig
 from ragtime.core.ssh_transfer import CHUNK_SIZE, transfer_ssh_files
+from ragtime.tools.ssh_transfer import MAX_INLINE_BYTES, build_ssh_transfer_tool
 
 
 class _File:
@@ -345,8 +346,6 @@ def test_invalid_config_permission_errors_and_download_cap():
 
 
 def test_real_inline_download_limit_has_typed_refusal():
-    from ragtime.tools.ssh_transfer import MAX_INLINE_BYTES, build_ssh_transfer_tool
-
     config = {
         "id": "ssh-1",
         "name": "source",
@@ -378,8 +377,6 @@ def test_real_inline_download_limit_has_typed_refusal():
 
 
 def test_real_partial_copy_preserves_counts_under_output_budget():
-    from ragtime.tools.ssh_transfer import build_ssh_transfer_tool
-
     config = {
         "id": "ssh-1",
         "name": "source",
