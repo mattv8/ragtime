@@ -180,10 +180,22 @@ namespace Ragtime.SolidWorks.Runtime
                 case WaitOutcome.Cancelled:
                     // A queued call is dropped; a running call finishes on its own and its result is discarded.
                     item.TryAbandon();
+                    if (!deadline.TryAbandon())
+                        Log($"{record.Id}: the call was cancelled after it committed; its result was discarded ({deadline.CommittedLabel})");
                     throw new OperationCanceledException(cancellationToken);
 
                 case WaitOutcome.TimedOut:
-                    throw await TimeoutErrorAsync(record, item, call, deadline).ConfigureAwait(false);
+                    if (deadline.TryAbandon())
+                        throw await TimeoutErrorAsync(record, item, call, deadline).ConfigureAwait(false);
+
+                    if (await DeadlineWait.WaitAsync(item.Task, TimeSpan.FromSeconds(ProtocolInfo.CommitGraceSeconds), CancellationToken.None)
+                        .ConfigureAwait(false) == WaitOutcome.Completed)
+                    {
+                        var value = await item.Task.ConfigureAwait(false);
+                        return new InstanceRun<T>(CompleteRun(record), value);
+                    }
+
+                    throw UnknownCommitOutcome(record, call, deadline);
 
                 default:
                     throw new InvalidOperationException("Unknown wait outcome.");
@@ -914,6 +926,33 @@ namespace Ragtime.SolidWorks.Runtime
                     record.Visible = visible.Value;
                 }
             }
+        }
+
+        /// <summary>
+        /// A committed call that did not confirm within the grace. Killing SolidWorks cannot stop the host worker, so the
+        /// instance is only marked busy and the outcome is reported as unknown.
+        /// </summary>
+        private HostErrorException UnknownCommitOutcome(InstanceRecord record, CallMarker call, Deadline deadline)
+        {
+            lock (_lock)
+            {
+                // Set only while the call has not finished; ClearStuck takes the same lock, so the order is safe.
+                if (!call.Finished)
+                {
+                    record.Stuck = true;
+                }
+            }
+
+            Log($"{record.Id}: verified copy commit outlived the grace; outcome unknown ({deadline.CommittedLabel})");
+            return HostError.Coded(
+                ErrorCodes.OperationTimeout,
+                "The verified copy reached its final step but did not confirm it before the deadline; whether its receipt was written is unknown. Do not use that copy; start a new one.",
+                new JObject
+                {
+                    ["outcome"] = WireJson.Value("unknown"),
+                    ["instance_id"] = WireJson.Value(record.Id),
+                    ["folder"] = WireJson.Value(deadline.CommittedLabel),
+                });
         }
 
         private async Task<HostErrorException> TimeoutErrorAsync<T>(InstanceRecord record, WorkItem<T> item, CallMarker call, Deadline deadline)

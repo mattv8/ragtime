@@ -178,8 +178,8 @@ namespace Ragtime.SolidWorks.Core.Tests
             try
             {
                 Assert.True(CreateHardLink(link, path, IntPtr.Zero));
-                Assert.Throws<IOException>(() => CopyFileIdentity.OpenRead(path));
-                Assert.Throws<IOException>(() => CopyFileIdentity.ReadIdentity(link));
+                Assert.Throws<CopyPathRejectedException>(() => CopyFileIdentity.OpenRead(path));
+                Assert.Throws<CopyPathRejectedException>(() => CopyFileIdentity.ReadIdentity(link));
             }
             finally { Directory.Delete(folder, true); }
         }
@@ -299,9 +299,9 @@ namespace Ragtime.SolidWorks.Core.Tests
             try
             {
                 Assert.Throws<IOException>(() => CopyFileIdentity.OpenRetentionEntry(folder, false));
-                Assert.Throws<IOException>(() => CopyFileIdentity.OpenRetentionEntry(path, true));
+                Assert.Throws<CopyPathRejectedException>(() => CopyFileIdentity.OpenRetentionEntry(path, true));
                 Assert.True(CreateHardLink(link, path, IntPtr.Zero));
-                Assert.Throws<IOException>(() => CopyFileIdentity.OpenRetentionEntry(path, false));
+                Assert.Throws<CopyPathRejectedException>(() => CopyFileIdentity.OpenRetentionEntry(path, false));
                 Assert.True(File.Exists(path));
             }
             finally { Directory.Delete(folder, true); }

@@ -25,9 +25,15 @@ namespace Ragtime.SolidWorks.Core
     /// </summary>
     public sealed class Deadline
     {
+        private const int Open = 0;
+        private const int Committed = 1;
+        private const int Abandoned = 2;
         private readonly IMonotonicClock _clock;
         private readonly long _startMs;
         private readonly long _totalMs;
+        private readonly object _gate = new object();
+        private int _commit = Open;
+        private string? _committedLabel;
 
         /// <summary>Starts a deadline of <paramref name="seconds"/> (at least 1) on the given clock.</summary>
         public Deadline(int seconds, IMonotonicClock clock)
@@ -57,6 +63,45 @@ namespace Ragtime.SolidWorks.Core
 
         /// <summary>True when nothing is left.</summary>
         public bool Expired => Remaining == TimeSpan.Zero;
+
+        /// <summary>What the winning <see cref="TryCommit(string)"/> named, or null when nothing has committed.</summary>
+        public string? CommittedLabel
+        {
+            get
+            {
+                lock (_gate) return _committedLabel;
+            }
+        }
+
+        /// <summary>
+        /// Claims the request's single irreversible step and records <paramref name="label"/> for it. Returns false, and
+        /// changes nothing, once the deadline has expired or the caller has stopped waiting; otherwise returns whether this
+        /// call won the claim.
+        /// </summary>
+        public bool TryCommit(string label)
+        {
+            if (label == null) throw new ArgumentNullException(nameof(label));
+            lock (_gate)
+            {
+                if (Expired || _commit != Open) return false;
+                _commit = Committed;
+                _committedLabel = label;
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Records that the caller stopped waiting. Returns false only when the work had already committed.
+        /// </summary>
+        public bool TryAbandon()
+        {
+            lock (_gate)
+            {
+                if (_commit == Committed) return false;
+                _commit = Abandoned;
+                return true;
+            }
+        }
     }
 
     /// <summary>Client-side arithmetic of <c>call</c> (contract section 3).</summary>

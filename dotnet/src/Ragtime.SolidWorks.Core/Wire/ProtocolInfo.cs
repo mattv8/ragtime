@@ -30,6 +30,9 @@ namespace Ragtime.SolidWorks.Core
         /// <summary>Seconds added to deadline_seconds for the client-side overall cap of <c>call</c>.</summary>
         public const int CallGraceSeconds = 5;
 
+        /// <summary>Seconds the host waits for a committed call to confirm its final step; kept below <see cref="CallGraceSeconds"/>.</summary>
+        public const int CommitGraceSeconds = 3;
+
         /// <summary>Oldest SolidWorks release year accepted (support floor).</summary>
         public const int MinSolidworksYear = 2022;
 

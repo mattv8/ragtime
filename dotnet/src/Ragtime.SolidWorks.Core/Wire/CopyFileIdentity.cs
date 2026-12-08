@@ -9,6 +9,14 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Ragtime.SolidWorks.Core
 {
+    /// <summary>A local copy input that is a link, a folder where a file is expected, or has more than one hard link.</summary>
+    public sealed class CopyPathRejectedException : IOException
+    {
+        public CopyPathRejectedException(string message) : base(message)
+        {
+        }
+    }
+
     /// <summary>Windows handle-based identity and read protection for local copy inputs.</summary>
     public sealed class CopyFileIdentity : IDisposable
     {
@@ -147,6 +155,76 @@ namespace Ragtime.SolidWorks.Core
             public void Dispose() { handle.Dispose(); }
         }
 
+        /// <summary>
+        /// A new file held open with no sharing and marked delete-pending: nothing else can open it, and closing it without
+        /// <see cref="Commit"/> deletes it. Commit cancels the pending delete on the same handle, so no rename is involved.
+        /// </summary>
+        public sealed class PendingFile : IDisposable
+        {
+            private const uint CreateNewDisposition = 1;
+            private bool attempted;
+            private bool disposed;
+
+            private PendingFile(FileStream stream)
+            {
+                Stream = stream;
+            }
+
+            /// <summary>Writable stream over the pending file.</summary>
+            public FileStream Stream { get; }
+
+            /// <summary>Creates the file exclusively and marks it delete-pending before anything is written.</summary>
+            public static PendingFile CreateNew(string path)
+            {
+                var fullPath = ValidatePath(path);
+                var handle = CreateFile(fullPath, GenericWrite | DeleteAccess, 0, IntPtr.Zero, CreateNewDisposition, 0, IntPtr.Zero);
+                if (handle.IsInvalid)
+                {
+                    var error = Marshal.GetLastWin32Error();
+                    handle.Dispose();
+                    throw new IOException("Could not create the pending file.", new Win32Exception(error));
+                }
+
+                byte delete = 1;
+                if (!SetFileInformationByHandle(handle, FileDispositionInfo, ref delete, 1))
+                {
+                    var error = Marshal.GetLastWin32Error();
+                    handle.Dispose();
+                    throw new IOException("Could not mark the pending file for deletion.", new Win32Exception(error));
+                }
+
+                try
+                {
+                    return new PendingFile(new FileStream(handle, FileAccess.Write, 4096));
+                }
+                catch
+                {
+                    handle.Dispose();
+                    throw;
+                }
+            }
+
+            /// <summary>Cancels the pending delete on this handle. At most once; a refusal leaves the file to be deleted on close.</summary>
+            public void Commit()
+            {
+                if (disposed || attempted) throw new InvalidOperationException("The pending file cannot be committed.");
+                attempted = true;
+                byte keep = 0;
+                if (!SetFileInformationByHandle(Stream.SafeFileHandle, FileDispositionInfo, ref keep, 1))
+                    throw new IOException("Could not keep the pending file.", new Win32Exception(Marshal.GetLastWin32Error()));
+                Stream.Dispose();
+            }
+
+            /// <summary>Closes the handle. A file that was not committed is deleted by the operating system. Never throws.</summary>
+            public void Dispose()
+            {
+                if (disposed) return;
+                disposed = true;
+                try { Stream.Dispose(); }
+                catch (Exception) { /* Closing cannot be acted on; an uncommitted file is still removed when its handle closes. */ }
+            }
+        }
+
         public static IDisposable PinDirectoryChain(string folder)
         {
             var fullPath = ValidatePath(folder);
@@ -258,7 +336,7 @@ namespace Ragtime.SolidWorks.Core
                 if ((info.Attributes & ReparseAttribute) != 0 ||
                     ((info.Attributes & DirectoryAttribute) != 0) != directory ||
                     (!directory && info.NumberOfLinks != 1))
-                    throw new IOException("The path is a reparse point, wrong type, or multiply linked file.");
+                    throw new CopyPathRejectedException("The path is a reparse point, wrong type, or multiply linked file.");
 
                 var fileSystem = new StringBuilder(32);
                 if (!GetVolumeInformationByHandle(handle, IntPtr.Zero, 0, out _, out _, out _, fileSystem, (uint)fileSystem.Capacity) ||

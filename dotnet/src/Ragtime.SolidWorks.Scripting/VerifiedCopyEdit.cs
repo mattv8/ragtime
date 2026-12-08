@@ -26,6 +26,7 @@ namespace Ragtime.SolidWorks.Scripting
         private readonly VerifiedCopyReceipt _receipt;
         private readonly Dictionary<string, CopyFileIdentity> _guards;
         private readonly string _receiptIdentity;
+        private IReadOnlyCollection<string> _provenParts = Array.Empty<string>();
         private bool _owned;
         private bool _disposed;
         private bool _saveAttempted;
@@ -67,6 +68,7 @@ namespace Ragtime.SolidWorks.Scripting
             if (!CopyRetention.IsGeneratedFolder(folder)) throw new ArgumentException("Expected a generated copy folder.");
             checkDeadline();
             VerifiedSolidWorksGraph.RequireSupportedRelease(application);
+            VerifiedSolidWorksGraph.RequireQualifiedOptions(application);
             VerifiedSolidWorksGraph.RequireCold(application);
             var lease = CopyFolderLease.TryAcquire(folder) ?? throw new InvalidOperationException("Copy folder is busy or unsafe.");
             IDisposable? pins = null;
@@ -97,8 +99,10 @@ namespace Ragtime.SolidWorks.Scripting
                 {
                     if (!guards.ContainsKey(candidate)) throw new InvalidOperationException("Unexpected saved reference.");
                 };
-                if (!receipt.Graph.Matches(VerifiedSolidWorksGraph.ReadSaved(application, full, known, checkDeadline)))
-                    throw new InvalidOperationException("Saved reference graph differs from its receipt.");
+                var saved = VerifiedSolidWorksGraph.RequireSavedGraph(application, receipt.Graph, known, checkDeadline,
+                    "Saved reference graph differs from its receipt.");
+                var receiptLeafParts = SavedReferenceRead.LeafParts(receipt.Graph);
+                saved.RequireUnprovenWithin(receiptLeafParts);
                 edit = new VerifiedCopyEdit(application, full, receiptPath, folder, folderIdentity, checkDeadline, lease, pins, receipt, guards, receiptIdentity, cleanupFailure);
                 guards[full].Dispose();
                 guards.Remove(full);
@@ -106,6 +110,9 @@ namespace Ragtime.SolidWorks.Scripting
                 edit.RequireFolder();
                 VerifiedSolidWorksGraph.RequireCold(application);
                 int errors = 0, warnings = 0;
+                var sharingTolerated = receipt.Graph.DirectReferences.Keys.Any(path => !Paths.Equals(path, full) && guards.ContainsKey(path))
+                    ? VerifiedSolidWorksGraph.SharingViolationWarning
+                    : 0;
                 var model = application.OpenDoc6(full, (int)swDocumentTypes_e.swDocASSEMBLY,
                     (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref errors, ref warnings) as ModelDoc2;
                 if (model != null && Paths.Equals(model.GetPathName(), full))
@@ -113,9 +120,12 @@ namespace Ragtime.SolidWorks.Scripting
                     edit.Model = model;
                     edit._owned = true;
                 }
-                if (!edit._owned || errors != 0 || warnings != 0)
-                    throw new InvalidOperationException("The verified assembly could not be opened without errors or warnings.");
+                if (!edit._owned)
+                    throw new InvalidOperationException("The verified assembly could not be opened.");
+                if (!VerifiedLoadRefusals.IsTolerated(errors, warnings, sharingTolerated))
+                    throw new InvalidOperationException(VerifiedLoadRefusals.OpenFailure("verified assembly", errors, warnings, sharingTolerated));
                 edit.RequireLoaded(false);
+                saved.RequireProven(edit._provenParts);
                 if (edit.Model.IsOpenedReadOnly()) throw new InvalidOperationException("The verified assembly is read-only.");
                 edit.RequireExclusiveTop();
                 using (var top = CopyFileIdentity.OpenSharedRead(full))
@@ -170,11 +180,13 @@ namespace Ragtime.SolidWorks.Scripting
 
         private void RebuildAndSaveCore()
         {
+            VerifiedSolidWorksGraph.RequireQualifiedOptions(_app);
             _checkDeadline();
             RequireLoaded(true);
             if (Model.IsOpenedReadOnly()) throw new InvalidOperationException("The verified assembly is read-only.");
             RequireFolder();
-            if (!Model.ForceRebuild3(false)) throw new InvalidOperationException("Assembly rebuild failed.");
+            // Top level only: a full rebuild marks the read-only, guarded dependencies as changed.
+            if (!Model.ForceRebuild3(true)) throw new InvalidOperationException("Assembly rebuild failed.");
             RequireLoaded(true);
             _checkDeadline();
             RequireFolder();
@@ -190,6 +202,7 @@ namespace Ragtime.SolidWorks.Scripting
             _checkDeadline();
             RequireFolder();
             RequireExclusiveTop();
+            VerifiedSolidWorksGraph.RequireQualifiedOptions(_app);
             int errors = 0, warnings = 0;
             bool saved;
             try { saved = Model.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref errors, ref warnings); }
@@ -206,6 +219,7 @@ namespace Ragtime.SolidWorks.Scripting
                 RequireFolder();
                 using (CopyFileIdentity.OpenRead(_path))
                 {
+                    VerifiedSolidWorksGraph.RequireQualifiedOptions(_app);
                     VerifySavedGraph();
                     foreach (var guard in _guards)
                     {
@@ -225,13 +239,13 @@ namespace Ragtime.SolidWorks.Scripting
                 if (!_receipt.Graph.DirectReferences.ContainsKey(candidate))
                     throw new InvalidOperationException("Unexpected saved reference.");
             };
-            if (!_receipt.Graph.Matches(VerifiedSolidWorksGraph.ReadSaved(_app, _path, known, _checkDeadline)))
-                throw new InvalidOperationException("Saved reference graph differs after save.");
+            VerifiedSolidWorksGraph.RequireSavedGraph(_app, _receipt.Graph, known, _checkDeadline, "Saved reference graph differs after save.")
+                .RequireProven(_provenParts);
         }
 
         private void RequireLoaded(bool allowDirtyTop)
         {
-            VerifiedSolidWorksGraph.RequireLoaded(_app, Model, _receipt.Graph, _receipt.Identities, allowDirtyTop);
+            _provenParts = VerifiedSolidWorksGraph.RequireLoaded(_app, Model, _receipt.Graph, _receipt.Identities, allowDirtyTop);
             var active = _app.ActiveDoc as ModelDoc2;
             var opened = _app.GetOpenDocumentByName(_path) as ModelDoc2;
             if (active == null || opened == null || !SameObject(active, Model) || !SameObject(opened, Model)

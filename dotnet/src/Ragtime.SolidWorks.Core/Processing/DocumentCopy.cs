@@ -56,7 +56,23 @@ namespace Ragtime.SolidWorks.Core
                 try
                 {
                     var outcome = session.CopyDocument(request);
-                    return Pager.RequireFits(WireJson.ToToken(ToResult(outcome, folder, includeReferences)), context.MaxResultBytes);
+                    using (outcome.Publication)
+                    {
+                        var result = Pager.RequireFits(WireJson.ToToken(ToResult(outcome, folder, includeReferences)), context.MaxResultBytes);
+                        if (outcome.Publication != null)
+                        {
+                            var publication = outcome.Publication;
+                            ReceiptStep(publication.Prepare);
+                            if (!deadline.TryCommit(folder))
+                            {
+                                throw HostError.Coded(ErrorCodes.OperationTimeout, "The copy deadline expired.");
+                            }
+
+                            ReceiptStep(publication.Commit);
+                        }
+
+                        return result;
+                    }
                 }
                 catch (VerifiedCopyCleanupException)
                 {
@@ -75,6 +91,27 @@ namespace Ragtime.SolidWorks.Core
                     }
                     throw;
                 }
+            }
+        }
+
+        /// <summary>Runs one receipt step. An unexpected failure is a SolidWorks error for the receipt, not an internal fault.</summary>
+        private static void ReceiptStep(Action step)
+        {
+            try
+            {
+                step();
+            }
+            catch (HostErrorException)
+            {
+                throw;
+            }
+            catch (VerifiedCopyCleanupException)
+            {
+                throw;
+            }
+            catch (Exception error)
+            {
+                throw HostError.Coded(ErrorCodes.SolidworksError, "The verified copy receipt could not be written: " + error.Message);
             }
         }
 

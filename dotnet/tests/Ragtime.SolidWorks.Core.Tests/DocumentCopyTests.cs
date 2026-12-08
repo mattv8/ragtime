@@ -246,6 +246,193 @@ namespace Ragtime.SolidWorks.Core.Tests
         }
 
         [Fact]
+        public async Task VerifiedPublicationIsPreparedThenCommittedOnlyAfterTheResultIsAccepted()
+        {
+            var h = await OpenedHarness(seed: session => session.CopyReferencesVerified = true);
+
+            var response = Copy(h);
+
+            Assert.True((bool)response["ok"]!, response.ToString());
+            Assert.True((bool)response["result"]!["references_verified"]!);
+            var publication = h.Manager.SessionFor("i1").LastPublication!;
+            Assert.Equal(new[] { "Prepare", "Commit", "Dispose" }, publication.Events);
+            Assert.True(publication.Committed);
+        }
+
+        [Fact]
+        public async Task ResultThatDoesNotFitIsNotPreparedAndTheCopyIsRemoved()
+        {
+            var h = await OpenedHarness(seed: session =>
+            {
+                session.CopyReferencesVerified = true;
+                session.CopyFileCount = 50;
+            });
+
+            var response = await h.CallAsync("document.copy", Harness.Args(("document", Harness.S("doc-1"))),
+                TestData.Context(maxBytes: 1000));
+
+            Assert.Equal("result_too_large", (string?)response["error"]!["code"]);
+            AssertNotPreparedAndRemoved(h);
+        }
+
+        [Fact]
+        public async Task ResultThatSessionCannotListTopFirstIsNotPreparedAndTheCopyIsRemoved()
+        {
+            var h = await OpenedHarness(seed: session =>
+            {
+                session.CopyReferencesVerified = true;
+                session.ListTopLast = true;
+            });
+
+            var response = Copy(h);
+
+            Assert.Equal("solidworks_error", (string?)response["error"]!["code"]);
+            AssertNotPreparedAndRemoved(h);
+        }
+
+        [Fact]
+        public async Task ExpiredDeadlinePreparesButDoesNotCommitAndRemovesTheCopy()
+        {
+            var h = new Harness(workFolder: _work);
+            h.Manager.AddBackground("i1");
+            var session = h.Manager.SessionFor("i1");
+            session.CopyReferencesVerified = true;
+            session.OnCopy = () => h.Clock.Advance(TimeSpan.FromSeconds(91));
+            Assert.True((bool)(await h.CallAsync("document.open", Harness.Args(("path", Harness.S(AssemblyPath)))))["ok"]!);
+
+            var response = await h.CallAsync("document.copy", Harness.Args(("document", Harness.S("doc-1"))));
+
+            Assert.Equal("operation_timeout", (string?)response["error"]!["code"]);
+            AssertPreparedButNotCommittedAndRemoved(h);
+        }
+
+        [Fact]
+        public async Task AbandonedDeadlinePreparesButDoesNotCommitAndRemovesTheCopy()
+        {
+            var h = new Harness(workFolder: _work);
+            h.Manager.AddBackground("i1");
+            var session = h.Manager.SessionFor("i1");
+            session.CopyReferencesVerified = true;
+            session.OnCopy = () => h.Manager.Deadlines.Last().TryAbandon();
+            Assert.True((bool)(await h.CallAsync("document.open", Harness.Args(("path", Harness.S(AssemblyPath)))))["ok"]!);
+
+            var response = await h.CallAsync("document.copy", Harness.Args(("document", Harness.S("doc-1"))));
+
+            Assert.Equal("operation_timeout", (string?)response["error"]!["code"]);
+            AssertPreparedButNotCommittedAndRemoved(h);
+        }
+
+        [Fact]
+        public async Task FailingPrepareFailsTheCallAndRemovesTheCopy()
+        {
+            var h = await OpenedHarness(seed: session =>
+            {
+                session.CopyReferencesVerified = true;
+                session.PrepareFailure = HostError.Coded(ErrorCodes.SolidworksError, "Receipt prepare failed.");
+            });
+
+            var response = Copy(h);
+
+            Assert.Equal("solidworks_error", (string?)response["error"]!["code"]);
+            var publication = h.Manager.SessionFor("i1").LastPublication!;
+            Assert.Equal(1, publication.PrepareCalls);
+            Assert.Equal(0, publication.CommitCalls);
+            Assert.True(publication.Disposed);
+            Assert.False(Directory.Exists(CopiesRoot) && Directory.EnumerateDirectories(CopiesRoot).Any());
+        }
+
+        [Fact]
+        public async Task FailingCommitFailsTheCallAndRemovesTheCopy()
+        {
+            var h = await OpenedHarness(seed: session =>
+            {
+                session.CopyReferencesVerified = true;
+                session.CommitFailure = HostError.Coded(ErrorCodes.SolidworksError, "Receipt rename failed.");
+            });
+
+            var response = Copy(h);
+
+            Assert.Equal("solidworks_error", (string?)response["error"]!["code"]);
+            var publication = h.Manager.SessionFor("i1").LastPublication!;
+            Assert.Equal(1, publication.PrepareCalls);
+            Assert.Equal(1, publication.CommitCalls);
+            Assert.False(publication.Committed);
+            Assert.True(publication.Disposed);
+            Assert.False(Directory.Exists(CopiesRoot) && Directory.EnumerateDirectories(CopiesRoot).Any());
+        }
+
+        [Fact]
+        public async Task AnUnexpectedPrepareFailureIsReportedAsAReceiptWriteError()
+        {
+            var h = await OpenedHarness(seed: session =>
+            {
+                session.CopyReferencesVerified = true;
+                session.PrepareFailure = new InvalidOperationException("disk full");
+            });
+
+            var response = Copy(h);
+
+            Assert.Equal("solidworks_error", (string?)response["error"]!["code"]);
+            Assert.Equal("The verified copy receipt could not be written: disk full", (string?)response["error"]!["message"]);
+            var publication = h.Manager.SessionFor("i1").LastPublication!;
+            Assert.Equal(1, publication.PrepareCalls);
+            Assert.Equal(0, publication.CommitCalls);
+            Assert.True(publication.Disposed);
+            Assert.False(Directory.Exists(CopiesRoot) && Directory.EnumerateDirectories(CopiesRoot).Any());
+        }
+
+        [Fact]
+        public async Task AnUnexpectedCommitFailureIsReportedAsAReceiptWriteError()
+        {
+            var h = await OpenedHarness(seed: session =>
+            {
+                session.CopyReferencesVerified = true;
+                session.CommitFailure = new IOException("commit refused");
+            });
+
+            var response = Copy(h);
+
+            Assert.Equal("solidworks_error", (string?)response["error"]!["code"]);
+            Assert.Equal("The verified copy receipt could not be written: commit refused", (string?)response["error"]!["message"]);
+            var publication = h.Manager.SessionFor("i1").LastPublication!;
+            Assert.Equal(1, publication.PrepareCalls);
+            Assert.Equal(1, publication.CommitCalls);
+            Assert.False(publication.Committed);
+            Assert.True(publication.Disposed);
+            Assert.False(Directory.Exists(CopiesRoot) && Directory.EnumerateDirectories(CopiesRoot).Any());
+        }
+
+        [Fact]
+        public async Task TopOnlyCopyHasNoPublication()
+        {
+            var h = await OpenedHarness(seed: session => session.CopyReferencesVerified = true);
+
+            var result = Copy(h, Harness.Args(("document", Harness.S("doc-1")), ("include_references", Harness.B(false))))["result"]!;
+
+            Assert.False((bool)result["references_verified"]!);
+            Assert.Null(h.Manager.SessionFor("i1").LastPublication);
+        }
+
+        private void AssertNotPreparedAndRemoved(Harness h)
+        {
+            var publication = h.Manager.SessionFor("i1").LastPublication!;
+            Assert.Equal(0, publication.PrepareCalls);
+            Assert.Equal(0, publication.CommitCalls);
+            Assert.True(publication.Disposed);
+            Assert.False(Directory.Exists(CopiesRoot) && Directory.EnumerateDirectories(CopiesRoot).Any());
+        }
+
+        private void AssertPreparedButNotCommittedAndRemoved(Harness h)
+        {
+            var publication = h.Manager.SessionFor("i1").LastPublication!;
+            Assert.Equal(1, publication.PrepareCalls);
+            Assert.Equal(0, publication.CommitCalls);
+            Assert.False(publication.Committed);
+            Assert.True(publication.Disposed);
+            Assert.False(Directory.Exists(CopiesRoot) && Directory.EnumerateDirectories(CopiesRoot).Any());
+        }
+
+        [Fact]
         public async Task CopyRejectsUnknownArguments()
         {
             var h = await OpenedHarness();
