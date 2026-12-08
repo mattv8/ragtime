@@ -448,6 +448,178 @@ def _installer_functions() -> str:
     return functions
 
 
+@pytest.mark.parametrize("caller_sid", ["caller-sid", "S-1-5-18"])
+@pytest.mark.parametrize("key_location", ["administrators", "profile", "ambiguous"])
+def test_windows_cross_account_only_uses_a_protected_shared_key(tmp_path, caller_sid, key_location):
+    harness = tmp_path / "cross-account-probe.ps1"
+    harness.write_text(
+        _installer_functions()
+        + f"""
+$env:ProgramData = '{tmp_path / "program-data"}'
+$identity = [pscustomobject]@{{ Name = 'machine\\target'; Sid = 'target-sid'; Profile = '{tmp_path / "profile"}' }}
+$location = '{key_location}'
+$callerSid = '{caller_sid}'
+$sharedKey = '__PROGRAMDATA__/ssh/administrators_authorized_keys'
+function Invoke-OpenSshConfigurationProbe {{
+    if ($callerSid -ne 'S-1-5-18') {{ throw 'Cross-account check ran in the caller account' }}
+    $key = switch ($location) {{
+        'administrators' {{ $sharedKey }}
+        'profile' {{ '.ssh/authorized_keys' }}
+        'ambiguous' {{ " $sharedKey" }}
+    }}
+    [pscustomobject]@{{ Succeeded = $true; Output = @("authorizedkeysfile $key") }}
+}}
+function Test-Elevated {{ $true }}
+function Get-CurrentUserSid {{ $callerSid }}
+function Get-InboxOpenSshServicePath {{ 'sshd' }}
+function Test-AccountOnlyOpenSshConfiguration {{ $true }}
+function Invoke-SystemAuthorizedKeyProbe {{
+    param($Identity, $OpenSsh)
+    if ($callerSid -eq 'S-1-5-18') {{ throw 'Unnecessary task created when already SYSTEM' }}
+    if ($location -eq 'ambiguous') {{ return 'unsupported' }}
+    $location
+}}
+function Assert-ProtectedAdministratorKeyPath {{ param($Path) $script:protectedPath = $Path }}
+$actual = try {{
+    Get-AuthorizedKeyPath $identity ([pscustomobject]@{{ Path = 'sshd' }})
+}} catch {{
+    if ($_.Exception.Message -match 'profile-owned AuthorizedKeysFile') {{ 'profile-refused' }}
+    elseif ($_.Exception.Message -match 'not a supported target profile') {{ 'ambiguous-refused' }}
+    else {{ throw }}
+}}
+if ($location -ne 'administrators') {{
+    if ($actual -ne "$location-refused") {{ throw "Wrong key-file disposition: $actual" }}
+    exit
+}}
+$expected = [IO.Path]::GetFullPath((Join-Path $env:ProgramData 'ssh\\administrators_authorized_keys'))
+if ($actual -ne $expected -or $script:protectedPath -ne $expected) {{ throw "SYSTEM result was not protected and used: $actual" }}
+"""
+    )
+    subprocess.run([str(_pwsh()), "-NoProfile", "-File", str(harness)], check=True, capture_output=True, text=True)
+
+
+def test_windows_same_account_key_check_stays_in_the_caller_process(tmp_path):
+    harness = tmp_path / "same-account-probe.ps1"
+    harness.write_text(
+        _installer_functions()
+        + f"""
+$env:COMPUTERNAME = 'MACHINE'
+$env:ProgramData = '{tmp_path / "program-data"}'
+$identity = [pscustomobject]@{{ Name = 'MACHINE\\Admin'; Sid = 'caller-sid'; Profile = '{tmp_path / "profile"}' }}
+$openSsh = [pscustomobject]@{{ Path = 'sshd' }}
+function Test-Elevated {{ $true }}
+function Get-CurrentUserSid {{ 'caller-sid' }}
+function Invoke-SystemAuthorizedKeyProbe {{ throw 'Same-account check created a SYSTEM task' }}
+function Invoke-OpenSshConfigurationProbe {{
+    param($OpenSsh, $Arguments)
+    if ($Arguments[2] -ne 'user=admin,host=MACHINE,addr=127.0.0.1') {{ throw 'Not the effective OpenSSH account name' }}
+    if ($script:probeFailed) {{ return [pscustomobject]@{{ Succeeded = $false; Output = @() }} }}
+    [pscustomobject]@{{ Succeeded = $true; Output = @('authorizedkeysfile .ssh/authorized_keys') }}
+}}
+$expected = [IO.Path]::GetFullPath((Join-Path $identity.Profile '.ssh\\authorized_keys'))
+if ((Get-AuthorizedKeyPath $identity $openSsh) -ne $expected) {{ throw 'Normal key-file path changed' }}
+$script:probeFailed = $true
+try {{
+    Get-AuthorizedKeyPath $identity $openSsh
+    throw 'Failed probe was accepted'
+}} catch {{
+    if ($_.Exception.Message -notmatch 'Cannot determine the effective sshd AuthorizedKeysFile') {{ throw }}
+}}
+"""
+    )
+    subprocess.run([str(_pwsh()), "-NoProfile", "-File", str(harness)], check=True, capture_output=True, text=True)
+
+
+@pytest.mark.parametrize(
+    ("key_configuration", "match_rule", "expected_location"),
+    [
+        (".ssh/authorized_keys", "Match User target", "profile"),
+        ("__PROGRAMDATA__/ssh/administrators_authorized_keys", "Match Group administrators", "administrators"),
+        ("keys/custom", "", "unsupported"),
+        ("prefix __PROGRAMDATA__/ssh/administrators_authorized_keys", "", "unsupported"),
+        (" __PROGRAMDATA__/ssh/administrators_authorized_keys", "", "unsupported"),
+        ("__PROGRAMDATA__/ssh/administrators_authorized_keys", "Match=Address 127.0.0.1", "connection-rules"),
+        ("", "", "failure"),
+    ],
+)
+def test_windows_system_probe_runs_only_the_key_check_and_removes_the_task(tmp_path, key_configuration, match_rule, expected_location):
+    pwsh = _pwsh()
+    system_directory = tmp_path / "system"
+    sshd = system_directory / "OpenSSH" / "sshd.exe"
+    sshd.parent.mkdir(parents=True)
+    sshd.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = -T ] && [ "$2" = -C ] && [ "$3" = \'user=target,host=machine,addr=127.0.0.1\' ] || exit 2\n'
+        + (f"printf '%s\\n' 'authorizedkeysfile {key_configuration}'\n" if key_configuration else "exit 1\n")
+    )
+    sshd.chmod(0o755)
+    windows_powershell = system_directory / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    windows_powershell.parent.mkdir(parents=True)
+    windows_powershell.touch()
+    sshd_config = tmp_path / "program-data" / "ssh" / "sshd_config"
+    sshd_config.parent.mkdir(parents=True)
+    sshd_config.write_text(f"{match_rule}\n")
+    harness = tmp_path / "system-probe.ps1"
+    harness.write_text(
+        _installer_functions()
+        + f"""
+$env:COMPUTERNAME = 'machine'
+$env:ProgramData = '{tmp_path / "program-data"}'
+[cultureinfo]::CurrentCulture = [cultureinfo]'th-TH'
+$identity = [pscustomobject]@{{ Name = 'MACHINE\\Target'; Profile = '{tmp_path / "profile"}' }}
+$openSsh = [pscustomobject]@{{ Path = '{sshd}' }}
+$script:trace = @()
+$script:result = $null
+function Join-Path {{
+    param([AllowEmptyString()][string]$Path, [string]$ChildPath)
+    if ($Path -eq [Environment]::SystemDirectory) {{ $Path = '{system_directory}' }}
+    Microsoft.PowerShell.Management\\Join-Path $Path $ChildPath
+}}
+function Get-CimInstance {{ [pscustomobject]@{{ StartName = 'LocalSystem'; PathName = '{sshd}' }} }}
+function New-ScheduledTaskAction {{
+    param($Execute, $Argument, $WorkingDirectory)
+    if ($Execute -ne '{windows_powershell}') {{ throw 'Unexpected task executable' }}
+    $script:encodedProbe = ($Argument -split ' ')[-1]
+}}
+function New-ScheduledTaskTrigger {{ param([switch]$Once, $At) [pscustomobject]@{{ StartTime = $At; EndBoundary = $null }} }}
+function New-ScheduledTaskSettingsSet {{
+    param($ExecutionTimeLimit, $DeleteExpiredTaskAfter, [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries)
+    if (-not $ExecutionTimeLimit -or -not $DeleteExpiredTaskAfter) {{ throw 'Task does not expire' }}
+}}
+function Register-ScheduledTask {{
+    param($TaskName, $Action, $Trigger, $Settings, $User, $RunLevel)
+    if ($User -ne 'SYSTEM' -or $RunLevel -ne 'Highest') {{ throw 'Unexpected task principal' }}
+    $expectedBoundary = $Trigger.StartTime.AddMinutes(1).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [cultureinfo]::InvariantCulture)
+    if ($Trigger.EndBoundary -ne $expectedBoundary) {{ throw "Invalid task end boundary: $($Trigger.EndBoundary)" }}
+    $script:taskRunTime = $Trigger.StartTime
+    $script:trace += 'register'
+}}
+function Get-ScheduledTaskInfo {{
+    if ($null -eq $script:result) {{
+        $script:trace += 'probe'
+        & '{pwsh}' -NoProfile -NonInteractive -EncodedCommand $script:encodedProbe
+        $script:result = $LASTEXITCODE
+        return [pscustomobject]@{{ LastRunTime = $script:taskRunTime; LastTaskResult = 0x41301 }}
+    }}
+    [pscustomobject]@{{ LastRunTime = $script:taskRunTime; LastTaskResult = $script:result }}
+}}
+function Get-ScheduledTask {{ [pscustomobject]@{{ State = 'Ready' }} }}
+function Stop-ScheduledTask {{ $script:trace += 'stop' }}
+function Unregister-ScheduledTask {{ param([switch]$Confirm) $script:trace += 'unregister' }}
+$actual = try {{
+    Invoke-SystemAuthorizedKeyProbe $identity $openSsh
+}} catch {{
+    if ($_.Exception.Message -match 'LocalSystem failed') {{ 'failure' }}
+    elseif ($_.Exception.Message -match 'connection-dependent Match') {{ 'connection-rules' }}
+    else {{ throw }}
+}}
+if ($actual -ne '{expected_location}') {{ throw "Unexpected key check result: $actual" }}
+if (($script:trace -join ',') -ne 'register,probe,stop,unregister') {{ throw "Unexpected task lifecycle: $script:trace" }}
+"""
+    )
+    subprocess.run([str(pwsh), "-NoProfile", "-File", str(harness)], check=True, capture_output=True, text=True)
+
+
 def test_powershell_key_replacement_function_preserves_unrelated_key_layouts(tmp_path):
     pwsh = _pwsh()
     functions = _installer_functions()
