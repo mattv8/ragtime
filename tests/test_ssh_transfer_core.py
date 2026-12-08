@@ -1,8 +1,10 @@
+import asyncio
+import json
 import stat
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 from unittest.mock import patch
 
 from ragtime.core.ssh import SSHConfig
@@ -117,6 +119,10 @@ class _Client:
 
 def _config():
     return SSHConfig(host="host", user="user", password="pw")
+
+
+async def _await_result(result: Awaitable[str]) -> str:
+    return await result
 
 
 def _run(source, destination, **kwargs):
@@ -336,6 +342,67 @@ def test_invalid_config_permission_errors_and_download_cap():
     with patch("ragtime.core.ssh_transfer._create_ssh_client", return_value=_Client(source)):
         result = transfer_ssh_files(_config(), None, "/root/a", None, source_root="/root", max_file_bytes=1)
     assert result["status"] == "transfer_failed" and "maximum" in result["errors"][0]["message"]
+
+
+def test_real_inline_download_limit_has_typed_refusal():
+    from ragtime.tools.ssh_transfer import MAX_INLINE_BYTES, build_ssh_transfer_tool
+
+    config = {
+        "id": "ssh-1",
+        "name": "source",
+        "tool_type": "ssh_shell",
+        "enabled": True,
+        "connection_config": {"host": "host", "user": "user", "password": "pw", "working_directory": "/root"},
+    }
+    source = _SFTP({"/root/a": b"x" * (MAX_INLINE_BYTES + 1)})
+    with (
+        patch("ragtime.core.ssh_transfer._create_ssh_client", return_value=_Client(source)),
+        patch("ragtime.tools.ssh_transfer.content_protection_service.authorize_content"),
+    ):
+        result = json.loads(asyncio.run(_await_result(build_ssh_transfer_tool([config])(source="ssh://source/root/a", destination="inline"))))
+    assert result["status"] == "transfer_failed"
+    assert result["code"] == "result_too_large"
+    assert result["errors"] == [{"message": "File exceeds the maximum allowed size."}]
+
+    async def workspace_write(_workspace_id, _path, _content, _overwrite):
+        raise AssertionError("oversized content must not be written")
+
+    with (
+        patch("ragtime.core.ssh_transfer._create_ssh_client", return_value=_Client(source)),
+        patch("ragtime.tools.ssh_transfer.content_protection_service.authorize_content"),
+    ):
+        transfer = build_ssh_transfer_tool([config], workspace_write=workspace_write, workspace_id="w1")
+        workspace = json.loads(asyncio.run(_await_result(transfer(source="ssh://source/root/a", destination="workspace:/a"))))
+    assert workspace["code"] == "transfer_failed"
+    assert "_size_limit_exceeded" not in workspace
+
+
+def test_real_partial_copy_preserves_counts_under_output_budget():
+    from ragtime.tools.ssh_transfer import build_ssh_transfer_tool
+
+    config = {
+        "id": "ssh-1",
+        "name": "source",
+        "tool_type": "ssh_shell",
+        "enabled": True,
+        "allow_write": True,
+        "connection_config": {"host": "host", "user": "user", "password": "pw", "working_directory": "/root"},
+    }
+    names = ["b" + str(i) * 80 for i in range(3)]
+    source = _SFTP({"/root/tree/a": b"copied", **{f"/root/tree/{name}": b"x" for name in names}})
+    destination = _SFTP({f"/root/out/{name}": b"existing" for name in names})
+    clients = iter([_Client(source), _Client(destination)])
+    with (
+        patch("ragtime.core.ssh_transfer._create_ssh_client", side_effect=lambda *args, **kwargs: next(clients)),
+        patch("ragtime.tools.ssh_transfer.content_protection_service.authorize_content"),
+    ):
+        transfer = build_ssh_transfer_tool([config], max_output_chars=300)
+        text = asyncio.run(_await_result(transfer(source="ssh://source/root/tree", destination="ssh://source/root/out", recursive=True)))
+    result = json.loads(text)
+    assert len(text) <= 300
+    assert (result["status"], result["bytes_transferred"], result["files_transferred"]) == ("transfer_failed", 6, 1)
+    assert result["errors"][0] == {"path": names[0], "message": "Destination already exists."}
+    assert destination.files["/root/out/a"] == b"copied"
 
 
 def test_policy_paths_reject_before_network_and_directory_message_is_accurate():
