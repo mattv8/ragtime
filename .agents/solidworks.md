@@ -71,11 +71,9 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   asserts the order of the `pdm.*` entries), dispatch, DTOs, `Fakes.cs` and
   tests, an agent version bump, and the guidance topic with
   `tests/test_solidworks_guidance.py`; the guidance tests read operation names
-  from `OperationCatalog.cs`, so a documented operation must exist there. Bump `Version` and
-  `InformationalVersion` in `dotnet/Directory.Build.props`, the only place the
-  agent version is written; Ragtime then updates installed agents when they
-  are idle, or the wizard offers **Update agent**. Document a version only
-  when a feature has an explicit compatibility gate. A write operation also goes in
+  from `OperationCatalog.cs`, so a documented operation must exist there. The
+  version bump follows "Agent updates"; `dotnet/Directory.Build.props` is the
+  only place the agent version is written. A write operation also goes in
   `PDM_WRITE_OPERATIONS`, an admin-only one in `PDM_ADMIN_OPERATIONS`.
 - Error codes in `Wire/ErrorCodes.cs` are wire contract; guidance tables and
   tests name them. Never rename one.
@@ -162,6 +160,15 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   It reads agent versions from every `host` envelope and from `status`, and it
   updates only when the installed `x.y.z` is below the packaged one. It never
   downgrades.
+- Version bump rule: every change to the shipped Windows agent bumps `Version`
+  and `InformationalVersion` in `dotnet/Directory.Build.props` together, in the
+  same change, to a version above the last shipped `x.y.z`. This includes bug
+  fixes and packaging or dependency changes, even when the protocol is
+  unchanged. An equal version is skipped even when the package bytes or the
+  server image changed. A server-only change that leaves the shipped agent
+  unchanged needs no agent bump. Document a version only when a feature has an
+  explicit compatibility gate. Ragtime then updates installed agents when they
+  are idle, or the wizard offers **Update agent**.
 - `auto_update_host` is a per-tool setting in `connection_config`, on by
   default; a missing key counts as on. If any enabled tool on the same `host_key`
   has it off, automatic updates are off for that agent.

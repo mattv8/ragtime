@@ -1,5 +1,11 @@
 <Project>
   <PropertyGroup>
+    <!--
+      Agent version. Bump Version and InformationalVersion together in every
+      change to the shipped agent, above the last shipped x.y.z. Equal
+      versions are skipped by the updater. See .agents/solidworks.md,
+      "Agent updates".
+    -->
     <Version>0.7.0</Version>
     <InformationalVersion>0.7.0</InformationalVersion>
     <LangVersion>latest</LangVersion>
