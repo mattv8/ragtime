@@ -842,7 +842,7 @@ The schemas below list the primary fields; several tools also accept optional fi
 | `influxdb` | `{query, reason}` |
 | `odoo_shell` | `{code, reason}` |
 | `ssh_shell` | `{command, reason}` |
-| `ssh_transfer` | `{source, destination, content?, encoding?, overwrite?, recursive?, reason?, timeout?, workspace_id?}`; copies between authorized SSH connections, inline content, and workspace text files. |
+| `ssh_transfer` | `{source, destination, content?, encoding?, overwrite?, recursive?, reason?, timeout?, workspace_id?}`; copies between authorized SSH connections, inline content, and workspace text files. The MCP tool description lists visible SSH aliases and write permissions; refusals include a stable `code` and may list available endpoints. Windows PowerShell connections are not transfer endpoints. |
 | `filesystem_indexer` | `{query, max_results}` |
 | `solidworks_pdm` | `search_{tool}`: `{query, document_type}`; Chat also provides `lookup_{tool}` for exact indexed-snapshot lookup. Not listed to a caller who can also use a SolidWorks tool that links it, which offers the same index as `pdm.search` and `pdm.lookup`. |
 | `solidworks` | `solidworks_{tool}`: `{operation, arguments?, timeout?}`; call `guide`, then `describe` for the operation list ([details](#agent-operations)). |

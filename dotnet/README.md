@@ -4,8 +4,8 @@ The program is called the SolidWorks agent in Ragtime's interface and docs. Its 
 field names still say "host" (`Ragtime.SolidWorks.Host`, `ragtime-solidworks-host.exe`, `host_version`); they are unchanged.
 
 `RagtimeSolidWorks.sln` contains Core, Host, Runtime, Readers and Pdm projects in
-`src/`, and their tests in `tests/`. The agent (the Host project's executable) targets .NET Framework 4.8. Agent version: 0.4.0
-(`Directory.Build.props`, copied into `manifest.json` as `host_version`).
+`src/`, and their tests in `tests/`. The agent (the Host project's executable) targets .NET Framework 4.8. The agent
+version comes from `Directory.Build.props` and is copied into `manifest.json` as `host_version`.
 
 `Ragtime.SolidWorks.Pdm` links the agent to the SOLIDWORKS PDM client API. It uses the PDM interop types embedded
 from the compile-time NuGet reference `SolidWorks.EPDM.Interop.epdm` 32.1.0; nothing from that package is
@@ -71,3 +71,28 @@ docker run --rm -v "$PWD/dotnet":/src:ro -v "$PWD/dotnet/artifacts":/out -v ragt
 ```
 
 Then recreate the dev `ragtime` service (`docker compose -f docker/docker-compose.dev.yml up -d ragtime`) so the mount appears.
+
+## Qualifying a candidate package
+
+1. Give each candidate a unique `N.N.N` version in both version fields in `Directory.Build.props`. The automatic updater
+   accepts only this version format; for a running agent with the same version as the package, the wizard offers no
+   install button. Do not commit the candidate version. Build the zip and manifest into a separate directory with the
+   Docker command in [Development](#development), mounting that directory as `/out`.
+2. Run a dedicated qualification Ragtime instance with separate tool configuration from production. Mount the
+   candidate directory read-only if Ragtime runs in a container, and set `SOLIDWORKS_HOST_ARTIFACT_DIR` to the path
+   Ragtime sees. Configure only the target host's SolidWorks tool and turn off **Keep the agent up to date**.
+   Use a disposable host. If it also serves production, disable its production SolidWorks tool for the window:
+   Ragtime instances do not share a lock, and manual installs have no idle gate.
+   Before installing, use `status` and `documents.list` to check that a running agent is idle and no documents
+   are open. If the agent is unavailable, check for open documents and active work in the Windows SolidWorks session.
+3. Select **Install agent**, **Update agent** or **Reinstall agent** in the wizard, or use the admin
+   `POST /indexes/solidworks/tools/{tool_id}/host/install` route. Ragtime checks the package against the manifest SHA-256,
+   uploads the zip by SFTP to `%LOCALAPPDATA%\RagtimeSolidWorks\staging\host-<sha16>.zip`, and checks the hash on the
+   host. If installation fails, it attempts to restore the previous agent where possible; check the result for
+   confirmation. It attempts to remove the staged zip after success. Do not push packages through shell commands
+   or chunked base64.
+4. Check `host_version` in `status` and use `Get-FileHash` to compare the installed executable and other packaged files
+   in `%LOCALAPPDATA%\RagtimeSolidWorks\host` with the extracted package. Status does not report file hashes.
+   If the host serves production, install the production package through the same flow from an instance whose
+   artifact directory holds it. Verify the restored version and hashes before re-enabling the production tool.
+   The automatic updater won't replace a higher-version candidate with the production package.
