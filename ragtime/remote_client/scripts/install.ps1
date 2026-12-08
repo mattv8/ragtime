@@ -104,28 +104,184 @@ function Ensure-OpenSshServer {
 function Get-AuthorizedKeyPath {
     param([object]$Identity, [object]$OpenSsh)
     if (-not $OpenSsh) { Stop-Install 'Cannot determine the effective sshd AuthorizedKeysFile because sshd.exe is unavailable.' }
-    $probe = Invoke-OpenSshConfigurationProbe $OpenSsh @('-T', '-C', "user=$($Identity.Name),host=$env:COMPUTERNAME,addr=127.0.0.1")
-    $effectiveConfiguration = $probe.Output
-    if (-not $probe.Succeeded -or $effectiveConfiguration.Count -eq 0) {
-        if (Test-Elevated) { Stop-Install 'Cannot determine the effective sshd AuthorizedKeysFile. Refusing to select a key path.' }
-        return Get-NonElevatedAuthorizedKeyPath $Identity ([Security.Principal.WindowsIdentity]::GetCurrent())
-    }
-    $profileKey = [IO.Path]::GetFullPath((Join-Path $Identity.Profile '.ssh\authorized_keys'))
-    $adminKey = [IO.Path]::GetFullPath((Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'))
-    foreach ($line in $effectiveConfiguration) {
-        if ($line -notmatch '^authorizedkeysfile\s+(.+)$') { continue }
-        foreach ($configuredPath in $Matches[1].Split(' ', [StringSplitOptions]::RemoveEmptyEntries)) {
-            $candidate = $configuredPath.Replace('/', '\\').Replace('__PROGRAMDATA__', $env:ProgramData)
-            if (-not [IO.Path]::IsPathRooted($candidate)) { $candidate = Join-Path $Identity.Profile $candidate }
-            try { $candidate = [IO.Path]::GetFullPath($candidate) } catch { continue }
-            if ($candidate -eq $adminKey) {
-                if (-not (Test-Elevated)) { Stop-Install 'The effective sshd rule uses administrators_authorized_keys. Re-run elevated to write that protected file.' }
-                return $adminKey
+    $elevated = Test-Elevated
+    $callerSid = if ($elevated) { Get-CurrentUserSid }
+    $differentAccount = $elevated -and $Identity.Sid -ne $callerSid
+    if ($differentAccount -and $callerSid -ne 'S-1-5-18') {
+        # A non-SYSTEM process cannot reliably evaluate Match Group for a different account.
+        $location = Invoke-SystemAuthorizedKeyProbe $Identity $OpenSsh
+    } else {
+        if ($differentAccount) {
+            $OpenSsh = [pscustomobject]@{ Path = (Get-InboxOpenSshServicePath $OpenSsh) }
+            if (-not (Test-AccountOnlyOpenSshConfiguration)) {
+                Stop-Install 'Automatic cross-account pairing cannot verify sshd_config with Include or connection-dependent Match rules.'
             }
-            if ($candidate -eq $profileKey) { return $profileKey }
         }
+        $connection = "user=$(Get-OpenSshProbeUser $Identity.Name),host=$env:COMPUTERNAME,addr=127.0.0.1"
+        $probe = Invoke-OpenSshConfigurationProbe $OpenSsh @('-T', '-C', $connection)
+        if (-not $probe.Succeeded -or $probe.Output.Count -eq 0) {
+            if ($elevated) { Stop-Install 'Cannot determine the effective sshd AuthorizedKeysFile. Refusing to select a key path.' }
+            return Get-NonElevatedAuthorizedKeyPath $Identity ([Security.Principal.WindowsIdentity]::GetCurrent())
+        }
+        $location = Get-SupportedAuthorizedKeyLocation $Identity $probe.Output -RequireSingleEntry:$differentAccount
+    }
+    if ($location -eq 'administrators') {
+        if (-not $elevated) { Stop-Install 'The effective sshd rule uses administrators_authorized_keys. Re-run elevated to write that protected file.' }
+        $path = [IO.Path]::GetFullPath((Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'))
+        if ($differentAccount) { Assert-ProtectedAdministratorKeyPath $path }
+        return $path
+    }
+    if ($location -eq 'profile') {
+        if ($differentAccount) { Stop-Install 'This account uses a profile-owned AuthorizedKeysFile. Run the installer as the target account to write that file.' }
+        return [IO.Path]::GetFullPath((Join-Path $Identity.Profile '.ssh\authorized_keys'))
     }
     Stop-Install 'The effective sshd AuthorizedKeysFile is not a supported target profile or administrators key path.'
+}
+function Get-CurrentUserSid { return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+function Get-OpenSshProbeUser([string]$Name) {
+    $localPrefix = "$env:COMPUTERNAME\"
+    if ($env:COMPUTERNAME -and $Name.StartsWith($localPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        $Name = $Name.Substring($localPrefix.Length)
+    }
+    return $Name.ToLowerInvariant()
+}
+function Assert-ProtectedAdministratorKeyPath([string]$Path) {
+    $commonData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+    if (-not [string]::Equals($env:ProgramData, $commonData, [StringComparison]::OrdinalIgnoreCase)) { Stop-Install 'The installer and Windows disagree on the ProgramData location.' }
+    Assert-NoReparseAncestors $Path
+    $directory = Split-Path -Parent $Path
+    $trusted = @('S-1-5-18', 'S-1-5-32-544')
+    $replacementRights = [Security.AccessControl.FileSystemRights]::Delete -bor
+        [Security.AccessControl.FileSystemRights]::ChangePermissions -bor [Security.AccessControl.FileSystemRights]::TakeOwnership -bor
+        [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles
+    $entry = if (Test-Path -LiteralPath $Path) { $Path } else { $directory }
+    while ($entry) {
+        $rights = $replacementRights
+        if ($entry -in @($directory, $Path)) { $rights = $rights -bor [Security.AccessControl.FileSystemRights]::Write }
+        $acl = Get-Acl -LiteralPath $entry -ErrorAction Stop
+        $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        $trustedInstaller = 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+        if ($owner -notin $trusted -and $owner -ne $trustedInstaller) {
+            Stop-Install "The OpenSSH administrator key path has an untrusted owner: $entry"
+        }
+        foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            $appliesToEntry = ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0
+            $appliesToNewKey = $entry -eq $directory -and ($rule.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ObjectInherit)
+            if ($rule.AccessControlType -eq 'Allow' -and ($appliesToEntry -or $appliesToNewKey) -and
+                $rule.IdentityReference.Value -notin $trusted -and $rule.IdentityReference.Value -ne $trustedInstaller -and ($rule.FileSystemRights -band $rights)) {
+                Stop-Install "The OpenSSH administrator key path is writable by other accounts: $entry"
+            }
+        }
+        $entry = Split-Path -Parent $entry
+    }
+}
+function Get-SupportedAuthorizedKeyLocation([object]$Identity, [string[]]$EffectiveConfiguration, [switch]$RequireSingleEntry) {
+    $profileKey = [IO.Path]::GetFullPath((Join-Path $Identity.Profile '.ssh\authorized_keys'))
+    $adminKey = [IO.Path]::GetFullPath((Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'))
+    foreach ($line in $EffectiveConfiguration) {
+        # OpenSSH does not preserve quotes in -T output, so spaces can make the policy ambiguous.
+        if ($RequireSingleEntry) {
+            if ($line -notmatch '^authorizedkeysfile (.*)$') { continue }
+            $configuredPaths = $Matches[1]
+            if ($configuredPaths -notmatch '^\S+\z') { return 'unsupported' }
+        } else {
+            if ($line -notmatch '^authorizedkeysfile\s+(.+)$') { continue }
+            $configuredPaths = $Matches[1].Trim()
+        }
+        foreach ($configuredPath in $configuredPaths.Split(' ', [StringSplitOptions]::RemoveEmptyEntries)) {
+            $candidate = $configuredPath.Replace('/', [string][IO.Path]::DirectorySeparatorChar).Replace('__PROGRAMDATA__', $env:ProgramData)
+            if (-not [IO.Path]::IsPathRooted($candidate)) { $candidate = Join-Path $Identity.Profile $candidate }
+            try { $candidate = [IO.Path]::GetFullPath($candidate) } catch { continue }
+            if ([string]::Equals($candidate, $adminKey, [StringComparison]::OrdinalIgnoreCase)) { return 'administrators' }
+            if ([string]::Equals($candidate, $profileKey, [StringComparison]::OrdinalIgnoreCase)) { return 'profile' }
+        }
+    }
+    return 'unsupported'
+}
+function Get-InboxOpenSshServicePath([object]$OpenSsh) {
+    $sshdPath = Join-Path ([Environment]::SystemDirectory) 'OpenSSH\sshd.exe'
+    $service = Get-CimInstance Win32_Service -Filter "Name = 'sshd'" -ErrorAction Stop
+    $defaultCommand = [string]::Equals($service.PathName, $sshdPath, [StringComparison]::OrdinalIgnoreCase) -or
+        [string]::Equals($service.PathName, "`"$sshdPath`"", [StringComparison]::OrdinalIgnoreCase)
+    if ($service.StartName -ne 'LocalSystem' -or -not $defaultCommand -or
+        -not [string]::Equals($OpenSsh.Path, $sshdPath, [StringComparison]::OrdinalIgnoreCase)) {
+        Stop-Install 'Automatic cross-account OpenSSH configuration checks require the built-in sshd service running as LocalSystem with its default command.'
+    }
+    Assert-NoReparseAncestors $sshdPath
+    if (-not (Test-Path -LiteralPath $sshdPath -PathType Leaf)) { Stop-Install "Missing built-in OpenSSH executable: $sshdPath" }
+    return $sshdPath
+}
+function Test-AccountOnlyOpenSshConfiguration {
+    $configPath = Join-Path $env:ProgramData 'ssh\sshd_config'
+    if (Test-Path -LiteralPath $configPath) {
+        foreach ($line in Get-Content -LiteralPath $configPath) {
+            if ($line -match '^\s*Include(?:\s|=|$)' -or ($line -match '^\s*Match(?:\s|=|$)' -and $line -notmatch '^\s*Match\s+(?:All|(?:User|Group)\s+\S+)\s*(?:#.*)?$')) {
+                return $false
+            }
+        }
+    }
+    return $true
+}
+function Invoke-SystemAuthorizedKeyProbe([object]$Identity, [object]$OpenSsh) {
+    $sshdPath = Get-InboxOpenSshServicePath $OpenSsh
+    $systemDirectory = [Environment]::SystemDirectory
+    $powerShellPath = Join-Path $systemDirectory 'WindowsPowerShell\v1.0\powershell.exe'
+    Assert-NoReparseAncestors $powerShellPath
+    if (-not (Test-Path -LiteralPath $powerShellPath -PathType Leaf)) { Stop-Install "Missing Windows PowerShell executable: $powerShellPath" }
+    if ($Identity.Name -match '[,"\x00-\x1f]') { Stop-Install 'The target name cannot be passed to the OpenSSH configuration check.' }
+    $results = @{ failed = 40; profile = 41; administrators = 42; unsupported = 43; connectionRules = 44 }
+    $data = @{ Path = $sshdPath; Name = (Get-OpenSshProbeUser $Identity.Name); Profile = $Identity.Profile; Results = $results } | ConvertTo-Json -Compress
+    $encodedData = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($data))
+    # Use the result code for key-file selection so SYSTEM never reads or writes a generated file.
+    $command = @'
+$ErrorActionPreference = 'Stop'
+$inputData = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__PROBE_DATA__')) | ConvertFrom-Json
+if (-not (Test-AccountOnlyOpenSshConfiguration)) { exit $inputData.Results.connectionRules }
+$connection = "user=$($inputData.Name),host=$env:COMPUTERNAME,addr=127.0.0.1"
+$probe = Invoke-OpenSshConfigurationProbe $inputData @('-T', '-C', $connection)
+if (-not $probe.Succeeded -or $probe.Output.Count -eq 0) { exit $inputData.Results.failed }
+$location = Get-SupportedAuthorizedKeyLocation $inputData $probe.Output -RequireSingleEntry
+exit $inputData.Results.$location
+'@
+    $command = "function Invoke-OpenSshConfigurationProbe { ${function:Invoke-OpenSshConfigurationProbe} }`n" +
+        "function Get-SupportedAuthorizedKeyLocation { ${function:Get-SupportedAuthorizedKeyLocation} }`n" +
+        "function Test-AccountOnlyOpenSshConfiguration { ${function:Test-AccountOnlyOpenSshConfiguration} }`n" +
+        $command.Replace('__PROBE_DATA__', $encodedData)
+    $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $action = New-ScheduledTaskAction -Execute $powerShellPath -Argument "-NoProfile -NonInteractive -EncodedCommand $encodedCommand" -WorkingDirectory $systemDirectory
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -DeleteExpiredTaskAfter (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $pendingResults = @(0x41300, 0x41301, 0x41303, 0x41325)
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        $taskName = "RagtimeRemoteKeyProbe-$([guid]::NewGuid().ToString('N'))"
+        $startTime = (Get-Date).AddSeconds(10)
+        $trigger = New-ScheduledTaskTrigger -Once -At $startTime
+        $trigger.EndBoundary = $startTime.AddMinutes(1).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -User 'SYSTEM' -RunLevel Highest -ErrorAction Stop | Out-Null
+        try {
+            if ((Get-Date) -ge $startTime) { continue }
+            $elapsed = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                if ((Get-ScheduledTask -TaskName $taskName -ErrorAction Stop).State -eq 'Ready') {
+                    $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction Stop
+                    if ($info.LastRunTime -ge $startTime.AddSeconds(-1) -and $info.LastTaskResult -notin $pendingResults) {
+                        if ($info.LastTaskResult -eq $results.administrators) { return 'administrators' }
+                        if ($info.LastTaskResult -eq $results.profile) { return 'profile' }
+                        if ($info.LastTaskResult -eq $results.unsupported) { return 'unsupported' }
+                        if ($info.LastTaskResult -eq $results.connectionRules) {
+                            Stop-Install 'Automatic cross-account pairing cannot verify sshd_config with Include or connection-dependent Match rules.'
+                        }
+                        Stop-Install "The OpenSSH configuration check as LocalSystem failed (task result $($info.LastTaskResult))."
+                    }
+                }
+                Start-Sleep -Milliseconds 200
+            } while ($elapsed.Elapsed.TotalSeconds -lt 30)
+            Stop-Install 'The OpenSSH configuration check as LocalSystem timed out.'
+        } finally {
+            Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+        }
+    }
+    Stop-Install 'Task Scheduler did not register the OpenSSH configuration check before its scheduled start.'
 }
 function Test-Elevated { return ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
 function Test-AdministratorMembership([object]$Identity) {
