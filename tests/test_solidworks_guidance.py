@@ -787,8 +787,7 @@ class ScriptsAndOverviewTests(unittest.TestCase):
 
     def test_verified_copy_helper_is_optional_and_task_neutral(self) -> None:
         text = _topic_text("scripts")
-        for phrase in ("OpenVerifiedCopy", "design revisions", "variants", "repair", "read-only",
-                       "new-model", "unrelated", "top document", "assembl"):
+        for phrase in ("OpenVerifiedCopy", "design revisions", "variants", "repair", "read-only", "new-model", "unrelated", "top document", "assembl"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
 
