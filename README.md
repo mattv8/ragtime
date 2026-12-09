@@ -842,7 +842,7 @@ The schemas below list the primary fields; several tools also accept optional fi
 | `influxdb` | `{query, reason}` |
 | `odoo_shell` | `{code, reason}` |
 | `ssh_shell` | `{command, reason}` |
-| `ssh_transfer` | `{source, destination, content?, encoding?, overwrite?, recursive?, reason?, timeout?, workspace_id?}`; copies between authorized SSH connections, inline content, and workspace text files. |
+| `ssh_transfer` | `{source, destination, content?, encoding?, overwrite?, recursive?, reason?, timeout?, workspace_id?}`; copies between authorized SSH connections, inline content, and workspace text files. The MCP tool description lists visible SSH aliases and write permissions; refusals include a stable `code` and may list available endpoints. Windows PowerShell connections are not transfer endpoints. |
 | `filesystem_indexer` | `{query, max_results}` |
 | `solidworks_pdm` | `search_{tool}`: `{query, document_type}`; Chat also provides `lookup_{tool}` for exact indexed-snapshot lookup. Not listed to a caller who can also use a SolidWorks tool that links it, which offers the same index as `pdm.search` and `pdm.lookup`. |
 | `solidworks` | `solidworks_{tool}`: `{operation, arguments?, timeout?}`; call `guide`, then `describe` for the operation list ([details](#agent-operations)). |
@@ -850,6 +850,7 @@ The schemas below list the primary fields; several tools also accept optional fi
 | `schema_search` | `{prompt, limit}` |
 | `git_history` | `{action, ...}` |
 | `read_skill` | `{uri}`; listed when instruction skills are attached to the caller's tools or routes. |
+| `propose_skill` | `{tool, name}` for a new skill or `{skill_uri}` for a revision, plus `{description, content, reason}`; listed when the request has a verified Ragtime user and the caller can use the general tools. Stores a proposal for an admin to review. |
 
 #### Agent guidance and instruction skills
 
@@ -869,6 +870,8 @@ How agents receive them:
 - **Other skills** are listed and loaded with `read_skill` or `resources/read` when relevant.
 
 Default-route skills reach only callers that can use the general tool catalog. Workspace-only development credentials (`rtdev_`) do not receive them, and neither do sign-ins outside the default route's allowed group. They are served only on the HTTP `/mcp` endpoint, not on the stdio server.
+
+An agent that acts for a verified Ragtime user can propose skills with `propose_skill`, over MCP or in the in-app chat. Over MCP, the caller must also be able to use the general tools, whichever sign-in gave that access. Workspace-only development credentials and anonymous callers do not get the tool, and neither does a shared chat visitor who is not signed in. The tool proposes a new skill for a tool, or a revision of one of that tool's admin skills. Nothing is active until an admin publishes the proposal. Until then, no caller receives the proposed text as a skill. The proposed text does appear in the tool activity of the conversation that proposed it, as with any tool call, so other members of a shared conversation can see it there. Admins review proposals in the tool's **Skills** dialog under **Proposed**, opened from the tool card's menu or its **N proposed** badge. They can publish a proposal as written, edit it first, or reject it. Built-in skills and route skills cannot be targeted. Each tool holds at most 20 proposals waiting for review, each user can send 10 proposals in 24 hours, and text identical to a pending or rejected proposal for the same tool is refused.
 
 #### MCP Server Setup
 

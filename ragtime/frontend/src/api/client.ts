@@ -36,6 +36,9 @@ import type {
   InstructionSkillSummary,
   CreateInstructionSkillRequest,
   UpdateInstructionSkillRequest,
+  InstructionSkillProposal,
+  PublishInstructionSkillProposalRequest,
+  PublishedInstructionSkillProposal,
   ReorderToolsRequest,
   ExportToolConfigRequest,
   ImportToolConfigRequest,
@@ -2543,6 +2546,41 @@ export const api = {
   async getInstructionSkillSummary(): Promise<InstructionSkillSummary> {
     const response = await apiFetch(`${API_BASE}/skills/summary`);
     return handleResponse<InstructionSkillSummary>(response);
+  },
+
+  /** Pending proposals for a tool; the server omits published and rejected ones. */
+  async listInstructionSkillProposals(toolId: string): Promise<InstructionSkillProposal[]> {
+    const response = await apiFetch(
+      `${API_BASE}/tools/${encodeURIComponent(toolId)}/skill-proposals`,
+    );
+    return handleResponse<InstructionSkillProposal[]>(response);
+  },
+
+  async publishInstructionSkillProposal(
+    toolId: string,
+    proposalId: string,
+    overrides: PublishInstructionSkillProposalRequest = {},
+  ): Promise<PublishedInstructionSkillProposal> {
+    const response = await apiFetch(
+      `${API_BASE}/tools/${encodeURIComponent(toolId)}/skill-proposals/${encodeURIComponent(proposalId)}/publish`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(overrides),
+      },
+    );
+    return handleResponse<PublishedInstructionSkillProposal>(response);
+  },
+
+  async rejectInstructionSkillProposal(
+    toolId: string,
+    proposalId: string,
+  ): Promise<InstructionSkillProposal> {
+    const response = await apiFetch(
+      `${API_BASE}/tools/${encodeURIComponent(toolId)}/skill-proposals/${encodeURIComponent(proposalId)}/reject`,
+      { method: 'POST' },
+    );
+    return handleResponse<InstructionSkillProposal>(response);
   },
 
   /**

@@ -6,12 +6,35 @@ import type { BuiltinInstructionSkill } from '@/utils/instructionSkills';
 const mocks = vi.hoisted(() => ({
   listInstructionSkills: vi.fn(),
   listBuiltinInstructionSkills: vi.fn(),
+  listInstructionSkillProposals: vi.fn(),
+  publishInstructionSkillProposal: vi.fn(),
+  rejectInstructionSkillProposal: vi.fn(),
   createInstructionSkill: vi.fn(),
   updateInstructionSkill: vi.fn(),
   deleteInstructionSkill: vi.fn(),
   reorderInstructionSkills: vi.fn(),
 }));
 vi.mock('@/api', () => ({ api: mocks }));
+vi.mock('./InstructionSkillProposalReview', () => ({
+  default: ({
+    proposal,
+    currentSkill,
+    error,
+  }: {
+    proposal: { name: string };
+    currentSkill: { id: string } | null;
+    error?: string;
+  }) => (
+    <div data-testid="proposal-review">
+      {proposal.name}:{currentSkill?.id ?? 'none'}
+      {error && (
+        <div id="instruction-proposal-error" role="alert">
+          {error}
+        </div>
+      )}
+    </div>
+  ),
+}));
 
 const owner = { kind: 'tool' as const, id: 'tool-1' };
 const skill = {
@@ -28,12 +51,33 @@ const skill = {
   created_at: '',
   updated_at: '',
 };
+const proposal = {
+  id: 'proposal-1',
+  tool_id: 'tool-1',
+  kind: 'new' as const,
+  status: 'pending' as const,
+  name: 'proposed',
+  description: 'Proposed description',
+  content: 'Proposed content',
+  reason: 'Useful',
+  source: 'chat' as const,
+  source_route: null,
+  proposed_by_id: null,
+  proposed_by_name: 'Agent',
+  target_skill_id: null,
+  target_changed: false,
+  reviewed_by_name: null,
+  reviewed_at: null,
+  published_skill_id: null,
+  created_at: '',
+};
 
 afterEach(cleanup);
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.listInstructionSkills.mockResolvedValue([skill]);
   mocks.listBuiltinInstructionSkills.mockResolvedValue([]);
+  mocks.listInstructionSkillProposals.mockResolvedValue([]);
 });
 
 const essentials = (overrides: Partial<BuiltinInstructionSkill> = {}): BuiltinInstructionSkill => ({
@@ -59,6 +103,524 @@ const renderDialog = (skills: BuiltinInstructionSkill[] = [], onClose = vi.fn())
   return render(<InstructionSkillsDialog open owner={owner} ownerName="Tool" onClose={onClose} />);
 };
 const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
+describe('proposal review', () => {
+  it('lists proposals only for tools and hides an empty section', async () => {
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal]);
+    const view = renderDialog();
+    expect(await screen.findByRole('button', { name: /Proposed \(1\)/ })).toBeTruthy();
+    expect(mocks.listInstructionSkillProposals).toHaveBeenCalledWith(owner.id);
+    view.unmount();
+    mocks.listInstructionSkillProposals.mockClear();
+    render(
+      <InstructionSkillsDialog
+        open
+        owner={{ kind: 'route', id: 'route' }}
+        ownerName="Route"
+        onClose={vi.fn()}
+      />,
+    );
+    await screen.findByLabelText('Description');
+    expect(mocks.listInstructionSkillProposals).not.toHaveBeenCalled();
+    expect(document.getElementById('instruction-skills-proposals')).toBeNull();
+  });
+
+  it('keeps the skill editor usable while proposal loading fails and retries', async () => {
+    mocks.listInstructionSkillProposals
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([proposal]);
+    renderDialog();
+    await waitFor(() =>
+      expect(document.getElementById('instruction-skills-proposals-error')).toBeTruthy(),
+    );
+    expect(screen.getByLabelText('Description')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('button', { name: /Proposed \(1\)/ })).toBeTruthy();
+  });
+
+  it('shows proposal loading while the skills editor remains usable', async () => {
+    let resolve!: (items: (typeof proposal)[]) => void;
+    mocks.listInstructionSkillProposals.mockReturnValue(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+    renderDialog();
+    await screen.findByLabelText('Description');
+    expect(document.getElementById('instruction-skills-proposals-loading')?.textContent).toBe(
+      'Loading proposals…',
+    );
+    expect(
+      (document.getElementById('instruction-skills-proposals-toggle') as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    await act(async () => resolve([]));
+    expect(document.getElementById('instruction-skills-proposals')).toBeNull();
+  });
+
+  it('reviews and publishes a proposal without overrides', async () => {
+    const saved = { ...skill, id: 'new', name: proposal.name };
+    const changed = vi.fn();
+    const proposalsChanged = vi.fn();
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal]);
+    mocks.publishInstructionSkillProposal.mockResolvedValue({ skill: saved, proposal });
+    render(
+      <InstructionSkillsDialog
+        open
+        owner={owner}
+        ownerName="Tool"
+        onClose={vi.fn()}
+        onSkillsChanged={changed}
+        onProposalsChanged={proposalsChanged}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    expect((await screen.findByTestId('proposal-review')).textContent).toContain('proposed:none');
+    expect(
+      document.getElementById('instruction-skills-dialog')?.hasAttribute('data-proposal-review'),
+    ).toBe(true);
+    expect(document.getElementById('instruction-proposal-reject')).toBeTruthy();
+    expect(document.getElementById('instruction-proposal-edit')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await waitFor(() =>
+      expect(mocks.publishInstructionSkillProposal).toHaveBeenCalledWith('tool-1', proposal.id),
+    );
+    await waitFor(() => expect(changed).toHaveBeenCalledWith([skill, saved]));
+    expect(proposalsChanged).toHaveBeenLastCalledWith(0);
+    expect(screen.getByText('Skill published')).toBeTruthy();
+  });
+
+  it('edits a new proposal and publishes edited fields atomically', async () => {
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal]);
+    mocks.publishInstructionSkillProposal.mockResolvedValue({
+      skill: { ...skill, id: 'new' },
+      proposal,
+    });
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit first' }));
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('proposed');
+    expect(screen.getByText(/From a proposal by Agent/)).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'Edited' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await waitFor(() =>
+      expect(mocks.publishInstructionSkillProposal).toHaveBeenCalledWith('tool-1', proposal.id, {
+        name: 'proposed',
+        description: 'Edited',
+        content: 'Proposed content',
+        mode: 'on_demand',
+        enabled: true,
+      }),
+    );
+    expect(mocks.createInstructionSkill).not.toHaveBeenCalled();
+  });
+
+  it('returns a discarded proposal draft to review', async () => {
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal]);
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit first' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard and continue' }));
+    expect(await screen.findByTestId('proposal-review')).toBeTruthy();
+  });
+
+  it('reviews revisions against the current skill and protects dirty navigation', async () => {
+    const revision = {
+      ...proposal,
+      kind: 'revision' as const,
+      target_skill_id: skill.id,
+      name: skill.name,
+    };
+    mocks.listInstructionSkillProposals.mockResolvedValue([revision]);
+    renderDialog();
+    fireEvent.change(await screen.findByLabelText('Description'), { target: { value: 'Changed' } });
+    fireEvent.click(await screen.findByRole('button', { name: /first Revision Agent/i }));
+    expect(screen.getByRole('alertdialog')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Discard and continue' }));
+    expect((await screen.findByTestId('proposal-review')).textContent).toContain('first:one');
+    fireEvent.click(screen.getByRole('button', { name: 'Edit first' }));
+    expect((screen.getByLabelText('Description') as HTMLTextAreaElement).value).toBe(
+      'Proposed description',
+    );
+    expect(document.getElementById('instruction-skill-delete')).toBeNull();
+    expect(document.getElementById('instruction-skill-proposal-discard')).toBeTruthy();
+  });
+
+  it('selects a proposal when there are no skills', async () => {
+    mocks.listInstructionSkills.mockResolvedValue([]);
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal]);
+    renderDialog();
+    expect((await screen.findByTestId('proposal-review')).textContent).toContain('proposed:none');
+    expect(screen.getByText('No skills yet.')).toBeTruthy();
+  });
+
+  it('selects the first proposal when opened from its badge', async () => {
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal]);
+    render(
+      <InstructionSkillsDialog
+        open
+        owner={owner}
+        ownerName="Tool"
+        onClose={vi.fn()}
+        initialProposalFocus
+      />,
+    );
+    await screen.findByTestId('proposal-review');
+    await waitFor(() =>
+      expect(document.activeElement?.hasAttribute('data-instruction-proposal-select')).toBe(true),
+    );
+  });
+
+  it('disables publication for duplicate names and unchanged revisions', async () => {
+    mocks.listInstructionSkillProposals.mockResolvedValue([{ ...proposal, name: skill.name }]);
+    const view = renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /first New Agent/i }));
+    expect(screen.getByText('A skill with this name already exists')).toBeTruthy();
+    expect(
+      (screen.getByRole('button', { name: 'Publish skill' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    view.unmount();
+    mocks.listInstructionSkillProposals.mockResolvedValue([
+      {
+        ...proposal,
+        kind: 'revision',
+        name: skill.name,
+        target_skill_id: skill.id,
+        description: skill.description,
+        content: skill.content,
+      },
+    ]);
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /first Revision Agent/i }));
+    expect(screen.queryByText('Same as the current skill. Publishing changes nothing.')).toBeNull();
+    expect(
+      (screen.getByRole('button', { name: 'Publish skill' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it('disables new proposals at the skill limit', async () => {
+    mocks.listInstructionSkills.mockResolvedValue(
+      Array.from({ length: 50 }, (_, index) => ({
+        ...skill,
+        id: `skill-${index}`,
+        name: `skill-${index}`,
+      })),
+    );
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal]);
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    expect(
+      (screen.getByRole('button', { name: 'Publish skill' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    const edit = screen.getByRole('button', { name: 'Edit first' }) as HTMLButtonElement;
+    expect(edit.disabled).toBe(true);
+    expect(edit.title).toBe('Limit of 50 skills reached');
+  });
+
+  it('maps name conflicts returned by the server', async () => {
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal]);
+    mocks.publishInstructionSkillProposal.mockRejectedValue(
+      Object.assign(new Error('Instruction skill name already exists'), { status: 409 }),
+    );
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await waitFor(() => expect(document.activeElement?.id).toBe('instruction-proposal-edit'));
+  });
+
+  it('shows a name conflict under the name field when editing first', async () => {
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal]);
+    mocks.publishInstructionSkillProposal.mockRejectedValue(
+      Object.assign(new Error('Instruction skill name already exists'), { status: 409 }),
+    );
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit first' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await waitFor(() =>
+      expect(document.getElementById('instruction-skill-name-error')?.textContent).toBe(
+        'A skill named `proposed` already exists on this tool.',
+      ),
+    );
+    expect(document.getElementById('instruction-skill-error')).toBeNull();
+  });
+
+  it('only points the proposed toggle to a rendered list', async () => {
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal]);
+    renderDialog();
+    const toggle = await screen.findByRole('button', { name: /Proposed \(1\)/ });
+    expect(toggle.getAttribute('aria-controls')).toBe('instruction-proposal-list');
+    fireEvent.click(toggle);
+    expect(toggle.hasAttribute('aria-controls')).toBe(false);
+  });
+
+  it('reloads proposals after an already-reviewed refusal', async () => {
+    mocks.listInstructionSkillProposals.mockResolvedValueOnce([proposal]).mockResolvedValueOnce([]);
+    mocks.publishInstructionSkillProposal.mockRejectedValue(
+      Object.assign(new Error('Proposal was already reviewed'), { status: 409 }),
+    );
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await waitFor(() => expect(mocks.listInstructionSkillProposals).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(document.getElementById('instruction-proposal-error')?.textContent).toBe(
+        'Someone already reviewed this proposal.',
+      ),
+    );
+    await waitFor(() =>
+      expect(document.activeElement?.hasAttribute('data-instruction-skill-select')).toBe(true),
+    );
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('first');
+    expect(document.querySelectorAll('#instruction-proposal-error')).toHaveLength(1);
+  });
+
+  it('reloads skills before selecting after another admin publishes the only proposal', async () => {
+    let resolveSkills!: (items: (typeof skill)[]) => void;
+    mocks.listInstructionSkills.mockResolvedValueOnce([]).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveSkills = resolve;
+      }),
+    );
+    mocks.listInstructionSkillProposals.mockResolvedValueOnce([proposal]).mockResolvedValueOnce([]);
+    mocks.publishInstructionSkillProposal.mockRejectedValue(
+      Object.assign(new Error('Proposal was already reviewed'), { status: 409 }),
+    );
+    const changed = vi.fn();
+    render(
+      <InstructionSkillsDialog
+        open
+        owner={owner}
+        ownerName="Tool"
+        onClose={vi.fn()}
+        onSkillsChanged={changed}
+      />,
+    );
+    await screen.findByTestId('proposal-review');
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await waitFor(() => expect(mocks.listInstructionSkillProposals).toHaveBeenCalledTimes(2));
+    expect(changed).not.toHaveBeenCalled();
+    await act(async () => resolveSkills([skill]));
+    await waitFor(() => expect(changed).toHaveBeenCalledWith([skill]));
+    await waitFor(() =>
+      expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('first'),
+    );
+    await waitFor(() =>
+      expect(document.activeElement?.hasAttribute('data-instruction-skill-select')).toBe(true),
+    );
+  });
+
+  it('keeps the prior skills and shows the load error if conflict refresh fails', async () => {
+    mocks.listInstructionSkills
+      .mockResolvedValueOnce([skill])
+      .mockRejectedValueOnce(new Error('Offline'));
+    mocks.listInstructionSkillProposals.mockResolvedValueOnce([proposal]).mockResolvedValueOnce([]);
+    mocks.publishInstructionSkillProposal.mockRejectedValue(
+      Object.assign(new Error('Proposal was already reviewed'), { status: 409 }),
+    );
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await waitFor(() =>
+      expect(document.getElementById('instruction-skills-load-error')?.textContent).toContain(
+        'Offline',
+      ),
+    );
+    expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('first');
+    await waitFor(() =>
+      expect((screen.getByLabelText('Enable skill first') as HTMLInputElement).disabled).toBe(
+        false,
+      ),
+    );
+  });
+
+  it('keeps skill toggle and save disabled until the conflict refresh settles', async () => {
+    const revision = {
+      ...proposal,
+      kind: 'revision' as const,
+      name: skill.name,
+      target_skill_id: skill.id,
+    };
+    let resolveProposals!: (items: (typeof revision)[]) => void;
+    mocks.listInstructionSkillProposals.mockResolvedValueOnce([revision]).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveProposals = resolve;
+      }),
+    );
+    mocks.publishInstructionSkillProposal.mockRejectedValue(
+      Object.assign(new Error('Proposal was already reviewed'), { status: 409 }),
+    );
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /first Revision Agent/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit first' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await waitFor(() => expect(mocks.listInstructionSkillProposals).toHaveBeenCalledTimes(2));
+    const toggle = screen.getByLabelText('Enable skill first') as HTMLInputElement;
+    const save = screen.getByRole('button', { name: 'Publish skill' }) as HTMLButtonElement;
+    expect(toggle.disabled).toBe(true);
+    expect(save.disabled).toBe(true);
+    await act(async () => resolveProposals([revision]));
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(save.disabled).toBe(false);
+  });
+
+  it('releases busy after a proposal refresh failure', async () => {
+    mocks.listInstructionSkillProposals
+      .mockResolvedValueOnce([proposal])
+      .mockRejectedValueOnce(new Error('Offline'));
+    mocks.publishInstructionSkillProposal.mockRejectedValue(
+      Object.assign(new Error('Proposal was already reviewed'), { status: 409 }),
+    );
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await waitFor(() =>
+      expect(document.getElementById('instruction-skills-proposals-error')).toBeTruthy(),
+    );
+    await waitFor(() =>
+      expect((screen.getByLabelText('Enable skill first') as HTMLInputElement).disabled).toBe(
+        false,
+      ),
+    );
+  });
+
+  it('clears an earlier publish error after rejecting the proposal', async () => {
+    const next = { ...proposal, id: 'proposal-2', name: 'another' };
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal, next]);
+    mocks.publishInstructionSkillProposal.mockRejectedValue(new Error('Publish failed'));
+    mocks.rejectInstructionSkillProposal.mockResolvedValue(proposal);
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await screen.findByText('Publish failed');
+    const reject = screen.getByRole('button', { name: 'Reject' });
+    fireEvent.click(reject);
+    await waitFor(() => expect(reject.textContent).toBe('Confirm?'), { timeout: 4000 });
+    fireEvent.click(reject);
+    await waitFor(() => expect(screen.queryByText('Publish failed')).toBeNull());
+    expect((await screen.findByTestId('proposal-review')).textContent).toContain('another:none');
+  });
+
+  it('keeps a missing edited proposal in publish-only mode after a refusal', async () => {
+    mocks.listInstructionSkillProposals.mockResolvedValueOnce([proposal]).mockResolvedValueOnce([]);
+    mocks.publishInstructionSkillProposal.mockRejectedValue(
+      Object.assign(new Error('Proposal was already reviewed'), { status: 409 }),
+    );
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit first' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await waitFor(() => expect(mocks.listInstructionSkillProposals).toHaveBeenCalledTimes(2));
+    const save = await screen.findByRole('button', { name: 'Publish skill' });
+    await waitFor(() => expect((save as HTMLButtonElement).disabled).toBe(true));
+    expect(
+      screen.getByText('This proposal was already reviewed. Discard to continue.'),
+    ).toBeTruthy();
+    expect(document.querySelectorAll('#instruction-proposal-error')).toHaveLength(1);
+    fireEvent.click(save);
+    expect(mocks.createInstructionSkill).not.toHaveBeenCalled();
+    expect(mocks.updateInstructionSkill).not.toHaveBeenCalled();
+    expect(mocks.publishInstructionSkillProposal).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard and continue' }));
+    expect(screen.getByLabelText('Description')).toBeTruthy();
+  });
+
+  it('publishes revision edits with only the explicit override fields', async () => {
+    const revision = {
+      ...proposal,
+      kind: 'revision' as const,
+      target_skill_id: skill.id,
+      name: skill.name,
+    };
+    mocks.listInstructionSkillProposals.mockResolvedValue([revision]);
+    mocks.publishInstructionSkillProposal.mockResolvedValue({ skill, proposal: revision });
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /first Revision Agent/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit first' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish skill' }));
+    await waitFor(() =>
+      expect(mocks.publishInstructionSkillProposal).toHaveBeenCalledWith('tool-1', revision.id, {
+        name: 'first',
+        description: proposal.description,
+        content: proposal.content,
+        mode: 'always',
+      }),
+    );
+  });
+
+  it('disables a revision that would exceed the always-include budget', async () => {
+    const revision = {
+      ...proposal,
+      kind: 'revision' as const,
+      target_skill_id: skill.id,
+      name: skill.name,
+      content: 'x'.repeat(32001),
+    };
+    mocks.listInstructionSkillProposals.mockResolvedValue([revision]);
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /first Revision Agent/i }));
+    expect(
+      screen.getByText(/Always-include skills for this tool total 32,001 characters/),
+    ).toBeTruthy();
+    expect(
+      (screen.getByRole('button', { name: 'Publish skill' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it('waits for the current revision target while skills are loading', async () => {
+    let resolve!: (items: (typeof skill)[]) => void;
+    mocks.listInstructionSkills.mockReturnValue(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+    mocks.listInstructionSkillProposals.mockResolvedValue([
+      { ...proposal, kind: 'revision', target_skill_id: skill.id },
+    ]);
+    renderDialog();
+    fireEvent.click(await screen.findByRole('button', { name: /proposed Revision Agent/i }));
+    expect(screen.getByText('Loading the current skill…')).toBeTruthy();
+    expect(screen.queryByTestId('proposal-review')).toBeNull();
+    await act(async () => resolve([skill]));
+    expect((await screen.findByTestId('proposal-review')).textContent).toContain('proposed:one');
+  });
+
+  it('rejects after confirmation and selects the next proposal', async () => {
+    const next = { ...proposal, id: 'proposal-2', name: 'another' };
+    mocks.listInstructionSkillProposals.mockResolvedValue([proposal, next]);
+    mocks.rejectInstructionSkillProposal.mockResolvedValue(proposal);
+    const changed = vi.fn();
+    render(
+      <InstructionSkillsDialog
+        open
+        owner={owner}
+        ownerName="Tool"
+        onClose={vi.fn()}
+        onProposalsChanged={changed}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /proposed New Agent/i }));
+    const status = document.getElementById('instruction-skills-proposals-status');
+    const initialStatus = status?.textContent;
+    const reject = screen.getByRole('button', { name: 'Reject' });
+    fireEvent.click(reject);
+    expect(reject.title).toBe('Click to confirm rejection');
+    expect(mocks.rejectInstructionSkillProposal).not.toHaveBeenCalled();
+    await waitFor(() => expect(reject.textContent).toBe('Confirm?'), { timeout: 4000 });
+    fireEvent.click(reject);
+    await waitFor(() =>
+      expect(mocks.rejectInstructionSkillProposal).toHaveBeenCalledWith('tool-1', proposal.id),
+    );
+    expect((await screen.findByTestId('proposal-review')).textContent).toContain('another:none');
+    expect(changed).toHaveBeenLastCalledWith(1);
+    expect(status?.textContent).toBe(initialStatus);
+    expect(document.getElementById('instruction-skills-announcer')?.textContent).toBe(
+      'Rejected the proposal for proposed.',
+    );
+  });
+});
 
 describe('InstructionSkillsDialog', () => {
   it('saves only changed editor fields and reports the persisted list', async () => {

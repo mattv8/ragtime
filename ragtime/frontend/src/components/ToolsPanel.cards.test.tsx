@@ -689,4 +689,97 @@ describe('ToolsPanel', () => {
     const badge = await screen.findByRole('button', { name: /^2 skills,/ });
     expect(badge.getAttribute('title')).toBe('1 of 2 skills enabled');
   });
+
+  it('shows a proposed badge with the pending count and no skills', async () => {
+    apiMock.getInstructionSkillSummary.mockResolvedValue({
+      tools: {},
+      routes: {},
+      proposals: { 'tool-ungrouped': 2 },
+    });
+
+    render(<ToolsPanel />);
+
+    const badge = await screen.findByRole('button', {
+      name: '2 proposed skills waiting for review. Open skills.',
+    });
+    expect(badge.textContent).toBe('2 proposed');
+    expect(document.querySelector('[data-tool-skills-badge]')).toBeNull();
+  });
+
+  it('uses the singular label for one proposal', async () => {
+    apiMock.getInstructionSkillSummary.mockResolvedValue({
+      tools: {},
+      routes: {},
+      proposals: { 'tool-ungrouped': 1 },
+    });
+
+    render(<ToolsPanel />);
+
+    expect(
+      await screen.findByRole('button', {
+        name: '1 proposed skill waiting for review. Open skills.',
+      }),
+    ).toBeTruthy();
+  });
+
+  it('opens the dialog on proposals from the proposed badge', async () => {
+    const user = userEvent.setup();
+    apiMock.getInstructionSkillSummary.mockResolvedValue({
+      tools: { 'tool-ungrouped': { total: 1, enabled: 1 } },
+      routes: {},
+      proposals: { 'tool-ungrouped': 2 },
+    });
+
+    render(<ToolsPanel />);
+
+    await user.click(
+      await screen.findByRole('button', {
+        name: '2 proposed skills waiting for review. Open skills.',
+      }),
+    );
+
+    const dialog = await screen.findByRole('dialog', { name: 'Skills · Ungrouped Tool' });
+    expect(dialog.getAttribute('data-initial-proposal-focus')).toBe('true');
+    expect(dialog.getAttribute('data-owner-id')).toBe('tool-ungrouped');
+  });
+
+  it('opens the dialog without the proposal focus from the skills badge', async () => {
+    const user = userEvent.setup();
+    apiMock.getInstructionSkillSummary.mockResolvedValue({
+      tools: { 'tool-ungrouped': { total: 1, enabled: 1 } },
+      routes: {},
+      proposals: { 'tool-ungrouped': 2 },
+    });
+
+    render(<ToolsPanel />);
+
+    await user.click(await screen.findByRole('button', { name: /^1 skill,/ }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Skills · Ungrouped Tool' });
+    expect(dialog.hasAttribute('data-initial-proposal-focus')).toBe(false);
+  });
+
+  it('removes the proposed badge once the dialog reports no pending proposals', async () => {
+    const user = userEvent.setup();
+    apiMock.getInstructionSkillSummary.mockResolvedValue({
+      tools: {},
+      routes: {},
+      proposals: { 'tool-ungrouped': 1 },
+    });
+
+    render(<ToolsPanel />);
+
+    await user.click(
+      await screen.findByRole('button', {
+        name: '1 proposed skill waiting for review. Open skills.',
+      }),
+    );
+    await user.click(await screen.findByRole('button', { name: 'Resolve Proposals Mock' }));
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('button', { name: /proposed skill waiting for review/ }),
+      ).toBeNull(),
+    );
+  });
 });

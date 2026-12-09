@@ -42,11 +42,12 @@ from ragtime.core.logging import get_logger
 from ragtime.indexer.utils import safe_tool_name
 from ragtime.mcp.artifact_content import build_artifact_content
 from ragtime.mcp.guide import default_route_instructions
-from ragtime.mcp.skills import RouteSkillSet, read_skill_description, route_instructions, visible_skills
+from ragtime.mcp.skills import RouteSkillSet, proposal_catalog, read_skill_description, route_instructions, visible_skills
 from ragtime.mcp.tools import McpRouteFilter, MCPToolAdapter, mcp_tool_adapter
 from ragtime.rag import rag
 from ragtime.skills.contract import (
     DEFAULT_ROUTE_OWNER_ID,
+    PROPOSE_SKILL_TOOL_NAME,
     READ_SKILL_TOOL_NAME,
     SKILL_MARKDOWN_MIME_TYPE,
     SKILL_OWNER_ROUTE,
@@ -55,6 +56,7 @@ from ragtime.skills.contract import (
     parse_skill_uri,
     render_skill_markdown,
 )
+from ragtime.skills.proposals import PROPOSE_SKILL_DESCRIPTION, PROPOSE_SKILL_INPUT_SCHEMA, ProposalCatalog, SkillProposalError, SkillProposer, propose_skill
 from ragtime.skills.repository import enabled_skill_records, list_enabled_skill_records
 from ragtime.solidworks.linking import any_effective_write
 from ragtime.tools.ssh_transfer import build_workspace_file_callbacks
@@ -77,6 +79,13 @@ from ragtime.userspace.development_bootstrap import (
 from ragtime.userspace.development_service import development_service, release_candidate
 
 logger = get_logger(__name__)
+
+
+def _proposal_available(principal: Any | None, user_id: str, catalog: ProposalCatalog, definitions: list[Any]) -> bool:
+    return bool(
+        _general_tools_allowed(principal) and user_id and catalog.tools and not any(definition.name == PROPOSE_SKILL_TOOL_NAME for definition in definitions)
+    )
+
 
 _DOCUMENT_REVISION_SCHEMA = {
     "type": "string",
@@ -941,6 +950,14 @@ def _register_handlers(
                         )
                     )
 
+                proposals = proposal_catalog(tool_definitions)
+                proposal_collision = any(definition.name == PROPOSE_SKILL_TOOL_NAME for definition in tool_definitions)
+                if proposal_collision and proposals.tools:
+                    logger.warning("Skipping built-in propose_skill: a configured tool already uses that name")
+                user_id = str(getattr(principal, "user_id", "") or "")
+                if _proposal_available(principal, user_id, proposals, tool_definitions):
+                    tools.append(Tool(name=PROPOSE_SKILL_TOOL_NAME, description=PROPOSE_SKILL_DESCRIPTION, inputSchema=PROPOSE_SKILL_INPUT_SCHEMA))
+
             if principal is not None and development_tools:
                 # Definitions are rebuilt per request because the operation
                 # list is scope-dependent. The shared adapter remains cached.
@@ -988,6 +1005,8 @@ def _register_handlers(
                 return await _execute_development_tool(name, arguments)
 
             principal = get_request_development_principal()
+            if name == PROPOSE_SKILL_TOOL_NAME and not _general_tools_allowed(principal):
+                return _development_error("tool_not_available", "propose_skill is not available to this identity.")
             if not _general_tools_allowed(principal):
                 return _development_error("tool_not_available", "This identity cannot call legacy MCP tools.")
 
@@ -1010,6 +1029,19 @@ def _register_handlers(
                         execution_completed=True,
                     )
                     return [TextContent(type="text", text=result)]
+
+            if name == PROPOSE_SKILL_TOOL_NAME:
+                definitions, _ = await skill_catalog()
+                proposals = proposal_catalog(definitions)
+                if not any(definition.name == PROPOSE_SKILL_TOOL_NAME for definition in definitions):
+                    user_id = str(getattr(principal, "user_id", "") or "")
+                    if not _proposal_available(principal, user_id, proposals, definitions):
+                        return _development_error("tool_not_available", "propose_skill is not available to this identity.")
+                    try:
+                        proposal_payload = await propose_skill(proposals, SkillProposer(user_id, "mcp", _mcp_route_id.get()), arguments)
+                    except SkillProposalError as error:
+                        return _development_error(error.code, error.message)
+                    return [TextContent(type="text", text=json.dumps(proposal_payload))]
 
             # If a route filter is active, validate the tool is allowed
             if route_filter is not None:

@@ -7,6 +7,7 @@ from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
 from ragtime.skills.contract import (
+    PROPOSE_SKILL_TOOL_NAME,
     READ_SKILL_TOOL_NAME,
     SKILL_MODE_ON_DEMAND,
     SKILL_OWNER_TOOL,
@@ -14,6 +15,8 @@ from ragtime.skills.contract import (
     build_skill_uri,
     render_skill_markdown,
 )
+from ragtime.skills.models import ProposeSkillInput
+from ragtime.skills.proposals import PROPOSE_SKILL_DESCRIPTION, ProposalCatalog, SkillProposalError, SkillProposer, proposal_error_payload, propose_skill
 
 
 class _ReadInstructionSkillInput(BaseModel):
@@ -47,4 +50,31 @@ def build_read_skill_tool(tool_configs: list[dict[str, Any]]) -> StructuredTool 
         ),
         args_schema=_ReadInstructionSkillInput,
         metadata={"instruction_skill_loader": True},
+    )
+
+
+def build_propose_skill_tool(catalog: ProposalCatalog, proposer: SkillProposer) -> StructuredTool | None:
+    if not catalog.tools:
+        return None
+    names = list(dict.fromkeys(str(config["name"]) for config in catalog.tools.values()))
+    display_names = ", ".join(names[:20])
+    if len(names) > 20:
+        display_names += f", and {len(names) - 20} more"
+
+    async def submit_proposal(**arguments: Any) -> str:
+        try:
+            result = await propose_skill(catalog, proposer, arguments)
+        except SkillProposalError as error:
+            result = proposal_error_payload(error)
+        return json.dumps(result, ensure_ascii=False)
+
+    return StructuredTool.from_function(
+        coroutine=submit_proposal,
+        name=PROPOSE_SKILL_TOOL_NAME,
+        description=f"{PROPOSE_SKILL_DESCRIPTION}\nTools you can propose for: {display_names}.",
+        args_schema=ProposeSkillInput,
+        metadata={"instruction_skill_proposer": True},
+        handle_validation_error=json.dumps(
+            {"error": {"code": "invalid_arguments", "message": "Invalid propose_skill arguments. Check the required fields and length limits."}}
+        ),
     )

@@ -23,6 +23,7 @@ from ragtime.tools.ssh_transfer import (
     build_workspace_file_callbacks,
     parse_endpoint,
     ssh_transfer_validation_error,
+    transfer_endpoint_list,
 )
 
 SSH = {
@@ -151,6 +152,67 @@ class SSHTransferIntegrationTests(unittest.IsolatedAsyncioTestCase):
             budget = json.loads(await budgeted(source="ssh://docker_1/x", destination="inline", encoding="base64"))
         self.assertEqual(budget["status"], "transfer_failed")
         self.assertIn("output budget", budget["errors"][0])
+
+    async def test_refusals_fit_budget_even_when_omitted_count_does_not_fit(self) -> None:
+        transfer = build_ssh_transfer_tool([SSH], max_output_chars=180)
+        text = await transfer(source="inline", destination="ssh://missing/x", content="x")
+        result = json.loads(text)
+        self.assertLessEqual(len(text), 180)
+        self.assertEqual(result["code"], "endpoint_unavailable")
+        self.assertNotIn("available_endpoints", result)
+        self.assertNotIn("available_endpoints_omitted", result)
+        invalid = await transfer(source="inline", destination="ssh://docker_1/x", timeout="bad")
+        self.assertLessEqual(len(invalid), 180)
+        self.assertEqual(json.loads(invalid)["code"], "invalid_arguments")
+        tiny = await build_ssh_transfer_tool([SSH], max_output_chars=1)(source="inline", destination="ssh://missing/x", content="x")
+        self.assertEqual(json.loads(tiny)["errors"], ["SSH endpoint is not available"])
+        unlimited = await build_ssh_transfer_tool([SSH], max_output_chars=0)(source="inline", destination="ssh://missing/x", content="x")
+        self.assertEqual(len(json.loads(unlimited)["available_endpoints"]), 1)
+
+    async def test_partial_copy_budget_preserves_real_result_and_details(self) -> None:
+        partial = {
+            "status": "transfer_failed",
+            "bytes_transferred": 42,
+            "files_transferred": 2,
+            "errors": [{"path": "first", "message": "failed"}, {"path": "second", "message": "x" * 300}],
+            "skipped": [{"path": "ignored", "message": "x" * 300}],
+        }
+        transfer = build_ssh_transfer_tool([SSH], max_output_chars=230)
+        with mock.patch("ragtime.core.ssh_transfer.transfer_ssh_files", return_value=partial):
+            text = await transfer(source="ssh://docker_1/tree", destination="ssh://docker_1/out", recursive=True)
+        result = json.loads(text)
+        self.assertLessEqual(len(text), 230)
+        self.assertEqual((result["status"], result["bytes_transferred"], result["files_transferred"]), ("transfer_failed", 42, 2))
+        self.assertEqual(result["errors"][0], {"path": "first", "message": "failed"})
+        self.assertEqual(result["code"], "transfer_failed")
+
+    async def test_description_character_cap_and_connection_secrets(self) -> None:
+        configs = [
+            dict(
+                SSH,
+                id=str(i),
+                name=f"endpoint_{i:02}_" + "a" * 80,
+                connection_config={"host": "SECRET_HOST", "user": "SECRET_USER", "key_content": "SECRET_KEY"},
+            )
+            for i in range(30)
+        ]
+        adapter = MCPToolAdapter()
+        definition = await adapter.get_ssh_transfer_definition(configs=configs)
+        assert definition is not None
+        self.assertLess(definition.description.count("ssh://"), 30)
+        self.assertIn("more omitted", definition.description)
+        self.assertIn("Windows PowerShell", definition.description)
+        self.assertIn("also start with ssh_", definition.description)
+        text = await build_ssh_transfer_tool(configs)(source="inline", destination="ssh://missing/x", content="x")
+        for secret in ("SECRET_HOST", "SECRET_USER", "SECRET_KEY"):
+            self.assertNotIn(secret, definition.description)
+            self.assertNotIn(secret, text)
+
+    async def test_description_distinguishes_omitted_endpoints_from_no_endpoints(self) -> None:
+        definition = await MCPToolAdapter().get_ssh_transfer_definition(configs=[dict(SSH, name="a" * 2000)])
+        assert definition is not None
+        self.assertNotIn("No unambiguous SSH endpoints available", definition.description)
+        self.assertIn("1 omitted by the description limit", definition.description)
 
     async def test_cancellation_sets_event_and_drains_worker(self) -> None:
         started = threading.Event()
@@ -364,6 +426,73 @@ class SSHTransferIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 hidden = json.loads(await adapter.execute_ssh_transfer({"source": "inline", "destination": "ssh://docker_1/x", "content": "x"}, hidden_route))
             self.assertEqual(hidden["status"], "rejected")
             core.assert_not_called()
+
+    async def test_transfer_discovery_and_typed_endpoint_refusals(self) -> None:
+        adapter = MCPToolAdapter()
+        other = dict(SSH, id="ssh-2", name="Alpha", allow_write=False)
+        hidden = dict(SSH, id="hidden", name="Secret")
+        disabled = dict(SSH, id="disabled", name="Disabled", enabled=False)
+        windows = dict(SSH, id="windows", name="Windows", tool_type="windows_shell")
+        route = McpRouteFilter(tool_config_ids=["ssh-1", "ssh-2", "disabled", "windows"])
+        with mock.patch.object(adapter, "_get_configs_for_name_resolution", mock.AsyncMock(return_value=[SSH, other, hidden, disabled, windows])):
+            definition = await adapter.get_ssh_transfer_definition(route)
+            assert definition is not None
+            self.assertLess(definition.description.index("ssh://alpha/"), definition.description.index("ssh://docker_1/"))
+            self.assertIn("ssh://alpha/<absolute path> (read-only)", definition.description)
+            self.assertIn("ssh://docker_1/<absolute path> (writable)", definition.description)
+            self.assertNotIn("ssh://secret/", definition.description)
+            self.assertNotIn("ssh://disabled/", definition.description)
+            self.assertNotIn("ssh://windows/", definition.description)
+            arguments = {"source": "inline", "destination": "ssh://secret/x", "content": "x"}
+            hidden_result = json.loads(await adapter.execute_ssh_transfer(arguments, route))
+            arguments["destination"] = "ssh://missing/x"
+            unknown_result = json.loads(await adapter.execute_ssh_transfer(arguments, route))
+            self.assertEqual(hidden_result, unknown_result)
+            self.assertEqual(hidden_result["code"], "endpoint_unavailable")
+            self.assertEqual(hidden_result["errors"], ["SSH endpoint is not available"])
+            self.assertNotIn("host", json.dumps(hidden_result))
+            self.assertNotIn("user", json.dumps(hidden_result))
+            arguments["destination"] = "ssh://Render-PC/x"
+            invalid = json.loads(await adapter.execute_ssh_transfer(arguments, route))
+            self.assertEqual(invalid["code"], "invalid_endpoint")
+            self.assertEqual(len(invalid["available_endpoints"]), 2)
+            arguments["destination"] = "ssh://alpha/x"
+            self.assertEqual(json.loads(await adapter.execute_ssh_transfer(arguments, route))["code"], "endpoint_read_only")
+
+        duplicate = dict(SSH, id="duplicate")
+        result = json.loads(await build_ssh_transfer_tool([SSH, duplicate])(source="inline", destination="ssh://docker_1/x", content="x"))
+        self.assertEqual(result["code"], "endpoint_ambiguous")
+        with (
+            mock.patch.object(adapter, "_get_configs_for_name_resolution", mock.AsyncMock(return_value=[SSH, duplicate])),
+            mock.patch("ragtime.core.ssh_transfer.transfer_ssh_files", return_value=CORE_OK),
+        ):
+            result = json.loads(
+                await adapter.execute_ssh_transfer(
+                    {"source": "inline", "destination": "ssh://docker_1/x", "content": "x"},
+                    McpRouteFilter(tool_config_ids=["ssh-1"]),
+                )
+            )
+        self.assertEqual(result["status"], "ok")
+        result = json.loads(await build_ssh_transfer_tool([SSH])(source="inline", destination="ssh://docker_1/x", content="x" * (MAX_INLINE_BYTES + 1)))
+        self.assertEqual(result["code"], "payload_too_large")
+        result_text = await build_ssh_transfer_tool([SSH], max_output_chars=250)(source="inline", destination="ssh://missing/x", content="x")
+        result = json.loads(result_text)
+        self.assertNotIn("available_endpoints", result)
+        self.assertEqual(result["available_endpoints_omitted"], 1)
+        self.assertLessEqual(len(result_text), 250)
+
+    async def test_description_is_bounded_and_windows_note_precedes_skills(self) -> None:
+        adapter = MCPToolAdapter()
+        configs = [dict(SSH, id=str(i), name=f"endpoint_{i:03}") for i in range(80)]
+        endpoints, omitted = transfer_endpoint_list({str(config["name"]): config for config in configs}, max_chars=10000)
+        self.assertEqual((len(endpoints), omitted), (50, 30))
+        definition = await adapter.get_ssh_transfer_definition(configs=configs)
+        assert definition is not None
+        self.assertLessEqual(definition.description.count("ssh://"), 50)
+        self.assertIn("more omitted", definition.description)
+        with mock.patch("ragtime.mcp.tools.tool_skill_lines", return_value="\nSkills: example"):
+            description = adapter._build_tool_description(dict(SSH, tool_type="windows_shell"))  # pyright: ignore[reportPrivateUsage]
+        self.assertLess(description.index("Do not push large files"), description.index("Skills:"))
 
     async def test_mcp_workspace_callbacks_only_for_user_principals(self) -> None:
         adapter = MCPToolAdapter()

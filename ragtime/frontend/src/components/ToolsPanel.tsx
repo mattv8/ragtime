@@ -356,6 +356,7 @@ export function ToolsPanel({
   const [skillsDialogTarget, setSkillsDialogTarget] = useState<{
     owner: InstructionSkillOwner;
     ownerName: string;
+    initialProposalFocus?: boolean;
   } | null>(null);
 
   const [toolPasswordModal, setToolPasswordModal] = useState<
@@ -809,10 +810,19 @@ export function ToolsPanel({
     toast.success('Tool configuration saved successfully');
   };
 
-  const openSkillsDialog = useCallback((tool: ToolConfig) => {
-    setSkillsDialogTarget({ owner: { kind: 'tool', id: tool.id }, ownerName: tool.name });
+  const openSkillsDialog = useCallback((tool: ToolConfig, initialProposalFocus = false) => {
+    setSkillsDialogTarget({
+      owner: { kind: 'tool', id: tool.id },
+      ownerName: tool.name,
+      initialProposalFocus,
+    });
     setSkillsDialogOpen(true);
   }, []);
+
+  const openSkillProposalsDialog = useCallback(
+    (tool: ToolConfig) => openSkillsDialog(tool, true),
+    [openSkillsDialog],
+  );
 
   const closeSkillsDialog = useCallback(() => {
     setSkillsDialogOpen(false);
@@ -829,6 +839,23 @@ export function ToolsPanel({
         ...current,
         tools: { ...current.tools, [toolId]: countInstructionSkills(skills) },
       }));
+    },
+    [skillsDialogTarget],
+  );
+
+  const handleSkillProposalsChanged = useCallback(
+    (pendingCount: number) => {
+      if (!skillsDialogTarget) return;
+      const toolId = skillsDialogTarget.owner.id;
+      setInstructionSkillSummary((current) => {
+        const proposals = { ...current.proposals };
+        if (pendingCount > 0) {
+          proposals[toolId] = pendingCount;
+        } else {
+          delete proposals[toolId];
+        }
+        return { ...current, proposals };
+      });
     },
     [skillsDialogTarget],
   );
@@ -1995,6 +2022,8 @@ export function ToolsPanel({
         classified={cpEnabled && requiredToolIds.has(tool.id)}
         skillCount={instructionSkillSummary.tools[tool.id]}
         onOpenSkills={openSkillsDialog}
+        proposalCount={instructionSkillSummary.proposals?.[tool.id] ?? 0}
+        onOpenSkillProposals={openSkillProposalsDialog}
         onOpenActions={openToolMenuFromButton}
         actionsMenuOpen={toolMenu?.toolId === tool.id}
       />
@@ -2136,8 +2165,10 @@ export function ToolsPanel({
                 open={skillsDialogOpen}
                 owner={skillsDialogTarget.owner}
                 ownerName={skillsDialogTarget.ownerName}
+                initialProposalFocus={skillsDialogTarget.initialProposalFocus}
                 onClose={closeSkillsDialog}
                 onSkillsChanged={handleSkillsDialogChanged}
+                onProposalsChanged={handleSkillProposalsChanged}
               />
             )}
 
@@ -2210,6 +2241,7 @@ export function ToolsPanel({
                             {describeInstructionSkillCount(
                               instructionSkillSummary.tools[contextTool.id],
                               contextTool.tool_type,
+                              instructionSkillSummary.proposals?.[contextTool.id] ?? 0,
                             )}
                           </span>
                         ),

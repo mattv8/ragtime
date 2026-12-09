@@ -28,6 +28,10 @@ class _TransferError(Exception):
     pass
 
 
+class _SizeLimitExceeded(_TransferError):
+    pass
+
+
 class _PolicyViolation(_TransferError):
     pass
 
@@ -229,7 +233,7 @@ def _copy_file(
         if content is None:
             raise _TransferError("Inline source content is required.")
         if len(content) > max_file_bytes:
-            raise _TransferError("File exceeds the maximum allowed size.")
+            raise _SizeLimitExceeded("File exceeds the maximum allowed size.")
         reader: Any = _BytesReader(content)
     else:
         assert source_path is not None
@@ -256,7 +260,7 @@ def _copy_file(
                 break
             total += len(chunk)
             if total > max_file_bytes:
-                raise _TransferError("File exceeds the maximum allowed size.")
+                raise _SizeLimitExceeded("File exceeds the maximum allowed size.")
             if writer is None:
                 assert received is not None
                 received.extend(chunk)
@@ -530,6 +534,8 @@ def transfer_ssh_files(
     except Exception as exc:
         result["status"] = "transfer_failed"
         result["errors"].append({"message": _message(exc)})
+        if isinstance(exc, _SizeLimitExceeded) and destination_config is None:
+            result["_size_limit_exceeded"] = True
     finally:
         for client in clients:
             try:

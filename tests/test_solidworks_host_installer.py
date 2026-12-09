@@ -3,11 +3,13 @@ import json
 import re
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import mock
 
+from ragtime.config import settings
 from ragtime.solidworks import host_installer as installer
 from ragtime.solidworks.host_artifact import HostArtifact
 from ragtime.solidworks.host_status import SolidworksHostStatusService, empty_host_status
@@ -280,6 +282,25 @@ class HostInstallerTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(installer, "get_host_artifact", return_value=None):
             with self.assertRaises(installer.HostArtifactUnavailableError):
                 await self.service(Transport([])).install_host({})
+
+
+class ManifestPinnedInstallTests(unittest.IsolatedAsyncioTestCase):
+    async def test_upload_uses_manifest_pinned_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "candidate.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("candidate.txt", "candidate")
+            (path.parent / "decoy.zip").write_bytes(b"decoy")
+            sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            manifest = {"host_version": "1.2.3", "protocol": 1, "file": path.name, "sha256": sha, "size_bytes": path.stat().st_size}
+            (path.parent / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            transport = Transport([result(json.dumps(LOCAL_APP_DATA)), result(STAGED), result(envelope())])
+            service = installer.SolidworksHostInstaller(lambda config: transport, Status())
+            with mock.patch.object(settings, "solidworks_host_artifact_dir", directory):
+                await service.install_host({})
+            uploads = [call for call in transport.calls if call[0] == "upload"]
+            remote = f"C:/Users/name'$(evil)/AppData/Local/RagtimeSolidWorks/staging/host-{sha[:16]}.zip"
+            self.assertEqual(uploads, [("upload", path.resolve(), remote)])
 
 
 class InstallScriptTemplateTests(unittest.TestCase):

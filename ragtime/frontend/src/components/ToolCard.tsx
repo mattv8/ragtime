@@ -92,12 +92,18 @@ export interface ToolCardProps {
   classified?: boolean;
   skillCount?: InstructionSkillCount;
   onOpenSkills: (tool: ToolConfig) => void;
+  proposalCount?: number;
+  onOpenSkillProposals: (tool: ToolConfig) => void;
   onOpenActions?: (tool: ToolConfig, anchor: HTMLElement) => void;
   actionsMenuOpen?: boolean;
 }
 
 function formatInstructionSkillCount(count: InstructionSkillCount): string {
   return count.total === 1 ? '1 skill' : `${count.total} skills`;
+}
+
+function formatProposedSkillCount(count: number): string {
+  return count === 1 ? '1 proposed skill' : `${count} proposed skills`;
 }
 
 function hostUpdatePendingText(update: SolidworksHostAutoUpdate): string {
@@ -219,6 +225,8 @@ export function ToolCard({
   classified = false,
   skillCount,
   onOpenSkills,
+  proposalCount = 0,
+  onOpenSkillProposals,
   onOpenActions,
   actionsMenuOpen,
 }: ToolCardProps) {
@@ -653,6 +661,22 @@ export function ToolCard({
           >
             <Icon name="book" size={12} />
             <span className="path-text">{formatInstructionSkillCount(skillCount)}</span>
+          </button>
+        )}
+        {proposalCount > 0 && (
+          <button
+            type="button"
+            className="tool-badge tool-skills-badge tool-skills-proposed-badge"
+            data-tool-skills-proposed-badge
+            title={`${formatProposedSkillCount(proposalCount)} waiting for review`}
+            aria-label={`${formatProposedSkillCount(proposalCount)} waiting for review. Open skills.`}
+            onClick={(event) => {
+              event.stopPropagation();
+              onOpenSkillProposals(tool);
+            }}
+          >
+            <Icon name="inbox" size={12} />
+            <span className="path-text">{proposalCount} proposed</span>
           </button>
         )}
         {solidworksOptions?.instance_mode === 'attach' && (

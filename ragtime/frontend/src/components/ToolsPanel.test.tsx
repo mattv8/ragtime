@@ -659,6 +659,39 @@ describe('ToolsPanel', () => {
     expect(item.textContent).toContain('None yet');
   });
 
+  it('adds the pending proposal count to the Skills menu description', async () => {
+    apiMock.getInstructionSkillSummary.mockResolvedValue({
+      tools: { 'tool-ungrouped': { total: 2, enabled: 2 } },
+      routes: {},
+      proposals: { 'tool-ungrouped': 2 },
+    });
+
+    render(<ToolsPanel />);
+
+    await screen.findByText('Ungrouped Tool');
+    fireEvent.contextMenu(screen.getByText('Ungrouped Tool'));
+
+    const item = await screen.findByRole('button', { name: /^Skills/ });
+    expect(item.textContent).toContain('2 attached, 2 enabled, 2 proposed');
+  });
+
+  it('describes proposals alone on the Skills menu item when no skills are attached', async () => {
+    apiMock.getInstructionSkillSummary.mockResolvedValue({
+      tools: {},
+      routes: {},
+      proposals: { 'tool-ungrouped': 1 },
+    });
+
+    render(<ToolsPanel />);
+
+    await screen.findByText('Ungrouped Tool');
+    fireEvent.contextMenu(screen.getByText('Ungrouped Tool'));
+
+    const item = await screen.findByRole('button', { name: /^Skills/ });
+    expect(item.textContent).toContain('1 proposed');
+    expect(item.textContent).not.toContain('None yet');
+  });
+
   it('keeps the tool list usable when the skill summary cannot be loaded', async () => {
     apiMock.getInstructionSkillSummary.mockRejectedValue(new Error('offline'));
 
