@@ -272,7 +272,23 @@ namespace Ragtime.SolidWorks.Core.Tests
         /// <summary>Warnings the next copy reports.</summary>
         public List<string> CopyWarnings { get; } = new List<string>();
 
+        /// <summary>When set, a full copy returns a verified publication (a one-use receipt written by Publish).</summary>
         public bool CopyReferencesVerified { get; set; }
+
+        /// <summary>When set, the outcome lists the copied files with the top document last, so Core refuses the result.</summary>
+        public bool ListTopLast { get; set; }
+
+        /// <summary>Error thrown by the next verified publication's Prepare.</summary>
+        public Exception? PrepareFailure { get; set; }
+
+        /// <summary>Error thrown by the next verified publication's Commit.</summary>
+        public Exception? CommitFailure { get; set; }
+
+        /// <summary>Runs after the files are written, before the copy returns; tests use it to move the clock.</summary>
+        public Action? OnCopy { get; set; }
+
+        /// <summary>The publication the last copy returned, or null when it had none.</summary>
+        public FakePublication? LastPublication { get; private set; }
 
         /// <summary>Writes the copy files into the requested folder, as Pack and Go does; never touches the source.</summary>
         public DocumentCopyOutcome CopyDocument(DocumentCopyRequest request)
@@ -289,6 +305,11 @@ namespace Ragtime.SolidWorks.Core.Tests
             }
 
             Directory.CreateDirectory(request.FolderPath);
+            if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+            {
+                request.ClaimFolder(CopyFileIdentity.ReadDirectoryIdentity(request.FolderPath));
+            }
+
             var sourceTop = request.Document.Path ?? @"C:\Models\Top.sldasm";
             var topPath = Path.Combine(request.FolderPath, TitleOf(sourceTop));
             File.WriteAllText(topPath, "copy");
@@ -300,12 +321,22 @@ namespace Ragtime.SolidWorks.Core.Tests
                 files.Add(new CopiedFile(@"C:\Models\Ref" + index + ".sldprt", target));
             }
 
+            OnCopy?.Invoke();
             if (FailCopy)
             {
                 throw HostError.Coded(ErrorCodes.SolidworksError, "Pack and Go failed.");
             }
 
-            return new DocumentCopyOutcome(topPath, files, CopyWarnings.ToList(), CopyReferencesVerified);
+            if (ListTopLast && files.Count > 1)
+            {
+                files.Reverse();
+            }
+
+            var publication = CopyReferencesVerified && request.IncludeReferences
+                ? new FakePublication { PrepareFailure = PrepareFailure, CommitFailure = CommitFailure }
+                : null;
+            LastPublication = publication;
+            return new DocumentCopyOutcome(topPath, files, CopyWarnings.ToList(), publication);
         }
 
         /// <summary>Export requests received, in call order.</summary>
@@ -987,6 +1018,68 @@ namespace Ragtime.SolidWorks.Core.Tests
             if (Wait != null) await Wait();
             if (Failure != null) throw Failure;
             return Result;
+        }
+    }
+
+    /// <summary>Records what Core did with a verified copy's publication: calls, their order, success and disposal.</summary>
+    internal sealed class FakePublication : IVerifiedCopyPublication
+    {
+        /// <summary>Thrown by Prepare instead of preparing, when set.</summary>
+        public Exception? PrepareFailure { get; set; }
+
+        /// <summary>Thrown by Commit instead of committing, when set.</summary>
+        public Exception? CommitFailure { get; set; }
+
+        /// <summary>How many times Core called Prepare.</summary>
+        public int PrepareCalls { get; private set; }
+
+        /// <summary>How many times Core called Commit.</summary>
+        public int CommitCalls { get; private set; }
+
+        /// <summary>True only when Commit returned without throwing.</summary>
+        public bool Committed { get; private set; }
+
+        /// <summary>True once Core disposed the publication.</summary>
+        public bool Disposed { get; private set; }
+
+        /// <summary>Method names in call order, including Dispose.</summary>
+        public List<string> Events { get; } = new List<string>();
+
+        private bool _prepared;
+
+        public void Prepare()
+        {
+            PrepareCalls++;
+            Events.Add(nameof(Prepare));
+            if (PrepareFailure != null)
+            {
+                throw PrepareFailure;
+            }
+
+            _prepared = true;
+        }
+
+        public void Commit()
+        {
+            CommitCalls++;
+            Events.Add(nameof(Commit));
+            if (!_prepared)
+            {
+                throw new InvalidOperationException("Commit before Prepare.");
+            }
+
+            if (CommitFailure != null)
+            {
+                throw CommitFailure;
+            }
+
+            Committed = true;
+        }
+
+        public void Dispose()
+        {
+            Events.Add(nameof(Dispose));
+            Disposed = true;
         }
     }
 

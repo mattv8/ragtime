@@ -2696,7 +2696,7 @@ describe('ToolWizard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Publish settled idle check' }));
     await openSolidworksReview();
     expect(screen.getByTestId('solidworks-review-pdm').textContent).not.toMatch(
-      /can add and check out/i,
+      /folder rights ok/i,
     );
   });
 

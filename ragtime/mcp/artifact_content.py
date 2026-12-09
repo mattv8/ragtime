@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from mcp.types import ImageContent, ResourceLink
+from mcp.types import ImageContent, ResourceLink, TextContent
 from pydantic import AnyUrl
 
 from ragtime.config.settings import settings
@@ -57,11 +57,18 @@ def _public_origin() -> str | None:
     return None
 
 
-def _link(artifact: dict, origin: str | None) -> ResourceLink | None:
+def _artifact_id(artifact: dict) -> str | None:
     artifact_id = artifact.get("id")
-    if not origin or not isinstance(artifact_id, str) or not _ID.fullmatch(artifact_id):
+    if not isinstance(artifact_id, str) or not _ID.fullmatch(artifact_id):
         return None
     if artifact.get("page_url") != f"/?artifact={artifact_id}":
+        return None
+    return artifact_id
+
+
+def _link(artifact: dict, origin: str | None) -> ResourceLink | None:
+    artifact_id = _artifact_id(artifact)
+    if not origin or artifact_id is None:
         return None
     return ResourceLink(
         type="resource_link",
@@ -72,16 +79,31 @@ def _link(artifact: dict, origin: str | None) -> ResourceLink | None:
     )
 
 
+def _sign_in_text(artifact: dict) -> TextContent | None:
+    artifact_id = _artifact_id(artifact)
+    file_name = artifact.get("file_name")
+    if artifact_id is None or artifact.get("format") != "step" or not isinstance(file_name, str):
+        return None
+    return TextContent(
+        type="text",
+        text=(
+            f"{file_name} is stored in Ragtime. This server has no usable public address, "
+            "so no link is included. Open the Ragtime site that issued this result and sign in to download it. "
+            f"Page path: /?artifact={artifact_id}"
+        ),
+    )
+
+
 def _read_image(path: Path) -> bytes:
     with path.open("rb") as file:
         return file.read(MAX_IMAGE_BYTES + 1)
 
 
-async def build_artifact_content(result: str) -> list[ImageContent | ResourceLink]:
+async def build_artifact_content(result: str) -> list[ImageContent | ResourceLink | TextContent]:
     artifact = _artifact(result)
     if artifact is None:
         return []
-    content: list[ImageContent | ResourceLink] = []
+    content: list[ImageContent | ResourceLink | TextContent] = []
     preview_id = _preview_id(artifact)
     if preview_id:
         try:
@@ -95,4 +117,6 @@ async def build_artifact_content(result: str) -> list[ImageContent | ResourceLin
     link = _link(artifact, _public_origin())
     if link:
         content.append(link)
+    elif sign_in_text := _sign_in_text(artifact):
+        content.append(sign_in_text)
     return content

@@ -6,11 +6,10 @@ using Ragtime.SolidWorks.Core;
 namespace Ragtime.SolidWorks.Host
 {
     /// <summary>
-    /// The copy retention file operations over the disk. Junctions and links are never followed and never deleted: a link
-    /// directly under the copies root is skipped, and a link anywhere inside a copy folder makes that folder fail, so a sweep
-    /// cannot reach files outside the copies tree.
+    /// Enumerates candidate folders and delegates whole-tree cleanup to verified handle-based operations.
+    /// Junctions and links are never followed or deleted.
     /// </summary>
-    internal sealed class DiskCopyFileSystem : ICopyFileSystem
+    internal sealed class DiskCopyFileSystem : ICopyFileSystem, ICopyFolderRemoval
     {
         /// <summary>Direct child folders of the root that are not links. A missing root has none.</summary>
         public IReadOnlyList<CopyFolder> ListFolders(string root)
@@ -33,47 +32,12 @@ namespace Ragtime.SolidWorks.Host
             return folders;
         }
 
-        /// <summary>Every file under the folder. Throws when the folder or a folder below it is a link.</summary>
-        public IReadOnlyList<string> ListFiles(string folder)
-        {
-            var files = new List<string>();
-            CollectFiles(folder, files);
-            return files;
-        }
+        /// <summary>Disk cleanup is always whole-candidate and handle based.</summary>
+        public void RemoveCopyFolder(string folder) => CopyTreeCleanup.Delete(folder);
 
-        /// <summary>Deletes one file, clearing its read-only attribute first. Throws when it is in use.</summary>
-        public void DeleteFile(string path)
-        {
-            var attributes = File.GetAttributes(path);
-            if ((attributes & FileAttributes.ReadOnly) != 0)
-            {
-                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
-            }
-
-            File.Delete(path);
-        }
-
-        /// <summary>Deletes an empty folder tree. Throws when a file is left in it or the folder is a link.</summary>
-        public void DeleteFolder(string folder)
-        {
-            RequirePlainFolder(folder);
-            if (Directory.GetFiles(folder, "*", SearchOption.AllDirectories).Length > 0)
-            {
-                throw new IOException("The copy folder still holds files.");
-            }
-
-            Directory.Delete(folder, true);
-        }
-
-        private static void CollectFiles(string folder, List<string> files)
-        {
-            RequirePlainFolder(folder);
-            files.AddRange(Directory.GetFiles(folder));
-            foreach (var subfolder in Directory.GetDirectories(folder))
-            {
-                CollectFiles(subfolder, files);
-            }
-        }
+        public IReadOnlyList<string> ListFiles(string folder) => throw new NotSupportedException();
+        public void DeleteFile(string path) => throw new NotSupportedException();
+        public void DeleteFolder(string folder) => throw new NotSupportedException();
 
         private static void RequirePlainFolder(string folder)
         {

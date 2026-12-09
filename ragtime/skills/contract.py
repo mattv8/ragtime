@@ -14,6 +14,9 @@ from typing import Literal, TypedDict
 
 SkillMode = Literal["always", "on_demand"]
 SkillOwnerKind = Literal["tool", "route"]
+ProposalStatus = Literal["pending", "published", "rejected"]
+ProposalKind = Literal["new", "revision"]
+ProposalSource = Literal["mcp", "chat"]
 
 SKILL_MODE_ALWAYS: SkillMode = "always"
 SKILL_MODE_ON_DEMAND: SkillMode = "on_demand"
@@ -29,6 +32,11 @@ MAX_SKILLS_PER_OWNER = 50
 MCP_INLINE_SKILL_TEXT_LIMIT = 1_500
 
 READ_SKILL_TOOL_NAME = "read_skill"
+PROPOSE_SKILL_TOOL_NAME = "propose_skill"
+SKILL_PROPOSAL_REASON_MAX_LENGTH = 1_000
+MAX_PENDING_PROPOSALS_PER_TOOL = 20
+MAX_PROPOSALS_PER_USER_PER_DAY = 10
+BUILTIN_SKILL_ID_PREFIX = "builtin:"
 SKILL_MARKDOWN_MIME_TYPE = "text/markdown"
 
 SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")

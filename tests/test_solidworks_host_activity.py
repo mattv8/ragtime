@@ -3,7 +3,16 @@ import threading
 import unittest
 from contextlib import asynccontextmanager
 
-from ragtime.solidworks.host_activity import HostActivity, HostActivitySnapshot, HostBusyError, HostUpdatingError, host_activity, host_key, run_blocking
+from ragtime.solidworks.host_activity import (
+    GateTicket,
+    HostActivity,
+    HostActivitySnapshot,
+    HostBusyError,
+    HostUpdatingError,
+    host_activity,
+    host_key,
+    run_blocking,
+)
 
 KEY = "pairing:pair-1"
 POLL = 0.01
@@ -68,6 +77,57 @@ class HostKeyTests(unittest.TestCase):
 
 
 class EventLoopTests(unittest.TestCase):
+    def test_ticket_observes_cancelled_shield_before_caller_resumes(self):
+        self.assertFalse(GateTicket(False).cancelled())
+        self.assertEqual(GateTicket(False), GateTicket(False, lambda: True))
+        self.assertEqual(repr(GateTicket(False)), "GateTicket(waited=False)")
+
+        async def run():
+            activity = HostActivity(poll_seconds=POLL)
+            started, resume = asyncio.Event(), asyncio.Event()
+            observed = []
+
+            async def work(ticket):
+                observed.append(ticket.cancelled())
+                started.set()
+                await resume.wait()
+                observed.append(ticket.cancelled())
+
+            caller = asyncio.create_task(activity.run_call(KEY, 0, work))
+            await started.wait()
+            resume.set()
+            caller.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await caller
+            self.assertTrue(await activity.drain(5))
+            self.assertEqual(observed, [False, True])
+            self.assertEqual(activity.snapshot(KEY).in_flight, 0)
+
+        asyncio.run(run())
+
+    def test_unkeyed_call_propagates_cancellation_directly(self):
+        async def run():
+            activity = HostActivity()
+            started, finished = asyncio.Event(), asyncio.Event()
+
+            async def work(ticket):
+                self.assertFalse(ticket.cancelled())
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    finished.set()
+
+            caller = asyncio.create_task(activity.run_call(None, 0, work))
+            await started.wait()
+            caller.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await caller
+            self.assertTrue(finished.is_set())
+            self.assertTrue(await activity.drain(0))
+
+        asyncio.run(run())
+
     def test_same_instance_works_across_event_loops(self):
         activity = HostActivity(poll_seconds=POLL)
 

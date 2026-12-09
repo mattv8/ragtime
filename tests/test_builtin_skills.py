@@ -25,6 +25,8 @@ def config():
 def test_registry_shape():
     skills = BUILTIN_SKILLS["solidworks"]
     assert len(skills) == 10
+    previews = next(skill for skill in skills if skill.name == "solidworks-previews")
+    assert "STEP derivative" in previews.description and "exporting" in previews.description
     assert len({skill.name for skill in skills}) == len(skills)
     assert all(SKILL_NAME_PATTERN.fullmatch(skill.name) and len(skill.description) <= 160 for skill in skills)
 

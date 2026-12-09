@@ -147,6 +147,41 @@ beforeEach(() => {
 });
 
 describe('multi-vault panel integration', () => {
+  it('shows the folder-rights caveat alongside a fix for denied files', async () => {
+    api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
+    solidworksApi.checkPdmRights.mockResolvedValue({
+      checked: true,
+      user: 'windows.user',
+      error: null,
+      root: {
+        path: '\\',
+        checked: true,
+        exists: true,
+        rights: { read: true, add_files: true, check_out: true, add_folders: false },
+        write_ready: true,
+      },
+      folders: [],
+    });
+    solidworksApi.checkPdmFileAccess.mockResolvedValue({
+      checked: true,
+      user: 'windows.user',
+      folders: [{ folder: '\\Secret', status: 'denied', samples: 1, denied: 1 }],
+      summary: { total: 1, readable: 0, denied: 1, unknown: 0 },
+      error: null,
+    });
+    render(<Harness initial={[link('a')]} hostStatus={host} />);
+    await waitFor(() =>
+      expect(element('solidworks-pdm-write-check-a').textContent).toContain('Folder rights OK'),
+    );
+    await waitFor(() => expect(element('solidworks-pdm-fix-access-a')).toBeTruthy());
+    const guidance = element('solidworks-pdm-write-guide-a');
+    expect(guidance.textContent).toBe('Workflow-state permissions were not checked.');
+    expect(element('solidworks-pdm-fix-guide-a').textContent).toContain('Use Fix access');
+    expect(
+      element('solidworks-pdm-rights-recheck-a').getAttribute('aria-describedby')?.split(' '),
+    ).toContain(guidance.id);
+  });
+
   it('returns focus to Check again after applying a write-only fix', async () => {
     api.listToolConfigs.mockResolvedValue([tool('a', 'Alpha')]);
     render(<Harness initial={[{ ...link('a'), allow_write: true }]} hostStatus={host} />);

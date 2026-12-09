@@ -31,15 +31,18 @@ namespace Ragtime.SolidWorks.Host
                     return;
                 }
 
-                var result = new CopyRetention(new DiskCopyFileSystem()).Sweep(copiesRoot, nowUtc, open);
-                if (!result.OpenStateKnown)
+                using (CopyFileIdentity.PinDirectoryChain(copiesRoot))
                 {
-                    log("copy retention skipped: the path of an open document could not be read.");
-                    return;
-                }
+                    var result = new CopyRetention(new DiskCopyFileSystem()).Sweep(copiesRoot, nowUtc, open);
+                    if (!result.OpenStateKnown)
+                    {
+                        log("copy retention skipped: the path of an open document could not be read.");
+                        return;
+                    }
 
-                log("copy retention: removed " + result.DeletedFolders + " folder(s), kept " + result.SkippedOpenFolders
-                    + " open, " + result.FailedPaths.Count + " item(s) to retry.");
+                    log("copy retention: removed " + result.DeletedFolders + " folder(s), kept " + result.SkippedOpenFolders
+                        + " open, " + result.FailedPaths.Count + " item(s) to retry.");
+                }
             }
             catch (Exception exception)
             {

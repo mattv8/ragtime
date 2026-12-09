@@ -176,7 +176,11 @@ describe('SolidWorksPdmReview', () => {
         },
       },
     });
-    expect(document.body.textContent).toContain('Can add and check out in the vault root');
+    expect(document.body.textContent).toContain('Folder rights OK in the vault root');
+    const caveat = Array.from(document.querySelectorAll('.sw-muted')).find(
+      (element) => element.textContent === 'Workflow-state permissions were not checked.',
+    );
+    expect(caveat).toBeTruthy();
     expect(document.body.textContent).not.toContain("Changes are on but can't be used");
   });
 
@@ -189,7 +193,7 @@ describe('SolidWorksPdmReview', () => {
     };
     const { rerender } = show({ links: [links[1]], targets, rightsMap: { b: rights }, accessMap });
     const vault = document.querySelector('#solidworks-review-pdm-vault-b')!;
-    expect(vault.textContent).toContain('Can add and check out in the vault root');
+    expect(vault.textContent).toContain('Folder rights OK in the vault root');
     rerender(
       <SolidWorksPdmReview
         hostStatus={host}
@@ -200,7 +204,8 @@ describe('SolidWorksPdmReview', () => {
       />,
     );
     expect(vault.textContent).toContain('Cannot read vault');
-    expect(vault.textContent).not.toContain('Can add and check out in the vault root');
+    expect(vault.textContent).not.toContain('Folder rights OK in the vault root');
+    expect(vault.textContent).not.toContain('Workflow-state permissions were not checked.');
   });
 
   it('hides write guidance when read access is denied', () => {
@@ -226,6 +231,8 @@ describe('SolidWorksPdmReview', () => {
       status === 'none' ? 'No folder with add and check-out rights' : "Couldn't check write access",
     );
     expect(document.body.textContent).not.toContain("Changes are on but can't be used");
+    expect(document.body.textContent).not.toContain('Folder rights OK');
+    expect(document.body.textContent).not.toContain('Workflow-state permissions were not checked.');
     if (status === 'none') {
       expect(document.body.textContent).toContain('No write rights');
       expect(document.body.textContent).toContain(

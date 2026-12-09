@@ -85,7 +85,7 @@ namespace Ragtime.SolidWorks.Runtime
                 foreach (var record in _records.Values.Where(candidate => candidate.Owned && candidate.State != InstanceState.Stopped))
                 {
                     var item = new WorkItem<IReadOnlyList<string?>?>(() => InstanceStartup.OpenDocumentPaths(record, _log), null);
-                    if (record.Stuck || !record.Worker.TryEnqueue(item))
+                    if (record.Stuck || record.Quarantined || !record.Worker.TryEnqueue(item))
                     {
                         AbandonAll(items);
                         return null;
@@ -180,10 +180,22 @@ namespace Ragtime.SolidWorks.Runtime
                 case WaitOutcome.Cancelled:
                     // A queued call is dropped; a running call finishes on its own and its result is discarded.
                     item.TryAbandon();
+                    if (!deadline.TryAbandon())
+                        Log($"{record.Id}: the call was cancelled after it committed; its result was discarded ({deadline.CommittedLabel})");
                     throw new OperationCanceledException(cancellationToken);
 
                 case WaitOutcome.TimedOut:
-                    throw await TimeoutErrorAsync(record, item, call, deadline).ConfigureAwait(false);
+                    if (deadline.TryAbandon())
+                        throw await TimeoutErrorAsync(record, item, call, deadline).ConfigureAwait(false);
+
+                    if (await DeadlineWait.WaitAsync(item.Task, TimeSpan.FromSeconds(ProtocolInfo.CommitGraceSeconds), CancellationToken.None)
+                        .ConfigureAwait(false) == WaitOutcome.Completed)
+                    {
+                        var value = await item.Task.ConfigureAwait(false);
+                        return new InstanceRun<T>(CompleteRun(record), value);
+                    }
+
+                    throw UnknownCommitOutcome(record, call, deadline);
 
                 default:
                     throw new InvalidOperationException("Unknown wait outcome.");
@@ -203,6 +215,7 @@ namespace Ragtime.SolidWorks.Runtime
             lock (_lock)
             {
                 record = _records.TryGetValue(instanceId ?? string.Empty, out var found) && IsLive(found) ? found : null;
+                if (record != null && record.Quarantined) return ScriptRecovery.Stuck;
             }
 
             if (record == null)
@@ -236,12 +249,16 @@ namespace Ragtime.SolidWorks.Runtime
                 Log($"{record.Id}: did not answer the probe after a script; stopping pid {record.ProcessId}");
                 if (SameProcessAsRecord(record))
                 {
-                    await KillAndFinishAsync(record, "no answer after a script").ConfigureAwait(false);
+                    if (!await KillAndFinishAsync(record, "no answer after a script").ConfigureAwait(false))
+                    {
+                        lock (_lock) { if (record.Quarantined) return ScriptRecovery.Stuck; }
+                    }
                 }
                 else
                 {
                     Log($"{record.Id}: pid {record.ProcessId} is not the process the host started; it was not killed");
-                    Finish(record, "no answer after a script; process not started by the SolidWorks agent");
+                    Finish(record, "no answer after a script; process not started by the SolidWorks agent", preserveQuarantine: true);
+                    lock (_lock) { if (record.Quarantined) return ScriptRecovery.Stuck; }
                 }
 
                 return ScriptRecovery.Restarted;
@@ -275,6 +292,12 @@ namespace Ragtime.SolidWorks.Runtime
                     if (!record.Owned)
                     {
                         attached.Add(record);
+                        continue;
+                    }
+
+                    if (record.Quarantined)
+                    {
+                        Log($"shutdown: leaving quarantined instance {record.Id} running for operator inspection");
                         continue;
                     }
 
@@ -329,7 +352,7 @@ namespace Ragtime.SolidWorks.Runtime
         private static bool IsLive(InstanceRecord record) =>
             record.State == InstanceState.Starting || record.State == InstanceState.Ready;
 
-        private static bool IsBusyLocked(InstanceRecord record) => record.Stuck || record.Worker.HasPending;
+        private static bool IsBusyLocked(InstanceRecord record) => record.Quarantined || record.Stuck || record.Worker.HasPending;
 
         private InstanceSnapshot SnapshotLocked(InstanceRecord record) =>
             new InstanceSnapshot(
@@ -822,6 +845,10 @@ namespace Ragtime.SolidWorks.Runtime
                         new JObject { ["instance_id"] = WireJson.Value(record.Id) });
                 }
 
+                if (record.Quarantined)
+                    throw HostError.Coded(ErrorCodes.SolidworksUnavailable,
+                        $"SolidWorks instance {record.Id} is quarantined after uncertain verified-copy cleanup. Inspect its documents manually; the agent will not close or reuse it.");
+
                 if (!record.Worker.TryEnqueue(item))
                 {
                     throw HostError.Coded(ErrorCodes.SolidworksNotRunning, $"SolidWorks instance {record.Id} is stopping.");
@@ -836,6 +863,12 @@ namespace Ragtime.SolidWorks.Runtime
         {
             try
             {
+                lock (_lock)
+                {
+                    if (record.Quarantined)
+                        throw HostError.Coded(ErrorCodes.SolidworksUnavailable,
+                            $"SolidWorks instance {record.Id} is quarantined after uncertain verified-copy cleanup. Inspect its documents manually.");
+                }
                 var session = record.Session;
                 if (session == null)
                 {
@@ -843,6 +876,20 @@ namespace Ragtime.SolidWorks.Runtime
                 }
 
                 return work(session);
+            }
+            catch (VerifiedCopyCleanupException error)
+            {
+                bool retired;
+                lock (_lock)
+                {
+                    record.Quarantined = true;
+                    retired = record.Retired;
+                    if (!retired && record.State == InstanceState.Closing) record.State = InstanceState.Ready;
+                }
+                Log(retired
+                    ? $"{record.Id}: cleanup uncertainty reported after termination was already claimed"
+                    : $"{record.Id}: quarantined after uncertain verified-copy cleanup; process left running for operator inspection");
+                throw HostError.Coded(ErrorCodes.SolidworksError, error.Message);
             }
             catch (Exception error) when (!(error is HostErrorException) && ProcessControl.IsGone(record.ProcessObject))
             {
@@ -881,6 +928,33 @@ namespace Ragtime.SolidWorks.Runtime
             }
         }
 
+        /// <summary>
+        /// A committed call that did not confirm within the grace. Killing SolidWorks cannot stop the host worker, so the
+        /// instance is only marked busy and the outcome is reported as unknown.
+        /// </summary>
+        private HostErrorException UnknownCommitOutcome(InstanceRecord record, CallMarker call, Deadline deadline)
+        {
+            lock (_lock)
+            {
+                // Set only while the call has not finished; ClearStuck takes the same lock, so the order is safe.
+                if (!call.Finished)
+                {
+                    record.Stuck = true;
+                }
+            }
+
+            Log($"{record.Id}: verified copy commit outlived the grace; outcome unknown ({deadline.CommittedLabel})");
+            return HostError.Coded(
+                ErrorCodes.OperationTimeout,
+                "The verified copy reached its final step but did not confirm it before the deadline; whether its receipt was written is unknown. Do not use that copy; start a new one.",
+                new JObject
+                {
+                    ["outcome"] = WireJson.Value("unknown"),
+                    ["instance_id"] = WireJson.Value(record.Id),
+                    ["folder"] = WireJson.Value(deadline.CommittedLabel),
+                });
+        }
+
         private async Task<HostErrorException> TimeoutErrorAsync<T>(InstanceRecord record, WorkItem<T> item, CallMarker call, Deadline deadline)
         {
             var seconds = (int)deadline.Total.TotalSeconds;
@@ -895,8 +969,16 @@ namespace Ragtime.SolidWorks.Runtime
 
             if (record.Owned)
             {
-                Log($"{record.Id}: deadline passed during a call; killing the host-launched process");
-                await KillAndFinishAsync(record, "deadline passed during a call").ConfigureAwait(false);
+                var killed = await KillAndFinishAsync(record, "deadline passed during a call").ConfigureAwait(false);
+                if (!killed)
+                {
+                    lock (_lock)
+                    {
+                        if (record.Quarantined && !record.Retired)
+                            return HostError.Coded(ErrorCodes.SolidworksUnavailable,
+                                $"SolidWorks instance {record.Id} is quarantined after uncertain verified-copy cleanup and was not stopped.");
+                    }
+                }
                 return HostError.Coded(
                     ErrorCodes.OperationTimeout,
                     $"The request passed its {seconds}-second deadline. SolidWorks instance {record.Id} was stopped; the next request starts a new one.",
@@ -942,13 +1024,22 @@ namespace Ragtime.SolidWorks.Runtime
 
             InstanceStartup.NoteWindowsBeforeClose(record);
             var check = await CheckSaveStateAsync(record).ConfigureAwait(false);
+            lock (_lock)
+            {
+                if (record.Quarantined)
+                {
+                    if (!record.Retired) record.State = InstanceState.Ready;
+                    Log($"{record.Id}: quarantine prevents automatic close; process left running");
+                    return;
+                }
+            }
             var everVisible = record.EverVisibleAfterHide;
             var mayClose = CloseDecision.MayClose(check.State, everVisible);
             Log($"close {record.Id} ({reason}): {(mayClose ? "closing" : "releasing without close or kill")}; save state {DescribeSaveCheck(check)}; window seen visible after hide: {(everVisible ? "yes" : "no")}");
 
             if (!mayClose)
             {
-                Finish(record, $"{DescribeSaveCheck(check)}; process left running");
+                Finish(record, $"{DescribeSaveCheck(check)}; process left running", preserveQuarantine: true);
                 return;
             }
 
@@ -1012,6 +1103,12 @@ namespace Ragtime.SolidWorks.Runtime
         {
             var close = new WorkItem<bool>(() =>
             {
+                lock (_lock)
+                {
+                    if (record.Quarantined)
+                        throw HostError.Coded(ErrorCodes.SolidworksUnavailable,
+                            $"SolidWorks instance {record.Id} is quarantined; automatic close was refused.");
+                }
                 InstanceStartup.CloseAndExit(record, Log);
                 return true;
             }, null);
@@ -1038,7 +1135,7 @@ namespace Ragtime.SolidWorks.Runtime
             catch (Exception error)
             {
                 Log($"close {record.Id}: unexpected failure ({error.GetType().Name}); the process is left running");
-                Finish(record, "close failed; process left running");
+                Finish(record, "close failed; process left running", preserveQuarantine: true);
                 return;
             }
 
@@ -1054,11 +1151,11 @@ namespace Ragtime.SolidWorks.Runtime
             Finish(record, reason);
         }
 
-        private async Task KillAndFinishAsync(InstanceRecord record, string reason)
+        private async Task<bool> KillAndFinishAsync(InstanceRecord record, string reason)
         {
-            if (!Retire(record))
+            if (!Retire(record, preserveQuarantine: true))
             {
-                return;
+                return false;
             }
 
             Log($"kill {record.Id} pid {record.ProcessId}: {reason}");
@@ -1066,22 +1163,23 @@ namespace Ragtime.SolidWorks.Runtime
             await ProcessControl.KillAsync(record.ProcessObject, Log).ConfigureAwait(false);
             Log($"kill {record.Id} pid {record.ProcessId}: killed after {watch.ElapsedMilliseconds} ms");
             FinishRetired(record, reason);
+            return true;
         }
 
-        private void Finish(InstanceRecord record, string reason)
+        private void Finish(InstanceRecord record, string reason, bool preserveQuarantine = false)
         {
-            if (Retire(record))
+            if (Retire(record, preserveQuarantine))
             {
                 FinishRetired(record, reason);
             }
         }
 
         /// <summary>Moves the record to Stopped and removes it from the registry. True only for the first caller.</summary>
-        private bool Retire(InstanceRecord record)
+        private bool Retire(InstanceRecord record, bool preserveQuarantine)
         {
             lock (_lock)
             {
-                if (record.State == InstanceState.Stopped)
+                if (record.State == InstanceState.Stopped || (preserveQuarantine && record.Quarantined))
                 {
                     return false;
                 }

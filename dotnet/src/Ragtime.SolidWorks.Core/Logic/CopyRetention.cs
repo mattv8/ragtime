@@ -41,6 +41,13 @@ namespace Ragtime.SolidWorks.Core
         void DeleteFolder(string folder);
     }
 
+    /// <summary>A file system that verifies and removes a whole copy under the caller's lease.</summary>
+    public interface ICopyFolderRemoval
+    {
+        /// <summary>Removes the candidate or throws if it cannot be safely removed.</summary>
+        void RemoveCopyFolder(string folder);
+    }
+
     /// <summary>What one retention sweep did.</summary>
     public sealed class CopyRetentionResult
     {
@@ -85,11 +92,17 @@ namespace Ragtime.SolidWorks.Core
         private const int GeneratedNameLength = 32;
 
         private readonly ICopyFileSystem _files;
+        private readonly Func<string, IDisposable?> _tryAcquire;
 
         /// <summary>Creates the sweeper over a file system.</summary>
-        public CopyRetention(ICopyFileSystem files)
+        public CopyRetention(ICopyFileSystem files) : this(files, CopyFolderLease.TryAcquire)
+        {
+        }
+
+        internal CopyRetention(ICopyFileSystem files, Func<string, IDisposable?> tryAcquire)
         {
             _files = files ?? throw new ArgumentNullException(nameof(files));
+            _tryAcquire = tryAcquire ?? throw new ArgumentNullException(nameof(tryAcquire));
         }
 
         /// <summary>The copies root for a work folder: <c>&lt;work folder&gt;\copies</c>.</summary>
@@ -143,9 +156,21 @@ namespace Ragtime.SolidWorks.Core
                     continue;
                 }
 
-                if (DeleteFolder(folder.Path, failed))
+                try
                 {
-                    deleted++;
+                    using (var lease = _tryAcquire(folder.Path))
+                    {
+                        if (lease == null)
+                        {
+                            failed.Add(folder.Path);
+                            continue;
+                        }
+                        if (DeleteFolder(folder.Path, failed)) deleted++;
+                    }
+                }
+                catch (Exception)
+                {
+                    failed.Add(folder.Path);
                 }
             }
 
@@ -168,6 +193,20 @@ namespace Ragtime.SolidWorks.Core
         /// <summary>Deletes every file, then the folder. Returns false (and records the failures) when anything stays.</summary>
         private bool DeleteFolder(string folder, List<string> failed)
         {
+            if (_files is ICopyFolderRemoval removal)
+            {
+                try
+                {
+                    removal.RemoveCopyFolder(folder);
+                    return true;
+                }
+                catch (Exception)
+                {
+                    failed.Add(folder);
+                    return false;
+                }
+            }
+
             IReadOnlyList<string> files;
             try
             {

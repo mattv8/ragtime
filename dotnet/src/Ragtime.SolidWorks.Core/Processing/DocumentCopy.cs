@@ -36,23 +36,82 @@ namespace Ragtime.SolidWorks.Core
         /// <summary>Copies the document and returns the result object (folder, path, files, count, warnings).</summary>
         public static JToken Execute(
             ISolidWorksSession session,
-            DocumentEntry document,
+            DocumentRef document,
             JObject arguments,
             RequestContext context,
-            string? workFolder)
+            string? workFolder,
+            Deadline deadline)
         {
             RequireWorkFolder(workFolder);
             var folder = Path.Combine(CopyRetention.CopiesRoot(workFolder!), Guid.NewGuid().ToString("N"));
             var includeReferences = ArgumentReader.OptionalBoolean(arguments, "include_references", true);
+            var windows = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows);
+            using (var lease = windows ? CopyFolderLease.TryAcquire(folder) : null)
+            {
+                if (windows && lease == null)
+                    throw Failed("Could not acquire the copy folder lease.");
+                if (Directory.Exists(folder) || File.Exists(folder))
+                    throw Failed("The generated copy folder already exists.");
+                var request = new DocumentCopyRequest(document, folder, includeReferences, MaxFiles, deadline);
+                try
+                {
+                    var outcome = session.CopyDocument(request);
+                    using (outcome.Publication)
+                    {
+                        var result = Pager.RequireFits(WireJson.ToToken(ToResult(outcome, folder, includeReferences)), context.MaxResultBytes);
+                        if (outcome.Publication != null)
+                        {
+                            var publication = outcome.Publication;
+                            ReceiptStep(publication.Prepare);
+                            if (!deadline.TryCommit(folder))
+                            {
+                                throw HostError.Coded(ErrorCodes.OperationTimeout, "The copy deadline expired.");
+                            }
+
+                            ReceiptStep(publication.Commit);
+                        }
+
+                        return result;
+                    }
+                }
+                catch (VerifiedCopyCleanupException)
+                {
+                    throw;
+                }
+                catch (Exception)
+                {
+                    if (windows)
+                    {
+                        if (request.CreatedFolderIdentity != null)
+                            RemoveOwnedFolder(folder, request.CreatedFolderIdentity);
+                    }
+                    else
+                    {
+                        RemoveFolder(folder);
+                    }
+                    throw;
+                }
+            }
+        }
+
+        /// <summary>Runs one receipt step. An unexpected failure is a SolidWorks error for the receipt, not an internal fault.</summary>
+        private static void ReceiptStep(Action step)
+        {
             try
             {
-                var outcome = session.CopyDocument(new DocumentCopyRequest(document.ToRef(), folder, includeReferences, MaxFiles));
-                return Pager.RequireFits(WireJson.ToToken(ToResult(outcome, folder, includeReferences)), context.MaxResultBytes);
+                step();
             }
-            catch (Exception)
+            catch (HostErrorException)
             {
-                RemoveFolder(folder);
                 throw;
+            }
+            catch (VerifiedCopyCleanupException)
+            {
+                throw;
+            }
+            catch (Exception error)
+            {
+                throw HostError.Coded(ErrorCodes.SolidworksError, "The verified copy receipt could not be written: " + error.Message);
             }
         }
 
@@ -112,6 +171,12 @@ namespace Ragtime.SolidWorks.Core
                 });
 
         private static HostErrorException Failed(string message) => HostError.Coded(ErrorCodes.SolidworksError, message);
+
+        private static void RemoveOwnedFolder(string folder, string identity)
+        {
+            try { CopyTreeCleanup.Delete(folder, identity); }
+            catch (Exception) { /* Leave an unverifiable tree for the retention sweep; preserve the operation error. */ }
+        }
 
         /// <summary>Best effort: removes the copy folder Core generated for this request. Never masks the original error.</summary>
         private static void RemoveFolder(string folder)

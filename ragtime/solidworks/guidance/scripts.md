@@ -23,23 +23,34 @@ The script gets at least 15 s less than the requested timeout, kept for the conn
 Compiling and attaching come out of what is left, and a cold SolidWorks start costs about 10 s more. Request at
 least 30 s (`timeout` 30 leaves roughly 10 s for `Run`); shorter requests are refused with "Not enough time remains".
 
+Send `timeout` at the top level, beside `operation`, never inside `arguments`. `arguments` of `script.run` takes only
+`source`, `purpose`, `arguments` and `instance`. A larger `timeout` is clamped to the tool's configured maximum (default
+100 s), and `script.run` never runs longer than 600 s. Example call (the script only logs and returns a value):
+
+```json
+{
+  "operation": "script.run",
+  "arguments": {
+    "purpose": "Confirm that a script request reaches the SolidWorks agent",
+    "source": "using Ragtime.SolidWorks.Scripting;\n\npublic static class RagtimeScript\n{\n    public static object Run(ScriptContext ctx)\n    {\n        ctx.Log(\"Script started.\");\n        return \"ok\";\n    }\n}"
+  },
+  "timeout": 60
+}
+```
+
 Build flow: run the script, save into `work_folder`, then use `pdm.file.add` and
 `pdm.file.checkin`. Do not call PDM APIs directly from scripts.
 
-Editing an existing model: a script may open a copy in `work_folder` read-write (`OpenDoc6` with
-`swOpenDocOptions_Silent`, without the read-only option), change it and save it. Make the copy with
-`document.copy` first. Save only that copy. Never save a file under a vault view (a folder in a
-vault's local view, or any view listed by `pdm.status`), and never save over a source file. Pass
-the copy path in `arguments` and read it with `(string)ctx.Arguments["path"]`. The complete repair
-scripts are in `repair-assembly`.
+For design revisions, variants or repair of an existing verified copy in `work_folder`, scripts can
+opt into `ctx.OpenVerifiedCopy(path)` for read-write access. Initially it supports assemblies and writes only the verified
+top document; it owns opening, closing, and the rebuild and one save attempt of the top assembly only. Edits that
+need components or subassemblies rebuilt are outside this flow. Follow the full-copy gate and
+examples in `repair-assembly`: a fresh copy must report `references_verified: true` and have a valid
+receipt; a refused copy means stop at diagnosis. Never save a file under a vault view or over a source file. Do not automatically retry a failed
+or uncertain save. A top-only copy cannot carry dependencies.
 
-For assembly edits, first follow the full-copy verification gate in `repair-assembly`: only an
-explicit `references_verified: true` permits edits. A missing or false field permits diagnosis only,
-not edits or PDM add or checkout through the repair flow. A top-only copy cannot carry dependencies.
-This gate does not prevent diagnostic, nonsaving reads.
-
-Activate the copy with `ctx.App.ActivateDoc3` after `OpenDoc6`, and close it with `ctx.App.CloseDoc` in a
-`finally` block, so a failed run leaves no open copy behind.
+This helper is optional and adds no prerequisite to read-only inspection, new-model creation or
+unrelated `script.run` scripts. Scripts are not sandboxed and the helper does not constrain other APIs.
 
 When scripts are off, `script.run` is refused with `scripts_not_allowed`. Read `error.details`, tell
 the user what an admin can change, and do not retry.

@@ -159,7 +159,7 @@ describe('SolidWorksApprovedFolders', () => {
       />,
     );
     expect(rowFor('\\ready')?.getAttribute('data-sw-rights')).toBe('write_ready');
-    expect(rowFor('\\ready')?.textContent).toContain('Can add and check out');
+    expect(rowFor('\\ready')?.textContent).toContain('Folder allows add and check-out');
     expect(rowFor('\\missing')?.textContent).toContain('Missing add or check-out rights');
     expect(rowFor('\\hidden')?.textContent).toContain('Not found in the vault');
     expect(rowFor('\\unknown')?.getAttribute('data-sw-rights')).toBe('not_checked');

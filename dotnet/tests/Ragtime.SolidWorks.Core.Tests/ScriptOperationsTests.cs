@@ -38,6 +38,39 @@ namespace Ragtime.SolidWorks.Core.Tests
             return JObject.Parse(await processor.ProcessLineAsync(TestData.Request("script.run", args, context), token));
         }
 
+        [Fact]
+        public async Task UncertainVerifiedCopyCleanupSkipsRestoreAndRecovery()
+        {
+            var manager = new FakeInstanceManager();
+            manager.AddBackground("i1");
+            var runner = new Runner
+            {
+                Outcome = new ScriptRunOutcome { Status = ScriptRunStatus.Failed, ExceptionType = typeof(VerifiedCopyCleanupException).FullName }
+            };
+
+            var response = await Call(manager, runner);
+
+            Assert.False((bool)response["ok"]!);
+            Assert.DoesNotContain("RestoreScriptState", manager.SessionFor("i1").Calls);
+            Assert.Empty(manager.RecoveredInstances);
+        }
+
+        [Fact]
+        public async Task AnOrdinaryScriptExceptionWithTheSameShortNameDoesNotQuarantine()
+        {
+            var manager = new FakeInstanceManager();
+            manager.AddBackground("i1");
+            var runner = new Runner
+            {
+                Outcome = new ScriptRunOutcome { Status = ScriptRunStatus.Failed, ExceptionType = nameof(VerifiedCopyCleanupException) }
+            };
+
+            var response = await Call(manager, runner);
+
+            Assert.Equal("script_failed", (string?)response["error"]!["code"]);
+            Assert.Contains("RestoreScriptState", manager.SessionFor("i1").Calls);
+        }
+
         [Theory]
         [InlineData(ScriptRunStatus.CompileFailed, "script_compile_failed")]
         [InlineData(ScriptRunStatus.CompileUnavailable, "script_compile_unavailable")]

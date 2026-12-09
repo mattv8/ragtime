@@ -449,6 +449,40 @@ namespace Ragtime.SolidWorks.Core
         {
             var context = request.Context;
             var arguments = request.Arguments;
+            if (definition.Name == DocumentCopy.Operation)
+            {
+                DocumentCopy.RequireWorkFolder(_pdmWorkFolder);
+                var argument = ArgumentReader.RequiredString(arguments, "document");
+                var full = ArgumentReader.OptionalBoolean(arguments, "include_references", true);
+                if (full && !DocumentRegistry.LooksLikeDocumentId(argument) && !context.IsAttachMode)
+                {
+                    var problem = DocumentPaths.FindProblem(argument);
+                    if (problem != null)
+                        throw HostError.InvalidArguments("document", problem);
+                    if (!argument.EndsWith(".sldasm", StringComparison.OrdinalIgnoreCase)
+                        && !argument.EndsWith(".sldprt", StringComparison.OrdinalIgnoreCase))
+                        throw HostError.InvalidArguments("document", "A full copy requires a part or assembly.");
+                    if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+                    {
+                        CopyFileIdentity.RequireSourceDrive(argument);
+                        LocalFileCheck.Require(argument, "document");
+                    }
+                    var pathRun = await RunOnInstanceAsync(
+                        ChooseOpenTarget(context), context, deadline,
+                        session => DocumentCopy.Execute(session, new DocumentRef(argument, null), arguments, context, _pdmWorkFolder, deadline),
+                        cancellationToken).ConfigureAwait(false);
+                    return new Outcome(pathRun.Value, HostInfoOf(pathRun.Instance));
+                }
+                if (full && context.IsAttachMode && !DocumentRegistry.LooksLikeDocumentId(argument)
+                    && _documents.Find(argument, ScopeOf(context)) == null)
+                    throw HostError.Coded(ErrorCodes.DocumentNotOpen, "The file is not open in the attached instance.");
+                var copyDocument = await ResolveDocumentAsync(argument, context, deadline, cancellationToken).ConfigureAwait(false);
+                var copyRun = await RunOnInstanceAsync(
+                    InstanceTarget.Specific(copyDocument.InstanceId), context, deadline,
+                    session => DocumentCopy.Execute(session, copyDocument.ToRef(), arguments, context, _pdmWorkFolder, deadline),
+                    cancellationToken).ConfigureAwait(false);
+                return new Outcome(copyRun.Value, HostInfoOf(copyRun.Instance));
+            }
             var isFileOperation = ModelFiles.Handles(definition.Name);
             var document = isFileOperation
                 ? await ResolveFileDocumentAsync(arguments, context, deadline, cancellationToken).ConfigureAwait(false)
@@ -470,11 +504,6 @@ namespace Ragtime.SolidWorks.Core
             {
                 // Refuses bad arguments before a SolidWorks instance is started for the call.
                 ModelFiles.Parse(definition.Name, arguments, document, _pdmWorkFolder);
-            }
-
-            if (definition.Name == DocumentCopy.Operation)
-            {
-                DocumentCopy.RequireWorkFolder(_pdmWorkFolder);
             }
 
             var run = await RunOnInstanceAsync(

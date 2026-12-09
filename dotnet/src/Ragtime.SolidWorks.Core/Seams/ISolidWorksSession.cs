@@ -121,14 +121,16 @@ namespace Ragtime.SolidWorks.Core
         ExportResult RenderPreview(PreviewRequest request);
 
         /// <summary>
-        /// Copies the open document and, when <see cref="DocumentCopyRequest.IncludeReferences"/> is true, its references
-        /// into <see cref="DocumentCopyRequest.FolderPath"/> with Pack and Go. The folder does not exist yet; create it.
-        /// Never modifies, saves or renames the source, and changes no document state.
-        /// Before writing, count the files Pack and Go would copy (for example its file-name list) and throw
+        /// Copies the open document into <see cref="DocumentCopyRequest.FolderPath"/>. The folder does not exist yet; create it.
+        /// With <see cref="DocumentCopyRequest.IncludeReferences"/>, a full copy is a guarded byte copy with rewritten references,
+        /// verified by a cold read-only load, and writes a one-use edit receipt. A top-only copy copies the saved file of an
+        /// open document. Never modifies, saves or renames the source, and changes no document state.
+        /// Before writing, count the files the copy would write (for example its file-name list) and throw
         /// <see cref="ErrorCodes.ResultTooLarge"/> with details {"reason": "file_count", "limit": request.MaxFiles, "count": N}
         /// when that count is above request.MaxFiles. Every source passes <see cref="LocalFileCheck.Require"/> first.
-        /// Sources that are missing, and references Pack and Go leaves outside the folder, go to the outcome's warnings.
-        /// Throws solidworks_error when Pack and Go fails. On any throw, Core removes the folder.
+        /// A full copy refuses missing sources and references outside the folder; a top-only copy keeps its original references
+        /// and warns about unsaved changes.
+        /// Throws solidworks_error when the copy fails or cannot be verified. On any throw, Core removes the folder.
         /// </summary>
         DocumentCopyOutcome CopyDocument(DocumentCopyRequest request);
     }

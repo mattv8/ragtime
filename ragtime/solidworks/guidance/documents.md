@@ -25,18 +25,53 @@ The result adds `load_warnings`, the names of the SolidWorks open warnings (for 
 paths that are not on disk. A document with missing references still opens. Read both before you
 trust a mate or component list.
 
-**`document.copy`** `document` (an open document: `doc-N` or its full path), `include_references`
-(default true). Copies into a new folder under the work folder (`<work folder>\copies\<id>\`) and
-returns `{folder, path, files, count, warnings}`. `path` is the copy of the top file; `files` lists
-each `source` and its copied `path`. With `include_references` false, only the top file is copied.
-Missing dependencies remain missing, and `warnings` can report missing source files or references
-left outside the copy. More than 500 files fails with `result_too_large`. Copies older than 7 days
-are removed automatically.
+**`document.copy`** `document`, `include_references` (default true). A full copy
+(`include_references` true) takes the exact saved local path of a closed source, for example
+`C:\Parts\bracket.sldprt`, and needs a cold SolidWorks session that the SolidWorks agent owns, with no
+documents open (not attach mode). A top-only copy (`include_references` false) takes an open document
+(`doc-N` or its full path) and copies only the top file; its references still point at the original
+files, and `warnings` notes unsaved changes the copy leaves out. Copies go into a new folder under the
+work folder (`<work folder>\copies\<id>\`) and return
+`{folder, path, files, count, files_truncated, warnings, references_verified}`. `path` is the copy of
+the top file; `files` lists each `source` and its copied `path`, at most 50 entries (`files_truncated`
+says when there are more; `count` is every file). More than 500 files fails with `result_too_large`.
+Copies older than 7 days are removed automatically.
 
-For repair, require a full copy (`include_references` true) whose result explicitly reports
-`references_verified: true`. If the field is missing or false, use the result for diagnosis only:
-do not edit it or use the repair flow to add or check out files in PDM. This is a required gate,
-not a claim that the current host returns true or checks references at save. See `repair-assembly`.
+A full copy is verified within this envelope:
+
+- SolidWorks 2024 SP5 (revision 32.5.0), with its options for loading and finding referenced files
+  at the qualified settings (the refusal names the option);
+- at most 500 files, every referenced file present on this machine;
+- every component resolved (not suppressed, lightweight, virtual or SpeedPak);
+- every file with one configuration and no design table; no Toolbox parts;
+- parts without external references (derived, mirrored or in-context parts are refused);
+- each file's saved references equal to the references SolidWorks finds when it searches for them
+  (a stale path that resolves to another file with the same name is refused).
+
+The source is never opened. The copied files are opened read-only in a cold session and must load from
+the copy without errors or warnings. The one allowed warning is the sharing warning SolidWorks raises
+because the SolidWorks agent keeps the copied files locked against writing; every referenced file
+must then be loaded read-only. Most failed checks refuse the copy with `solidworks_error` and a
+reason that names the file, option or session and the condition (for example "design table"); more
+than 500 files gives `result_too_large`, and a passed deadline gives `operation_timeout`. Report the
+reason and do not use the copy. An `operation_timeout` with `details.outcome` `unknown` names the copy
+`folder` whose receipt may or may not exist: do not use that copy; start a new full copy.
+
+Some guarded copy failures return `solidworks_error` with `error.details.reason`, `phase` and `file`:
+`reason` is one of `drive_unavailable` (the named drive is not ready), `drive_not_fixed` (not a fixed local drive),
+`missing_file`, `access_denied`, `sharing_conflict` (another process holds the file), `unsafe_path` or `read_failed`.
+`phase` is `source_guard` (the saved source) or `copy_guard` (a file being copied). `file` is the file name; `path`
+appears only when it is a safe local path. Fields may be absent; report the message and quote the reason and file as
+data when present. Other failures may also carry details. Do not copy the file by hand or retry in a loop.
+
+`references_verified: true` means every check passed. It comes with a one-use receipt,
+`.ragtime-verified-copy.json`, in the copy folder, which `OpenVerifiedCopy` needs (see `scripts`). The
+receipt is written only after the copy result is accepted. `OpenVerifiedCopy` edits assembly copies
+only.
+
+For repair, require a full copy whose result explicitly reports `references_verified: true`. If the
+field is missing or false, use the result for diagnosis only: do not edit it or use the repair flow to
+add or check out files in PDM. See `repair-assembly`.
 
 **`document.close`** `document`. Closes a document the SolidWorks agent (the Ragtime program on the
 Windows machine) opened (`opened_by_host` true) and returns `{closed: true}`. It never saves. Use it

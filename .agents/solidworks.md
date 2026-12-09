@@ -71,11 +71,9 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   asserts the order of the `pdm.*` entries), dispatch, DTOs, `Fakes.cs` and
   tests, an agent version bump, and the guidance topic with
   `tests/test_solidworks_guidance.py`; the guidance tests read operation names
-  from `OperationCatalog.cs`, so a documented operation must exist there. Bump `Version` and
-  `InformationalVersion` in `dotnet/Directory.Build.props`, the only place the
-  agent version is written; Ragtime then updates installed agents when they
-  are idle, or the wizard offers **Update agent**. Document a version only
-  when a feature has an explicit compatibility gate. A write operation also goes in
+  from `OperationCatalog.cs`, so a documented operation must exist there. The
+  version bump follows "Agent updates"; `dotnet/Directory.Build.props` is the
+  only place the agent version is written. A write operation also goes in
   `PDM_WRITE_OPERATIONS`, an admin-only one in `PDM_ADMIN_OPERATIONS`.
 - Error codes in `Wire/ErrorCodes.cs` are wire contract; guidance tables and
   tests name them. Never rename one.
@@ -162,6 +160,15 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   It reads agent versions from every `host` envelope and from `status`, and it
   updates only when the installed `x.y.z` is below the packaged one. It never
   downgrades.
+- Version bump rule: every change to the shipped Windows agent bumps `Version`
+  and `InformationalVersion` in `dotnet/Directory.Build.props` together, in the
+  same change, to a version above the last shipped `x.y.z`. This includes bug
+  fixes and packaging or dependency changes, even when the protocol is
+  unchanged. An equal version is skipped even when the package bytes or the
+  server image changed. A server-only change that leaves the shipped agent
+  unchanged needs no agent bump. Document a version only when a feature has an
+  explicit compatibility gate. Ragtime then updates installed agents when they
+  are idle, or the wizard offers **Update agent**.
 - `auto_update_host` is a per-tool setting in `connection_config`, on by
   default; a missing key counts as on. If any enabled tool on the same `host_key`
   has it off, automatic updates are off for that agent.
@@ -353,19 +360,69 @@ Tests**); do not rename them. "Chat agent" means the LLM that calls the tool.
   list can be partial when the deadline runs out, with no warning for that yet.
   An already-open document lists them too.
 - `document.copy` (access `read`, not paged): `document`, `include_references`
-  (default true). It packs the open document into `<work>\copies\<32 hex digits>`
-  with Pack and Go: drawings and simulation results excluded, toolbox components
-  and suppressed components included, `FlattenToSingleFolder` false, no prefix or
-  suffix. `include_references: false` saves only the top document (SaveAs3
-  Copy). The result is `{folder, path, files, count, files_truncated, warnings}`.
+  (default true). A full copy (true) takes the exact saved local path of a closed
+  source and needs a cold, agent-owned instance with no documents open; attach mode
+  is refused with `solidworks_error`. `VerifiedSolidWorksGraph.RequireSupportedRelease`,
+  `RequireQualifiedOptions` (load and reference-search options pinned to the values
+  qualified on the Render PC) and `RequireCold` run first. The source graph is read
+  twice and must match (`ReadSaved`). Each node's saved list
+  (`GetDocumentDependencies2` without search) must equal the list with search. On the
+  probe fixture that disagreement caught a stale path that SolidWorks resolved to a
+  same-name file; agreement does not prove what an interactive open of the source
+  would load, and the source is never opened. A closed part without references
+  returns no list, whether it is valid, missing, unreadable or a decoy, so such parts
+  are unproven leaves (`SavedReferenceRead`) until a load proves them; derived parts
+  return their base and are refused later for external references. Then every file
+  in the saved reference closure is byte-copied through `CopyFileIdentity` guards
+  into `<work>\copies\<32 hex digits>`. Each parent's copy is hashed against its
+  source right before `ReplaceReferencedDocument` rewrites it. The copied graph is
+  re-read under deny-write guards, every unchanged copy must match its source hash,
+  the copied top is cold-loaded read-only and `RequireLoaded` must prove every file
+  (exact planned path, one configuration, no design table per
+  `Extension.HasDesignTable()` — `GetDesignTable()` returns an object even without
+  one — not Toolbox, no external references, components resolved, every non-top
+  document read-only, document count equal to the plan); later walks accept a
+  missing list only for parts that load proved. `OpenDoc6` must report no errors and
+  no warnings except `swFileLoadWarning_SharingViolation`, which the deny-write
+  guards themselves cause (descendants then load read-only); the edit flow waives it
+  only while descendant guards are held, and its writable top must not be read-only.
+  The positive design-table case is not live-verified (no Excel on the Render PC).
+  Refusals name the file and the condition. The session hands Core a publication
+  that keeps the guards and the folder pin. After the result fits, Core calls
+  `Prepare`: `CopyFileIdentity.PendingFile` creates the one-use receipt
+  `.ragtime-verified-copy.json` (`VerifiedCopyReceipt`) at its final name with no
+  sharing, marks it delete-pending before writing, flushes it, and the folder and
+  copied identities are rechecked. Then `Deadline.TryCommit(folder)` claims the
+  request's single commit before the deadline, and `Commit` clears the delete mark on
+  the same handle; only then does the call return `references_verified: true`. A
+  failure or crash before that leaves no usable receipt; a failure before the delete
+  mark is set can leave an empty file for owned-folder cleanup. There is no rename: renames inside
+  the pinned folder fail, because the pins deny directory write opens by design. Runtime's timeout and cancellation paths call
+  `Deadline.TryAbandon`; when the work already committed, a timeout waits
+  `ProtocolInfo.CommitGraceSeconds` (3 s, below the CLI's 5 s
+  `CallGraceSeconds` margin) and returns the result. If the worker has still not
+  returned its result (the receipt may already exist), Runtime does not stop
+  SolidWorks: it marks the instance busy until the call ends and returns
+  `operation_timeout` with
+  `details: {outcome: "unknown", instance_id, folder}`. A call cancelled after its
+  commit is logged with the folder; its result is lost. Residual: a process running
+  as the same Windows account could still change a rewritten assembly in the moments
+  between the pre-rewrite hash check and SolidWorks reading it, or between
+  SolidWorks writing it and the guard. The supported envelope is in
+  `guidance/documents.md`.
+  `include_references: false`
+  byte-copies only the saved top file of an open document through a guard; its
+  references still point at the original files, and it returns
+  `references_verified: false`. The result is `{folder, path, files, count,
+  files_truncated, warnings, references_verified}`.
   `files` lists at most 50 entries, top document first; `count` is every file;
   `files_truncated` is always present. More than 500 files is `result_too_large`
   with `details: {reason: "file_count", limit: 500, count}`. Sources and every
   destination must be local, plain paths (`CopyDestination`,
   `CopyGuards.RequirePlainChain`). `CopyGuards.RequireBudget` applies the quotas
   in `DocumentCopyLimits`: 2 GiB per copy, 10 GiB for the copies tree, and 5 GiB
-  left free. A failed copy deletes its folder in Core. The source is never saved
-  or renamed.
+  left free. A failed copy removes its folder in Core on a best-effort basis; the
+  retention sweep removes what is left. The source is never saved or renamed.
 - Copy retention: Core `CopyRetention` deletes copy folders older than 7 days,
   but only folders whose own name is 32 hex digits. The host's `CopySweeper`
   runs the sweep at serve start and hourly (`ServeCommand.StartCopySweeps`).

@@ -110,6 +110,7 @@ namespace Ragtime.SolidWorks.Host
         {
             var deadline = (DateTime?)request["deadline_utc"] ?? throw new InvalidDataException("Missing deadline.");
             var filter = new ScriptMessageFilter(deadline.ToUniversalTime());
+            VerifiedCopyCleanupException? cleanupFailure = null;
             ScriptMessageFilter.Register(filter, out var previous);
             try
             {
@@ -147,7 +148,13 @@ namespace Ragtime.SolidWorks.Host
                             app.DocumentVisible(true, i + 1);
                         }
                         var context = new ScriptContext(app, (JObject?)request["arguments"] ?? new JObject(),
-                            (string?)request["work_folder"] ?? throw new InvalidDataException("Missing work_folder."), log.Log);
+                            (string?)request["work_folder"] ?? throw new InvalidDataException("Missing work_folder."), log.Log,
+                            request["attached"]?.Type == JTokenType.Boolean ? (bool?)request["attached"] : null,
+                            () =>
+                            {
+                                if (DateTime.UtcNow >= deadline.ToUniversalTime())
+                                    throw new TimeoutException("Script deadline exceeded.");
+                            }, error => Interlocked.CompareExchange(ref cleanupFailure, error, null));
                         var watch = Stopwatch.StartNew();
                         try
                         {
@@ -184,13 +191,22 @@ namespace Ragtime.SolidWorks.Host
                     }
                 }
             }
-            finally { ScriptMessageFilter.Register(previous, out _); }
+            finally
+            {
+                try { ScriptMessageFilter.Register(previous, out _); }
+                finally
+                {
+                    if (cleanupFailure != null) throw cleanupFailure;
+                }
+            }
         }
 
         private static JObject Failure(Exception error) => new JObject
         {
             ["status"] = "failed",
-            ["exception_type"] = error.GetType().Name,
+            ["exception_type"] = error is VerifiedCopyCleanupException
+                ? typeof(VerifiedCopyCleanupException).FullName
+                : error.GetType().Name,
             ["message"] = error.Message,
             ["stack"] = string.Join("\n", (error.StackTrace ?? string.Empty).Split('\n').Where(line => line.IndexOf("RagtimeScript", StringComparison.Ordinal) >= 0)),
         };

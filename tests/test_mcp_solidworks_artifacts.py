@@ -132,8 +132,72 @@ class SolidworksMcpArtifactTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(artifact_content.settings, "external_base_url", ""),
                 mock.patch.object(artifact_content, "load_artifact", new=mock.AsyncMock(return_value=({"format": "png", "expired": False}, image))),
             ):
-                content = await artifact_content.build_artifact_content(result())
+                content = await artifact_content.build_artifact_content(result("model.preview"))
         self.assertEqual([type(item) for item in content], [ImageContent])
+
+    async def test_missing_origin_adds_sign_in_text_for_step(self):
+        with mock.patch.object(artifact_content.settings, "external_base_url", ""):
+            content = await artifact_content.build_artifact_content(result())
+        self.assertEqual([type(item) for item in content], [TextContent])
+        text_item = content[0]
+        assert isinstance(text_item, TextContent)
+        self.assertIn("model.step", text_item.text)
+        self.assertIn("Ragtime", text_item.text)
+        self.assertIn("sign in", text_item.text)
+        self.assertIn(f"/?artifact={PRIMARY}", text_item.text)
+        self.assertNotIn("http", text_item.text)
+
+    async def test_untrusted_origin_adds_sign_in_text_without_link(self):
+        for origin in ("https://example.com/path", "https://user@example.com", "ftp://example.com"):
+            with self.subTest(origin=origin), mock.patch.object(artifact_content.settings, "external_base_url", origin):
+                content = await artifact_content.build_artifact_content(result())
+            self.assertEqual([type(item) for item in content], [TextContent])
+            text_item = content[0]
+            assert isinstance(text_item, TextContent)
+            self.assertNotIn(origin, text_item.text)
+            self.assertNotIn("http", text_item.text)
+
+    async def test_valid_origin_keeps_link_without_sign_in_text(self):
+        with mock.patch.object(artifact_content.settings, "external_base_url", "https://ragtime.example"):
+            content = await artifact_content.build_artifact_content(result())
+        self.assertEqual([type(item) for item in content], [ResourceLink])
+
+    async def test_missing_origin_text_gate_requires_step_and_valid_name(self):
+        cases = {
+            "non-string file name": lambda payload: payload["result"]["artifact"].update(file_name=123),
+            "pdf format": lambda payload: payload["result"]["artifact"].update(format="pdf"),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name), mock.patch.object(artifact_content.settings, "external_base_url", ""):
+                payload = json.loads(result())
+                mutate(payload)
+                content = await artifact_content.build_artifact_content(json.dumps(payload))
+            self.assertEqual(content, [])
+
+    async def test_missing_origin_keeps_preview_image_with_sign_in_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "content"
+            image.write_bytes(PNG)
+            with (
+                mock.patch.object(artifact_content.settings, "external_base_url", ""),
+                mock.patch.object(artifact_content, "load_artifact", new=mock.AsyncMock(return_value=({"format": "png", "expired": False}, image))),
+            ):
+                content = await artifact_content.build_artifact_content(result())
+        self.assertEqual([type(item) for item in content], [ImageContent, TextContent])
+
+    async def test_invalid_artifact_metadata_adds_no_text(self):
+        invalid_cases = {
+            "bad id": ("id", "A" * 32),
+            "short id": ("id", "a" * 31),
+            "page mismatch": ("page_url", f"/?artifact={'c' * 32}"),
+            "missing page": ("page_url", None),
+        }
+        for name, (field, value) in invalid_cases.items():
+            with self.subTest(case=name), mock.patch.object(artifact_content.settings, "external_base_url", ""):
+                payload = json.loads(result())
+                payload["result"]["artifact"][field] = value
+                content = await artifact_content.build_artifact_content(json.dumps(payload))
+            self.assertEqual(content, [])
 
     async def test_hostile_request_host_does_not_create_link(self):
         request = Request({"type": "http", "scheme": "https", "server": ("attacker.example", 443), "headers": [(b"host", b"attacker.example")]})
@@ -153,7 +217,10 @@ class SolidworksMcpArtifactTests(unittest.IsolatedAsyncioTestCase):
         ):
             response = await server.request_handlers[CallToolRequest](CallToolRequest(params=CallToolRequestParams(name="solidworks_test", arguments={})))
         assert isinstance(response.root, CallToolResult)
-        self.assertEqual([type(item) for item in response.root.content], [TextContent])
+        self.assertEqual([type(item) for item in response.root.content], [TextContent, TextContent])
+        item = response.root.content[1]
+        assert isinstance(item, TextContent)
+        self.assertNotIn("attacker.example", item.text)
 
     async def test_invalid_configured_origins_omit_link(self):
         for origin in ("https://example.com/path", "https://user@example.com", "https://example.com?query=1", "https://example.com:invalid"):

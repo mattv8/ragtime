@@ -33,7 +33,7 @@ namespace Ragtime.SolidWorks.Core
         /// <summary>True only when the session verified the complete copied reference closure.</summary>
         public bool ReferencesVerified { get; set; }
 
-        /// <summary>Notes for the chat agent: missing source files and references Pack and Go left outside the copy.</summary>
+        /// <summary>Notes for the chat agent. A top-only copy warns about unsaved changes and keeps its original references; a full copy has none because it refuses missing sources and references outside the folder.</summary>
         public List<string> Warnings { get; set; } = new List<string>();
     }
 }

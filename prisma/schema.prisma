@@ -598,6 +598,7 @@ model ToolConfig {
   pdmAutomationState PdmAutomationState?
   remotePairings RemotePairing[]
   instructionSkills InstructionSkill[]
+  instructionSkillProposals InstructionSkillProposal[]
 
   @@index([groupId])
   @@map("tool_configs")
@@ -748,12 +749,47 @@ model InstructionSkill {
   sortOrder    Int             @default(0) @map("sort_order")
   createdAt    DateTime        @default(now()) @map("created_at")
   updatedAt    DateTime        @default(now()) @updatedAt @map("updated_at")
+  targetProposals InstructionSkillProposal[] @relation("ProposalTarget")
+  publishedProposals InstructionSkillProposal[] @relation("ProposalPublishedSkill")
 
   @@unique([toolConfigId, name])
   @@unique([mcpRouteId, name])
   @@index([toolConfigId])
   @@index([mcpRouteId])
   @@map("instruction_skills")
+}
+
+model InstructionSkillProposal {
+  id                String            @id @default(uuid())
+  toolConfigId      String            @map("tool_config_id")
+  toolConfig        ToolConfig        @relation(fields: [toolConfigId], references: [id], onDelete: Cascade)
+  kind              String
+  targetSkillId     String?           @map("target_skill_id")
+  targetSkill       InstructionSkill? @relation("ProposalTarget", fields: [targetSkillId], references: [id], onDelete: SetNull)
+  targetContentHash String?           @map("target_content_hash")
+  name              String
+  description       String
+  content           String
+  reason            String
+  contentHash       String            @map("content_hash")
+  status            String            @default("pending")
+  source            String
+  sourceRoute       String?           @map("source_route")
+  proposedById      String?           @map("proposed_by_id")
+  proposedBy        User?             @relation("ProposalAuthor", fields: [proposedById], references: [id], onDelete: SetNull)
+  proposedByName    String            @map("proposed_by_name")
+  reviewedById      String?           @map("reviewed_by_id")
+  reviewedBy        User?             @relation("ProposalReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewedByName    String?           @map("reviewed_by_name")
+  reviewedAt        DateTime?         @map("reviewed_at")
+  publishedSkillId  String?           @map("published_skill_id")
+  publishedSkill    InstructionSkill? @relation("ProposalPublishedSkill", fields: [publishedSkillId], references: [id], onDelete: SetNull)
+  createdAt         DateTime          @default(now()) @map("created_at")
+  updatedAt         DateTime          @default(now()) @updatedAt @map("updated_at")
+
+  @@index([toolConfigId, status])
+  @@index([proposedById, createdAt])
+  @@map("instruction_skill_proposals")
 }
 
 /// Junction table for MCP route to tool config many-to-many relationship
@@ -1202,6 +1238,8 @@ model User {
   createdWorkspaceIndexGrants          WorkspaceIndexGrant[]                 @relation("WorkspaceIndexGrantCreator")
   oauthGrants                          OAuthGrant[]
   mfaRecoveryPass                      UserMfaRecoveryPass?
+  skillProposals                       InstructionSkillProposal[]          @relation("ProposalAuthor")
+  reviewedSkillProposals               InstructionSkillProposal[]          @relation("ProposalReviewer")
 
   @@index([authProvider])
   @@index([sourceProvider, sourceId])

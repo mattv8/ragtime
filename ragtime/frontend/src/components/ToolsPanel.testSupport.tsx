@@ -76,14 +76,18 @@ export const instructionSkillsDialogMock = {
     open,
     owner,
     ownerName,
+    initialProposalFocus,
     onClose,
     onSkillsChanged,
+    onProposalsChanged,
   }: {
     open: boolean;
     owner: InstructionSkillOwner;
     ownerName: string;
+    initialProposalFocus?: boolean;
     onClose: () => void;
     onSkillsChanged?: (skills: InstructionSkill[]) => void;
+    onProposalsChanged?: (pendingCount: number) => void;
   }) =>
     open ? (
       <div
@@ -91,12 +95,16 @@ export const instructionSkillsDialogMock = {
         aria-label={`Skills · ${ownerName}`}
         data-owner-kind={owner.kind}
         data-owner-id={owner.id}
+        data-initial-proposal-focus={initialProposalFocus ? 'true' : undefined}
       >
         <button type="button" onClick={onClose}>
           Close Skills Mock
         </button>
         <button type="button" onClick={() => onSkillsChanged?.(skillsDialogMock.nextSkills)}>
           Save Skills Mock
+        </button>
+        <button type="button" onClick={() => onProposalsChanged?.(0)}>
+          Resolve Proposals Mock
         </button>
       </div>
     ) : null,
@@ -417,7 +425,7 @@ export function setupToolsPanelTest(): void {
   });
   apiMock.listUsers.mockResolvedValue([]);
   apiMock.listAuthGroups.mockResolvedValue([]);
-  apiMock.getInstructionSkillSummary.mockResolvedValue({ tools: {}, routes: {} });
+  apiMock.getInstructionSkillSummary.mockResolvedValue({ tools: {}, routes: {}, proposals: {} });
   apiMock.copyToolInstructionSkills.mockResolvedValue([]);
   skillsDialogMock.nextSkills = [];
   contentProtectionMock.getConfig.mockResolvedValue(null);

@@ -10,5 +10,6 @@
   </ItemGroup>
   <ItemGroup>
     <Reference Include="System.IO.Compression" />
+    <Compile Include="../shared/VerifiedSolidWorksGraph.cs" Link="VerifiedSolidWorksGraph.cs" />
   </ItemGroup>
 </Project>

@@ -60,6 +60,10 @@ class InstructionSkillRouteTests(unittest.IsolatedAsyncioTestCase):
 
         cases = [
             ("GET", "/indexes/skills/summary", "get_instruction_skill_summary"),
+            ("GET", "/indexes/tools/t/skill-proposals", "list_tool_skill_proposals"),
+            ("POST", "/indexes/tools/t/skill-proposals/p/publish", "publish_tool_skill_proposal"),
+            ("POST", "/indexes/tools/t/skill-proposals/p/reject", "reject_tool_skill_proposal"),
+            ("DELETE", "/indexes/tools/t/skill-proposals/p", "delete_tool_skill_proposal"),
             ("GET", "/indexes/tools/t/skills", "list_tool_instruction_skills"),
             ("POST", "/indexes/tools/t/skills", "create_tool_instruction_skill"),
             ("PUT", "/indexes/tools/t/skills/order", "reorder_tool_instruction_skills"),
@@ -238,9 +242,12 @@ class InstructionSkillRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_summary_and_admin_requirement(self) -> None:
         summary = {"tools": {"t": {"total": 2, "enabled": 1}}, "routes": {}}
-        with mock.patch("ragtime.skills.routes.repository.instruction_skill_summary", mock.AsyncMock(return_value=summary)):
+        with (
+            mock.patch("ragtime.skills.routes.repository.instruction_skill_summary", mock.AsyncMock(return_value=summary)),
+            mock.patch("ragtime.skills.routes.proposal_repository.pending_counts", mock.AsyncMock(return_value={"t": 1})),
+        ):
             response = await self.client.get("/indexes/skills/summary")
-        self.assertEqual(response.json(), summary)
+        self.assertEqual(response.json(), {**summary, "proposals": {"t": 1}})
         self.app.dependency_overrides.clear()
         response = await self.client.get("/indexes/skills/summary")
         self.assertIn(response.status_code, (401, 403))
@@ -248,14 +255,17 @@ class InstructionSkillRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_summary_is_not_shadowed_in_main_app(self) -> None:
         from ragtime.main import app
 
-        summary: dict[str, dict[str, dict[str, int]]] = {"tools": {}, "routes": {}}
+        summary: dict[str, Any] = {"tools": {}, "routes": {}}
         app.dependency_overrides[require_admin] = lambda: None
         try:
-            with mock.patch("ragtime.skills.routes.repository.instruction_skill_summary", mock.AsyncMock(return_value=summary)):
+            with (
+                mock.patch("ragtime.skills.routes.repository.instruction_skill_summary", mock.AsyncMock(return_value=summary)),
+                mock.patch("ragtime.skills.routes.proposal_repository.pending_counts", mock.AsyncMock(return_value={})),
+            ):
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                     response = await client.get("/indexes/skills/summary")
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json(), summary)
+            self.assertEqual(response.json(), {**summary, "proposals": {}})
         finally:
             app.dependency_overrides.pop(require_admin, None)
 
@@ -295,7 +305,11 @@ class InstructionSkillRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch("ragtime.skills.repository.get_db", mock.AsyncMock(return_value=db)):
             result = await instruction_skill_summary()
         self.assertEqual(
-            result, {"tools": {"tool": {"total": 2, "enabled": 1}}, "routes": {"route": {"total": 3, "enabled": 0}, "default": {"total": 1, "enabled": 1}}}
+            result,
+            {
+                "tools": {"tool": {"total": 2, "enabled": 1}},
+                "routes": {"route": {"total": 3, "enabled": 0}, "default": {"total": 1, "enabled": 1}},
+            },
         )
         query = db.query_raw.await_args.args[0]
         self.assertNotIn("content", query.lower())
@@ -341,6 +355,7 @@ class InstructionSkillDatabaseTests(unittest.IsolatedAsyncioTestCase):
         try:
             with (
                 mock.patch("ragtime.skills.repository.get_db", mock.AsyncMock(return_value=database)),
+                mock.patch("ragtime.skills.proposal_repository.get_db", mock.AsyncMock(return_value=database)),
                 mock.patch("ragtime.skills.routes.notify_tools_changed"),
             ):
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -390,6 +405,7 @@ class InstructionSkillDatabaseTests(unittest.IsolatedAsyncioTestCase):
         try:
             with (
                 mock.patch("ragtime.skills.repository.get_db", mock.AsyncMock(return_value=database)),
+                mock.patch("ragtime.skills.proposal_repository.get_db", mock.AsyncMock(return_value=database)),
                 mock.patch("ragtime.skills.routes.invalidate_settings_cache"),
                 mock.patch("ragtime.skills.routes.notify_tools_changed"),
                 mock.patch("ragtime.skills.routes.rag.initialize", mock.AsyncMock()),

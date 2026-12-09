@@ -29,6 +29,7 @@ import {
   Globe,
   Box,
   BookOpen,
+  Inbox,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
@@ -62,7 +63,8 @@ export type IconType =
   | 'activity'
   | 'download'
   | 'globe'
-  | 'book';
+  | 'book'
+  | 'inbox';
 
 const iconMap: Record<IconType, LucideIcon> = {
   database: Database,
@@ -95,6 +97,7 @@ const iconMap: Record<IconType, LucideIcon> = {
   download: Download,
   globe: Globe,
   book: BookOpen,
+  inbox: Inbox,
 };
 
 interface IconProps {

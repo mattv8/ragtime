@@ -86,6 +86,9 @@ namespace Ragtime.SolidWorks.Runtime
         /// <summary>True while an attached call that passed its deadline is still running. Under Sync.</summary>
         public bool Stuck { get; set; }
 
+        /// <summary>Permanent refusal after verified-copy cleanup could not establish a cold session. Under Sync.</summary>
+        public bool Quarantined { get; set; }
+
         /// <summary>Revision number from SolidWorks, or null. Under Sync.</summary>
         public string? Revision { get; set; }
 

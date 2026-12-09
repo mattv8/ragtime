@@ -180,3 +180,48 @@ Ragtime has three external-agent surfaces. Do not substitute one for another:
 - Do not work around the rule in an agent or config. Giving a caller the
   standalone PDM tool means leaving the linked SolidWorks tool out of that
   caller's route selection; that is an admin decision.
+
+## Skill proposals
+
+- Eligibility: `propose_skill` is offered when the request carries a
+  server-verified user identity and the caller can use the route's general tools,
+  whichever credential established them. Examples: allowed-group OAuth; a valid
+  OAuth token outside the group that passed the route password; a verified web
+  session on the open default route. Ragtime knows the user; it does not check
+  the auth lane.
+- Never offered to `rtdev_`, `oauth2_development`, pure password,
+  client-credential, unauthenticated, or stdio callers.
+- Visibility: arguments show in the proposing conversation's tool activity,
+  including for other members of a shared conversation, like any tool call.
+  Proposed text is never served as a skill before an admin publishes it.
+- Chat: offered only to an authenticated session user, from the
+  `authenticated_actor` marker on the request's user context. Anonymous
+  shared-chat visitors and `/v1/chat/completions` callers never get it. Chat
+  subagents never get it, because the marker is not propagated to them.
+- The rules live in `ragtime/skills/proposals.py`, and the database access in
+  `ragtime/skills/proposal_repository.py`. The MCP handler
+  (`ragtime/mcp/server.py`) and the chat tool (`ragtime/skills/chat_tool.py`) are
+  thin callers. Keep rules out of them.
+- `PROPOSE_SKILL_INPUT_SCHEMA` carries no length or pattern keywords and does not
+  forbid extra properties. The MCP SDK validates against it first and echoes
+  jsonschema messages, which quote input. `ProposeSkillInput` rejects limit
+  breaches and unexpected fields with sanitized messages.
+- Synthetic MCP definitions such as `ssh_transfer` are not proposal targets.
+- Proposals live in `instruction_skill_proposals`. No reader of
+  `instruction_skills` knows about them: not the chat prompt, MCP descriptions,
+  `read_skill`, resources, export, duplication, or counts. Do not add a join.
+- Storing a proposal refreshes no cache. Publishing calls `_refresh("tool")`,
+  the same refresh an admin edit uses.
+- Publish and reject exist only on the admin API, under
+  `/indexes/tools/{tool_id}/skill-proposals/`. Publish runs in one transaction
+  under a per-tool advisory lock: it reads the proposal and the tool's skills,
+  validates, writes the skill, then marks the proposal published only if it is
+  still pending. Reject is a conditional update that returns the updated row.
+  Both return 409 when the proposal is no longer pending.
+- Publishes serialize with each other per tool. Publish returns 409 when the
+  target skill changed during the publish. Ordinary skill create and update are
+  not serialized with publish.
+- The list endpoint is paginated (`limit` 1..200, default 100; `offset`).
+- The migration `20261209120000_add_instruction_skill_proposals` is hand-written.
+  It must not touch `instruction_skills`, and a `prisma migrate dev` diff for
+  that table is never accepted. Deploy with `prisma migrate deploy`.

@@ -1,5 +1,6 @@
 """The SolidWorks guide topics and their markdown must match the contract."""
 
+import json
 import re
 import unittest
 from pathlib import Path
@@ -24,7 +25,7 @@ TOPIC_IDS = (
 GUIDANCE_DIR = Path(guidance.__file__).parent / "guidance"
 MAX_LINES = 150
 # The PDM topic carries the full operation table and error table; amendment 3 caps it at 170 lines.
-# repair-assembly carries three complete C# scripts (with a using block, class header and try/finally each),
+# repair-assembly carries three complete C# scripts,
 # the reference-plane helper and the verification prose.
 MAX_LINES_BY_TOPIC = {"pdm": 170, "scripts": 170, "repair-assembly": 280}
 
@@ -197,7 +198,7 @@ MATE_ERROR_NAMES = {
     48: "swFeatureErrorMateBroken",
 }
 # Member names of ScriptContext that snippets may use (ScriptContext.cs declares each one).
-SCRIPT_CONTEXT_MEMBERS = ("App", "Arguments", "WorkFolder", "Log", "NewWorkPath", "DefaultTemplate")
+SCRIPT_CONTEXT_MEMBERS = ("App", "Arguments", "WorkFolder", "Log", "NewWorkPath", "DefaultTemplate", "OpenVerifiedCopy")
 LIVE_CHECK_MARKER = "<!-- live-check: verified on SolidWorks 2024 SP5 -->"
 # SolidWorks feature-walk calls return object; each call must be cast to Feature (CS0266 otherwise).
 FEATURE_WALK_CALL = re.compile(r"\.(?:FirstFeature|GetFirstSubFeature|GetNextSubFeature|GetNextFeature)\(\)")
@@ -511,7 +512,7 @@ class PreviewsTopicTests(unittest.TestCase):
 
     def test_topic_forbids_pasting_paths(self) -> None:
         self.assertIn("Do not paste file paths", self.previews)
-        self.assertIn("Do not call `model.preview` or `model.export` in a loop", self.previews)
+        self.assertIn("Do not call `model.preview` or `model.export` in an automatic retry loop", self.previews)
 
 
 class GuideTopicRegistryTests(unittest.TestCase):
@@ -588,10 +589,11 @@ class RepairAssemblyTests(unittest.TestCase):
         self.text = _topic_text("repair-assembly")
         self.snippets = _csharp_snippets("repair-assembly")
 
-    def test_every_snippet_is_marked_as_verified_on_render_pc_sw_version(self) -> None:
+    def test_only_unchanged_diagnostic_snippet_has_live_marker(self) -> None:
         self.assertEqual(len(self.snippets), 3)
         marked = re.findall(re.escape(LIVE_CHECK_MARKER) + r"\n```csharp\n", self.text)
-        self.assertEqual(len(marked), len(self.snippets))
+        self.assertEqual(len(marked), 1)
+        self.assertIn(LIVE_CHECK_MARKER + "\n```csharp\n" + self.snippets[0], self.text)
 
     def test_every_feature_walk_call_is_cast_to_feature(self) -> None:
         walks = 0
@@ -604,7 +606,7 @@ class RepairAssemblyTests(unittest.TestCase):
             walks += len(FEATURE_WALK_CALL.findall(snippet))
         self.assertGreater(walks, 0)
 
-    def test_snippets_use_the_silent_read_write_open_and_the_mate_apis(self) -> None:
+    def test_snippets_use_the_diagnostic_open_and_the_mate_apis(self) -> None:
         joined = "\n".join(self.snippets)
         for token in (
             "OpenDoc6(",
@@ -614,8 +616,6 @@ class RepairAssemblyTests(unittest.TestCase):
             "EditSuppress2(",
             "SelectByID2(",
             "AddMate5(",
-            "ForceRebuild3(",
-            "Save3(",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, joined)
@@ -629,23 +629,23 @@ class RepairAssemblyTests(unittest.TestCase):
             used = set(re.findall(r"\bctx\.([A-Za-z]+)", snippet))
             self.assertLessEqual(used, set(SCRIPT_CONTEXT_MEMBERS))
 
-    def test_every_snippet_works_only_on_a_copy_under_the_copies_folder(self) -> None:
-        for snippet in self.snippets:
+    def test_editing_snippets_enter_verified_helper_before_mutation_and_save_through_it(self) -> None:
+        for snippet in self.snippets[1:]:
             with self.subTest(snippet=snippet[:60]):
-                self.assertRegex(snippet, r"Path\.GetFullPath\(Path\.Combine\(ctx\.WorkFolder, \"copies\"\)\) \+ \"\\\\\"")
-                self.assertIn("StartsWith(copies, StringComparison.OrdinalIgnoreCase)", snippet)
-                self.assertIn("using System.IO;", snippet)
+                opened = snippet.index("ctx.OpenVerifiedCopy(")
+                mutation = min(snippet.index(token) for token in ("model.ClearSelection2(",))
+                self.assertLess(opened, mutation)
+                self.assertIn("using (VerifiedCopyEdit", snippet)
+                self.assertIn("repair.RebuildAndSave()", snippet)
+                self.assertIn("ModelDoc2 model = repair.Model;", snippet)
+                for forbidden in ("Save3(", "OpenDoc6(", "ForceRebuild3(", "CloseDoc(", "StartsWith("):
+                    self.assertNotIn(forbidden, snippet)
+                self.assertEqual(snippet.count("repair.RebuildAndSave()"), 1)
 
-    def test_every_snippet_opens_activates_then_closes_in_finally(self) -> None:
-        for snippet in self.snippets:
-            with self.subTest(snippet=snippet[:60]):
-                try_block = snippet.index("try\n")
-                opened = snippet.index("OpenDoc6(")
-                activated = snippet.index("ActivateDoc3(")
-                self.assertGreater(opened, try_block)
-                self.assertLess(opened, activated)
-                self.assertGreater(snippet.index("finally\n"), activated)
-                self.assertIn("ctx.App.CloseDoc(model.GetTitle())", snippet)
+    def test_copy_requires_fresh_full_proof_and_closed_exact_source_path(self) -> None:
+        copy = self.text.split("## 2. Copy the model", 1)[1].split("## 3.", 1)[0]
+        for token in ("`document.close`", "exact", "`references_verified: true`", "fresh"):
+            self.assertIn(token, copy)
 
     def test_only_the_list_snippet_opens_read_only(self) -> None:
         read_only = [snippet for snippet in self.snippets if "swOpenDocOptions_ReadOnly" in snippet]
@@ -684,17 +684,17 @@ class RepairAssemblyTests(unittest.TestCase):
         self.assertIn("does not do either", self.text)
 
     def test_routine_states_call_shape_timeout_and_no_vault_replacement(self) -> None:
-        self.assertRegex(self.text, r"`timeout` 60 to 90")
+        self.assertIn("top-level `timeout` of 60 to 90", self.text)
         self.assertIn("`source`", self.text)
         self.assertIn("`purpose`", self.text)
         self.assertIn("No operation replaces an existing vault file with a copy", self.text)
         self.assertIn("`document.close`", self.text)
 
-    def test_routine_delivers_the_copy_when_the_vault_refuses(self) -> None:
+    def test_routine_keeps_the_copy_local_without_pdm_changes(self) -> None:
         self.assertIn("`model.export`", self.text)
         self.assertIn("native", self.text)
         self.assertIn("zip", self.text)
-        self.assertIn("PDM vault: Allow changes", self.text)
+        self.assertIn("do not make PDM changes", self.text)
 
 
 class CSharpSnippetTests(unittest.TestCase):
@@ -757,6 +757,30 @@ class DocumentFieldTests(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, self.text)
 
+    def test_copy_argument_text_splits_full_and_top_only_copies(self) -> None:
+        self.assertIn("takes the exact saved local path of a closed source", self.text)
+        self.assertIn("takes an open document", self.text)
+        self.assertIn("not attach mode", self.text)
+
+    def test_copy_gate_names_the_receipt_and_the_envelope(self) -> None:
+        for phrase in (
+            "`references_verified: true` means every check passed",
+            "`.ragtime-verified-copy.json`",
+            "`OpenVerifiedCopy`",
+            "SolidWorks 2024 SP5 (revision 32.5.0)",
+            "at most 500",
+            "no Toolbox parts",
+            "mirrored or in-context parts are refused",
+            "`solidworks_error`",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.text)
+
+    def test_missing_or_false_still_means_diagnosis_only(self) -> None:
+        self.assertIn("missing or false, use the result for diagnosis only", self.text)
+        self.assertNotIn("This is a required gate", self.text)
+        self.assertNotIn("not a claim that the current host", self.text)
+
 
 class PdmVaultOffTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -783,6 +807,12 @@ class ScriptsAndOverviewTests(unittest.TestCase):
     def test_scripts_allow_only_a_work_folder_copy_read_write(self) -> None:
         text = _topic_text("scripts")
         for phrase in ("work_folder", "read-write", "never save", "vault view"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text.lower())
+
+    def test_verified_copy_helper_is_optional_and_task_neutral(self) -> None:
+        text = _topic_text("scripts")
+        for phrase in ("OpenVerifiedCopy", "design revisions", "variants", "repair", "read-only", "new-model", "unrelated", "top document", "assembl"):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
 
@@ -838,6 +868,149 @@ class OperationNameCatalogTests(unittest.TestCase):
             for operation in BACKTICKED_OPERATION.findall(_topic_text(topic_id)):
                 with self.subTest(topic=topic_id, operation=operation):
                     self.assertIn(operation, known)
+
+
+class ScriptTimeoutExampleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.blocks = re.findall(r"```json\n(.*?)```", _topic_text("scripts"), flags=re.DOTALL)
+        self.call = next(json.loads(block) for block in self.blocks if '"script.run"' in block)
+
+    def test_example_is_a_valid_call_with_top_level_timeout_within_the_cap(self) -> None:
+        self.assertEqual(self.call["operation"], "script.run")
+        self.assertIsInstance(self.call["timeout"], int)
+        self.assertLessEqual(self.call["timeout"], 600)
+        self.assertNotIn("timeout", self.call["arguments"])
+
+    def test_example_arguments_are_only_the_script_fields(self) -> None:
+        self.assertLessEqual(set(self.call["arguments"]), {"source", "purpose", "arguments", "instance"})
+
+    def test_example_source_imports_script_context_and_is_csharp5(self) -> None:
+        source = self.call["arguments"]["source"]
+        self.assertIn("using Ragtime.SolidWorks.Scripting;", source)
+        self.assertIn("public static class RagtimeScript", source)
+        self.assertIn("public static object Run(ScriptContext ctx)", source)
+        for marker in CSharpSnippetTests.FORBIDDEN_CSHARP_5:
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, source)
+
+
+class PreviewsPilotTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.previews = _topic_text("previews")
+
+    def test_pilot_is_guided_not_an_operation_and_ships_no_cad_script(self) -> None:
+        self.assertIn("guided pilot, not an operation", self.previews)
+        self.assertEqual(_csharp_snippets("previews"), [])
+
+    def test_pilot_resolves_source_and_checks_ownership_before_opening(self) -> None:
+        pilot = self.previews.split("## Exterior STEP of retained geometry", 1)[1]
+        self.assertLess(pilot.index("Resolve the exact vault file"), pilot.index("`document.open`"))
+        for phrase in ("owned by the SolidWorks agent", "attach mode", "read-only flag"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, " ".join(pilot.split()))
+
+    def test_pilot_closes_source_on_failure_and_derivative_in_finally(self) -> None:
+        self.assertLess(self.previews.index("Open the derivative"), self.previews.index("Close the source"))
+        self.assertIn("even if derivative creation,", self.previews)
+        self.assertIn("in a finally step", self.previews)
+
+    def test_pilot_requires_scripts_and_conservative_validation(self) -> None:
+        for phrase in (
+            "`scripts_enabled`",
+            "`script.run`",
+            "excluded occurrences",
+            "reason for each exclusion",
+            "retained body count",
+            "impact is unknown",
+            "placement transforms",
+            "units and bounds",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, " ".join(self.previews.split()))
+
+    def test_delivery_uses_absolute_mcp_link_and_reports_handoff_failure(self) -> None:
+        for phrase in (
+            "absolute MCP `ResourceLink`",
+            "relative URL",
+            "issuing Ragtime site",
+            "validated relative artifact page path",
+            "Do not guess the host",
+            "no downloadable artifact",
+            "`error.details.phase`",
+            "Distinct configurations",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, " ".join(self.previews.split()))
+
+    def test_pilot_validates_before_delivery_and_reports_reimport(self) -> None:
+        self.assertLess(self.previews.index("Before publishing"), self.previews.index("Export `step`"))
+        text = " ".join(self.previews.split())
+        self.assertIn("Stop on mismatch", text)
+        self.assertIn("only when a supported import tool exists", text)
+        self.assertIn("rejects `.step`", text)
+        self.assertIn("withhold the link and report failed", text)
+        self.assertIn("**not performed**, not passed", text)
+        self.assertIn("not qualification, even for that sample", text)
+        for phrase in (
+            "artifact is immediately available through chat or MCP",
+            "stop before `model.export`",
+            "verification already happened on an unpublished output through a supported workflow",
+            "label the already available artifact failed and do not use it",
+            "Omitting the link does not retract the artifact",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
+    def test_pilot_targets_verified_instance_and_derivative(self) -> None:
+        text = " ".join(self.previews.split())
+        for phrase in (
+            "returned instance ID to `script.run` as `arguments.instance` in the operation arguments",
+            "not in the script's nested payload",
+            "re-identify the exact read-only source path and active configuration",
+            "reject any drift",
+            "derivative's exact returned `document_id`, not the active document",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
+    def test_pilot_states_limits_without_claiming_all_appearances_are_absent(self) -> None:
+        self.assertIn("native feature history and structure are not preserved", self.previews)
+        self.assertIn("appearances may be lost", self.previews)
+        self.assertNotIn("no appearances", self.previews)
+
+    def test_failure_classes_are_distinct(self) -> None:
+        for phrase in ("CAD conversion or export failure", "Handoff (`artifact_transfer_failed`)", "Access (`scripts_not_allowed`"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.previews)
+        self.assertNotIn("a copy refusal", self.previews)
+        self.assertIn("include the file size only when the result gives it", self.previews)
+
+
+class DiagnosticGuidanceTests(unittest.TestCase):
+    def test_documents_limits_diagnostics_to_guarded_reads_and_names_fields(self) -> None:
+        text = _topic_text("documents")
+        for phrase in (
+            "Some guarded copy failures",
+            "`reason`",
+            "`phase`",
+            "`source_guard`",
+            "`copy_guard`",
+            "`path`",
+            "Fields may be absent",
+            "Other failures may also carry details",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+        self.assertNotIn("any refused copy", text)
+
+    def test_repair_assembly_puts_timeout_at_top_level(self) -> None:
+        text = _topic_text("repair-assembly")
+        self.assertIn("top-level `timeout`", text)
+        self.assertNotIn("and `timeout` 60 to 90", text)
+
+    def test_essentials_routes_previews_and_pdm_states_folder_rights_only(self) -> None:
+        self.assertIn("`solidworks-previews`", _topic_text("essentials"))
+        self.assertIn("workflow-state permissions", _topic_text("pdm"))
 
 
 if __name__ == "__main__":

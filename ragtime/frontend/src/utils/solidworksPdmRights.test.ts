@@ -25,7 +25,7 @@ const response = (
 describe('resolveRightsState', () => {
   it('exports shared folder rights labels', () => {
     expect(FOLDER_RIGHTS_LABEL).toEqual({
-      write_ready: 'Can add and check out',
+      write_ready: 'Folder allows add and check-out',
       missing_write: 'Missing add or check-out rights',
       not_found: 'Not found in the vault, or hidden from this PDM user',
     });

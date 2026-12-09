@@ -20,6 +20,7 @@ T = TypeVar("T")
 @dataclass(frozen=True)
 class GateTicket:
     waited: bool
+    cancelled: Callable[[], bool] = field(default=lambda: False, compare=False, repr=False)
 
 
 class HostUpdatingError(Exception):
@@ -117,14 +118,14 @@ class HostActivity:
         if key is None:
             return await work(GateTicket(False))
         waited = await self._acquire_call(key, wait_seconds)
-        return await self._run_work(lambda: work(GateTicket(waited)), lambda: self._end_call(key))
+        return await self._run_work(lambda cancelled: work(GateTicket(waited, cancelled)), lambda: self._end_call(key))
 
     async def run_exclusive(self, key: str | None, wait_seconds: float, work: Callable[[], Awaitable[T]]) -> T:
         """Run work under an exclusive gate, retaining it until cancelled work finishes."""
         if key is None:
             return await work()
         await self._acquire_exclusive(key, wait_seconds)
-        return await self._run_work(work, lambda: self._clear_exclusive(key))
+        return await self._run_work(lambda cancelled: work(), lambda: self._clear_exclusive(key))
 
     async def _acquire_call(self, key: str, wait_seconds: float) -> bool:
         return await self._wait(lambda: self._try_start_call(key), self._deadline(wait_seconds), HostUpdatingError)
@@ -138,15 +139,19 @@ class HostActivity:
             self._clear_exclusive(key)
             raise
 
-    async def _run_work(self, work: Callable[[], Awaitable[T]], release: Callable[[], None]) -> T:
+    async def _run_work(self, work: Callable[[Callable[[], bool]], Awaitable[T]], release: Callable[[], None]) -> T:
         hold = _Hold(self, release)
+        shielded: asyncio.Future[T] | None = None
         with _hold_lock:
             self._holds.add(hold)
+
+        def cancelled() -> bool:
+            return shielded is not None and shielded.cancelled()
 
         async def wrapped() -> T:
             token = _current_hold.set(hold)
             try:
-                return await work()
+                return await work(cancelled)
             finally:
                 _current_hold.reset(token)
                 hold.finish()
@@ -165,7 +170,8 @@ class HostActivity:
                 completed.exception()
 
         task.add_done_callback(finish)
-        return await asyncio.shield(task)
+        shielded = asyncio.shield(task)
+        return await shielded
 
     async def drain(self, timeout_seconds: float) -> bool:
         """Wait for gated work and its worker threads to finish."""

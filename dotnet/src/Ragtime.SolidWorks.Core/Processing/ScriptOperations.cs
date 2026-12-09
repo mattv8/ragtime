@@ -57,6 +57,7 @@ namespace Ragtime.SolidWorks.Core
                 string? recovery = null;
                 HostErrorException? timeoutError = null;
                 var restoreFailed = false;
+                var cleanupUncertain = false;
                 try
                 {
                     run = await _instances.RunAsync(selected, request.Context, deadline, session =>
@@ -67,7 +68,13 @@ namespace Ragtime.SolidWorks.Core
                                 new JObject { ["instance"] = ScriptRecovery.ProbeOk });
                         var script = new ScriptRunRequest(runId, source, purpose, arguments, session.ProcessId,
                             session.ProcessStartUtc, session.IsAttached, _workFolder, timeout);
-                        return _runner.Run(script, token);
+                        var result = _runner.Run(script, token);
+                        if (result.Status == ScriptRunStatus.Failed && result.ExceptionType == typeof(VerifiedCopyCleanupException).FullName)
+                        {
+                            cleanupUncertain = true;
+                            throw new VerifiedCopyCleanupException(result.Message ?? "Verified copy cleanup was uncertain.");
+                        }
+                        return result;
                     }, token).ConfigureAwait(false);
                     outcome = run.Value;
                 }
@@ -78,7 +85,7 @@ namespace Ragtime.SolidWorks.Core
                 }
                 finally
                 {
-                    try
+                    if (!cleanupUncertain) try
                     {
                         await _instances.RunAsync(selected, request.Context, new Deadline(10, new SystemMonotonicClock()), session =>
                         {
@@ -101,7 +108,7 @@ namespace Ragtime.SolidWorks.Core
                     {
                         restoreFailed = true;
                     }
-                    if (restoreFailed || outcome?.Status == ScriptRunStatus.TimedOut)
+                    if (!cleanupUncertain && (restoreFailed || outcome?.Status == ScriptRunStatus.TimedOut))
                         recovery = await _instances.RecoverAfterScriptAsync(captured.Instance.InstanceId, CancellationToken.None).ConfigureAwait(false);
                     if (timeoutError != null)
                         timeoutError.Details["instance"] = recovery ?? ScriptRecovery.ProbeOk;
