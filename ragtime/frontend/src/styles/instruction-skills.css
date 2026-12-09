@@ -130,9 +130,6 @@
   min-height: 0;
   border-right: 1px solid var(--color-border);
 }
-[data-theme-pack='modern'] .instruction-skills-rail {
-  background: var(--color-panel);
-}
 .instruction-skills-rail-header {
   display: flex;
   align-items: center;
@@ -565,6 +562,257 @@
 @media (pointer: coarse) {
   .instruction-builtin-toggle,
   .instruction-builtin-link {
+    min-height: 44px;
+  }
+}
+
+/* Modern: the dialog works like a small workbench. By the owner's decision it differs
+   from the guide's default modal mapping: the dialog uses the desk gray, and its two
+   panes sit one step darker on the widget gray. Keep this mapping. The stronger border
+   keeps the dialog's edge visible against the desk-gray backdrop. */
+[data-theme-pack='modern'] #instruction-skills-dialog {
+  border-color: var(--color-border-strong);
+  background: var(--color-workbench);
+}
+[data-theme-pack='modern'] #instruction-skills-dialog > .modal-header {
+  min-height: var(--workbench-titlebar-height);
+  padding-block: 0;
+  padding-inline: var(--space-md) var(--space-xs);
+}
+[data-theme-pack='modern'] #instruction-skills-dialog-title {
+  font-size: var(--text-sm);
+  color: var(--color-text-strong);
+}
+[data-theme-pack='modern'] #instruction-skills-dialog-title .instruction-skills-owner {
+  font-weight: 400;
+}
+/* The 35px titlebar and the dialog's overflow clip leave no room outside the button. */
+[data-theme-pack='modern'] #instruction-skills-dialog .modal-close:focus-visible {
+  outline-offset: -2px;
+}
+[data-theme-pack='modern'] #instruction-skills-body:not([data-empty]) {
+  gap: var(--workbench-padding);
+  padding: var(--workbench-padding);
+}
+[data-theme-pack='modern'] #instruction-skills-rail,
+[data-theme-pack='modern'] #instruction-skill-editor {
+  border: var(--workbench-container-border);
+  border-radius: var(--workbench-surface-radius);
+  background: var(--color-widget);
+}
+[data-theme-pack='modern'] #instruction-skill-editor {
+  padding: var(--workbench-padding);
+}
+[data-theme-pack='modern'] #instruction-skill-proposal-source {
+  margin-bottom: var(--space-md);
+}
+[data-theme-pack='modern'] #instruction-proposal-review {
+  gap: var(--space-sm);
+  font-size: var(--text-sm);
+}
+[data-theme-pack='modern'] #instruction-proposal-review .field-help {
+  font-size: var(--text-xs);
+}
+[data-theme-pack='modern'] #instruction-skills-rail-header {
+  min-height: var(--workbench-toolbar-height);
+  padding-block: 0;
+  padding-inline: var(--space-sm) var(--space-xs);
+  border-bottom: 1px solid var(--color-border);
+}
+/* Neutral toolbar actions leave Save skill as the dialog's only primary button. */
+[data-theme-pack='modern'] #instruction-skills-rail-header .btn {
+  border-color: transparent;
+  background: transparent;
+  color: var(--color-text-secondary);
+}
+[data-theme-pack='modern'] #instruction-skills-rail-header .btn:hover:not(:disabled) {
+  background: var(--color-surface-hover);
+  color: var(--color-text-primary);
+}
+[data-theme-pack='modern'] #instruction-skills-dialog .btn:hover:not(:disabled) {
+  transform: none;
+}
+[data-theme-pack='modern'] #instruction-skills-list {
+  padding: var(--space-xs);
+}
+[data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row-meta {
+  min-width: 0;
+  overflow: hidden;
+}
+[data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row-meta > :last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+[data-theme-pack='modern'] #instruction-skills-dialog :is(#instruction-skills-loading, #instruction-skills-list-empty, #instruction-skills-proposals-loading, #instruction-skills-proposals-error, #instruction-skills-builtin-loading, #instruction-skills-builtin-error, #instruction-skills-builtin-help) {
+  padding-inline: var(--space-xs);
+  font-size: var(--text-xs);
+}
+[data-theme-pack='modern'] #instruction-skills-dialog .error-banner {
+  font-size: var(--text-sm);
+}
+/* The row paints hover and selection. workbench-admin.css loads later and would
+   otherwise give the row's main button its own hover fill. */
+[data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row-main:hover:not(:disabled) {
+  background: transparent;
+}
+[data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row:not([data-selected='true']):hover .tool-badge:not(.instruction-skill-badge-always, .instruction-proposal-badge) {
+  border-color: var(--color-border-strong);
+}
+/* Draft rows have no grip: offset by the 14px grip icon plus the row gap. */
+[data-theme-pack='modern'] #instruction-skills-dialog [data-instruction-skill-draft] .instruction-skill-row-main {
+  padding-inline-start: calc(14px + var(--space-xs));
+}
+[data-theme-pack='modern'] #instruction-skills-proposals,
+[data-theme-pack='modern'] #instruction-skills-builtin {
+  padding: 0 var(--space-xs);
+}
+/* A collapsed section is exactly one 32px strip; open content gets room below. */
+[data-theme-pack='modern'] :is(#instruction-skills-proposals, #instruction-skills-builtin):has(> :nth-child(2)) {
+  padding-bottom: var(--space-sm);
+}
+[data-theme-pack='modern'] #instruction-skills-dialog .instruction-builtin-toggle {
+  min-height: var(--workbench-toolbar-height);
+  padding-inline: var(--space-xs);
+  border-radius: var(--workbench-control-radius);
+}
+[data-theme-pack='modern'] .instruction-skills-empty #instruction-skills-proposals,
+[data-theme-pack='modern'] .instruction-skills-empty #instruction-skills-builtin {
+  border: var(--workbench-container-border);
+  border-radius: var(--workbench-surface-radius);
+  background: var(--color-widget);
+}
+[data-theme-pack='modern'] #instruction-skills-budget {
+  padding: var(--workbench-padding);
+}
+[data-theme-pack='modern'] #instruction-skills-budget-meter {
+  height: var(--space-xs);
+  border-radius: var(--radius-xs);
+}
+[data-theme-pack='modern'] #instruction-skills-dialog :is(input, textarea):focus {
+  box-shadow: none;
+}
+[data-theme-pack='modern'] #instruction-skills-unsaved-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  margin: 0 var(--workbench-padding) var(--workbench-padding);
+}
+[data-theme-pack='modern'] #instruction-skills-unsaved-confirm > p {
+  flex: 1 1 16rem;
+  color: var(--color-text-primary);
+}
+[data-theme-pack='modern'] #instruction-skills-footer {
+  padding: var(--workbench-padding);
+}
+/* On the gray dialog surface, error and warning ink fall below 4.5:1 in light mode;
+   the error border and the tinted fill carry the state. */
+[data-theme-pack='modern'] #instruction-skills-dialog :is(#instruction-skill-delete, #instruction-proposal-reject):is([data-delete-state='confirming'], [data-delete-state='deleting']) {
+  color: var(--color-text-primary);
+}
+/* workbench-admin.css paints .btn-danger primary blue in Modern; the discard action keeps its error color. */
+[data-theme-pack='modern'] #instruction-skills-unsaved-confirm .btn-danger,
+[data-theme-pack='modern'] #instruction-skills-unsaved-confirm .btn-danger:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--color-error);
+  color: var(--color-text-inverse);
+}
+/* Solid selection paint. Forced-colors mode keeps its own system-color rules above. */
+@media (forced-colors: none) {
+  [data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row[data-selected='true'] {
+    border-color: transparent;
+    background: var(--color-primary);
+  }
+  [data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row[data-selected='true']:hover {
+    background: var(--color-primary-hover);
+  }
+  [data-theme-pack='modern']
+    #instruction-skills-dialog
+    .instruction-skill-row[data-selected='true']
+    :is(
+      .instruction-skill-row-main,
+      .instruction-skill-row-name,
+      .instruction-skill-row-meta,
+      .instruction-skill-row-grip,
+      .instruction-skill-move .btn
+    ) {
+    color: var(--color-primary-text);
+  }
+  [data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row[data-selected='true'] .tool-badge {
+    border-color: transparent;
+    background: var(--color-surface);
+    color: var(--color-text-primary);
+  }
+  [data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row[data-selected='true'] .toggle-slider {
+    border-color: var(--color-primary-text);
+  }
+  [data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row[data-selected='true'][data-drop-position='before']::before,
+  [data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row[data-selected='true'][data-drop-position='after']::after {
+    background: var(--color-primary-text);
+  }
+  [data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row-toggle input:focus-visible + .toggle-slider {
+    box-shadow: none;
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+  [data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row[data-selected='true'] :focus-visible,
+  [data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row[data-selected='true'] input:focus-visible + .toggle-slider {
+    outline-color: var(--color-primary-text);
+  }
+}
+/* Compact 28px controls for desktop fine pointers; touch and narrow screens keep 44px targets. */
+@media (min-width: 769px) and (pointer: fine) {
+  [data-theme-pack='modern'] #instruction-skills-dialog .modal-close {
+    width: var(--workbench-control-height);
+    height: var(--workbench-control-height);
+  }
+  [data-theme-pack='modern'] #instruction-skills-dialog .btn {
+    height: var(--workbench-control-height);
+    min-height: var(--workbench-control-height);
+    padding-block: 0;
+    padding-inline: var(--space-sm);
+    font-size: var(--text-xs);
+    line-height: var(--leading-tight);
+  }
+  [data-theme-pack='modern'] #instruction-skill-name {
+    height: var(--workbench-control-height);
+    padding-block: 0;
+    padding-inline: var(--space-sm);
+  }
+  [data-theme-pack='modern'] #instruction-skills-dialog textarea {
+    padding: var(--space-xs) var(--space-sm);
+    font-size: var(--text-sm);
+  }
+  [data-theme-pack='modern'] #instruction-skills-dialog .appearance-mode-toggle {
+    gap: 0;
+    padding: 0;
+  }
+  [data-theme-pack='modern'] #instruction-skills-dialog .appearance-mode-option {
+    min-height: calc(var(--workbench-control-height) - 2px);
+    padding-block: 0;
+    padding-inline: var(--space-sm);
+    font-size: var(--text-xs);
+    border-radius: calc(var(--workbench-control-radius) - 1px);
+  }
+}
+@media (max-width: 768px), (pointer: coarse) {
+  [data-theme-pack='modern'] #instruction-skills-rail-header {
+    padding-block: var(--space-xs);
+  }
+}
+@media (max-width: 640px) {
+  [data-theme-pack='modern'] #instruction-skill-editor {
+    margin-top: var(--workbench-padding);
+    overflow: visible;
+  }
+}
+/* The 32px section strips above would otherwise beat the base coarse-pointer 44px target. */
+@media (pointer: coarse) {
+  [data-theme-pack='modern'] #instruction-skills-dialog .instruction-builtin-toggle {
+    min-height: 44px;
+  }
+  [data-theme-pack='modern'] #instruction-skills-dialog .appearance-mode-option {
     min-height: 44px;
   }
 }

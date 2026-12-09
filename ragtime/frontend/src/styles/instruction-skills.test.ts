@@ -83,6 +83,66 @@ describe('instruction skills style contracts', () => {
     expect(buttons).toContain('min-height: 44px;');
   });
 
+  it('puts the Modern dialog on the desk gray with widget-gray panes', () => {
+    const dialog = getRuleBody(css, "[data-theme-pack='modern'] #instruction-skills-dialog");
+    expect(dialog).toContain('background: var(--color-workbench);');
+    expect(dialog).toContain('border-color: var(--color-border-strong);');
+    const panes = getRuleBody(
+      css,
+      "[data-theme-pack='modern'] #instruction-skills-rail,\n[data-theme-pack='modern'] #instruction-skill-editor",
+    );
+    expect(panes).toContain('border: var(--workbench-container-border);');
+    expect(panes).toContain('border-radius: var(--workbench-surface-radius);');
+    expect(panes).toContain('background: var(--color-widget);');
+    expect(css).not.toContain("[data-theme-pack='modern'] .instruction-skills-rail {");
+  });
+
+  it('uses the Modern titlebar, toolbar and compact control heights', () => {
+    expect(
+      getRuleBody(css, "[data-theme-pack='modern'] #instruction-skills-dialog > .modal-header"),
+    ).toContain('min-height: var(--workbench-titlebar-height);');
+    expect(
+      getRuleBody(css, "[data-theme-pack='modern'] #instruction-skills-rail-header"),
+    ).toContain('min-height: var(--workbench-toolbar-height);');
+    const compact = getRuleBody(css, '@media (min-width: 769px) and (pointer: fine)');
+    for (const selector of [
+      "[data-theme-pack='modern'] #instruction-skills-dialog .btn",
+      "[data-theme-pack='modern'] #instruction-skill-name",
+    ]) {
+      expect(getRuleBody(compact, selector)).toContain('height: var(--workbench-control-height);');
+    }
+  });
+
+  it('keeps 44px touch targets for Modern section toggles and Delivery options', () => {
+    const touch = getRuleBody(
+      css.slice(css.lastIndexOf('@media (pointer: coarse) {')),
+      '@media (pointer: coarse)',
+    );
+    for (const selector of [
+      "[data-theme-pack='modern'] #instruction-skills-dialog .instruction-builtin-toggle",
+      "[data-theme-pack='modern'] #instruction-skills-dialog .appearance-mode-option",
+    ]) {
+      expect(getRuleBody(touch, selector)).toContain('min-height: 44px;');
+    }
+  });
+
+  it('paints the selected row solid primary outside forced colors and keeps its hover clear', () => {
+    const paint = getRuleBody(css, '@media (forced-colors: none)');
+    const row =
+      "[data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row[data-selected='true']";
+    expect(getRuleBody(paint, row)).toContain('background: var(--color-primary);');
+    expect(getRuleBody(paint, `${row} .toggle-slider`)).toContain(
+      'border-color: var(--color-primary-text);',
+    );
+    expect(getRuleBody(paint, `${row} .tool-badge`)).toContain('background: var(--color-surface);');
+    expect(
+      getRuleBody(
+        css,
+        "[data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row-main:hover:not(:disabled)",
+      ),
+    ).toContain('background: transparent;');
+  });
+
   it('sizes the Delivery label and footer reasons like their siblings in every pack', () => {
     const label = getRuleBody(css, '#instruction-skill-mode-label');
     expect(label).toContain('font-size: var(--text-sm);');
@@ -90,5 +150,34 @@ describe('instruction skills style contracts', () => {
     expect(getRuleBody(css, '#instruction-skills-footer .field-help')).toContain(
       'font-size: var(--text-xs);',
     );
+  });
+
+  it('keeps Modern destructive, drop and close-focus states visible in the dialog', () => {
+    const discard = getRuleBody(
+      css,
+      "[data-theme-pack='modern'] #instruction-skills-unsaved-confirm .btn-danger,\n[data-theme-pack='modern'] #instruction-skills-unsaved-confirm .btn-danger:hover:not(:disabled)",
+    );
+    expect(discard).toContain('background: var(--color-error);');
+    expect(discard).toContain('color: var(--color-text-inverse);');
+    expect(
+      getRuleBody(
+        css,
+        "[data-theme-pack='modern'] #instruction-skills-dialog .modal-close:focus-visible",
+      ),
+    ).toContain('outline-offset: -2px;');
+    const compact = getRuleBody(css, '@media (min-width: 769px) and (pointer: fine)');
+    expect(
+      getRuleBody(compact, "[data-theme-pack='modern'] #instruction-skills-dialog .modal-close"),
+    ).toContain('height: var(--workbench-control-height);');
+    const paint = getRuleBody(css, '@media (forced-colors: none)');
+    expect(paint).toContain(
+      "[data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row[data-selected='true'][data-drop-position='before']::before,",
+    );
+    expect(
+      getRuleBody(
+        paint,
+        "[data-theme-pack='modern'] #instruction-skills-dialog .instruction-skill-row[data-selected='true'][data-drop-position='after']::after",
+      ),
+    ).toContain('background: var(--color-primary-text);');
   });
 });
