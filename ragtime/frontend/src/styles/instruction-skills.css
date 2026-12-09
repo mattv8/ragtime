@@ -295,6 +295,17 @@
 #instruction-skills-dialog .appearance-mode-toggle {
   margin-top: 0;
 }
+/* "Delivery" labels a role="group", so it stays a div; give it the other field labels' type. */
+#instruction-skill-mode-label {
+  display: block;
+  margin-bottom: var(--space-xs);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--color-text-secondary);
+}
+#instruction-skills-footer .field-help {
+  font-size: var(--text-xs);
+}
 .instruction-skills-footer {
   display: flex;
   justify-content: space-between;

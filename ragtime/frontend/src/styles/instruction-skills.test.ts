@@ -82,4 +82,13 @@ describe('instruction skills style contracts', () => {
     expect(buttons).toContain('min-width: 44px;');
     expect(buttons).toContain('min-height: 44px;');
   });
+
+  it('sizes the Delivery label and footer reasons like their siblings in every pack', () => {
+    const label = getRuleBody(css, '#instruction-skill-mode-label');
+    expect(label).toContain('font-size: var(--text-sm);');
+    expect(label).toContain('font-weight: 500;');
+    expect(getRuleBody(css, '#instruction-skills-footer .field-help')).toContain(
+      'font-size: var(--text-xs);',
+    );
+  });
 });
