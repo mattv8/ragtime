@@ -322,17 +322,17 @@ def test_interrupted_download_retries_with_clean_destination_and_cleans_remote()
             return await ssh.download_file(remote, local, max_bytes=max_bytes, timeout_seconds=timeout_seconds)
 
         # Exercise the actual transport classification on the first failure too.
-        async def classified(remote, local, *, max_bytes, timeout_seconds):
+        async def classified(remote_path, local_path, *, max_bytes, timeout_seconds):
             if not destinations:
 
                 async def interrupted(action, timeout, *, preserve_primary=False):
-                    local.write_bytes(b"partial")
-                    destinations.append(local)
+                    local_path.write_bytes(b"partial")
+                    destinations.append(local_path)
                     raise ConnectionResetError()
 
                 with mock.patch.object(ssh, "_sftp", side_effect=interrupted):
-                    return await ssh.download_file(remote, local, max_bytes=max_bytes, timeout_seconds=timeout_seconds)
-            return await download(remote, local, max_bytes=max_bytes, timeout_seconds=timeout_seconds)
+                    return await ssh.download_file(remote_path, local_path, max_bytes=max_bytes, timeout_seconds=timeout_seconds)
+            return await download(remote_path, local_path, max_bytes=max_bytes, timeout_seconds=timeout_seconds)
 
         transport.download_file = classified
         response = {"operation": "model.preview", "result": {"files": [file_info("preview", "x.png")]}}

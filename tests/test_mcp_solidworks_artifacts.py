@@ -218,7 +218,9 @@ class SolidworksMcpArtifactTests(unittest.IsolatedAsyncioTestCase):
             response = await server.request_handlers[CallToolRequest](CallToolRequest(params=CallToolRequestParams(name="solidworks_test", arguments={})))
         assert isinstance(response.root, CallToolResult)
         self.assertEqual([type(item) for item in response.root.content], [TextContent, TextContent])
-        self.assertNotIn("attacker.example", response.root.content[1].text)
+        item = response.root.content[1]
+        assert isinstance(item, TextContent)
+        self.assertNotIn("attacker.example", item.text)
 
     async def test_invalid_configured_origins_omit_link(self):
         for origin in ("https://example.com/path", "https://user@example.com", "https://example.com?query=1", "https://example.com:invalid"):

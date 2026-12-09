@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import paramiko
@@ -210,7 +211,7 @@ class SolidworksTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_download_classifies_paramiko_packet_eof(self):
         client = mock.MagicMock()
         sftp = client.open_sftp.return_value
-        real_sftp = object.__new__(paramiko.SFTPClient)
+        real_sftp: Any = object.__new__(paramiko.SFTPClient)
         real_sftp._read_packet = mock.Mock(side_effect=EOFError("packet lost"))
         sftp.stat.side_effect = lambda path: real_sftp._read_response(1)
         with tempfile.TemporaryDirectory() as directory, mock.patch("ragtime.solidworks.transport._create_ssh_client", return_value=client):
