@@ -74,9 +74,9 @@ export function describeSuggestion(folder: PdmFolderChild, approved: string[]): 
     return {
       ...base,
       state: 'can_change',
-      badge: 'Can change',
+      badge: 'Folder OK',
       tone: 'success',
-      description: 'can add and check out',
+      description: 'folder allows add and check-out; workflow state not checked',
       selectable: true,
     };
   }

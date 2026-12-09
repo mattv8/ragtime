@@ -6,9 +6,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import paramiko
+
 from ragtime.core.ssh import SSHResult
 from ragtime.solidworks.protocol import SolidworksProtocolError, build_request, encode_request, error_response
-from ragtime.solidworks.transport import SolidworksTransportError, SshSolidworksTransport, build_ssh_config
+from ragtime.solidworks.transport import ArtifactDownloadInterrupted, SolidworksTransportError, SshSolidworksTransport, build_ssh_config
 
 
 class SolidworksTransportTests(unittest.IsolatedAsyncioTestCase):
@@ -178,6 +180,60 @@ class SolidworksTransportTests(unittest.IsolatedAsyncioTestCase):
             with tempfile.TemporaryDirectory() as directory, mock.patch("ragtime.solidworks.transport._create_ssh_client", return_value=client):
                 with self.assertRaises(ArtifactTooLarge):
                     await self.transport.download_file("C:/file", Path(directory) / "file", max_bytes=3, timeout_seconds=2)
+
+    async def test_download_classifies_only_connection_interruptions(self):
+        cases = [
+            (ConnectionResetError("reset"), ArtifactDownloadInterrupted),
+            (EOFError("closed"), ArtifactDownloadInterrupted),
+            (PermissionError("denied"), PermissionError),
+            (FileNotFoundError("missing"), FileNotFoundError),
+            (OSError("other"), OSError),
+            (paramiko.AuthenticationException("auth"), paramiko.AuthenticationException),
+            (paramiko.SSHException("ssh"), paramiko.SSHException),
+            (paramiko.SSHException("Server connection dropped: no verified cause"), paramiko.SSHException),
+        ]
+        for failure, expected in cases:
+            client = mock.MagicMock()
+            sftp = client.open_sftp.return_value
+            sftp.stat.side_effect = failure
+            with (
+                self.subTest(failure=type(failure).__name__),
+                tempfile.TemporaryDirectory() as directory,
+                mock.patch("ragtime.solidworks.transport._create_ssh_client", return_value=client),
+            ):
+                with self.assertRaises(expected) as caught:
+                    await self.transport.download_file("C:/file", Path(directory) / "file", max_bytes=3, timeout_seconds=2)
+                self.assertIs(type(caught.exception), expected)
+                sftp.close.assert_called_once()
+                client.close.assert_called()
+
+    async def test_download_classifies_paramiko_packet_eof(self):
+        client = mock.MagicMock()
+        sftp = client.open_sftp.return_value
+        real_sftp = object.__new__(paramiko.SFTPClient)
+        real_sftp._read_packet = mock.Mock(side_effect=EOFError("packet lost"))
+        sftp.stat.side_effect = lambda path: real_sftp._read_response(1)
+        with tempfile.TemporaryDirectory() as directory, mock.patch("ragtime.solidworks.transport._create_ssh_client", return_value=client):
+            with self.assertRaises(ArtifactDownloadInterrupted):
+                await self.transport.download_file("C:/file", Path(directory) / "file", max_bytes=3, timeout_seconds=2)
+
+    async def test_download_preserves_body_failure_when_remote_close_disconnects(self):
+        from ragtime.solidworks.artifacts import ArtifactTooLarge
+
+        client = mock.MagicMock()
+        sftp = client.open_sftp.return_value
+        sftp.stat.return_value.st_size = 3
+        source = sftp.open.return_value
+        source.__enter__.return_value.read.side_effect = ArtifactTooLarge()
+        source.__exit__.side_effect = ConnectionResetError()
+        sftp.close.side_effect = ConnectionResetError()
+        client.close.side_effect = ConnectionResetError()
+        with tempfile.TemporaryDirectory() as directory, mock.patch("ragtime.solidworks.transport._create_ssh_client", return_value=client):
+            with self.assertRaises(ArtifactTooLarge):
+                await self.transport.download_file("C:/file", Path(directory) / "file", max_bytes=3, timeout_seconds=2)
+        source.__exit__.assert_called_once()
+        sftp.close.assert_called_once()
+        client.close.assert_called()
 
 
 if __name__ == "__main__":

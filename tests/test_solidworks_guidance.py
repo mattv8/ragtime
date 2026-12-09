@@ -1,5 +1,6 @@
 """The SolidWorks guide topics and their markdown must match the contract."""
 
+import json
 import re
 import unittest
 from pathlib import Path
@@ -511,7 +512,7 @@ class PreviewsTopicTests(unittest.TestCase):
 
     def test_topic_forbids_pasting_paths(self) -> None:
         self.assertIn("Do not paste file paths", self.previews)
-        self.assertIn("Do not call `model.preview` or `model.export` in a loop", self.previews)
+        self.assertIn("Do not call `model.preview` or `model.export` in an automatic retry loop", self.previews)
 
 
 class GuideTopicRegistryTests(unittest.TestCase):
@@ -683,7 +684,7 @@ class RepairAssemblyTests(unittest.TestCase):
         self.assertIn("does not do either", self.text)
 
     def test_routine_states_call_shape_timeout_and_no_vault_replacement(self) -> None:
-        self.assertRegex(self.text, r"`timeout` 60 to 90")
+        self.assertIn("top-level `timeout` of 60 to 90", self.text)
         self.assertIn("`source`", self.text)
         self.assertIn("`purpose`", self.text)
         self.assertIn("No operation replaces an existing vault file with a copy", self.text)
@@ -867,6 +868,149 @@ class OperationNameCatalogTests(unittest.TestCase):
             for operation in BACKTICKED_OPERATION.findall(_topic_text(topic_id)):
                 with self.subTest(topic=topic_id, operation=operation):
                     self.assertIn(operation, known)
+
+
+class ScriptTimeoutExampleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.blocks = re.findall(r"```json\n(.*?)```", _topic_text("scripts"), flags=re.DOTALL)
+        self.call = next(json.loads(block) for block in self.blocks if '"script.run"' in block)
+
+    def test_example_is_a_valid_call_with_top_level_timeout_within_the_cap(self) -> None:
+        self.assertEqual(self.call["operation"], "script.run")
+        self.assertIsInstance(self.call["timeout"], int)
+        self.assertLessEqual(self.call["timeout"], 600)
+        self.assertNotIn("timeout", self.call["arguments"])
+
+    def test_example_arguments_are_only_the_script_fields(self) -> None:
+        self.assertLessEqual(set(self.call["arguments"]), {"source", "purpose", "arguments", "instance"})
+
+    def test_example_source_imports_script_context_and_is_csharp5(self) -> None:
+        source = self.call["arguments"]["source"]
+        self.assertIn("using Ragtime.SolidWorks.Scripting;", source)
+        self.assertIn("public static class RagtimeScript", source)
+        self.assertIn("public static object Run(ScriptContext ctx)", source)
+        for marker in CSharpSnippetTests.FORBIDDEN_CSHARP_5:
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, source)
+
+
+class PreviewsPilotTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.previews = _topic_text("previews")
+
+    def test_pilot_is_guided_not_an_operation_and_ships_no_cad_script(self) -> None:
+        self.assertIn("guided pilot, not an operation", self.previews)
+        self.assertEqual(_csharp_snippets("previews"), [])
+
+    def test_pilot_resolves_source_and_checks_ownership_before_opening(self) -> None:
+        pilot = self.previews.split("## Exterior STEP of retained geometry", 1)[1]
+        self.assertLess(pilot.index("Resolve the exact vault file"), pilot.index("`document.open`"))
+        for phrase in ("owned by the SolidWorks agent", "attach mode", "read-only flag"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, " ".join(pilot.split()))
+
+    def test_pilot_closes_source_on_failure_and_derivative_in_finally(self) -> None:
+        self.assertLess(self.previews.index("Open the derivative"), self.previews.index("Close the source"))
+        self.assertIn("even if derivative creation,", self.previews)
+        self.assertIn("in a finally step", self.previews)
+
+    def test_pilot_requires_scripts_and_conservative_validation(self) -> None:
+        for phrase in (
+            "`scripts_enabled`",
+            "`script.run`",
+            "excluded occurrences",
+            "reason for each exclusion",
+            "retained body count",
+            "impact is unknown",
+            "placement transforms",
+            "units and bounds",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, " ".join(self.previews.split()))
+
+    def test_delivery_uses_absolute_mcp_link_and_reports_handoff_failure(self) -> None:
+        for phrase in (
+            "absolute MCP `ResourceLink`",
+            "relative URL",
+            "issuing Ragtime site",
+            "validated relative artifact page path",
+            "Do not guess the host",
+            "no downloadable artifact",
+            "`error.details.phase`",
+            "Distinct configurations",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, " ".join(self.previews.split()))
+
+    def test_pilot_validates_before_delivery_and_reports_reimport(self) -> None:
+        self.assertLess(self.previews.index("Before publishing"), self.previews.index("Export `step`"))
+        text = " ".join(self.previews.split())
+        self.assertIn("Stop on mismatch", text)
+        self.assertIn("only when a supported import tool exists", text)
+        self.assertIn("rejects `.step`", text)
+        self.assertIn("withhold the link and report failed", text)
+        self.assertIn("**not performed**, not passed", text)
+        self.assertIn("not qualification, even for that sample", text)
+        for phrase in (
+            "artifact is immediately available through chat or MCP",
+            "stop before `model.export`",
+            "verification already happened on an unpublished output through a supported workflow",
+            "label the already available artifact failed and do not use it",
+            "Omitting the link does not retract the artifact",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
+    def test_pilot_targets_verified_instance_and_derivative(self) -> None:
+        text = " ".join(self.previews.split())
+        for phrase in (
+            "returned instance ID to `script.run` as `arguments.instance` in the operation arguments",
+            "not in the script's nested payload",
+            "re-identify the exact read-only source path and active configuration",
+            "reject any drift",
+            "derivative's exact returned `document_id`, not the active document",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
+    def test_pilot_states_limits_without_claiming_all_appearances_are_absent(self) -> None:
+        self.assertIn("native feature history and structure are not preserved", self.previews)
+        self.assertIn("appearances may be lost", self.previews)
+        self.assertNotIn("no appearances", self.previews)
+
+    def test_failure_classes_are_distinct(self) -> None:
+        for phrase in ("CAD conversion or export failure", "Handoff (`artifact_transfer_failed`)", "Access (`scripts_not_allowed`"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, self.previews)
+        self.assertNotIn("a copy refusal", self.previews)
+        self.assertIn("include the file size only when the result gives it", self.previews)
+
+
+class DiagnosticGuidanceTests(unittest.TestCase):
+    def test_documents_limits_diagnostics_to_guarded_reads_and_names_fields(self) -> None:
+        text = _topic_text("documents")
+        for phrase in (
+            "Some guarded copy failures",
+            "`reason`",
+            "`phase`",
+            "`source_guard`",
+            "`copy_guard`",
+            "`path`",
+            "Fields may be absent",
+            "Other failures may also carry details",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+        self.assertNotIn("any refused copy", text)
+
+    def test_repair_assembly_puts_timeout_at_top_level(self) -> None:
+        text = _topic_text("repair-assembly")
+        self.assertIn("top-level `timeout`", text)
+        self.assertNotIn("and `timeout` 60 to 90", text)
+
+    def test_essentials_routes_previews_and_pdm_states_folder_rights_only(self) -> None:
+        self.assertIn("`solidworks-previews`", _topic_text("essentials"))
+        self.assertIn("workflow-state permissions", _topic_text("pdm"))
 
 
 if __name__ == "__main__":

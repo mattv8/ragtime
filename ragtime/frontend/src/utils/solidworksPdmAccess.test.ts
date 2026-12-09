@@ -405,20 +405,21 @@ describe('write access and progress', () => {
       'Checking write access…',
     );
     expect(describeWriteCheck(verified, null)).toMatchObject({
-      text: 'Can add and check out in 2 of 3 top\u2011level folders',
+      text: 'Folder rights OK in 2 of 3 top\u2011level folders',
+      guidance: 'Workflow-state permissions were not checked.',
       popover: '\\A\n\\B',
     });
     expect(describeWriteCheck({ ...verified, partial: true }, null).text).toBe(
-      'Can add and check out in 2 of the first 50 top\u2011level folders',
+      'Folder rights OK in 2 of the first 50 top\u2011level folders',
     );
     expect(describeWriteCheck({ ...verified, rootReady: true }, null).text).toBe(
-      'Can add and check out in the vault root',
+      'Folder rights OK in the vault root',
     );
     expect(describeWriteCheck({ ...verified, total: 0 }, null).text).toBe(
-      'Can add and check out in 2 approved folders',
+      'Folder rights OK in 2 approved folders',
     );
     expect(describeWriteCheck({ ...verified, total: 0, readyCount: 1 }, null).text).toBe(
-      'Can add and check out in 1 approved folder',
+      'Folder rights OK in 1 approved folder',
     );
     expect(
       describeWriteCheck(

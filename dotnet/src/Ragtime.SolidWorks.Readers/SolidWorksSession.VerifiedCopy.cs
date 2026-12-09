@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using Newtonsoft.Json.Linq;
@@ -49,10 +48,11 @@ namespace Ragtime.SolidWorks.Readers
                     Action<string> guardSource = path =>
                     {
                         if (!sources.ContainsKey(path))
-                            sources.Add(path, OpenGuard(path));
+                            sources.Add(path, OpenGuard(path, "source_guard"));
                     };
-                    var graph = VerifiedSolidWorksGraph.ReadSaved(_application, source, guardSource, check);
-                    var repeated = VerifiedSolidWorksGraph.ReadSaved(_application, source, guardSource, check);
+                    Action<string> unsafeSource = path => throw CopyGuardDiagnostic.Create(path, "source_guard", new ArgumentException());
+                    var graph = VerifiedSolidWorksGraph.ReadSaved(_application, source, guardSource, check, unsafeSource);
+                    var repeated = VerifiedSolidWorksGraph.ReadSaved(_application, source, guardSource, check, unsafeSource);
                     if (!graph.Graph.Matches(repeated.Graph) || !repeated.HasSameUnproven(graph.UnprovenParts))
                         throw new InvalidOperationException("The source references changed while they were read.");
                     if (sources.Count > request.MaxFiles)
@@ -68,7 +68,7 @@ namespace Ragtime.SolidWorks.Readers
                     request.ClaimFolder(folderIdentity);
                     using (CopyFileIdentity.PinDirectoryChain(request.FolderPath))
                     {
-                        RequireCopyFolderIdentity(request.FolderPath, folderIdentity);
+                        RequireVerifiedCopyFolderIdentity(request.FolderPath, folderIdentity);
                         outcome = WriteVerifiedCopy(request, graph, plan, sources, folderIdentity, check);
                     }
                 }
@@ -94,21 +94,21 @@ namespace Ragtime.SolidWorks.Readers
             foreach (var file in plan)
             {
                 check();
-                RequireCopyFolderIdentity(request.FolderPath, folderIdentity);
+                RequireVerifiedCopyFolderIdentity(request.FolderPath, folderIdentity);
                 using (var output = new FileStream(file.Path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     CopyBytes(sources[file.Source].Stream, output, request);
-                copiedIdentities.Add(file.Path, CopyFileIdentity.ReadIdentity(file.Path));
+                copiedIdentities.Add(file.Path, ReadCopyIdentity(file.Path, false));
             }
             foreach (var row in source.Graph.DirectReferences.Where(row => row.Value.Count != 0))
             {
                 check();
-                RequireCopyFolderIdentity(request.FolderPath, folderIdentity);
-                using (var copy = CopyFileIdentity.OpenRead(paths[row.Key]))
+                RequireVerifiedCopyFolderIdentity(request.FolderPath, folderIdentity);
+                using (var copy = OpenGuard(paths[row.Key], "copy_guard"))
                     RequireSameContent(row.Key, sources[row.Key], copy);
                 foreach (var child in row.Value)
                 {
                     check();
-                    RequireCopyFolderIdentity(request.FolderPath, folderIdentity);
+                    RequireVerifiedCopyFolderIdentity(request.FolderPath, folderIdentity);
                     RequireCopiedIdentity(paths[row.Key], copiedIdentities);
                     RequireCopiedIdentity(paths[child], copiedIdentities);
                     if (!_application.ReplaceReferencedDocument(paths[row.Key], child, paths[child]))
@@ -129,10 +129,11 @@ namespace Ragtime.SolidWorks.Readers
                     if (!expected.DirectReferences.ContainsKey(path))
                         throw new InvalidOperationException("Copied reference escaped the planned graph.");
                     RequireCopiedIdentity(path, copiedIdentities);
-                    if (!guards.ContainsKey(path)) guards.Add(path, OpenGuard(path));
+                    if (!guards.ContainsKey(path)) guards.Add(path, OpenGuard(path, "copy_guard"));
                 };
+                Action<string> unsafeCopy = path => throw CopyGuardDiagnostic.Create(path, "copy_guard", new ArgumentException());
                 var before = VerifiedSolidWorksGraph.RequireSavedGraph(_application, expected, guardTarget, check,
-                    "The copied references differ from the plan.");
+                    "The copied references differ from the plan.", unsafeCopy);
                 if (!before.HasSameUnproven(expectedUnproven))
                     throw new InvalidOperationException("The copied parts without saved references differ from the source.");
                 foreach (var row in source.Graph.DirectReferences.Where(row => row.Value.Count == 0))
@@ -142,7 +143,7 @@ namespace Ragtime.SolidWorks.Readers
                 var errors = 0;
                 var warnings = 0;
                 check();
-                RequireCopyFolderIdentity(request.FolderPath, folderIdentity);
+                RequireVerifiedCopyFolderIdentity(request.FolderPath, folderIdentity);
                 foreach (var path in expected.DirectReferences.Keys) RequireCopiedIdentity(path, copiedIdentities);
                 IReadOnlyCollection<string> proven = Array.Empty<string>();
                 SW.ModelDoc2? top = null;
@@ -154,7 +155,8 @@ namespace Ragtime.SolidWorks.Readers
                         throw new InvalidOperationException(VerifiedLoadRefusals.OpenFailure("copied top", errors, warnings,
                             VerifiedSolidWorksGraph.SharingViolationWarning));
                     check();
-                    proven = VerifiedSolidWorksGraph.RequireLoaded(_application, top, expected, identities, false);
+                    proven = VerifiedSolidWorksGraph.RequireLoaded(_application, top, expected, identities, false,
+                        path => ReadCopyIdentity(path, false));
                     before.RequireProven(proven);
                     if (!VerifiedLoadRefusals.IsTolerated(errors, warnings, VerifiedSolidWorksGraph.SharingViolationWarning))
                         throw new InvalidOperationException(VerifiedLoadRefusals.OpenFailure("copied top", errors, warnings,
@@ -167,11 +169,11 @@ namespace Ragtime.SolidWorks.Readers
                     CloseCopiedTopAndRequireCold(expected.TopPath, top);
                 }
                 VerifiedSolidWorksGraph.RequireSavedGraph(_application, expected, guardTarget, check,
-                    "The copied references changed after the load check.").RequireProven(proven);
+                    "The copied references changed after the load check.", unsafeCopy).RequireProven(proven);
                 check();
                 var hashes = guards.ToDictionary(pair => pair.Key, pair => pair.Value.Sha256(), StringComparer.OrdinalIgnoreCase);
                 var receipt = VerifiedCopyReceipt.Create(request.FolderPath, expected, identities, hashes);
-                RequireCopyFolderIdentity(request.FolderPath, folderIdentity);
+                RequireVerifiedCopyFolderIdentity(request.FolderPath, folderIdentity);
                 foreach (var path in expected.DirectReferences.Keys) RequireCopiedIdentity(path, copiedIdentities);
                 check();
                 var publication = new ReceiptPublication(request.FolderPath, folderIdentity, receipt, copiedIdentities, guards);
@@ -233,12 +235,31 @@ namespace Ragtime.SolidWorks.Readers
                 throw new InvalidOperationException("Copy folder identity changed.");
         }
 
+        private static void RequireVerifiedCopyFolderIdentity(string folder, string identity)
+        {
+            if (!string.Equals(identity, ReadCopyIdentity(folder, true), StringComparison.Ordinal))
+                throw new InvalidOperationException("Copy folder identity changed.");
+        }
+
         private static void RequireCopiedIdentity(string path, IReadOnlyDictionary<string, string> identities)
         {
             if (!identities.TryGetValue(path, out var identity)
-                || !string.Equals(identity, CopyFileIdentity.ReadIdentity(path), StringComparison.Ordinal))
+                || !string.Equals(identity, ReadCopyIdentity(path, false), StringComparison.Ordinal))
                 throw new InvalidOperationException("Copied file identity changed.");
         }
+
+        private static string ReadCopyIdentity(string path, bool directory)
+        {
+            try { return directory ? CopyFileIdentity.ReadDirectoryIdentity(path) : CopyFileIdentity.ReadIdentity(path); }
+            catch (Exception error) when (IsGuardError(error))
+            {
+                throw CopyGuardDiagnostic.Create(path, "copy_guard", error);
+            }
+        }
+
+        private static bool IsGuardError(Exception error) =>
+            error is IOException || error is UnauthorizedAccessException || error is ArgumentException ||
+            error is NotSupportedException || error is System.Security.SecurityException;
 
         private static void RequireSameContent(string source, CopyFileIdentity sourceGuard, CopyFileIdentity copyGuard)
         {
@@ -246,40 +267,17 @@ namespace Ragtime.SolidWorks.Readers
                 throw new InvalidOperationException(Path.GetFileName(source) + ": the copied file differs from its source.");
         }
 
-        private static CopyFileIdentity OpenGuard(string path)
+        private static CopyFileIdentity OpenGuard(string path, string phase)
         {
             try
             {
                 return CopyFileIdentity.OpenRead(path);
             }
-            catch (CopyPathRejectedException error)
+            catch (Exception error) when (IsGuardError(error))
             {
-                throw GuardRefusal(path, "the file is a link, a folder, or has more than one hard link.", error);
-            }
-            catch (Exception error) when (error is FileNotFoundException || error is DirectoryNotFoundException)
-            {
-                throw GuardRefusal(path, "a referenced file is missing.", error);
-            }
-            catch (IOException error) when (error.InnerException is Win32Exception native)
-            {
-                throw GuardRefusal(path, NativeOpenReason(native.NativeErrorCode), error);
-            }
-            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
-            {
-                throw GuardRefusal(path, "the file could not be opened for reading.", error);
+                throw CopyGuardDiagnostic.Create(path, phase, error);
             }
         }
-
-        private static string NativeOpenReason(int code) => code switch
-        {
-            2 or 3 => "a referenced file is missing.",
-            32 or 33 => "the file is open elsewhere for writing.",
-            5 => "access to the file is denied.",
-            _ => "the file could not be opened for reading.",
-        };
-
-        private static InvalidOperationException GuardRefusal(string path, string reason, Exception inner) =>
-            new InvalidOperationException(Path.GetFileName(path) + ": " + reason, inner);
 
         private static void CheckCopyDeadline(DocumentCopyRequest request)
         {
@@ -336,14 +334,14 @@ namespace Ragtime.SolidWorks.Readers
             {
                 if (_disposed || _prepareAttempted) throw new InvalidOperationException("The verified copy is no longer available for preparation.");
                 _prepareAttempted = true;
-                RequireCopyFolderIdentity(_folder, _folderIdentity);
+                RequireVerifiedCopyFolderIdentity(_folder, _folderIdentity);
                 foreach (var path in _receipt.Graph.DirectReferences.Keys) RequireCopiedIdentity(path, _copiedIdentities);
                 var pending = CopyFileIdentity.PendingFile.CreateNew(Path.Combine(_folder, VerifiedCopyReceipt.FileName));
                 try
                 {
                     _receipt.Write(pending.Stream);
                     pending.Stream.Flush(true);
-                    RequireCopyFolderIdentity(_folder, _folderIdentity);
+                    RequireVerifiedCopyFolderIdentity(_folder, _folderIdentity);
                     foreach (var path in _receipt.Graph.DirectReferences.Keys) RequireCopiedIdentity(path, _copiedIdentities);
                 }
                 catch

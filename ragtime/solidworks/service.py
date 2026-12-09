@@ -28,7 +28,7 @@ from ragtime.solidworks.protocol import (
     encode_request,
     error_response,
 )
-from ragtime.solidworks.transport import SolidworksTransport, SolidworksTransportError, SshSolidworksTransport
+from ragtime.solidworks.transport import ArtifactDownloadInterrupted, SolidworksTransport, SolidworksTransportError, SshSolidworksTransport
 
 DEFAULT_TIMEOUT_MAX_SECONDS = 100
 MIN_OPERATION_SECONDS = 6
@@ -160,8 +160,10 @@ def _invalid_script_field(arguments: object, timeout: object) -> str | None:
         return "arguments"
     if "instance" in arguments and (not isinstance(arguments["instance"], str) or not re.fullmatch(r"[ia][1-9][0-9]*", arguments["instance"])):
         return "instance"
-    if set(arguments) - {"source", "purpose", "arguments", "instance"}:
+    if set(arguments) - {"source", "purpose", "arguments", "instance", "timeout"}:
         return "arguments"
+    if "timeout" in arguments:
+        return "arguments.timeout"
     if timeout is not None and (not isinstance(timeout, int | float) or not _is_positive_number(timeout) or timeout > 600):
         return "timeout"
     return None
@@ -271,6 +273,13 @@ class SolidworksService:
                 return await self._scripts_refused(operation, connection, self._cached_contract(_tool_key(config)))
             field = _invalid_script_field(arguments, timeout)
             if field or arguments is None:
+                if field == "arguments.timeout":
+                    return self._error(
+                        operation,
+                        "invalid_arguments",
+                        "Remove arguments.timeout and set timeout as a top-level transport field alongside operation and arguments.",
+                        {"field": "arguments.timeout"},
+                    )
                 return self._error(operation, "invalid_arguments", "Invalid script argument.", {"field": field or "arguments"})
             try:
                 encode_request(build_request(operation, arguments, self._context(connection, bool(config.get("allow_write", False)), 600)))
@@ -385,7 +394,7 @@ class SolidworksService:
             async def work(ticket):
                 if ticket.waited and self._remaining(deadline) < MIN_OPERATION_SECONDS:
                     return self._updating_error(operation, config)
-                return await self._execute_host(config, operation, arguments, connection, allow_write, key, link, deadline, links)
+                return await self._execute_host(config, operation, arguments, connection, allow_write, key, link, deadline, links, ticket.cancelled)
 
             return await host_activity.run_call(host_key(config), max(0.0, self._remaining(deadline) - MIN_OPERATION_SECONDS), work)
         except HostUpdatingError:
@@ -403,7 +412,7 @@ class SolidworksService:
         except Exception:
             return self._error(safe_operation, "internal_error", "The operation failed; check the SolidWorks agent and the tool's connection settings.")
 
-    async def _execute_host(self, config, operation, arguments, connection, allow_write, key, link, deadline, links):
+    async def _execute_host(self, config, operation, arguments, connection, allow_write, key, link, deadline, links, retry_stopped):
         transport = self.transport_factory(config)
         pdm_context = pdm_link.build_pdm_context(config, link, await pdm_link.resolve_actor_label()) if link and operation != "script.run" else None
 
@@ -468,7 +477,7 @@ class SolidworksService:
             response["result"]["linked_vaults"] = []
         if operation in ("model.export", "model.preview"):
             if response.get("ok"):
-                return await self._fetch_artifacts(response, transport, config, deadline)
+                return await self._fetch_artifacts(response, transport, config, deadline, retry_stopped)
             return self._agent_error(operation, response.get("error"))
         if operation == "status" and response.get("ok"):
             response["result"]["scripts_enabled"] = bool(connection.get("allow_scripts", False))
@@ -543,14 +552,14 @@ class SolidworksService:
         response["result"]["linked_vaults"] = entries
         return self._json(response)
 
-    async def _fetch_artifacts(self, response, transport, config, deadline):
+    async def _fetch_artifacts(self, response, transport, config, deadline, retry_stopped=None):
         operation = response["operation"]
         result = response.get("result")
         tool_id = config.get("id")
         tool_id = tool_id if isinstance(tool_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", tool_id) else "unknown"
         if not isinstance(result, dict) or not isinstance(result.get("files"), list):
             logger.warning("SolidWorks artifact failure category=invalid_metadata phase=verify operation=%s tool_id=%s", operation, tool_id)
-            return self._error(operation, "artifact_transfer_failed", "The agent returned invalid artifact metadata.")
+            return self._error(operation, "artifact_transfer_failed", "The agent returned invalid artifact metadata.", {"phase": "verify"})
         files = result["files"]
         paths = []
         invalid_path = False
@@ -566,25 +575,36 @@ class SolidworksService:
         try:
             if invalid_path:
                 logger.warning("SolidWorks artifact failure category=invalid_path phase=verify operation=%s tool_id=%s", operation, tool_id)
-                return self._error(operation, "artifact_transfer_failed", "The agent returned an invalid artifact path.")
+                return self._error(operation, "artifact_transfer_failed", "The agent returned an invalid artifact path.", {"phase": "verify"})
             if not 1 <= len(files) <= 3:
                 logger.warning("SolidWorks artifact failure category=invalid_metadata phase=verify operation=%s tool_id=%s", operation, tool_id)
-                return self._error(operation, "artifact_transfer_failed", "The agent returned invalid artifact metadata.")
+                return self._error(operation, "artifact_transfer_failed", "The agent returned invalid artifact metadata.", {"phase": "verify"})
+            formats = {"preview": {"png"}, "model": {"step", "stl", "3mf", "glb"}, "native": {"zip", "sldprt", "sldasm", "slddrw"}}
+            for item in files:
+                size, digest, role = item.get("size_bytes"), item.get("sha256"), item.get("role")
+                if type(size) is not int or size < 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    raise ValueError("Invalid artifact metadata")
+                if size > MAX_ARTIFACT_BYTES:
+                    raise ArtifactTooLarge()
+                if not isinstance(role, str) or role not in formats or item.get("format") not in formats[role] or not isinstance(item.get("file_name"), str):
+                    raise ValueError("Invalid artifact role")
             temp_root = Path(settings.index_data_path)
             with tempfile.TemporaryDirectory(dir=temp_root if temp_root.is_dir() else None) as directory:
                 downloaded = []
                 for index, (item, remote) in enumerate(zip(files, paths)):
                     size, digest = item.get("size_bytes"), item.get("sha256")
-                    if type(size) is not int or size < 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-                        raise ValueError("Invalid artifact metadata")
-                    if size > MAX_ARTIFACT_BYTES:
-                        raise ArtifactTooLarge()
-                    remaining = self._remaining(deadline)
-                    if remaining <= 0:
-                        raise TimeoutError()
-                    local = Path(directory) / str(index)
                     phase = "download"
-                    transferred = await transport.download_file(remote, local, max_bytes=MAX_ARTIFACT_BYTES, timeout_seconds=remaining)
+                    for attempt in range(2):
+                        remaining = self._remaining(deadline)
+                        if remaining <= 0:
+                            raise TimeoutError()
+                        local = Path(directory) / f"{index}-{attempt}"
+                        try:
+                            transferred = await transport.download_file(remote, local, max_bytes=MAX_ARTIFACT_BYTES, timeout_seconds=remaining)
+                            break
+                        except ArtifactDownloadInterrupted:
+                            if attempt or (retry_stopped is not None and retry_stopped()):
+                                raise
                     phase = "verify"
                     if transferred != size or local.stat().st_size != size:
                         raise ValueError("Artifact size mismatch")
@@ -600,11 +620,7 @@ class SolidworksService:
                 stored = []
                 preview_id = None
                 for item, local in sorted(downloaded, key=lambda pair: pair[0].get("role") != "preview"):
-                    phase = "verify"
                     role = item.get("role")
-                    formats = {"preview": {"png"}, "model": {"step", "stl", "3mf", "glb"}, "native": {"zip", "sldprt", "sldasm", "slddrw"}}
-                    if role not in formats or item.get("format") not in formats[role] or not isinstance(item.get("file_name"), str):
-                        raise ValueError("Invalid artifact role")
                     phase = "store"
                     artifact = await store_artifact(
                         local,
@@ -659,7 +675,7 @@ class SolidworksService:
             return self._error(operation, "artifact_too_large", "The exported artifact exceeds the size limit.")
         except Exception:
             logger.warning("SolidWorks artifact failure category=failed phase=%s operation=%s tool_id=%s", phase, operation, tool_id)
-            return self._error(operation, "artifact_transfer_failed", "The exported artifact could not be transferred or verified.")
+            return self._error(operation, "artifact_transfer_failed", "The exported artifact could not be transferred or verified.", {"phase": phase})
         finally:
             for remote in paths:
                 try:

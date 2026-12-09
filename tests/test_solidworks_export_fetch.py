@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import io
 import json
 import time
 from pathlib import Path
@@ -11,9 +12,10 @@ import pytest
 from ragtime.core.ssh import SSHResult
 from ragtime.indexer.background_tasks import _truncate_tool_output
 from ragtime.rag.components import compact_stream_display_output
-from ragtime.solidworks.artifacts import resolve_artifact_content
+from ragtime.solidworks.artifacts import ArtifactTooLarge, resolve_artifact_content
 from ragtime.solidworks.host_activity import HostActivity, HostBusyError, host_key
 from ragtime.solidworks.service import SolidworksService, _artifact_remote_path
+from ragtime.solidworks.transport import ArtifactDownloadInterrupted, SshSolidworksTransport
 
 ROOT = r"C:\Users\alice\AppData\Local\RagtimeSolidWorks\work"
 DATA = b"example"
@@ -174,6 +176,227 @@ def test_preview_and_failure_cleanup():
 
 def test_gate_is_held_during_download():
     asyncio.run(_gate_is_held_during_download())
+
+
+def test_cancelled_execute_does_not_retry_and_drains_gate():
+    async def run():
+        activity = HostActivity()
+        started, release = asyncio.Event(), asyncio.Event()
+        config = {"id": "tool", "connection_config": {"host": "render", "user": "alice"}}
+
+        class InterruptedTransport(Transport):
+            async def call(self, request, *, timeout_seconds, via_stdin=False):
+                result = (
+                    {"operations": [{"name": "model.preview", "access": "read"}]}
+                    if request["operation"] == "describe"
+                    else {"files": [file_info("preview", "x.png")]}
+                )
+                return {"protocol": 1, "id": request["id"], "operation": request["operation"], "ok": True, "result": result, "host": {}}
+
+            async def download_file(self, remote_path, local_path, *, max_bytes, timeout_seconds):
+                self.downloaded.append(remote_path)
+                started.set()
+                await release.wait()
+                raise ArtifactDownloadInterrupted()
+
+        transport = InterruptedTransport()
+        with mock.patch("ragtime.solidworks.service.host_activity", activity):
+            task = asyncio.create_task(SolidworksService(lambda config: transport).execute(config, "model.preview"))
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            with pytest.raises(HostBusyError):
+                await activity.run_exclusive(host_key(config), 0, lambda: asyncio.sleep(0))
+            release.set()
+            assert await activity.drain(5)
+        assert len(transport.downloaded) == 1
+        assert len(transport.deleted) == 1
+
+    asyncio.run(run())
+
+
+def test_pending_cancellation_stops_retry_when_download_wakes_first():
+    async def run():
+        activity = HostActivity()
+        started, release = asyncio.Event(), asyncio.Event()
+        config = {"id": "tool", "connection_config": {"host": "render", "user": "alice"}}
+
+        class InterruptedTransport(Transport):
+            async def call(self, request, *, timeout_seconds, via_stdin=False):
+                result = (
+                    {"operations": [{"name": "model.preview", "access": "read"}]}
+                    if request["operation"] == "describe"
+                    else {"files": [file_info("preview", "x.png")]}
+                )
+                return {"protocol": 1, "id": request["id"], "operation": request["operation"], "ok": True, "result": result, "host": {}}
+
+            async def download_file(self, remote_path, local_path, *, max_bytes, timeout_seconds):
+                self.downloaded.append(remote_path)
+                started.set()
+                await release.wait()
+                raise ArtifactDownloadInterrupted()
+
+        transport = InterruptedTransport()
+        with mock.patch("ragtime.solidworks.service.host_activity", activity):
+            task = asyncio.create_task(SolidworksService(lambda config: transport).execute(config, "model.preview"))
+            await asyncio.wait_for(started.wait(), 5)
+            release.set()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await activity.drain(5)
+            await activity.run_exclusive(host_key(config), 0, lambda: asyncio.sleep(0))
+        assert len(transport.downloaded) == 1
+        assert len(transport.deleted) == 1
+
+    asyncio.run(run())
+
+
+def test_body_failure_followed_by_disconnect_does_not_retry():
+    async def run():
+        ssh = SshSolidworksTransport({})
+        client = mock.MagicMock()
+        sftp = client.open_sftp.return_value
+        sftp.stat.return_value.st_size = len(DATA)
+        source = sftp.open.return_value
+        source.__enter__.return_value.read.side_effect = ArtifactTooLarge()
+        source.__exit__.side_effect = ConnectionResetError()
+        response = {"operation": "model.preview", "result": {"files": [file_info("preview", "x.png")]}}
+        with (
+            mock.patch("ragtime.solidworks.transport._create_ssh_client", return_value=client),
+            mock.patch.object(ssh, "remove_file", new_callable=mock.AsyncMock) as remove,
+        ):
+            output = json.loads(await SolidworksService()._fetch_artifacts(response, ssh, {}, time.monotonic() + 10))
+        assert output["error"]["code"] == "artifact_too_large"
+        sftp.open.assert_called_once()
+        remove.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("size_bytes", -1),
+        ("sha256", "bad"),
+        ("role", "bad"),
+        ("format", "bad"),
+        ("file_name", None),
+    ],
+)
+def test_all_metadata_validated_before_any_transfer(field, value):
+    async def run():
+        transport = Transport()
+        first = file_info("preview", "first.png")
+        second = file_info("model", "second.step")
+        second[field] = value
+        response = {"operation": "model.export", "result": {"files": [first, second]}}
+        with mock.patch("ragtime.solidworks.service.store_artifact") as stored:
+            output = json.loads(await SolidworksService()._fetch_artifacts(response, transport, {}, time.monotonic() + 10))
+        assert output["error"]["details"]["phase"] == "verify"
+        assert not transport.downloaded
+        stored.assert_not_called()
+        assert transport.deleted == [item["path"].replace("\\", "/") for item in (first, second)]
+
+    asyncio.run(run())
+
+
+def test_interrupted_download_retries_with_clean_destination_and_cleans_remote():
+    async def run():
+        transport = Transport()
+        ssh = SshSolidworksTransport({})
+        destinations = []
+
+        async def sftp(action, timeout, *, preserve_primary=False):
+            return action(
+                SimpleNamespace(
+                    stat=lambda path: SimpleNamespace(st_size=len(DATA)),
+                    open=lambda path, mode: io.BytesIO(DATA),
+                )
+            )
+
+        async def download(remote, local, *, max_bytes, timeout_seconds):
+            assert not transport.deleted
+            destinations.append(local)
+            return await ssh.download_file(remote, local, max_bytes=max_bytes, timeout_seconds=timeout_seconds)
+
+        # Exercise the actual transport classification on the first failure too.
+        async def classified(remote, local, *, max_bytes, timeout_seconds):
+            if not destinations:
+
+                async def interrupted(action, timeout, *, preserve_primary=False):
+                    local.write_bytes(b"partial")
+                    destinations.append(local)
+                    raise ConnectionResetError()
+
+                with mock.patch.object(ssh, "_sftp", side_effect=interrupted):
+                    return await ssh.download_file(remote, local, max_bytes=max_bytes, timeout_seconds=timeout_seconds)
+            return await download(remote, local, max_bytes=max_bytes, timeout_seconds=timeout_seconds)
+
+        transport.download_file = classified
+        response = {"operation": "model.preview", "result": {"files": [file_info("preview", "x.png")]}}
+        with mock.patch.object(ssh, "_sftp", side_effect=sftp), mock.patch("ragtime.solidworks.service.store_artifact", side_effect=store):
+            output = json.loads(await SolidworksService()._fetch_artifacts(response, transport, {}, time.monotonic() + 10))
+        assert output["ok"] is True
+        assert len(destinations) == 2 and destinations[0] != destinations[1]
+        assert len(transport.deleted) == 1
+
+    asyncio.run(run())
+
+
+def test_interrupted_download_does_not_retry_after_deadline():
+    async def run():
+        now = [0.0]
+        transport = Transport()
+
+        async def interrupted(*args, **kwargs):
+            now[0] = 10.0
+            raise ArtifactDownloadInterrupted()
+
+        response = {"operation": "model.preview", "result": {"files": [file_info("preview", "x.png")]}}
+        with mock.patch.object(transport, "download_file", side_effect=interrupted) as download:
+            output = json.loads(await SolidworksService(clock=lambda: now[0])._fetch_artifacts(response, transport, {}, 10.0))
+        assert download.call_count == 1
+        assert output["error"]["details"]["phase"] == "download"
+        assert len(transport.deleted) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [PermissionError(), FileNotFoundError(), OSError(), asyncio.CancelledError()])
+def test_download_does_not_retry_unclassified_failures(failure):
+    async def run():
+        transport = Transport()
+        response = {"operation": "model.preview", "result": {"files": [file_info("preview", "x.png")]}}
+        with mock.patch.object(transport, "download_file", side_effect=failure) as download:
+            if isinstance(failure, asyncio.CancelledError):
+                with pytest.raises(asyncio.CancelledError):
+                    await SolidworksService()._fetch_artifacts(response, transport, {}, time.monotonic() + 10)
+            else:
+                output = json.loads(await SolidworksService()._fetch_artifacts(response, transport, {}, time.monotonic() + 10))
+                assert output["error"]["details"]["phase"] == "download"
+        assert download.call_count == 1
+        assert len(transport.deleted) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["verify", "store"])
+def test_verification_and_storage_failures_are_not_retried(phase):
+    async def run():
+        transport = Transport()
+        item = file_info("preview", "x.png")
+        if phase == "verify":
+            item["sha256"] = "0" * 64
+        response = {"operation": "model.preview", "result": {"files": [item]}}
+        with mock.patch("ragtime.solidworks.service.store_artifact", side_effect=OSError() if phase == "store" else store):
+            output = json.loads(await SolidworksService()._fetch_artifacts(response, transport, {}, time.monotonic() + 10))
+        assert output["error"]["details"]["phase"] == phase
+        assert len(transport.downloaded) == 1
+        assert len(transport.deleted) == 1
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

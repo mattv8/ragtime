@@ -351,6 +351,11 @@ export function SolidWorksPdmVaultDetail({
     denied,
     writeNone,
   });
+  const showWriteGuidance =
+    access === 'ready' &&
+    readable &&
+    Boolean(writeCopy.guidance) &&
+    (!offerFix || write.status === 'verified');
   const fixGuidance = describeFixGuidance({
     unreadable: !readable,
     denied,
@@ -822,7 +827,7 @@ export function SolidWorksPdmVaultDetail({
                     {fixGuidance}
                   </p>
                 )}
-                {!offerFix && access === 'ready' && readable && writeCopy.guidance && (
+                {showWriteGuidance && (
                   <p id={`solidworks-pdm-write-guide-${id}`} className="sw-access-guide">
                     {writeCopy.guidance}
                   </p>
@@ -848,11 +853,7 @@ export function SolidWorksPdmVaultDetail({
                           accessCopy.guidance && `solidworks-pdm-access-guide-${id}`,
                           agentCopy.view.guidance && `solidworks-pdm-view-guide-${id}`,
                           offerFix && `solidworks-pdm-fix-guide-${id}`,
-                          !offerFix &&
-                            access === 'ready' &&
-                            readable &&
-                            writeCopy.guidance &&
-                            `solidworks-pdm-write-guide-${id}`,
+                          showWriteGuidance && `solidworks-pdm-write-guide-${id}`,
                           !offerFix &&
                             access === 'ready' &&
                             !readable &&

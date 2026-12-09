@@ -6,6 +6,30 @@ namespace Ragtime.SolidWorks.Core.Tests
     public sealed class SavedCopyDependencyPairsTests
     {
         [Fact]
+        public void UnsafeModelPathInvokesDiagnosticButMalformedPairsDoNot()
+        {
+            string? rejected = null;
+            Assert.Throws<ArgumentException>(() => SavedCopyDependencyPairs.Parse(
+                new[] { "part", @"C:\bad~1\part.sldprt" }, path => rejected = path));
+            Assert.Equal(@"C:\bad~1\part.sldprt", rejected);
+            rejected = null;
+            Assert.Throws<ArgumentException>(() => SavedCopyDependencyPairs.Parse(new[] { "part" }, path => rejected = path));
+            Assert.Null(rejected);
+            Assert.Throws<ArgumentException>(() => SavedCopyDependencyPairs.Parse(new[] { "part", "relative.sldprt" }, path => rejected = path));
+            Assert.Null(rejected);
+        }
+
+        [Fact]
+        public void UncModelPathInvokesDiagnosticAndRemainsRejectedWithoutCallback()
+        {
+            var path = @"\\server\share\part.sldprt";
+            string? rejected = null;
+            Assert.Throws<ArgumentException>(() => SavedCopyDependencyPairs.Parse(new[] { "part", path }, value => rejected = value));
+            Assert.Equal(path, rejected);
+            Assert.Throws<ArgumentException>(() => SavedCopyDependencyPairs.Parse(new[] { "part", path }));
+        }
+
+        [Fact]
         public void EmptyArrayMeansNoReferencesButNullIsUnknown()
         {
             Assert.Empty(SavedCopyDependencyPairs.Parse(Array.Empty<object>()));

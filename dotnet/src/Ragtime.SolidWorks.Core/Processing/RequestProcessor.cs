@@ -463,7 +463,10 @@ namespace Ragtime.SolidWorks.Core
                         && !argument.EndsWith(".sldprt", StringComparison.OrdinalIgnoreCase))
                         throw HostError.InvalidArguments("document", "A full copy requires a part or assembly.");
                     if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows))
+                    {
+                        CopyFileIdentity.RequireSourceDrive(argument);
                         LocalFileCheck.Require(argument, "document");
+                    }
                     var pathRun = await RunOnInstanceAsync(
                         ChooseOpenTarget(context), context, deadline,
                         session => DocumentCopy.Execute(session, new DocumentRef(argument, null), arguments, context, _pdmWorkFolder, deadline),

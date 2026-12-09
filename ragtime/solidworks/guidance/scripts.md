@@ -23,6 +23,21 @@ The script gets at least 15 s less than the requested timeout, kept for the conn
 Compiling and attaching come out of what is left, and a cold SolidWorks start costs about 10 s more. Request at
 least 30 s (`timeout` 30 leaves roughly 10 s for `Run`); shorter requests are refused with "Not enough time remains".
 
+Send `timeout` at the top level, beside `operation`, never inside `arguments`. `arguments` of `script.run` takes only
+`source`, `purpose`, `arguments` and `instance`. A larger `timeout` is clamped to the tool's configured maximum (default
+100 s), and `script.run` never runs longer than 600 s. Example call (the script only logs and returns a value):
+
+```json
+{
+  "operation": "script.run",
+  "arguments": {
+    "purpose": "Confirm that a script request reaches the SolidWorks agent",
+    "source": "using Ragtime.SolidWorks.Scripting;\n\npublic static class RagtimeScript\n{\n    public static object Run(ScriptContext ctx)\n    {\n        ctx.Log(\"Script started.\");\n        return \"ok\";\n    }\n}"
+  },
+  "timeout": 60
+}
+```
+
 Build flow: run the script, save into `work_folder`, then use `pdm.file.add` and
 `pdm.file.checkin`. Do not call PDM APIs directly from scripts.
 

@@ -6,8 +6,8 @@
       versions are skipped by the updater. See .agents/solidworks.md,
       "Agent updates".
     -->
-    <Version>0.8.0</Version>
-    <InformationalVersion>0.8.0</InformationalVersion>
+    <Version>0.8.1</Version>
+    <InformationalVersion>0.8.1</InformationalVersion>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>

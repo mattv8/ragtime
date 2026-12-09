@@ -39,6 +39,21 @@ namespace Ragtime.SolidWorks.Core.Tests
         private static JObject Copy(Harness h, JObject? arguments = null) =>
             h.CallAsync("document.copy", arguments ?? Harness.Args(("document", Harness.S("doc-1")))).GetAwaiter().GetResult();
 
+        [WindowsFact]
+        public async Task UnavailableClosedSourceDriveIsReportedBeforeInstanceStartup()
+        {
+            var present = DriveInfo.GetDrives().Select(drive => char.ToUpperInvariant(drive.Name[0])).ToHashSet();
+            var absent = Enumerable.Range('D', 'Z' - 'D' + 1).Select(value => (char)value).FirstOrDefault(letter => !present.Contains(letter));
+            if (absent == default) return;
+            var path = absent + @":\Models\part.sldprt";
+            var h = new Harness(workFolder: _work);
+            var result = await h.CallAsync("document.copy", Harness.Args(("document", Harness.S(path))));
+            Assert.Equal("solidworks_error", (string?)result["error"]!["code"]);
+            Assert.Equal("drive_unavailable", (string?)result["error"]!["details"]!["reason"]);
+            Assert.Equal("source_guard", (string?)result["error"]!["details"]!["phase"]);
+            Assert.Empty(h.Manager.Deadlines);
+        }
+
         [Fact]
         public async Task FullCopyOfClosedPathUsesBackgroundSessionWithoutOpeningDocument()
         {

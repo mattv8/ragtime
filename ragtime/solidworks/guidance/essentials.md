@@ -13,6 +13,7 @@ metres, masses kilograms, angles radians. Convert for the user and quote the uni
 | Broken mates, missing parts, rebuild errors | `solidworks-repair-assembly` |
 | Build or change a model | `solidworks-scripts` |
 | Vault state, get latest, check-out, check-in | `solidworks-pdm` |
+| Preview, export a model file, STEP derivative | `solidworks-previews` |
 
 If a skill named here is not listed, that capability is off. Check `status` (its `ragtime` object)
 and tell the user.

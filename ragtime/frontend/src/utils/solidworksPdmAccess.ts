@@ -440,16 +440,23 @@ export function describeWriteCheck(
     };
   if (write.status === 'error')
     return { ...base, tone: 'warning', text: "Couldn't check write access", popover: write.error };
-  const text = write.rootReady
-    ? 'Can add and check out in the vault root'
+  const scope = write.rootReady
+    ? 'in the vault root'
     : write.total === 0
-      ? `Can add and check out in ${write.readyCount} approved ${write.readyCount === 1 ? 'folder' : 'folders'}`
+      ? `in ${write.readyCount} approved ${write.readyCount === 1 ? 'folder' : 'folders'}`
       : write.partial
-        ? `Can add and check out in ${write.readyCount} of the first 50 top\u2011level folders`
-        : `Can add and check out in ${write.readyCount} of ${write.total} top\u2011level folders`;
+        ? `in ${write.readyCount} of the first 50 top\u2011level folders`
+        : `in ${write.readyCount} of ${write.total} top\u2011level folders`;
+  const text = `Folder rights OK ${scope}`;
   const folders = write.readyFolders.slice(0, 8);
   if (write.readyFolders.length > 8) folders.push(`and ${write.readyFolders.length - 8} more`);
-  return { ...base, tone: 'success', text, popover: folders.length ? folders.join('\n') : null };
+  return {
+    ...base,
+    tone: 'success',
+    text,
+    guidance: 'Workflow-state permissions were not checked.',
+    popover: folders.length ? folders.join('\n') : null,
+  };
 }
 
 export function isWriteVerified(

@@ -57,6 +57,13 @@ than 500 files gives `result_too_large`, and a passed deadline gives `operation_
 reason and do not use the copy. An `operation_timeout` with `details.outcome` `unknown` names the copy
 `folder` whose receipt may or may not exist: do not use that copy; start a new full copy.
 
+Some guarded copy failures return `solidworks_error` with `error.details.reason`, `phase` and `file`:
+`reason` is one of `drive_unavailable` (the named drive is not ready), `drive_not_fixed` (not a fixed local drive),
+`missing_file`, `access_denied`, `sharing_conflict` (another process holds the file), `unsafe_path` or `read_failed`.
+`phase` is `source_guard` (the saved source) or `copy_guard` (a file being copied). `file` is the file name; `path`
+appears only when it is a safe local path. Fields may be absent; report the message and quote the reason and file as
+data when present. Other failures may also carry details. Do not copy the file by hand or retry in a loop.
+
 `references_verified: true` means every check passed. It comes with a one-use receipt,
 `.ragtime-verified-copy.json`, in the copy folder, which `OpenVerifiedCopy` needs (see `scripts`). The
 receipt is written only after the copy result is accepted. `OpenVerifiedCopy` edits assembly copies

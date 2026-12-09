@@ -105,6 +105,17 @@ def test_script_limits(arguments, timeout, field):
     assert _invalid_script_field(arguments, timeout) == field
 
 
+def test_script_argument_timeout_explains_top_level_transport_field():
+    config = {"connection_config": {"allow_scripts": True}}
+    arguments = {"source": "x", "purpose": "test", "timeout": 30}
+    result = json.loads(asyncio.run(SolidworksService().execute(config, "script.run", arguments)))
+    assert result["error"]["details"]["field"] == "arguments.timeout"
+    assert "top-level" in result["error"]["message"]
+    assert "timeout" in result["error"]["message"]
+    assert _invalid_script_field(arguments, None) == "arguments.timeout"
+    assert _invalid_script_field({**arguments, "arguments": []}, None) == "arguments"
+
+
 def test_context_forwards_stored_scripts_flag():
     assert SolidworksService._context({"allow_scripts": True}, False, 120)["allow_scripts"] is True
     assert SolidworksService._context({}, False, 120)["allow_scripts"] is False

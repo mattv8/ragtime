@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -25,6 +27,36 @@ class SolidworksTransportError(Exception):
         super().__init__(message)
         self.kind = kind
         self.output_limit = output_limit
+
+
+class ArtifactDownloadInterrupted(Exception):
+    """A download was interrupted by a transient connection loss."""
+
+
+@contextmanager
+def _remote_file(sftp, remote_path):
+    manager = sftp.open(remote_path, "rb")
+    source = manager.__enter__()
+    try:
+        yield source
+    except BaseException:
+        try:
+            manager.__exit__(*sys.exc_info())
+        except Exception:
+            pass
+        raise
+    else:
+        manager.__exit__(None, None, None)
+
+
+def _close_preserving_error(close):
+    if sys.exc_info()[0] is None:
+        close()
+    else:
+        try:
+            close()
+        except Exception:
+            pass
 
 
 class SolidworksTransport(Protocol):
@@ -123,7 +155,7 @@ class SshSolidworksTransport:
             if sftp.stat(remote_path).st_size > max_bytes:
                 raise ArtifactTooLarge()
             total = 0
-            with sftp.open(remote_path, "rb") as source, local_path.open("wb") as destination:
+            with _remote_file(sftp, remote_path) as source, local_path.open("wb") as destination:
                 while chunk := source.read(65536):
                     total += len(chunk)
                     if total > max_bytes:
@@ -131,12 +163,19 @@ class SshSolidworksTransport:
                     destination.write(chunk)
             return total
 
-        return await self._sftp(download, timeout_seconds)
+        try:
+            return await self._sftp(download, timeout_seconds, preserve_primary=True)
+        except (ConnectionResetError, EOFError):
+            raise ArtifactDownloadInterrupted() from None
+        except paramiko.SSHException as exc:
+            if type(exc) is paramiko.SSHException and str(exc).startswith("Server connection dropped: ") and isinstance(exc.__context__, EOFError):
+                raise ArtifactDownloadInterrupted() from None
+            raise
 
     async def remove_file(self, remote_path: str, *, timeout_seconds: float) -> None:
         await self._sftp(lambda sftp: sftp.remove(remote_path), timeout_seconds)
 
-    async def _sftp(self, action, timeout_seconds):
+    async def _sftp(self, action, timeout_seconds, *, preserve_primary=False):
         config = build_ssh_config(self.connection_config, timeout=timeout_seconds)
 
         def run():
@@ -163,11 +202,17 @@ class SshSolidworksTransport:
                         channel.settimeout(remaining)
                     return action(sftp)
                 finally:
-                    sftp.close()
+                    if preserve_primary:
+                        _close_preserving_error(sftp.close)
+                    else:
+                        sftp.close()
             finally:
                 if timer is not None:
                     timer.cancel()
-                client.close()
+                if preserve_primary:
+                    _close_preserving_error(client.close)
+                else:
+                    client.close()
 
         work = run_blocking(run)
         if timeout_seconds > 0:

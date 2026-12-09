@@ -49,6 +49,15 @@ namespace Ragtime.SolidWorks.Core
 
         public static CopyFileIdentity OpenRead(string path) => OpenRead(path, ShareRead);
 
+        /// <summary>Checks a syntactically valid source drive without opening files or starting SolidWorks.</summary>
+        internal static void RequireSourceDrive(string path)
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || !CopyReferenceGraph.IsPlainPath(path)) return;
+            var failure = CopyGuardDiagnostic.DriveReason(GetDriveType(path.Substring(0, 3)));
+            if (failure != null)
+                throw CopyGuardDiagnostic.Create(path, "source_guard", new CopyDriveException(failure.Value));
+        }
+
         /// <summary>Opens a shared reader; it does not itself prevent external writes or deletion.</summary>
         public static CopyFileIdentity OpenSharedRead(string path) => OpenRead(path, ShareRead | ShareWrite | ShareDelete);
 
@@ -283,8 +292,9 @@ namespace Ragtime.SolidWorks.Core
             var fullPath = Path.GetFullPath(path);
             if (!string.Equals(path.TrimEnd('\\'), fullPath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
                 throw new ArgumentException("The path must be canonical.", nameof(path));
-            if (GetDriveType(Path.GetPathRoot(fullPath)!) != 3)
-                throw new IOException("A fixed local drive is required.");
+            var driveReason = CopyGuardDiagnostic.DriveReason(GetDriveType(Path.GetPathRoot(fullPath)!));
+            if (driveReason != null)
+                throw new IOException("A fixed local drive is required.", new CopyDriveException(driveReason.Value));
             return fullPath;
         }
 

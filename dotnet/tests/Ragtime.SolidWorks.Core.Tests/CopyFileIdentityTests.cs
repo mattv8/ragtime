@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -29,6 +30,17 @@ namespace Ragtime.SolidWorks.Core.Tests
                 Assert.False((bool)method.Invoke(null, new object[] { name })!);
             foreach (var name in new[] { "part.sldprt", "COM10.txt", "emoji\ud83d\ude00" })
                 Assert.True((bool)method.Invoke(null, new object[] { name })!);
+        }
+
+        [WindowsFact]
+        public void AbsentDriveRetainsExactIOException()
+        {
+            var present = DriveInfo.GetDrives().Select(drive => char.ToUpperInvariant(drive.Name[0])).ToHashSet();
+            var absent = Enumerable.Range('D', 'Z' - 'D' + 1).Select(value => (char)value).FirstOrDefault(letter => !present.Contains(letter));
+            if (absent == default) return;
+            var error = Assert.Throws<IOException>(() => CopyFileIdentity.OpenRead(absent + @":\part.sldprt"));
+            Assert.Equal("A fixed local drive is required.", error.Message);
+            Assert.IsType<CopyDriveException>(error.InnerException);
         }
 
         [WindowsFact]

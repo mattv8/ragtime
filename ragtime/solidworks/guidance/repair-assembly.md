@@ -39,15 +39,15 @@ warning. A missing reference refuses a full copy; a top-only copy does not inclu
 
 Proceed only with a fresh full copy that explicitly reports `references_verified: true` and has its
 valid verification receipt. If the copy is refused, or verification is missing or false, or the
-receipt is invalid, stop at diagnosis and report the reason. Do not edit the copy or make PDM changes
+receipt is invalid, stop at diagnosis and report the reason. For a refused copy, quote `error.details.reason` and `file` as data when present (see `documents`). Do not edit the copy or make PDM changes
 through this repair flow.
 
 ## 3. Repair the copy with scripts
 
 Call `script.run` with `source` (the snippet text), `purpose` (one sentence), `arguments` (for example
-`{"path": "<copy path>"}`) and `timeout` 60 to 90. `describe` gives the schema. A run like these takes
+`{"path": "<copy path>"}`) and a top-level `timeout` of 60 to 90 beside `operation`, never inside `arguments`. `describe` gives the schema. A run like these takes
 2 to 3 s on a small assembly. Opening a large assembly read-write can take far longer: a 37-component
-assembly took 16.5 s just to open read-only. Use `timeout` 60 to 90 for assembly scripts.
+assembly took 16.5 s just to open read-only. Use a top-level `timeout` of 60 to 90 for assembly scripts.
 
 The first snippet only reads and closes its document. The editing snippets enter
 `OpenVerifiedCopy` before editing; it verifies the receipt and references and owns the open,

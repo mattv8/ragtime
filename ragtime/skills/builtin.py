@@ -49,7 +49,14 @@ BUILTIN_SKILLS: dict[str, tuple[BuiltinSkill, ...]] = {
         BuiltinSkill(
             "solidworks-scripts", "Load before writing or running SolidWorks scripts.", "on_demand", "scripts", _scripts_enabled, "Needs Allow scripts"
         ),
-        BuiltinSkill("solidworks-previews", "Load before producing a model preview.", "on_demand", "previews", _always, ""),
+        BuiltinSkill(
+            "solidworks-previews",
+            "Load before producing a model preview, exporting a model file (STEP, STL, 3MF, GLB, native) or a standalone STEP derivative.",
+            "on_demand",
+            "previews",
+            _always,
+            "",
+        ),
     ),
 }
 

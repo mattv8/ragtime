@@ -30,7 +30,8 @@ namespace Ragtime.SolidWorks.CopySafety
         /// </summary>
         internal const int SharingViolationWarning = (int)swFileLoadWarning_e.swFileLoadWarning_SharingViolation;
 
-        internal static SavedReferenceRead ReadSaved(ISldWorks app, string topPath, Action<string> beforeRead, Action checkDeadline)
+        internal static SavedReferenceRead ReadSaved(ISldWorks app, string topPath, Action<string> beforeRead, Action checkDeadline,
+            Action<string>? unsafePath = null)
         {
             if (app == null || beforeRead == null || checkDeadline == null) throw new ArgumentNullException();
             var rows = new Dictionary<string, IReadOnlyList<string>>(Paths);
@@ -49,8 +50,8 @@ namespace Ragtime.SolidWorks.CopySafety
                 var raw = app.GetDocumentDependencies2(path, false, false, false);
                 var searchedRaw = app.GetDocumentDependencies2(path, false, true, false);
                 checkDeadline();
-                IReadOnlyList<string>? saved = raw == null ? null : ParseReferences(path, raw);
-                IReadOnlyList<string>? searched = searchedRaw == null ? null : ParseReferences(path, searchedRaw);
+                IReadOnlyList<string>? saved = raw == null ? null : ParseReferences(path, raw, unsafePath);
+                IReadOnlyList<string>? searched = searchedRaw == null ? null : ParseReferences(path, searchedRaw, unsafePath);
                 SavedReferenceRead.RequireSameResolution(path, saved, searched);
                 IReadOnlyList<string> children;
                 if (saved == null)
@@ -69,10 +70,10 @@ namespace Ragtime.SolidWorks.CopySafety
         }
 
         internal static SavedReferenceRead RequireSavedGraph(ISldWorks app, CopyReferenceGraph expected, Action<string> beforeRead,
-            Action checkDeadline, string mismatchMessage)
+            Action checkDeadline, string mismatchMessage, Action<string>? unsafePath = null)
         {
             if (expected == null || mismatchMessage == null) throw new ArgumentNullException();
-            var read = ReadSaved(app, expected.TopPath, beforeRead, checkDeadline);
+            var read = ReadSaved(app, expected.TopPath, beforeRead, checkDeadline, unsafePath);
             if (!expected.Matches(read.Graph)) throw new InvalidOperationException(mismatchMessage);
             return read;
         }
@@ -122,7 +123,7 @@ namespace Ragtime.SolidWorks.CopySafety
         }
 
         internal static IReadOnlyCollection<string> RequireLoaded(ISldWorks app, ModelDoc2 top, CopyReferenceGraph expected,
-            IReadOnlyDictionary<string, string> identities, bool allowDirtyTop)
+            IReadOnlyDictionary<string, string> identities, bool allowDirtyTop, Func<string, string>? readIdentity = null)
         {
             if (app == null || top == null || expected == null || identities == null)
                 throw new ArgumentNullException();
@@ -141,7 +142,7 @@ namespace Ragtime.SolidWorks.CopySafety
                 if (!expected.DirectReferences.ContainsKey(path)) throw Refusal(path, "the document is not in the copy.");
                 if (rows.ContainsKey(path)) throw Refusal(path, "the document was opened twice.");
                 if (!identities.TryGetValue(path, out var identity)) throw Refusal(path, "it has no copy identity.");
-                if (!string.Equals(identity, CopyFileIdentity.ReadIdentity(path), StringComparison.Ordinal))
+                if (!string.Equals(identity, readIdentity != null ? readIdentity(path) : CopyFileIdentity.ReadIdentity(path), StringComparison.Ordinal))
                     throw Refusal(path, "the file changed after copying.");
                 if (current.GetConfigurationCount() != 1) throw Refusal(path, "the document has more than one configuration.");
                 if (current.Extension == null) throw Refusal(path, "the document could not be read.");
@@ -202,12 +203,13 @@ namespace Ragtime.SolidWorks.CopySafety
             return rows.Keys.Where(path => path.EndsWith(".sldprt", StringComparison.OrdinalIgnoreCase)).ToList();
         }
 
-        private static IReadOnlyList<string> ParseReferences(string path, object raw)
+        private static IReadOnlyList<string> ParseReferences(string path, object raw, Action<string>? unsafePath)
         {
             try
             {
-                return SavedCopyDependencyPairs.Parse(raw);
+                return SavedCopyDependencyPairs.Parse(raw, unsafePath);
             }
+            catch (HostErrorException) { throw; }
             catch (Exception error)
             {
                 throw new InvalidOperationException(Path.GetFileName(path) + ": SolidWorks returned an invalid reference list.", error);
