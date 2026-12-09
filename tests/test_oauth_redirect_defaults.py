@@ -12,6 +12,12 @@ class OAuthRedirectDefaultsTests(unittest.TestCase):
             "https://claude.ai/api/mcp/auth_callback",
             "https://www.cursor.com/agents/mcp/oauth/callback",
             "https://chatgpt.com/connector_platform_oauth_redirect",
+            "https://grok.com/connectors-oauth-exchange-code",
+            "https://grok.com/connectors-oauth-exchange-code/",
+            "https://www.grok.com/connectors-oauth-exchange-code",
+            "https://www.grok.com/connectors-oauth-exchange-code/",
+            "https://console.x.ai/connectors-oauth-exchange-code",
+            "https://console.x.ai/connectors-oauth-exchange-code/",
         )
 
         with (
@@ -45,6 +51,8 @@ class OAuthRedirectDefaultsTests(unittest.TestCase):
             "https://www.cursor.com/unlisted/callback",
             "https://chatgpt.com/unlisted/callback",
             "https://chatgpt.com/connector/oauth/abc123",
+            "https://grok.com/unlisted/callback",
+            "http://grok.com/connectors-oauth-exchange-code",
             "https://www.cursor.com.evil.example/agents/mcp/oauth/callback",
             "https://oauth.www.cursor.com/agents/mcp/oauth/callback",
             "http://www.cursor.com/agents/mcp/oauth/callback",
@@ -75,7 +83,10 @@ class OAuthRedirectDefaultsTests(unittest.TestCase):
             [
                 "https://chatgpt.com",
                 "https://claude.ai",
+                "https://console.x.ai",
+                "https://grok.com",
                 "https://www.cursor.com",
+                "https://www.grok.com",
                 "http://127.0.0.1",
                 "http://localhost",
                 "http://[::1]",
