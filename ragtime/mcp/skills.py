@@ -12,6 +12,7 @@ from ragtime.skills.contract import (
     SkillRecord,
     build_skill_uri,
 )
+from ragtime.skills.proposals import ProposalCatalog
 
 _LISTED_DESCRIPTION_MAX_LENGTH = 300
 _READ_SKILL_DESCRIPTION_MAX_LENGTH = 8000
@@ -89,6 +90,25 @@ def visible_skills(definitions: list[Any], route_id: str | None, route_skills: l
             uri = build_skill_uri(SKILL_OWNER_ROUTE, route_id, skill["name"])
             visible[uri] = (skill, _ROUTE_OWNER_LABEL)
     return visible
+
+
+def proposal_catalog(definitions: list[Any]) -> ProposalCatalog:
+    tools: dict[str, dict[str, Any]] = {}
+    skills: dict[str, tuple[dict[str, Any], SkillRecord]] = {}
+    for definition in definitions:
+        config = definition.tool_config
+        if definition.is_synthetic or not config.get("id"):
+            continue
+        tools[definition.name.casefold()] = config
+        if config.get("name"):
+            tools[config["name"].casefold()] = config
+        for owner in _skill_owners(config):
+            if not owner.get("id"):
+                continue
+            for skill in owner.get("skills") or []:
+                uri = build_skill_uri(SKILL_OWNER_TOOL, str(owner["id"]), skill["name"])
+                skills[uri] = (owner, skill)
+    return ProposalCatalog(tools=tools, skills=skills)
 
 
 def _read_skill_description_line(uri: str, skill: SkillRecord, owner: str, inline_route_always: bool) -> str:

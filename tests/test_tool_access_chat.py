@@ -833,6 +833,7 @@ class ConversationToolPromptAclTests(unittest.IsolatedAsyncioTestCase):
                 "username": "admin",
                 "display_name": "Admin",
                 "is_admin": True,
+                "authenticated_actor": True,
             },
         )
 

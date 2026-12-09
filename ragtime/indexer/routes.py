@@ -13141,6 +13141,7 @@ async def _shared_conversation_request_actor(
         username="",
         displayName="",
         role="user",
+        anonymous_shared_actor=True,
     )
 
 
@@ -13954,6 +13955,7 @@ def _build_current_user_prompt_context(
         "username": normalized_username,
         "display_name": normalized_display_name or "",
         "is_admin": user.role == "admin",
+        "authenticated_actor": not getattr(user, "anonymous_shared_actor", False),
     }
 
 

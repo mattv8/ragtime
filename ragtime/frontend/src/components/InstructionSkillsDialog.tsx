@@ -1,17 +1,26 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, KeyboardEvent } from 'react';
 import { ChevronDown, ChevronUp, GripVertical, Plus, Trash2, Upload, X } from 'lucide-react';
 import { api } from '@/api';
 import { INSTRUCTION_SKILL_LIMITS as LIMITS, INSTRUCTION_SKILL_NAME_PATTERN } from '@/types';
-import type { InstructionSkill, InstructionSkillOwner, InstructionSkillMode } from '@/types';
+import type {
+  InstructionSkill,
+  InstructionSkillOwner,
+  InstructionSkillMode,
+  InstructionSkillProposal,
+} from '@/types';
 import { estimateTokens, estimateTokensForLength } from '@/utils/contextUsage';
 import {
   DEFAULT_MCP_ROUTE_OWNER_ID,
   builtinSkillState,
+  proposalHasChanges,
   type BuiltinInstructionSkill,
 } from '@/utils/instructionSkills';
 import { DeleteConfirmButton } from './DeleteConfirmButton';
 import { ToastContainer, useToast } from './shared/Toast';
+import { InfoCallout } from './shared/InfoCallout';
+
+const InstructionSkillProposalReview = lazy(() => import('./InstructionSkillProposalReview'));
 
 interface Props {
   open: boolean;
@@ -19,6 +28,8 @@ interface Props {
   ownerName: string;
   onClose(): void;
   onSkillsChanged?(skills: InstructionSkill[]): void;
+  initialProposalFocus?: boolean;
+  onProposalsChanged?(pendingCount: number): void;
 }
 
 type Fields = Pick<InstructionSkill, 'name' | 'description' | 'content' | 'mode'>;
@@ -78,6 +89,8 @@ export function InstructionSkillsDialog({
   ownerName,
   onClose,
   onSkillsChanged,
+  initialProposalFocus = false,
+  onProposalsChanged,
 }: Props) {
   const [skills, setSkills] = useState<InstructionSkill[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -106,11 +119,35 @@ export function InstructionSkillsDialog({
   const [builtinsError, setBuiltinsError] = useState(false);
   const [builtinsExpanded, setBuiltinsExpanded] = useState<boolean | null>(null);
   const [builtinsRetry, setBuiltinsRetry] = useState(0);
+  const [proposals, setProposals] = useState<InstructionSkillProposal[]>([]);
+  const [proposalsLoading, setProposalsLoading] = useState(false);
+  const [proposalsError, setProposalsError] = useState(false);
+  const [proposalsStatus, setProposalsStatus] = useState('');
+  const [proposalNotice, setProposalNotice] = useState('');
+  const [proposalsRetry, setProposalsRetry] = useState(0);
+  const [proposalsExpanded, setProposalsExpanded] = useState(true);
+  const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
+  const [editingProposalId, setEditingProposalId] = useState<string | null>(null);
+  const editingProposalIndex = useRef(0);
+  const [busyAction, setBusyAction] = useState<'publish' | 'reject' | null>(null);
+  const userSelected = useRef(false);
+  const proposalsChangedRef = useRef(onProposalsChanged);
+  proposalsChangedRef.current = onProposalsChanged;
   const rootRef = useRef<HTMLDivElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
   const generation = useRef(0);
+  const conflictReload = useRef<{
+    skills: InstructionSkill[] | null;
+    proposals: InstructionSkillProposal[] | null;
+    skillsDone: boolean;
+    proposalsDone: boolean;
+    proposalIndex: number;
+    proposalId: string;
+  } | null>(null);
+  const skillsChangedRef = useRef(onSkillsChanged);
+  skillsChangedRef.current = onSkillsChanged;
   const reorderTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingReorder = useRef<(() => void) | null>(null);
   const flushReorder = useCallback(() => {
@@ -128,6 +165,74 @@ export function InstructionSkillsDialog({
     row?.querySelector<HTMLElement>('[data-instruction-skill-select]')?.focus();
   };
   const selected = skills.find((item) => item.id === selectedId);
+  const selectedProposal = proposals.find((item) => item.id === selectedProposalId);
+  const editingProposal = proposals.find((item) => item.id === editingProposalId);
+  const proposalTarget = selectedProposal
+    ? (skills.find((item) => item.id === selectedProposal.target_skill_id) ?? null)
+    : null;
+  const focusProposal = (id: string) => {
+    const rows = rootRef.current?.querySelectorAll<HTMLElement>('[data-instruction-proposal-id]');
+    Array.from(rows ?? [])
+      .find((row) => row.dataset.instructionProposalId === id)
+      ?.querySelector<HTMLElement>('[data-instruction-proposal-select]')
+      ?.focus();
+  };
+  const selectReplacement = (
+    items: InstructionSkillProposal[],
+    index: number,
+    availableSkills = skills,
+  ) => {
+    const replacement = items[Math.min(Math.max(index, 0), items.length - 1)];
+    const skill = availableSkills[0];
+    if (replacement) setProposalsExpanded(true);
+    setProposalNotice('');
+    setError('');
+    setNameError('');
+    setEditingProposalId(null);
+    setDraft(false);
+    setSelectedProposalId(replacement?.id ?? null);
+    setSelectedId(replacement ? null : (skill?.id ?? null));
+    setFields(replacement ? emptyFields : (skill ?? emptyFields));
+    setSnapshot(replacement ? emptyFields : (skill ?? emptyFields));
+    const requestGeneration = generation.current;
+    requestAnimationFrame(() => {
+      if (generation.current !== requestGeneration) return;
+      if (replacement) focusProposal(replacement.id);
+      else if (skill) focusSkill(skill.id);
+      else rootRef.current?.querySelector<HTMLElement>('#instruction-skills-new')?.focus();
+    });
+  };
+  const reloadSelectionRef = useRef<
+    (
+      items: InstructionSkillProposal[],
+      updatedSkills?: InstructionSkill[],
+      index?: number,
+      expectedId?: string,
+    ) => void
+  >(() => {});
+  reloadSelectionRef.current = (items, updatedSkills, index, expectedId) => {
+    if (expectedId && selectedProposalId !== expectedId && editingProposalId !== expectedId) return;
+    if (editingProposalId && !items.some((item) => item.id === editingProposalId)) {
+      setProposalNotice('Someone already reviewed this proposal.');
+    } else if (selectedProposalId && !items.some((item) => item.id === selectedProposalId)) {
+      const selectedIndex = index ?? proposals.findIndex((item) => item.id === selectedProposalId);
+      selectReplacement(items, selectedIndex, updatedSkills);
+      setProposalNotice('Someone already reviewed this proposal.');
+    }
+  };
+  const finishConflictReload = () => {
+    const reload = conflictReload.current;
+    if (!reload || !reload.skillsDone || !reload.proposalsDone) return;
+    conflictReload.current = null;
+    if (reload.proposals)
+      reloadSelectionRef.current(
+        reload.proposals,
+        reload.skills ?? undefined,
+        reload.proposalIndex,
+        reload.proposalId,
+      );
+    setBusy(false);
+  };
   const isDefaultRoute = owner.kind === 'route' && owner.id === DEFAULT_MCP_ROUTE_OWNER_ID;
   const emptyHelp = isDefaultRoute
     ? "Skills are instructions added to the default /mcp route, after Ragtime's built-in guide. Only clients that can use the general tool catalog receive them."
@@ -169,13 +274,20 @@ export function InstructionSkillsDialog({
   useEffect(() => {
     if (!open) return;
     generation.current += 1;
+    conflictReload.current = null;
     setBusy(false);
+    setBusyAction(null);
+    userSelected.current = false;
+    setProposals([]);
+    setProposalNotice('');
+    setProposalsExpanded(true);
     setBuiltinsExpanded(null);
     openerRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     rootRef.current?.focus();
     return () => {
       generation.current += 1;
+      conflictReload.current = null;
       openerRef.current?.focus();
       flushReorder();
     };
@@ -186,27 +298,40 @@ export function InstructionSkillsDialog({
     let active = true;
     setLoading(true);
     setLoadError('');
-    setDraft(false);
-    setSelectedId(null);
-    setFields(emptyFields);
-    setSnapshot(emptyFields);
-    setPending(null);
-    setError('');
-    setNameError('');
+    const conflict = conflictReload.current;
+    if (!conflict) {
+      setDraft(false);
+      setSelectedId(null);
+      setSelectedProposalId(null);
+      setEditingProposalId(null);
+      setFields(emptyFields);
+      setSnapshot(emptyFields);
+      setPending(null);
+      setError('');
+      setNameError('');
+    }
     api
       .listInstructionSkills({ kind: owner.kind, id: owner.id })
       .then((items) => {
         if (!active) return;
         setSkills(items);
+        if (conflict && conflictReload.current === conflict) {
+          conflict.skills = items;
+          conflict.skillsDone = true;
+          skillsChangedRef.current?.(items);
+          setLoading(false);
+          finishConflictReload();
+          return;
+        }
         const first = items[0];
-        if (first) {
+        if (first && !userSelected.current) {
           setSelectedId(first.id);
           setFields(first);
           setSnapshot(first);
         }
         setLoading(false);
         requestAnimationFrame(() => {
-          if (!active) return;
+          if (!active || userSelected.current) return;
           rootRef.current
             ?.querySelector<HTMLElement>(
               first ? '[data-instruction-skill-select]' : '#instruction-skills-new',
@@ -218,12 +343,85 @@ export function InstructionSkillsDialog({
         if (active) {
           setLoading(false);
           setLoadError(errorMessage(cause));
+          if (conflict && conflictReload.current === conflict) {
+            conflict.skillsDone = true;
+            finishConflictReload();
+          }
         }
       });
     return () => {
       active = false;
     };
   }, [open, owner.id, owner.kind, retry]);
+
+  useEffect(() => {
+    if (!open || owner.kind !== 'tool') return;
+    let active = true;
+    const conflict = conflictReload.current;
+    setProposalsLoading(true);
+    setProposalsError(false);
+    setProposalsStatus('Loading proposals…');
+    api
+      .listInstructionSkillProposals(owner.id)
+      .then((items) => {
+        if (!active) return;
+        setProposals(items);
+        if (conflict && conflictReload.current === conflict) {
+          conflict.proposals = items;
+          conflict.proposalsDone = true;
+          finishConflictReload();
+        } else reloadSelectionRef.current(items);
+        setProposalsStatus(
+          items.length
+            ? `${number(items.length)} ${items.length === 1 ? 'proposal' : 'proposals'} waiting for review`
+            : '',
+        );
+        proposalsChangedRef.current?.(items.length);
+        setProposalsLoading(false);
+      })
+      .catch(() => {
+        if (!active) return;
+        setProposalsError(true);
+        setProposalsStatus('Could not load proposals.');
+        setProposalsLoading(false);
+        if (conflict && conflictReload.current === conflict) {
+          conflict.proposalsDone = true;
+          finishConflictReload();
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, owner.id, owner.kind, proposalsRetry]);
+
+  useEffect(() => {
+    if (
+      !open ||
+      loading ||
+      proposalsLoading ||
+      proposalsError ||
+      !proposals.length ||
+      userSelected.current
+    )
+      return;
+    if (!initialProposalFocus && skills.length) return;
+    const first = proposals[0];
+    userSelected.current = true;
+    setSelectedId(null);
+    setDraft(false);
+    setSelectedProposalId(first.id);
+    setFields(emptyFields);
+    setSnapshot(emptyFields);
+    requestAnimationFrame(() => focusProposal(first.id));
+  }, [
+    open,
+    loading,
+    proposalsLoading,
+    proposalsError,
+    proposals,
+    skills.length,
+    initialProposalFocus,
+  ]);
 
   useEffect(() => {
     if (!open || owner.kind !== 'tool') return;
@@ -272,13 +470,20 @@ export function InstructionSkillsDialog({
   };
   navigateRef.current = navigate;
   const select = (item: InstructionSkill) => {
-    if (!draft && selectedId === item.id) return;
+    if (!draft && !editingProposalId && !selectedProposalId && selectedId === item.id) {
+      userSelected.current = true;
+      return;
+    }
     navigate(() => {
+      userSelected.current = true;
+      setSelectedProposalId(null);
+      setEditingProposalId(null);
       setSelectedId(item.id);
       setDraft(false);
       setFields(item);
       setSnapshot(item);
       setError('');
+      setProposalNotice('');
       setNameError('');
       setDescriptionTouched(false);
     });
@@ -286,11 +491,15 @@ export function InstructionSkillsDialog({
   const newDraft = (next: Fields = emptyFields) => {
     const requestGeneration = generation.current;
     setSelectedId(null);
+    setSelectedProposalId(null);
+    setEditingProposalId(null);
+    userSelected.current = true;
     setDraft(true);
     setDraftEnabled(true);
     setFields(next);
     setSnapshot(emptyFields);
     setError('');
+    setProposalNotice('');
     setNameError('');
     setDescriptionTouched(false);
     requestAnimationFrame(() => {
@@ -302,6 +511,16 @@ export function InstructionSkillsDialog({
   const discardDraft = () => {
     if (busy || reorderTimer.current) return;
     const discard = () => {
+      if (editingProposalId) {
+        if (editingProposal) {
+          showProposal(editingProposalId);
+          requestAnimationFrame(() => focusProposal(editingProposalId));
+        } else {
+          selectReplacement(proposals, editingProposalIndex.current);
+          setProposalNotice('');
+        }
+        return;
+      }
       const replacement = skills[0];
       setDraft(false);
       setSelectedId(replacement?.id ?? null);
@@ -310,6 +529,148 @@ export function InstructionSkillsDialog({
     };
     if (fields.name || fields.description || fields.content) navigate(discard);
     else discard();
+  };
+  const showProposal = (id: string) => {
+    userSelected.current = true;
+    setSelectedId(null);
+    setDraft(false);
+    setSelectedProposalId(id);
+    setEditingProposalId(null);
+    setFields(emptyFields);
+    setSnapshot(emptyFields);
+    setError('');
+    setProposalNotice('');
+    setNameError('');
+  };
+  const changeProposals = (items: InstructionSkillProposal[]) => {
+    setProposals(items);
+    onProposalsChanged?.(items.length);
+  };
+  const editProposal = () => {
+    if (!selectedProposal || busy || reorderTimer.current) return;
+    const target = proposalTarget;
+    const next = target
+      ? { ...target, description: selectedProposal.description, content: selectedProposal.content }
+      : {
+          ...emptyFields,
+          name: selectedProposal.name,
+          description: selectedProposal.description,
+          content: selectedProposal.content,
+        };
+    setSelectedProposalId(null);
+    editingProposalIndex.current = proposals.findIndex((item) => item.id === selectedProposal.id);
+    setEditingProposalId(selectedProposal.id);
+    setSelectedId(target?.id ?? null);
+    setDraft(!target);
+    setDraftEnabled(true);
+    setFields(next);
+    setSnapshot(target ?? emptyFields);
+    setError('');
+    setProposalNotice('');
+    requestAnimationFrame(() => {
+      nameRef.current?.focus();
+      nameRef.current?.select();
+    });
+  };
+  const proposalFailure = (cause: unknown, proposal: InstructionSkillProposal) => {
+    const message = errorMessage(cause);
+    if (errorStatus(cause) === 409 && /already reviewed/i.test(message)) {
+      setProposalNotice('Someone already reviewed this proposal.');
+      conflictReload.current = {
+        skills,
+        proposals: null,
+        skillsDone: false,
+        proposalsDone: false,
+        proposalIndex: proposals.findIndex((item) => item.id === proposal.id),
+        proposalId: proposal.id,
+      };
+      setRetry((value) => value + 1);
+      setProposalsRetry((value) => value + 1);
+    } else if (errorStatus(cause) === 409 && /name.*already exists/i.test(message)) {
+      if (editingProposalId) {
+        setNameError(`A skill named \`${fields.name}\` already exists on this tool.`);
+        nameRef.current?.focus();
+        return;
+      }
+      setError(
+        `A skill named \`${proposal.name}\` already exists on this tool. Use Edit first to rename it.`,
+      );
+      requestAnimationFrame(() =>
+        rootRef.current?.querySelector<HTMLElement>('#instruction-proposal-edit')?.focus(),
+      );
+    } else if (/50/.test(message) && /skill/i.test(message) && !/always-include/i.test(message)) {
+      setError('This tool already has 50 skills, the limit. Delete one before publishing.');
+    } else if (
+      !/always-include/i.test(message) &&
+      (/48,?000/i.test(message) ||
+        (/too long/i.test(message) && /content|instruction/i.test(message)))
+    ) {
+      setError(
+        'The proposed instructions are longer than 48,000 characters. Use Edit first to shorten them.',
+      );
+    } else setError(message);
+  };
+  const publishProposal = async (
+    proposal: InstructionSkillProposal,
+    overrides?: Fields & { enabled?: boolean },
+  ) => {
+    if (busy || reorderTimer.current || owner.kind !== 'tool') return;
+    const requestGeneration = generation.current;
+    setBusy(true);
+    setBusyAction('publish');
+    setError('');
+    try {
+      const result = overrides
+        ? await api.publishInstructionSkillProposal(owner.id, proposal.id, overrides)
+        : await api.publishInstructionSkillProposal(owner.id, proposal.id);
+      const saved = result.skill;
+      const updated = skills.some((item) => item.id === saved.id)
+        ? skills.map((item) => (item.id === saved.id ? saved : item))
+        : [...skills, saved];
+      publish(updated, requestGeneration);
+      if (generation.current !== requestGeneration) return;
+      changeProposals(proposals.filter((item) => item.id !== proposal.id));
+      setSelectedProposalId(null);
+      setEditingProposalId(null);
+      setSelectedId(saved.id);
+      setDraft(false);
+      setFields(saved);
+      setSnapshot(saved);
+      setProposalNotice('');
+      toast.success('Skill published');
+      requestAnimationFrame(() => {
+        if (generation.current === requestGeneration) focusSkill(saved.id);
+      });
+    } catch (cause) {
+      if (generation.current === requestGeneration) proposalFailure(cause, proposal);
+    } finally {
+      if (generation.current === requestGeneration) {
+        if (!conflictReload.current) setBusy(false);
+        setBusyAction(null);
+      }
+    }
+  };
+  const rejectProposal = async () => {
+    if (!selectedProposal || owner.kind !== 'tool' || busy || reorderTimer.current) return;
+    const requestGeneration = generation.current;
+    setBusy(true);
+    setBusyAction('reject');
+    try {
+      await api.rejectInstructionSkillProposal(owner.id, selectedProposal.id);
+      if (generation.current !== requestGeneration) return;
+      const index = proposals.indexOf(selectedProposal);
+      const next = proposals.filter((item) => item.id !== selectedProposal.id);
+      changeProposals(next);
+      setAnnouncement(`Rejected the proposal for ${selectedProposal.name}.`);
+      selectReplacement(next, index);
+    } catch (cause) {
+      if (generation.current === requestGeneration) setError(errorMessage(cause));
+    } finally {
+      if (generation.current === requestGeneration) {
+        setBusy(false);
+        setBusyAction(null);
+      }
+    }
   };
   const upload = async (event: ChangeEvent<HTMLInputElement>) => {
     const requestGeneration = generation.current;
@@ -350,6 +711,17 @@ export function InstructionSkillsDialog({
   };
   const save = async () => {
     if (busy || reorderTimer.current || !dirty || reason || overBudget) return;
+    if (editingProposalId) {
+      if (!editingProposal) return;
+      await publishProposal(editingProposal, {
+        name: fields.name,
+        description: fields.description,
+        content: fields.content,
+        mode: fields.mode,
+        ...(draft ? { enabled: draftEnabled } : {}),
+      });
+      return;
+    }
     const requestGeneration = generation.current;
     setBusy(true);
     setError('');
@@ -543,7 +915,117 @@ export function InstructionSkillsDialog({
       {label}
     </button>
   );
-  const noItems = !loading && !loadError && !skills.length && !draft;
+  const noItems =
+    !loading && !loadError && !skills.length && !draft && !proposals.length && !proposalNotice;
+  const unavailableProposal = Boolean(editingProposalId && !editingProposal);
+  const waitingForTarget = Boolean(
+    selectedProposal?.kind === 'revision' &&
+    selectedProposal.target_skill_id &&
+    (loading || loadError),
+  );
+  const proposalCreatesSkill = Boolean(selectedProposal && !proposalTarget);
+  const proposalTotal =
+    proposalTarget?.enabled && proposalTarget.mode === 'always'
+      ? total - proposalTarget.content.length + (selectedProposal?.content.length ?? 0)
+      : total;
+  const proposalReason = !selectedProposal
+    ? ''
+    : proposalCreatesSkill && skills.some((item) => item.name === selectedProposal.name)
+      ? 'A skill with this name already exists'
+      : proposalCreatesSkill && limited
+        ? skillLimitTitle
+        : selectedProposal.content.length > LIMITS.contentMaxLength
+          ? 'Instructions are too long'
+          : proposalTarget?.enabled &&
+              proposalTarget.mode === 'always' &&
+              proposalTotal > LIMITS.alwaysIncludeBudgetChars
+            ? budgetMessage(proposalTotal)
+            : !proposalHasChanges(selectedProposal, proposalTarget)
+              ? 'Same as the current skill. Publishing changes nothing.'
+              : '';
+  const proposalSection = () => {
+    if (owner.kind !== 'tool' || (!proposalsLoading && !proposalsError && !proposals.length))
+      return null;
+    const expanded = !proposalsLoading && proposalsExpanded && proposals.length > 0;
+    return (
+      <section id="instruction-skills-proposals" data-instruction-skills-proposals>
+        <button
+          id="instruction-skills-proposals-toggle"
+          type="button"
+          className="instruction-builtin-toggle"
+          aria-expanded={expanded}
+          aria-controls={expanded ? 'instruction-proposal-list' : undefined}
+          disabled={proposalsLoading || !proposals.length}
+          onClick={() => setProposalsExpanded(!expanded)}
+        >
+          <span>
+            {!proposalsLoading && proposals.length
+              ? `Proposed (${number(proposals.length)})`
+              : 'Proposed'}
+          </span>
+          {!proposalsLoading && proposals.length > 0 && (
+            <span className="instruction-builtin-summary">Needs review</span>
+          )}
+          {!proposalsLoading &&
+            proposals.length > 0 &&
+            (expanded ? (
+              <ChevronUp size={14} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={14} aria-hidden="true" />
+            ))}
+        </button>
+        {proposalsLoading && (
+          <p id="instruction-skills-proposals-loading" className="field-help">
+            Loading proposals…
+          </p>
+        )}
+        {proposalsError && (
+          <p id="instruction-skills-proposals-error" className="field-help">
+            Could not load proposals.{' '}
+            <button
+              type="button"
+              className="btn btn-sm btn-secondary"
+              disabled={busy}
+              onClick={() => setProposalsRetry((count) => count + 1)}
+            >
+              Retry
+            </button>
+          </p>
+        )}
+        {expanded && (
+          <ul id="instruction-proposal-list" aria-label="Proposed skills">
+            {proposals.map((item) => (
+              <li
+                key={item.id}
+                className="instruction-skill-row instruction-proposal-row"
+                data-instruction-proposal-id={item.id}
+                data-proposal-kind={item.kind}
+                data-proposal-state={editingProposalId === item.id ? 'editing' : 'pending'}
+                data-selected={selectedProposalId === item.id || undefined}
+              >
+                <button
+                  type="button"
+                  className="instruction-skill-row-main"
+                  data-instruction-proposal-select
+                  aria-current={selectedProposalId === item.id ? 'true' : undefined}
+                  disabled={busy}
+                  onClick={() => navigate(() => showProposal(item.id))}
+                >
+                  <span className="instruction-skill-row-name">{item.name}</span>
+                  <span className="instruction-skill-row-meta">
+                    <span className="tool-badge instruction-proposal-badge">
+                      {item.kind === 'new' ? 'New' : 'Revision'}
+                    </span>
+                    <span>{editingProposalId === item.id ? 'Editing' : item.proposed_by_name}</span>
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    );
+  };
   const adminSkillNames = loading || loadError ? null : new Set(skills.map((item) => item.name));
   const builtinRows = builtins.map((item) => ({
     item,
@@ -680,6 +1162,7 @@ export function InstructionSkillsDialog({
         id="instruction-skills-dialog"
         ref={rootRef}
         className="modal-content modal-large instruction-skills-dialog"
+        data-proposal-review={selectedProposal ? true : undefined}
         role="dialog"
         aria-modal="true"
         aria-labelledby="instruction-skills-dialog-title"
@@ -697,6 +1180,7 @@ export function InstructionSkillsDialog({
             type="button"
             className="modal-close"
             aria-label="Close skills dialog"
+            disabled={busy}
             onClick={() => navigate(onClose, true)}
           >
             <X size={18} />
@@ -724,6 +1208,7 @@ export function InstructionSkillsDialog({
               <div>
                 {newButton('New skill')} {uploadButton('Upload .md or .txt')}
               </div>
+              {proposalSection()}
               {builtinSection()}
             </div>
           ) : (
@@ -742,6 +1227,11 @@ export function InstructionSkillsDialog({
                   {loading && (
                     <li id="instruction-skills-loading" role="status" className="field-help">
                       Loading skills…
+                    </li>
+                  )}
+                  {!loading && !skills.length && !draft && (
+                    <li id="instruction-skills-list-empty" className="field-help">
+                      No skills yet.
                     </li>
                   )}
                   {skills.map((item, index) => (
@@ -907,6 +1397,7 @@ export function InstructionSkillsDialog({
                     </li>
                   )}
                 </ol>
+                {proposalSection()}
                 {builtinSection()}
                 <div id="instruction-skills-budget" className="instruction-skills-budget">
                   Sent on every call: ≈ {number(alwaysTokens)} tokens ({number(total)} of{' '}
@@ -950,14 +1441,49 @@ export function InstructionSkillsDialog({
                     <button
                       type="button"
                       className="btn btn-sm btn-secondary"
+                      disabled={busy}
                       onClick={() => setRetry(retry + 1)}
                     >
                       Retry
                     </button>
                   </div>
                 )}
+                {proposalNotice && (!selectedProposal || waitingForTarget) && (
+                  <div id="instruction-proposal-error" className="error-banner" role="alert">
+                    {proposalNotice}
+                  </div>
+                )}
+                {waitingForTarget && loading && !loadError && (
+                  <p className="field-help" role="status">
+                    Loading the current skill…
+                  </p>
+                )}
+                {selectedProposal && !waitingForTarget && (
+                  <Suspense
+                    fallback={
+                      <p className="field-help" role="status">
+                        Loading proposal…
+                      </p>
+                    }
+                  >
+                    <InstructionSkillProposalReview
+                      proposal={selectedProposal}
+                      currentSkill={proposalTarget}
+                      toolName={ownerName}
+                      replacesBuiltin={builtins.some((item) => item.name === selectedProposal.name)}
+                      busy={busy}
+                      error={proposalNotice || error}
+                    />
+                  </Suspense>
+                )}
                 {(selected || draft) && (
                   <>
+                    {editingProposal && (
+                      <InfoCallout id="instruction-skill-proposal-source">
+                        From a proposal by {editingProposal.proposed_by_name}. Publishing saves it
+                        as a skill and closes the proposal.
+                      </InfoCallout>
+                    )}
                     <div className="form-group">
                       <div className="instruction-skill-label-row">
                         <label htmlFor="instruction-skill-name">Name</label>
@@ -978,6 +1504,7 @@ export function InstructionSkillsDialog({
                         )}
                         aria-describedby="instruction-skill-name-error"
                         onChange={(event) => {
+                          userSelected.current = true;
                           const start = event.target.selectionStart;
                           const end = event.target.selectionEnd;
                           setFields({ ...fields, name: sanitize(event.target.value) });
@@ -1030,9 +1557,10 @@ export function InstructionSkillsDialog({
                           (descriptionTouched && !fields.description.trim())
                         }
                         onBlur={() => setDescriptionTouched(true)}
-                        onChange={(event) =>
-                          setFields({ ...fields, description: event.target.value })
-                        }
+                        onChange={(event) => {
+                          userSelected.current = true;
+                          setFields({ ...fields, description: event.target.value });
+                        }}
                       />
                       <p className="field-help">
                         What the skill covers and when to use it. The model always sees this line.
@@ -1061,7 +1589,10 @@ export function InstructionSkillsDialog({
                             type="button"
                             className="appearance-mode-option"
                             aria-pressed={fields.mode === mode}
-                            onClick={() => setFields({ ...fields, mode })}
+                            onClick={() => {
+                              userSelected.current = true;
+                              setFields({ ...fields, mode });
+                            }}
                           >
                             {mode === 'always' ? 'Always include' : 'Load on demand'}
                           </button>
@@ -1095,7 +1626,10 @@ export function InstructionSkillsDialog({
                         value={fields.content}
                         aria-describedby="instruction-skill-content-count"
                         aria-invalid={fields.content.length > LIMITS.contentMaxLength}
-                        onChange={(event) => setFields({ ...fields, content: event.target.value })}
+                        onChange={(event) => {
+                          userSelected.current = true;
+                          setFields({ ...fields, content: event.target.value });
+                        }}
                       />
                     </div>
                     {error && (
@@ -1143,7 +1677,20 @@ export function InstructionSkillsDialog({
         )}
         <div id="instruction-skills-footer" className="modal-footer instruction-skills-footer">
           <div>
-            {selected && (
+            {selectedProposal && (
+              <DeleteConfirmButton
+                id="instruction-proposal-reject"
+                className="btn btn-sm btn-secondary"
+                buttonText="Reject"
+                title="Reject proposal"
+                busyText="Rejecting…"
+                confirmTitle="Click to confirm rejection"
+                disabled={busy}
+                deleting={busyAction === 'reject'}
+                onDelete={() => void rejectProposal()}
+              />
+            )}
+            {selected && !editingProposalId && (
               <DeleteConfirmButton
                 id="instruction-skill-delete"
                 className="btn btn-sm btn-secondary"
@@ -1156,8 +1703,34 @@ export function InstructionSkillsDialog({
               />
             )}
             {draft && (
-              <button type="button" className="btn btn-sm btn-secondary" onClick={discardDraft}>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                disabled={busy}
+                onClick={discardDraft}
+              >
                 Discard draft
+              </button>
+            )}
+            {editingProposalId && !draft && (
+              <button
+                id="instruction-skill-proposal-discard"
+                type="button"
+                className="btn btn-sm btn-secondary"
+                disabled={busy}
+                onClick={() =>
+                  navigate(() => {
+                    if (editingProposal) {
+                      showProposal(editingProposal.id);
+                      requestAnimationFrame(() => focusProposal(editingProposal.id));
+                    } else {
+                      selectReplacement(proposals, editingProposalIndex.current);
+                      setProposalNotice('');
+                    }
+                  })
+                }
+              >
+                Discard changes
               </button>
             )}
           </div>
@@ -1168,29 +1741,77 @@ export function InstructionSkillsDialog({
               </span>
             )}
             {dirty && reason && <span className="field-help">{reason}</span>}
+            {unavailableProposal && (
+              <span className="field-help">
+                This proposal was already reviewed. Discard to continue.
+              </span>
+            )}
+            {selectedProposal &&
+              proposalReason &&
+              proposalReason !== 'Same as the current skill. Publishing changes nothing.' && (
+                <span className="field-help">{proposalReason}</span>
+              )}
             <button
               id="instruction-skills-close"
               type="button"
               className="btn btn-secondary"
+              disabled={busy}
               onClick={() => navigate(onClose, true)}
             >
               Close
             </button>
+            {selectedProposal && (
+              <div id="instruction-proposal-actions" className="instruction-skills-footer-actions">
+                <button
+                  id="instruction-proposal-edit"
+                  type="button"
+                  className="btn btn-secondary"
+                  title={proposalCreatesSkill && limited ? skillLimitTitle : undefined}
+                  disabled={
+                    busy || loading || Boolean(loadError) || (proposalCreatesSkill && limited)
+                  }
+                  onClick={editProposal}
+                >
+                  Edit first
+                </button>
+                <button
+                  id="instruction-proposal-publish"
+                  type="button"
+                  className="btn"
+                  disabled={busy || loading || Boolean(loadError) || Boolean(proposalReason)}
+                  onClick={() => void publishProposal(selectedProposal)}
+                >
+                  {busyAction === 'publish' ? 'Publishing…' : 'Publish skill'}
+                </button>
+              </div>
+            )}
             {(selected || draft) && (
               <button
                 id="instruction-skill-save"
                 type="button"
                 className="btn"
-                disabled={!dirty || Boolean(reason) || overBudget || busy}
+                data-instruction-proposal-publish={editingProposalId ? true : undefined}
+                disabled={!dirty || Boolean(reason) || overBudget || busy || unavailableProposal}
                 onClick={() => void save()}
               >
-                Save skill
+                {editingProposalId
+                  ? busyAction === 'publish'
+                    ? 'Publishing…'
+                    : 'Publish skill'
+                  : 'Save skill'}
               </button>
             )}
           </div>
         </div>
         <span id="instruction-skills-reorder-hint" className="instruction-skills-visually-hidden">
           Press Alt and an arrow key to reorder.
+        </span>
+        <span
+          id="instruction-skills-proposals-status"
+          className="instruction-skills-visually-hidden"
+          role="status"
+        >
+          {owner.kind === 'tool' ? proposalsStatus : ''}
         </span>
         <span
           id="instruction-skills-announcer"

@@ -326,6 +326,11 @@ export interface UserSpaceFileDiffViewProps {
    * by batched tool-call rendering so a 3-line file does not occupy 180px.
    */
   maxLines?: number;
+  /**
+   * Makes each column keyboard-focusable (tabindex 0) and names it "label, path",
+   * so read-only content can be scrolled from the keyboard.
+   */
+  focusableColumns?: boolean;
 }
 
 // Approximate CodeMirror line-height at our 12px font size, plus a small
@@ -333,6 +338,17 @@ export interface UserSpaceFileDiffViewProps {
 // not clipped when auto-fitting.
 const DIFF_LINE_HEIGHT_PX = 18;
 const DIFF_AUTO_FIT_PADDING_PX = 8;
+
+function columnFocusExtensions(enabled: boolean, label: string, path: string): Extension[] {
+  if (!enabled) return [];
+  return [
+    EditorView.contentAttributes.of({
+      tabindex: '0',
+      'aria-label': `${label}, ${path}`,
+      'aria-readonly': 'true',
+    }),
+  ];
+}
 
 function computeAutoFitHeight(text: string, maxLines: number): string {
   const lines = text.length === 0 ? 1 : text.split('\n').length;
@@ -348,6 +364,7 @@ export const UserSpaceFileDiffView = memo(function UserSpaceFileDiffView({
   syncScroll = true,
   highlightSingleColumnChanges = true,
   maxLines,
+  focusableColumns = false,
 }: UserSpaceFileDiffViewProps) {
   const beforeWrapRef = useRef<HTMLDivElement | null>(null);
   const afterWrapRef = useRef<HTMLDivElement | null>(null);
@@ -409,8 +426,19 @@ export const UserSpaceFileDiffView = memo(function UserSpaceFileDiffView({
         exts.push(buildDiffHighlightExtension(alignedDiff.beforeGapLines, diffLineGapMark));
       }
     }
+    exts.push(
+      ...columnFocusExtensions(focusableColumns, beforeLabel, diff.before_path ?? diff.path),
+    );
     return exts;
-  }, [alignedDiff, beforeThemeExtension, languageExtensions]);
+  }, [
+    alignedDiff,
+    beforeLabel,
+    beforeThemeExtension,
+    diff.before_path,
+    diff.path,
+    focusableColumns,
+    languageExtensions,
+  ]);
 
   const afterExtensions = useMemo(() => {
     const exts: Extension[] = alignedDiff
@@ -431,8 +459,17 @@ export const UserSpaceFileDiffView = memo(function UserSpaceFileDiffView({
         exts.push(buildDiffHighlightExtension(alignedDiff.afterGapLines, diffLineGapMark));
       }
     }
+    exts.push(...columnFocusExtensions(focusableColumns, afterLabel, diff.after_path ?? diff.path));
     return exts;
-  }, [afterThemeExtension, alignedDiff, languageExtensions]);
+  }, [
+    afterLabel,
+    afterThemeExtension,
+    alignedDiff,
+    diff.after_path,
+    diff.path,
+    focusableColumns,
+    languageExtensions,
+  ]);
 
   useEffect(() => {
     const syncTheme = () => {
@@ -533,6 +570,7 @@ export const UserSpaceFileDiffView = memo(function UserSpaceFileDiffView({
           singleThemeExtension,
           buildDiffLineNumberExtension(singleLineNumbers),
           ...languageExtensions,
+          ...columnFocusExtensions(focusableColumns, singleLabel, singlePath),
         ];
 
     const autoFitHeight = maxLines ? computeAutoFitHeight(singleContent, maxLines) : '100%';

@@ -284,8 +284,9 @@ from ragtime.rag.tool_skills import (
     resolve_tool_skill_bindings,
 )
 from ragtime.rag.userspace_window_validator import find_cross_origin_window_access
-from ragtime.skills.chat_tool import build_read_skill_tool
-from ragtime.skills.contract import READ_SKILL_TOOL_NAME
+from ragtime.skills.chat_tool import build_propose_skill_tool, build_read_skill_tool
+from ragtime.skills.contract import PROPOSE_SKILL_TOOL_NAME, READ_SKILL_TOOL_NAME, SKILL_OWNER_TOOL, build_skill_uri
+from ragtime.skills.proposals import ProposalCatalog, SkillProposer
 from ragtime.solidworks.linking import links_of
 from ragtime.tools import get_all_tools, get_enabled_tools
 from ragtime.tools.chart import (
@@ -16064,6 +16065,27 @@ class RAGComponents:
                 logger.warning("Omitting instruction skill loader because a runtime tool already uses read_skill")
             else:
                 runtime_tools.append(instruction_skill_loader)
+        authenticated_proposer = (
+            isinstance(current_user_context, dict)
+            and current_user_context.get("authenticated_actor") is True
+            and isinstance(current_user_context.get("user_id"), str)
+            and bool(current_user_context["user_id"].strip())
+        )
+        if authenticated_proposer and instruction_skill_configs and PROPOSE_SKILL_TOOL_NAME not in (blocked_tool_names or set()):
+            if any(getattr(tool, "name", "") == PROPOSE_SKILL_TOOL_NAME for tool in runtime_tools):
+                logger.warning("Omitting instruction skill proposer because a runtime tool already uses propose_skill")
+            else:
+                catalog = ProposalCatalog(tools={}, skills={})
+                for config in instruction_skill_configs:
+                    for name in {*self._derive_config_tool_names(config), str(config.get("name") or "")}:
+                        if name:
+                            catalog.tools[name.casefold()] = config
+                    for instruction_skill in config.get("skills") or []:
+                        uri = build_skill_uri(SKILL_OWNER_TOOL, str(config.get("id") or ""), instruction_skill["name"])
+                        catalog.skills[uri] = (config, instruction_skill)
+                proposer_tool = build_propose_skill_tool(catalog, SkillProposer(request_user_id, "chat"))
+                if proposer_tool is not None:
+                    runtime_tools.append(proposer_tool)
         self._seed_tool_skill_request_state(
             request_tool_state=request_tool_state,
             binding_state=tool_skill_resolution["tool_skill_binding_state"],

@@ -2341,6 +2341,38 @@ export interface CreateInstructionSkillRequest {
 
 export type UpdateInstructionSkillRequest = Partial<CreateInstructionSkillRequest>;
 
+export type InstructionSkillProposalKind = 'new' | 'revision';
+export type InstructionSkillProposalStatus = 'pending' | 'published' | 'rejected';
+export type InstructionSkillProposalSource = 'mcp' | 'chat';
+
+export interface InstructionSkillProposal {
+  id: string;
+  tool_id: string;
+  kind: InstructionSkillProposalKind;
+  status: InstructionSkillProposalStatus;
+  name: string;
+  description: string;
+  content: string;
+  reason: string;
+  source: InstructionSkillProposalSource;
+  source_route: string | null;
+  proposed_by_id: string | null;
+  proposed_by_name: string;
+  target_skill_id: string | null;
+  target_changed: boolean;
+  reviewed_by_name: string | null;
+  reviewed_at: string | null;
+  published_skill_id: string | null;
+  created_at: string;
+}
+
+export type PublishInstructionSkillProposalRequest = Partial<CreateInstructionSkillRequest>;
+
+export interface PublishedInstructionSkillProposal {
+  skill: InstructionSkill;
+  proposal: InstructionSkillProposal;
+}
+
 export interface InstructionSkillCount {
   total: number;
   enabled: number;
@@ -2349,6 +2381,8 @@ export interface InstructionSkillCount {
 export interface InstructionSkillSummary {
   tools: Record<string, InstructionSkillCount>;
   routes: Record<string, InstructionSkillCount>;
+  /** Pending proposal count per tool id. */
+  proposals?: Record<string, number>;
 }
 
 export const INSTRUCTION_SKILL_LIMITS = {

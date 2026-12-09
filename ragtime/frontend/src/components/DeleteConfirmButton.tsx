@@ -10,6 +10,8 @@ interface DeleteConfirmButtonProps {
   icon?: ReactNode;
   id?: string;
   deleting?: boolean;
+  busyText?: string;
+  confirmTitle?: string;
 }
 
 export function DeleteConfirmButton({
@@ -22,6 +24,8 @@ export function DeleteConfirmButton({
   icon,
   id,
   deleting = false,
+  busyText = 'Deleting...',
+  confirmTitle = 'Click to confirm deletion',
 }: DeleteConfirmButtonProps) {
   const [confirming, setConfirming] = useState(false);
   const [countdown, setCountdown] = useState(0);
@@ -63,7 +67,7 @@ export function DeleteConfirmButton({
       onClick={handleClick}
       // Don't disable during countdown so we keep focus (and can detect onBlur)
       disabled={disabled || deleting}
-      title={confirming ? 'Click to confirm deletion' : title}
+      title={confirming ? confirmTitle : title}
       style={{
         minWidth: confirming ? '100px' : undefined,
         ...(confirming && countdown > 0 ? { opacity: 0.65, cursor: 'not-allowed' } : {}),
@@ -75,7 +79,7 @@ export function DeleteConfirmButton({
     >
       {icon}
       {deleting
-        ? 'Deleting...'
+        ? busyText
         : confirming
           ? countdown > 0
             ? `Confirm? (${countdown})`

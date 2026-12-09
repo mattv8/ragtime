@@ -16,6 +16,7 @@ const props = (overrides: Partial<ToolCardProps> = {}): ToolCardProps => ({
   onDelete: vi.fn(),
   onTest: vi.fn(),
   onOpenSkills: vi.fn(),
+  onOpenSkillProposals: vi.fn(),
   testing: false,
   ...overrides,
 });
@@ -119,5 +120,44 @@ describe('ToolCard', () => {
     expect(button.getAttribute('aria-expanded')).toBe('true');
     fireEvent.mouseDown(document.body);
     expect(button.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it.each([undefined, 0])('hides the proposed badge when the count is %s', (proposalCount) => {
+    const { container } = render(<ToolCard {...props({ proposalCount })} />);
+    expect(container.querySelector('[data-tool-skills-proposed-badge]')).toBeNull();
+  });
+
+  it('shows the proposed count with a plural accessible name', () => {
+    const { container } = render(<ToolCard {...props({ proposalCount: 2 })} />);
+    const badge = container.querySelector('[data-tool-skills-proposed-badge]') as HTMLElement;
+    expect(badge.classList.contains('tool-skills-proposed-badge')).toBe(true);
+    expect(badge.textContent).toBe('2 proposed');
+    expect(badge.getAttribute('aria-label')).toBe(
+      '2 proposed skills waiting for review. Open skills.',
+    );
+    expect(badge.getAttribute('title')).toBe('2 proposed skills waiting for review');
+  });
+
+  it('uses the singular accessible name for one proposal', () => {
+    render(<ToolCard {...props({ proposalCount: 1 })} />);
+    const badge = screen.getByRole('button', {
+      name: '1 proposed skill waiting for review. Open skills.',
+    });
+    expect(badge.getAttribute('title')).toBe('1 proposed skill waiting for review');
+  });
+
+  it('opens skill proposals from its badge without opening skills or the card', () => {
+    const onOpenSkills = vi.fn();
+    const onOpenSkillProposals = vi.fn();
+    const onCardClick = vi.fn();
+    render(
+      <div onClick={onCardClick}>
+        <ToolCard {...props({ proposalCount: 1, onOpenSkills, onOpenSkillProposals })} />
+      </div>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /^1 proposed skill/ }));
+    expect(onOpenSkillProposals).toHaveBeenCalledWith(ungroupedTool);
+    expect(onOpenSkills).not.toHaveBeenCalled();
+    expect(onCardClick).not.toHaveBeenCalled();
   });
 });

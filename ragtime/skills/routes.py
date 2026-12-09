@@ -1,8 +1,8 @@
 """Administrative instruction skill endpoints."""
 
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from prisma.errors import UniqueViolationError
 from pydantic import ValidationError
 
@@ -11,10 +11,19 @@ from ragtime.core.security import require_admin
 from ragtime.indexer.repository import repository as tool_repository
 from ragtime.mcp.server import notify_tools_changed
 from ragtime.rag import rag
-from ragtime.skills import repository
+from ragtime.skills import proposal_repository, repository
 from ragtime.skills.builtin import list_builtin_skills
 from ragtime.skills.contract import SkillOwnerKind
-from ragtime.skills.models import CopyInstructionSkills, CreateInstructionSkill, InstructionSkill, ReorderInstructionSkills, UpdateInstructionSkill
+from ragtime.skills.models import (
+    CopyInstructionSkills,
+    CreateInstructionSkill,
+    InstructionSkill,
+    InstructionSkillProposal,
+    PublishedSkillProposal,
+    PublishSkillProposal,
+    ReorderInstructionSkills,
+    UpdateInstructionSkill,
+)
 
 router = APIRouter(prefix="/indexes", tags=["Instruction Skills"], dependencies=[Depends(require_admin)])
 
@@ -165,6 +174,111 @@ _register_owner_routes("/tools/{tool_id}/skills", "tool")
 _register_owner_routes("/mcp-routes/{route_id}/skills", "route")
 
 
+def _proposal_response(record: Any, skills: list[InstructionSkill]) -> InstructionSkillProposal:
+    target = next((skill for skill in skills if skill.id == record.targetSkillId), None)
+    changed = (
+        record.kind == "revision"
+        and target is not None
+        and (proposal_repository.content_hash(target.name, target.description, target.content) != record.targetContentHash)
+    )
+    return InstructionSkillProposal(
+        id=record.id,
+        tool_id=record.toolConfigId,
+        kind=record.kind,
+        status=record.status,
+        name=record.name,
+        description=record.description,
+        content=record.content,
+        reason=record.reason,
+        source=record.source,
+        source_route=record.sourceRoute,
+        proposed_by_id=record.proposedById,
+        proposed_by_name=record.proposedByName,
+        target_skill_id=record.targetSkillId,
+        target_changed=changed,
+        reviewed_by_name=record.reviewedByName,
+        reviewed_at=record.reviewedAt,
+        published_skill_id=record.publishedSkillId,
+        created_at=record.createdAt,
+    )
+
+
+async def _get_proposal(tool_id: str, proposal_id: str) -> Any:
+    proposal = await proposal_repository.get_proposal(tool_id, proposal_id)
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+    return proposal
+
+
+@router.get("/tools/{tool_id}/skill-proposals", response_model=list[InstructionSkillProposal])
+async def list_tool_skill_proposals(
+    tool_id: str, status: Literal["pending", "all"] = "pending", limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0)
+) -> list[InstructionSkillProposal]:
+    skills = await _list_owned("tool", tool_id)
+    proposals = await proposal_repository.list_proposals(tool_id, status, limit, offset)
+    return [_proposal_response(proposal, skills) for proposal in proposals]
+
+
+@router.post("/tools/{tool_id}/skill-proposals/{proposal_id}/publish", response_model=PublishedSkillProposal)
+async def publish_tool_skill_proposal(
+    tool_id: str, proposal_id: str, request: PublishSkillProposal, reviewer: Any = Depends(require_admin)
+) -> PublishedSkillProposal:
+    def build(proposal: Any, existing: list[InstructionSkill]) -> tuple[str | None, CreateInstructionSkill]:
+        target = next((item for item in existing if item.id == proposal.targetSkillId), None)
+        if target:
+            values = {**target.model_dump(), "description": proposal.description, "content": proposal.content}
+        else:
+            values = {"name": proposal.name, "description": proposal.description, "content": proposal.content}
+        values.update(request.model_dump(exclude_unset=True))
+        try:
+            skill = CreateInstructionSkill.model_validate(values)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_validation_detail(exc)) from exc
+        others = [item for item in existing if target is None or item.id != target.id]
+        _check_names(others, [skill])
+        _validate([*others, skill], "tool")
+        if target is None:
+            skill = _append_after(existing, [skill])[0]
+        return target.id if target else None, skill
+
+    try:
+        result, reviewed = await proposal_repository.publish_proposal(tool_id, proposal_id, reviewer, build)
+    except proposal_repository.ProposalRepositoryError as exc:
+        if exc.code == "not_found":
+            raise HTTPException(status_code=404, detail="Proposal not found") from exc
+        if exc.code == "target_missing":
+            raise HTTPException(status_code=409, detail="The skill this proposal revises no longer exists. Reload and try again.") from exc
+        if exc.code == "target_changed":
+            raise HTTPException(status_code=409, detail="The skill changed while publishing. Reload and try again.") from exc
+        if exc.code == "already_reviewed":
+            raise HTTPException(status_code=409, detail="Proposal was already reviewed") from exc
+        raise
+    except UniqueViolationError as exc:
+        raise HTTPException(status_code=409, detail="Instruction skill name already exists") from exc
+    await _refresh("tool")
+    return PublishedSkillProposal(skill=result, proposal=_proposal_response(reviewed, [result]))
+
+
+@router.post("/tools/{tool_id}/skill-proposals/{proposal_id}/reject", response_model=InstructionSkillProposal)
+async def reject_tool_skill_proposal(tool_id: str, proposal_id: str, reviewer: Any = Depends(require_admin)) -> InstructionSkillProposal:
+    await _get_proposal(tool_id, proposal_id)
+    try:
+        proposal = await proposal_repository.reject_proposal(tool_id, proposal_id, reviewer)
+    except proposal_repository.ProposalRepositoryError as exc:
+        if exc.code == "already_reviewed":
+            raise HTTPException(status_code=409, detail="Proposal was already reviewed") from exc
+        raise
+    skills = await repository.list_instruction_skills("tool", tool_id)
+    return _proposal_response(proposal, skills)
+
+
+@router.delete("/tools/{tool_id}/skill-proposals/{proposal_id}")
+async def delete_tool_skill_proposal(tool_id: str, proposal_id: str) -> dict[str, str]:
+    if not await proposal_repository.delete_proposal(tool_id, proposal_id):
+        raise HTTPException(status_code=404, detail="Proposal not found")
+    return {"message": "Proposal deleted"}
+
+
 @router.get("/skills/summary")
 async def get_instruction_skill_summary() -> dict[str, Any]:
-    return await repository.instruction_skill_summary()
+    return {**await repository.instruction_skill_summary(), "proposals": await proposal_repository.pending_counts()}
