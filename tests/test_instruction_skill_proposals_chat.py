@@ -3,9 +3,13 @@
 import json
 import types
 import unittest
+from typing import cast
 from unittest import mock
 
+from prisma.models import User
+
 from ragtime.content_protection.hosted import wrap_tools
+from ragtime.indexer.models import Conversation
 from ragtime.indexer.routes import _build_current_user_prompt_context, _shared_conversation_request_actor
 from ragtime.skills.chat_tool import build_propose_skill_tool
 from ragtime.skills.proposals import ProposalCatalog, SkillProposalError, SkillProposer
@@ -20,7 +24,7 @@ class ProposalToolTests(unittest.IsolatedAsyncioTestCase):
         catalog = ProposalCatalog(tools={"demo sql": config}, skills={})
         proposer = SkillProposer("user-1", "chat")
         tool = build_propose_skill_tool(catalog, proposer)
-        self.assertIsNotNone(tool)
+        assert tool is not None
         arguments = {"tool": "Demo SQL", "name": "new", "description": "d", "content": "c", "reason": "r"}
         with mock.patch("ragtime.skills.chat_tool.propose_skill", new=mock.AsyncMock(return_value={"status": "pending_review"})) as service:
             self.assertEqual(json.loads(await tool.ainvoke(arguments)), {"status": "pending_review"})
@@ -82,6 +86,7 @@ class ProposalRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("read_skill", tools)
             self.assertIn("propose_skill", tools)
             await tools["propose_skill"].ainvoke({"tool": "Demo SQL", "name": "new", "description": "d", "content": "c", "reason": "r"})
+            assert service.await_args is not None
             catalog, proposer, _ = service.await_args.args
             self.assertEqual(proposer, SkillProposer("user-1", "chat"))
             self.assertIs(catalog.tools["demo sql"], self.rag._tool_configs[0])
@@ -91,7 +96,7 @@ class ProposalRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(catalog.skills["skill://tools/tool-1/details/SKILL.md"][0], self.rag._tool_configs[0])
 
     async def test_anonymous_and_blocked(self):
-        actor = await _shared_conversation_request_actor(types.SimpleNamespace(user_id="owner"), types.SimpleNamespace(), None)
+        actor = await _shared_conversation_request_actor(cast(Conversation, types.SimpleNamespace(user_id="owner")), types.SimpleNamespace(), None)
         anonymous_context = _build_current_user_prompt_context(actor)
         self.assertIsNot(anonymous_context.get("authenticated_actor"), True)
         for context in (
@@ -115,8 +120,8 @@ class ProposalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(tool.name == "propose_skill" for tool in context["runtime_tools"]), 1)
 
     async def test_authenticated_shared_actor_context(self):
-        user = types.SimpleNamespace(id="user-1", username="alice", displayName="Alice", role="user")
-        actor = await _shared_conversation_request_actor(types.SimpleNamespace(user_id="owner"), types.SimpleNamespace(), user)
+        user = cast(User, types.SimpleNamespace(id="user-1", username="alice", displayName="Alice", role="user"))
+        actor = await _shared_conversation_request_actor(cast(Conversation, types.SimpleNamespace(user_id="owner")), types.SimpleNamespace(), user)
         current_context = _build_current_user_prompt_context(actor)
         self.assertIs(current_context["authenticated_actor"], True)
         context = await self.context(current_user_context=current_context)

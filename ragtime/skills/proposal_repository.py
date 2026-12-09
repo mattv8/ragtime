@@ -119,13 +119,16 @@ async def publish_proposal(
             record = await tx.instructionskill.create(data=cast(Any, {**data, "toolConfigId": tool_id}))
         count = await tx.instructionskillproposal.update_many(
             where={"id": proposal_id, "toolConfigId": tool_id, "status": "pending"},
-            data={
-                "status": "published",
-                "reviewedById": reviewer.id,
-                "reviewedByName": reviewer.displayName or reviewer.username,
-                "reviewedAt": datetime.now(timezone.utc),
-                "publishedSkillId": record.id,
-            },
+            data=cast(
+                Any,
+                {
+                    "status": "published",
+                    "reviewedById": reviewer.id,
+                    "reviewedByName": reviewer.displayName or reviewer.username,
+                    "reviewedAt": datetime.now(timezone.utc),
+                    "publishedSkillId": record.id,
+                },
+            ),
         )
         if count != 1:
             raise ProposalRepositoryError("already_reviewed")
@@ -138,12 +141,15 @@ async def reject_proposal(tool_id: str, proposal_id: str, reviewer: Any) -> Any:
     async with db.tx() as tx:
         count = await tx.instructionskillproposal.update_many(
             where={"id": proposal_id, "toolConfigId": tool_id, "status": "pending"},
-            data={
-                "status": "rejected",
-                "reviewedById": reviewer.id,
-                "reviewedByName": reviewer.displayName or reviewer.username,
-                "reviewedAt": datetime.now(timezone.utc),
-            },
+            data=cast(
+                Any,
+                {
+                    "status": "rejected",
+                    "reviewedById": reviewer.id,
+                    "reviewedByName": reviewer.displayName or reviewer.username,
+                    "reviewedAt": datetime.now(timezone.utc),
+                },
+            ),
         )
         if count != 1:
             raise ProposalRepositoryError("already_reviewed")

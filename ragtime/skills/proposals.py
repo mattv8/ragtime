@@ -113,9 +113,10 @@ async def propose_skill(catalog: ProposalCatalog, proposer: SkillProposer, argum
         name = target["name"]
         kind = "revision"
     else:
-        tool = catalog.tools.get(request.tool.casefold()) if request.tool else None
-        if tool is None:
+        selected_tool = catalog.tools.get(request.tool.casefold()) if request.tool else None
+        if selected_tool is None:
             raise SkillProposalError("tool_not_available", _ERRORS["tool_not_available"])
+        tool = selected_tool
         name = request.name or ""
         if len(name) > SKILL_NAME_MAX_LENGTH or not SKILL_NAME_PATTERN.fullmatch(name):
             raise SkillProposalError("invalid_arguments", "name: invalid skill name")

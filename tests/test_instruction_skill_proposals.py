@@ -7,6 +7,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest import mock
 
 import httpx
@@ -24,6 +25,7 @@ from ragtime.skills.contract import (
     SKILL_CONTENT_MAX_LENGTH,
     SKILL_DESCRIPTION_MAX_LENGTH,
     SKILL_PROPOSAL_REASON_MAX_LENGTH,
+    SkillRecord,
 )
 from ragtime.skills.models import CreateInstructionSkill, InstructionSkill, ProposeSkillInput, PublishSkillProposal
 from ragtime.skills.routes import router
@@ -105,7 +107,7 @@ class ProposalServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context.exception.message, "arguments: unexpected field")
 
     async def test_builtin_and_existing_names(self):
-        skill = {"id": "builtin:guide", "name": "guide", "description": "d", "content": "c"}
+        skill: SkillRecord = {"id": "builtin:guide", "name": "guide", "description": "d", "content": "c", "mode": "on_demand", "sort_order": 0}
         self.tool["skills"] = [skill]
         self.catalog.skills["uri"] = (self.tool, skill)
         for arguments in (self.args, {"skill_uri": "uri", "description": "d", "content": "c", "reason": "r"}):
@@ -149,16 +151,22 @@ class ProposalServiceTests(unittest.IsolatedAsyncioTestCase):
             result = await self.invoke()
             self.assertEqual(result["kind"], "new")
             self.assertEqual(result["proposal_id"], "proposal")
-            data = insert.await_args.args[0]
+            call = insert.await_args
+            assert call is not None
+            data = call.args[0]
             self.assertEqual((data["proposedByName"], data["sourceRoute"], data["targetSkillId"]), ("Display", "default", None))
-            skill = {"id": "s", "name": "guide", "description": "old", "content": "old"}
+            skill: SkillRecord = {"id": "s", "name": "guide", "description": "old", "content": "old", "mode": "on_demand", "sort_order": 0}
             self.catalog.skills["uri"] = (self.tool, skill)
             result = await self.invoke({"skill_uri": "uri", "description": "d", "content": "c", "reason": "r"})
             self.assertEqual(result["kind"], "revision")
-            self.assertEqual(insert.await_args.args[0]["targetSkillId"], "s")
+            call = insert.await_args
+            assert call is not None
+            self.assertEqual(call.args[0]["targetSkillId"], "s")
             self.proposer = proposals.SkillProposer("user", "chat", "unexpected-route")
             await self.invoke({"skill_uri": "uri", "description": "d", "content": "c", "reason": "r"})
-            self.assertIsNone(insert.await_args.args[0]["sourceRoute"])
+            call = insert.await_args
+            assert call is not None
+            self.assertIsNone(call.args[0]["sourceRoute"])
             refresh.assert_not_awaited()
             invalidate.assert_not_called()
             notify.assert_not_called()
@@ -412,19 +420,25 @@ class ProposalRouteTests(unittest.IsolatedAsyncioTestCase):
             order.attach_mock(refresh, "refresh")
             response = await self.client.post(path, json={"description": "edited"})
             self.assertEqual(response.status_code, 200)
-            target_id, skill = publish.await_args.args[3](self.proposal, [self.skill])
+            call = publish.await_args
+            assert call is not None
+            target_id, skill = call.args[3](self.proposal, [self.skill])
             self.assertEqual((target_id, skill.mode, skill.enabled, skill.sort_order, skill.description), ("s", "always", True, 7, "edited"))
             refresh.assert_awaited_once_with("tool")
             self.assertEqual([call[0] for call in order.mock_calls], ["publish", "refresh"])
             self.proposal.targetSkillId = None
             listing.return_value = []
             await self.client.post(path, json={})
-            target_id, skill = publish.await_args.args[3](self.proposal, [])
+            call = publish.await_args
+            assert call is not None
+            target_id, skill = call.args[3](self.proposal, [])
             self.assertIsNone(target_id)
             self.assertEqual((skill.mode, skill.enabled, skill.sort_order), ("on_demand", True, 0))
             self.proposal.kind = "new"
             await self.client.post(path, json={})
-            self.assertIsNone(publish.await_args.args[3](self.proposal, [])[0])
+            call = publish.await_args
+            assert call is not None
+            self.assertIsNone(call.args[3](self.proposal, [])[0])
             publish.side_effect = proposal_repository.ProposalRepositoryError("not_found")
             self.assertEqual((await self.client.post(path, json={})).status_code, 404)
             publish.side_effect = proposal_repository.ProposalRepositoryError("already_reviewed")
@@ -551,11 +565,11 @@ class ProposalDatabaseTests(unittest.IsolatedAsyncioTestCase):
                         entered.set()
                     return await tx.execute_raw(sql, lock_namespace, lock_key)
 
-                wrapped = Proxy(tx)
+                wrapped = cast(Any, Proxy(tx))
                 wrapped.execute_raw = execute_raw
                 yield wrapped
 
-        proxy = Proxy(base)
+        proxy = cast(Any, Proxy(base))
         proxy.tx = transaction
         task = None
         try:

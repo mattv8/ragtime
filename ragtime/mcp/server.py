@@ -81,12 +81,9 @@ from ragtime.userspace.development_service import development_service, release_c
 logger = get_logger(__name__)
 
 
-def _proposal_available(principal: Any | None, catalog: ProposalCatalog, definitions: list[Any]) -> bool:
+def _proposal_available(principal: Any | None, user_id: str, catalog: ProposalCatalog, definitions: list[Any]) -> bool:
     return bool(
-        _general_tools_allowed(principal)
-        and getattr(principal, "user_id", None)
-        and catalog.tools
-        and not any(definition.name == PROPOSE_SKILL_TOOL_NAME for definition in definitions)
+        _general_tools_allowed(principal) and user_id and catalog.tools and not any(definition.name == PROPOSE_SKILL_TOOL_NAME for definition in definitions)
     )
 
 
@@ -957,7 +954,8 @@ def _register_handlers(
                 proposal_collision = any(definition.name == PROPOSE_SKILL_TOOL_NAME for definition in tool_definitions)
                 if proposal_collision and proposals.tools:
                     logger.warning("Skipping built-in propose_skill: a configured tool already uses that name")
-                if _proposal_available(principal, proposals, tool_definitions):
+                user_id = str(getattr(principal, "user_id", "") or "")
+                if _proposal_available(principal, user_id, proposals, tool_definitions):
                     tools.append(Tool(name=PROPOSE_SKILL_TOOL_NAME, description=PROPOSE_SKILL_DESCRIPTION, inputSchema=PROPOSE_SKILL_INPUT_SCHEMA))
 
             if principal is not None and development_tools:
@@ -1036,13 +1034,14 @@ def _register_handlers(
                 definitions, _ = await skill_catalog()
                 proposals = proposal_catalog(definitions)
                 if not any(definition.name == PROPOSE_SKILL_TOOL_NAME for definition in definitions):
-                    if not _proposal_available(principal, proposals, definitions):
+                    user_id = str(getattr(principal, "user_id", "") or "")
+                    if not _proposal_available(principal, user_id, proposals, definitions):
                         return _development_error("tool_not_available", "propose_skill is not available to this identity.")
                     try:
-                        result = await propose_skill(proposals, SkillProposer(principal.user_id, "mcp", _mcp_route_id.get()), arguments)
+                        proposal_payload = await propose_skill(proposals, SkillProposer(user_id, "mcp", _mcp_route_id.get()), arguments)
                     except SkillProposalError as error:
                         return _development_error(error.code, error.message)
-                    return [TextContent(type="text", text=json.dumps(result))]
+                    return [TextContent(type="text", text=json.dumps(proposal_payload))]
 
             # If a route filter is active, validate the tool is allowed
             if route_filter is not None:
