@@ -3,6 +3,7 @@ export type CodingAgentClientId =
   | 'claude-code'
   | 'cursor'
   | 'chatgpt'
+  | 'grokbot'
   | 'cline'
   | 'continue'
   | 'opencode'
@@ -23,6 +24,7 @@ export const CODING_AGENT_CLIENTS: readonly {
   { id: 'claude-code', label: 'Claude Code' },
   { id: 'cursor', label: 'Cursor' },
   { id: 'chatgpt', label: 'ChatGPT' },
+  { id: 'grokbot', label: 'GrokBot' },
   { id: 'cline', label: 'Cline' },
   { id: 'continue', label: 'Continue' },
   { id: 'opencode', label: 'OpenCode' },

@@ -10,6 +10,7 @@ const clients: Array<[CodingAgentClientId, RegExp]> = [
   ['claude-code', /claude mcp add/],
   ['cursor', /Install in Cursor/],
   ['chatgpt', /ChatGPT Plugins/],
+  ['grokbot', /Grok Connectors/],
   ['cline', /streamableHttp/],
   ['continue', /requestOptions/],
   ['opencode', /opencode mcp list/],

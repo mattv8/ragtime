@@ -266,6 +266,34 @@ export function CodingAgentClientGuide({ clientId, mcpUrl, workspaceId }: Props)
           </Alternative>
           <Docs href={docs} />
         </>
+      ) : clientId === 'grokbot' ? (
+        <>
+          <section className="coding-agent-guide-section" data-guide-section="connect">
+            <h5>Before you start</h5>
+            <p>
+              GrokBot connects from xAI&apos;s cloud over public HTTPS Streamable HTTP and uses
+              OAuth with your existing Ragtime workspace access. Localhost or VPN-only URLs will not
+              work, and no workspace credential is needed.
+            </p>
+            <h5>Connect</h5>
+            <CodingAgentOAuthConnection clientId="grokbot" mcpUrl={mcpUrl} />
+            <p>
+              The default <code>/mcp</code> route provides development tools; custom routes do not.
+            </p>
+          </section>
+          <Verify workspaceId={workspaceId} />
+          <Alternative summary="Troubleshooting" disclosure="grokbot-troubleshooting">
+            <p>
+              If sign-in fails with an unexpected <code>text/html</code> content type, confirm any
+              edge WAF or bot protection (such as Cloudflare Bot Fight Mode or AI bot blocking)
+              skips challenges for <code>/mcp</code>, <code>/.well-known/oauth-*</code>,{' '}
+              <code>/register</code>, and <code>/token</code>. Also verify the default{' '}
+              <code>/mcp</code> route has OAuth2 enabled in Settings and that your account already
+              has access to this workspace.
+            </p>
+          </Alternative>
+          <Docs href={docs} />
+        </>
       ) : (
         <StandardGuide
           clientId={clientId}
@@ -292,7 +320,7 @@ function StandardGuide({
   workspaceId,
   docs,
 }: {
-  clientId: Exclude<CodingAgentClientId, 'claude-desktop' | 'chatgpt'>;
+  clientId: Exclude<CodingAgentClientId, 'claude-desktop' | 'chatgpt' | 'grokbot'>;
   clientLabel: string;
   config: string;
   env: string;

@@ -30,6 +30,7 @@ describe('coding agent configuration templates', () => {
     expect(buildClientConfig('hermes', url, workspaceId)).toContain('mcp_servers:');
     expect(buildClientConfig('codex', url, workspaceId)).toContain('bearer_token_env_var');
     expect(buildClientConfig('chatgpt', url, workspaceId)).toBeNull();
+    expect(buildClientConfig('grokbot', url, workspaceId)).toBeNull();
   });
 
   it('encodes a single secret-free Cursor server entry', () => {

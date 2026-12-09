@@ -1,6 +1,6 @@
 import { CopyableSnippet } from './CodingAgentSetupPrimitives';
 
-export type OAuthCodingAgentClientId = 'claude-desktop' | 'chatgpt' | 'opencode';
+export type OAuthCodingAgentClientId = 'claude-desktop' | 'chatgpt' | 'grokbot' | 'opencode';
 
 interface CodingAgentOAuthConnectionProps {
   clientId: OAuthCodingAgentClientId;
@@ -58,6 +58,27 @@ export function CodingAgentOAuthConnection({ clientId, mcpUrl }: CodingAgentOAut
         <li>
           Complete Ragtime sign-in and MFA if prompted, then enable the app in a conversation.
         </li>
+      </Steps>
+    );
+  }
+
+  if (clientId === 'grokbot') {
+    return (
+      <Steps>
+        <li>
+          Open <strong>Grok Connectors</strong> (<code>grok.com/connectors</code>) and select{' '}
+          <strong>New Connector → Custom</strong>, or ask GrokBot to add a custom Streamable HTTP
+          MCP server.
+        </li>
+        <li>
+          Give it a recognizable name, keep <strong>Streamable HTTP</strong> transport, and paste
+          the OAuth MCP endpoint: <CopyableSnippet value={mcpUrl} label="Copy OAuth MCP endpoint" />
+        </li>
+        <li>
+          Leave custom headers and client credentials empty, then save and complete Ragtime sign-in
+          and MFA when prompted.
+        </li>
+        <li>Enable the Ragtime connector in your GrokBot conversation.</li>
       </Steps>
     );
   }

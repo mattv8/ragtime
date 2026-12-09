@@ -15,6 +15,7 @@ describe('UserSpaceAgentOnboardingRail', () => {
       ['Claude Code', 'claude-code'],
       ['Cursor', 'cursor'],
       ['ChatGPT', 'chatgpt'],
+      ['GrokBot', 'grokbot'],
       ['Cline', 'cline'],
       ['Continue', 'continue'],
       ['OpenCode', 'opencode'],
