@@ -9371,7 +9371,7 @@ export function UserSpacePanel({
               type="button"
               className="btn btn-secondary btn-sm"
               id="userspace-account-agent-connect-toolbar"
-              title="Account-wide: connect Claude, ChatGPT, or OpenCode to every workspace you can access"
+              title="Account-wide: connect Claude, ChatGPT, GrokBot, or OpenCode to every workspace you can access"
               aria-haspopup="dialog"
               onClick={(event) => handleOpenAccountCodingAgentConnectModal(event.currentTarget)}
             >
@@ -9737,7 +9737,7 @@ export function UserSpacePanel({
             <p>
               {workspaceListError
                 ? 'Account agent setup still works while the list is unavailable.'
-                : 'Connect your account agent to create and edit workspaces from Claude, ChatGPT, or OpenCode. You can also create one here.'}
+                : 'Connect your account agent to create and edit workspaces from Claude, ChatGPT, GrokBot, or OpenCode. You can also create one here.'}
             </p>
           </div>
           <div className="userspace-empty-state-actions">

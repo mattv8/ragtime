@@ -4,6 +4,7 @@ import claudeCodeIcon from '@lobehub/icons-static-svg/icons/claudecode.svg?url';
 import clineIcon from '@lobehub/icons-static-svg/icons/cline.svg?url';
 import codexIcon from '@lobehub/icons-static-svg/icons/codex.svg?url';
 import cursorIcon from '@lobehub/icons-static-svg/icons/cursor.svg?url';
+import grokIcon from '@lobehub/icons-static-svg/icons/grok.svg?url';
 import hermesIcon from '@lobehub/icons-static-svg/icons/hermesagent.svg?url';
 import openAIIcon from '@lobehub/icons-static-svg/icons/openai.svg?url';
 import openCodeIcon from '@lobehub/icons-static-svg/icons/opencode.svg?url';
@@ -22,6 +23,7 @@ const CLIENT_ICON_URLS: Record<Exclude<CodingAgentClientId, 'continue'>, string>
   'claude-code': claudeCodeIcon,
   cursor: cursorIcon,
   chatgpt: openAIIcon,
+  grokbot: grokIcon,
   cline: clineIcon,
   opencode: openCodeIcon,
   hermes: hermesIcon,

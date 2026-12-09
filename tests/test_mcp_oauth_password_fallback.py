@@ -399,6 +399,90 @@ class McpOauthPasswordFallbackTests(unittest.IsolatedAsyncioTestCase):
             status_code=401,
         )
 
+    async def test_default_endpoint_401_includes_rfc9728_resource_metadata(self) -> None:
+        scope = _build_scope("/mcp", {"host": "ragtime.example"})
+        scope["scheme"] = "https"
+
+        with (
+            mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
+            mock.patch(
+                "ragtime.mcp.routes._check_default_route_auth",
+                mock.AsyncMock(return_value=(True, "oauth2", None, None, None)),
+            ),
+            mock.patch(
+                "ragtime.mcp.routes._validate_oauth2_or_password_fallback",
+                mock.AsyncMock(return_value=(False, None, "OAuth2 Bearer token required")),
+            ),
+            mock.patch("ragtime.mcp.routes._log_mcp", mock.AsyncMock()),
+        ):
+            messages = await _invoke_endpoint(mcp_routes.MCPTransportEndpoint(), scope)
+
+        start = messages[0]
+        self.assertEqual(start["status"], 401)
+        self.assertIn(
+            (
+                b"www-authenticate",
+                b'Bearer realm="mcp", resource_metadata="https://ragtime.example/.well-known/oauth-protected-resource/mcp"',
+            ),
+            start["headers"],
+        )
+
+    async def test_custom_endpoint_401_includes_route_scoped_resource_metadata(self) -> None:
+        scope = _build_scope("/mcp/team-tools", {"host": "ragtime.example"})
+        scope["scheme"] = "https"
+
+        with (
+            mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
+            mock.patch(
+                "ragtime.mcp.routes.get_custom_route_server_cached",
+                mock.AsyncMock(return_value=(mock.sentinel.server, True, "enc::pw", "oauth2", None, None)),
+            ),
+            mock.patch(
+                "ragtime.mcp.routes._validate_oauth2_or_password_fallback",
+                mock.AsyncMock(return_value=(False, None, "OAuth2 token is invalid, expired, or unauthorized.")),
+            ),
+            mock.patch("ragtime.mcp.routes._log_mcp", mock.AsyncMock()),
+        ):
+            messages = await _invoke_endpoint(mcp_routes.MCPCustomRouteEndpoint(), scope)
+
+        start = messages[0]
+        self.assertEqual(start["status"], 401)
+        self.assertIn(
+            (
+                b"www-authenticate",
+                b'Bearer realm="mcp", resource_metadata="https://ragtime.example/.well-known/oauth-protected-resource/mcp/team-tools", MCP-Password',
+            ),
+            start["headers"],
+        )
+
+    async def test_trailing_slash_mcp_delegates_to_default_transport_endpoint(self) -> None:
+        scope = _build_scope("/mcp/", {"host": "ragtime.example"})
+        scope["scheme"] = "https"
+
+        with (
+            mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
+            mock.patch(
+                "ragtime.mcp.routes._check_default_route_auth",
+                mock.AsyncMock(return_value=(True, "oauth2", None, None, None)),
+            ),
+            mock.patch(
+                "ragtime.mcp.routes._validate_oauth2_or_password_fallback",
+                mock.AsyncMock(return_value=(False, None, "OAuth2 Bearer token required")),
+            ),
+            mock.patch("ragtime.mcp.routes._log_mcp", mock.AsyncMock()),
+        ):
+            messages = await _invoke_endpoint(mcp_routes.MCPCustomRouteEndpoint(), scope)
+
+        start = messages[0]
+        self.assertEqual(start["status"], 401)
+        self.assertIn(
+            (
+                b"www-authenticate",
+                b'Bearer realm="mcp", resource_metadata="https://ragtime.example/.well-known/oauth-protected-resource/mcp"',
+            ),
+            start["headers"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@ export const codingAgentOfficialDocs = {
   claudeCode: 'https://code.claude.com/docs/en/mcp',
   cursor: 'https://cursor.com/docs/context/mcp',
   chatgpt: 'https://platform.openai.com/docs/guides/developer-mode',
+  grokbot: 'https://docs.x.ai/docs/guides/tools/remote-mcp-tools',
   cline: 'https://docs.cline.bot/mcp/configuring-mcp-servers',
   continue: 'https://docs.continue.dev/customize/deep-dives/mcp',
   continueSecrets:

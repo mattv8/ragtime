@@ -39,6 +39,7 @@ function AccountCodingAgentConnectDialog({
   const tabs: ModalTab[] = [
     ['claude-desktop', 'Claude Cowork / Desktop'],
     ['chatgpt', 'ChatGPT'],
+    ['grokbot', 'GrokBot'],
     ['opencode', 'OpenCode V2'],
   ].map(([clientId, label]) => ({
     id: clientId,

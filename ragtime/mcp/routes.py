@@ -632,6 +632,29 @@ def _wrap_send_for_status(
     return send_with_status, response_state
 
 
+def _build_www_authenticate_header(
+    scope: Scope,
+    *,
+    route_path: str | None = None,
+    include_resource_metadata: bool = False,
+    include_mcp_password: bool = False,
+) -> bytes:
+    """Build the WWW-Authenticate header for MCP 401 responses (RFC 9728)."""
+    challenge = 'Bearer realm="mcp"'
+    if include_resource_metadata:
+        try:
+            base = _resource_base(scope)
+        except ValueError:
+            base = ""
+        if base:
+            metadata_suffix = f"/mcp/{route_path}" if route_path else "/mcp"
+            resource_metadata = f"{base}/.well-known/oauth-protected-resource{metadata_suffix}"
+            challenge = f'{challenge}, resource_metadata="{resource_metadata}"'
+    if include_mcp_password:
+        challenge = f"{challenge}, MCP-Password"
+    return challenge.encode("utf-8")
+
+
 class MCPTransportEndpoint:
     """
     ASGI endpoint for MCP Streamable HTTP transport.
@@ -701,6 +724,11 @@ class MCPTransportEndpoint:
 
             if not is_valid:
                 dual_auth_enabled = auth_method == "oauth2" and bool(encrypted_password)
+                www_authenticate = _build_www_authenticate_header(
+                    scope,
+                    include_resource_metadata=auth_method in ("oauth2", "client_credentials"),
+                    include_mcp_password=dual_auth_enabled,
+                )
                 # Send 401 Unauthorized
                 await send(
                     {
@@ -708,10 +736,7 @@ class MCPTransportEndpoint:
                         "status": 401,
                         "headers": [
                             (b"content-type", b"application/json"),
-                            (
-                                b"www-authenticate",
-                                b'Bearer realm="mcp", MCP-Password' if dual_auth_enabled else b'Bearer realm="mcp"',
-                            ),
+                            (b"www-authenticate", www_authenticate),
                         ],
                     }
                 )
@@ -737,11 +762,12 @@ class MCPTransportEndpoint:
 
         principal = await _resolve_default_development_principal(scope, auth_method=auth_method, resolved_auth_method=resolved_auth_method)
         if resolved_auth_method == "oauth2_development" and principal is None:
+            www_authenticate = _build_www_authenticate_header(scope, include_resource_metadata=True)
             await send(
                 {
                     "type": "http.response.start",
                     "status": 401,
-                    "headers": [(b"content-type", b"application/json"), (b"www-authenticate", b'Bearer realm="mcp"')],
+                    "headers": [(b"content-type", b"application/json"), (b"www-authenticate", www_authenticate)],
                 }
             )
             await send(
@@ -859,6 +885,12 @@ class MCPCustomRouteEndpoint:
             return
 
         if not route_path:
+            # Treat /mcp/ (trailing slash) identically to /mcp so clients
+            # configured with a trailing slash do not receive a spurious 404.
+            if path.rstrip("/") == "/mcp":
+                default_scope: Scope = {**scope, "path": "/mcp"}
+                await MCPTransportEndpoint()(default_scope, receive, send)
+                return
             # Send 404 Not Found
             await send(
                 {
@@ -971,16 +1003,19 @@ class MCPCustomRouteEndpoint:
 
             if not is_valid:
                 dual_auth_enabled = auth_method == "oauth2" and bool(auth_password)
+                www_authenticate = _build_www_authenticate_header(
+                    scope,
+                    route_path=route_path,
+                    include_resource_metadata=auth_method in ("oauth2", "client_credentials"),
+                    include_mcp_password=dual_auth_enabled,
+                )
                 await send(
                     {
                         "type": "http.response.start",
                         "status": 401,
                         "headers": [
                             (b"content-type", b"application/json"),
-                            (
-                                b"www-authenticate",
-                                b'Bearer realm="mcp", MCP-Password' if dual_auth_enabled else b'Bearer realm="mcp"',
-                            ),
+                            (b"www-authenticate", www_authenticate),
                         ],
                     }
                 )

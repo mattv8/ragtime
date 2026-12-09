@@ -15,7 +15,7 @@ describe('CodingAgentOAuthConnection', () => {
     expect(screen.queryByText(/oauth:false|WORKSPACE_CREDENTIAL|environment variable/i)).toBeNull();
   });
 
-  it.each(['claude-desktop', 'chatgpt'] as const)(
+  it.each(['claude-desktop', 'chatgpt', 'grokbot'] as const)(
     'keeps %s account setup free of credential placeholders',
     (clientId) => {
       render(

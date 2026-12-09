@@ -453,7 +453,11 @@ export function ConnectYourAgentPanel({
         )}
         {canManage && (
           <OptionalCredentialManagement
-            isOptional={selectedClientId === 'claude-desktop' || selectedClientId === 'chatgpt'}
+            isOptional={
+              selectedClientId === 'claude-desktop' ||
+              selectedClientId === 'chatgpt' ||
+              selectedClientId === 'grokbot'
+            }
           >
             <section
               id={`workspace-agent-credentials-${workspaceId}`}
@@ -732,12 +736,15 @@ export function ConnectYourAgentPanel({
                                 data-userspace-panel="setup-instructions"
                               >
                                 <h5>Connect agent</h5>
-                                {selectedClientId === 'chatgpt' ? (
+                                {selectedClientId === 'chatgpt' ||
+                                selectedClientId === 'grokbot' ? (
                                   <div className="userspace-connect-agent-recovery">
                                     <p>
-                                      This scoped workspace credential cannot connect ChatGPT. Use
-                                      the ChatGPT OAuth-route guidance below instead; rotating it
-                                      will not make it compatible.
+                                      This scoped workspace credential cannot connect{' '}
+                                      {selectedClientId === 'grokbot' ? 'GrokBot' : 'ChatGPT'}. Use
+                                      the {selectedClientId === 'grokbot' ? 'GrokBot' : 'ChatGPT'}{' '}
+                                      OAuth-route guidance below instead; rotating it will not make
+                                      it compatible.
                                     </p>
                                   </div>
                                 ) : !hasSecret ? (
