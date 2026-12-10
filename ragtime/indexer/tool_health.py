@@ -13,6 +13,9 @@ logger = get_logger(__name__)
 TOOL_HEALTH_CHECK_INTERVAL_SECONDS = 30.0
 TOOL_HEALTH_STALE_AFTER_SECONDS = TOOL_HEALTH_CHECK_INTERVAL_SECONDS * 3
 TOOL_HEALTH_FAILURES_BEFORE_OFFLINE = 2
+TOOL_HEARTBEAT_TIMEOUT_SECONDS = 10.0
+TOOL_HEARTBEAT_REMOTE_TIMEOUT_SECONDS = 15.0
+TOOL_HEALTH_MAX_CONCURRENT_REMOTE_PROBES = 3
 # Cold-start grace window for provisional statuses seeded from persisted test
 # results. A process restart inherently pauses live heartbeats; during that gap
 # we trust the last persisted DB state so default-all workspaces do not briefly
@@ -46,18 +49,25 @@ class ToolHealthCheckResult:
     changed_tool_ids: set[str]
 
 
+def _is_remote_ssh_heartbeat(
+    connection_config: dict[str, Any] | None,
+    tool_type: str | Any | None = None,
+) -> bool:
+    config = connection_config or {}
+    tool_type_value = getattr(tool_type, "value", tool_type)
+    return (
+        tool_type_value in {"ssh_shell", "windows_shell", "solidworks"}
+        or bool(config.get("ssh_tunnel_enabled", False))
+        or bool(config.get("docker_ssh_enabled", False))
+    )
+
+
 def get_heartbeat_timeout_seconds(
     connection_config: dict[str, Any] | None,
     tool_type: str | Any | None = None,
 ) -> float:
     """Return the heartbeat timeout for a tool connection."""
-    config = connection_config or {}
-    has_ssh_tunnel = bool(config.get("ssh_tunnel_enabled", False))
-    has_remote_docker = bool(config.get("docker_ssh_enabled", False))
-    tool_type_value = getattr(tool_type, "value", tool_type)
-    if tool_type_value in {"ssh_shell", "windows_shell", "solidworks"}:
-        return 15.0
-    return 15.0 if has_ssh_tunnel or has_remote_docker else 5.0
+    return TOOL_HEARTBEAT_REMOTE_TIMEOUT_SECONDS if _is_remote_ssh_heartbeat(connection_config, tool_type) else TOOL_HEARTBEAT_TIMEOUT_SECONDS
 
 
 def _tool_attr(tool: Any, name: str, default: Any = None) -> Any:
@@ -81,12 +91,18 @@ class ToolHealthMonitor:
         self.stale_after_seconds = stale_after_seconds
         self.failures_before_offline = max(1, failures_before_offline)
         self.cold_start_grace_seconds = max(stale_after_seconds, cold_start_grace_seconds)
+        self._remote_probe_semaphore: asyncio.Semaphore | None = None
+        self._remote_probe_semaphore_loop: asyncio.AbstractEventLoop | None = None
         self._statuses: dict[str, ToolHeartbeatStatus] = {}
         self._failure_counts: dict[str, int] = {}
         self._subscribers: set[asyncio.Queue[ToolHealthCheckResult]] = set()
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
+        self._pending_change_statuses: dict[str, ToolHeartbeatStatus] = {}
+        self._pending_changed_tool_ids: set[str] = set()
+        self._notify_task: asyncio.Task[None] | None = None
+        self._active_probe_tasks: set[asyncio.Task[Any]] = set()
         self._seeded = False
 
     def get_status(self, tool_id: str | None) -> ToolHeartbeatStatus | None:
@@ -253,8 +269,120 @@ class ToolHealthMonitor:
             )
         return seeded
 
+    def _get_remote_probe_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._remote_probe_semaphore is None or self._remote_probe_semaphore_loop is not loop:
+            self._remote_probe_semaphore = asyncio.Semaphore(TOOL_HEALTH_MAX_CONCURRENT_REMOTE_PROBES)
+            self._remote_probe_semaphore_loop = loop
+        return self._remote_probe_semaphore
+
+    def _enqueue_on_change(self, result: ToolHealthCheckResult, on_change: Callable[[ToolHealthCheckResult], Awaitable[None]] | None) -> None:
+        if not result.changed_tool_ids or on_change is None:
+            return
+        self._pending_change_statuses.update(result.statuses)
+        self._pending_changed_tool_ids.update(result.changed_tool_ids)
+        if self._notify_task is None or self._notify_task.done():
+            self._notify_task = asyncio.create_task(self._drain_on_change(on_change))
+
+    async def _drain_on_change(self, on_change: Callable[[ToolHealthCheckResult], Awaitable[None]]) -> None:
+        while self._pending_changed_tool_ids:
+            await asyncio.sleep(0)
+            if not self._pending_changed_tool_ids:
+                break
+            statuses = dict(self._pending_change_statuses)
+            changed_ids = set(self._pending_changed_tool_ids)
+            self._pending_change_statuses.clear()
+            self._pending_changed_tool_ids.clear()
+            try:
+                await on_change(ToolHealthCheckResult(statuses, changed_ids))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Tool health change callback failed", exc_info=True)
+
+    async def _probe_single_tool(self, tool: Any, *, use_remote_semaphore: bool) -> ToolHeartbeatStatus | None:
+        tool_id = str(_tool_attr(tool, "id", "") or "")
+        if not tool_id:
+            return None
+        connection_config = _tool_attr(tool, "connection_config", {}) or {}
+        tool_type = _tool_attr(tool, "tool_type", "")
+        heartbeat_timeout = get_heartbeat_timeout_seconds(connection_config, tool_type)
+        try:
+            from ragtime.indexer.routes import _heartbeat_check
+        except Exception as exc:
+            logger.warning("Heartbeat helper unavailable: %s", exc)
+            return ToolHeartbeatStatus(tool_id, False, error="Heartbeat checker unavailable", checked_at=datetime.now(timezone.utc))
+
+        semaphore = self._get_remote_probe_semaphore() if use_remote_semaphore else None
+        if semaphore is not None:
+            await semaphore.acquire()
+        start_time = time.monotonic()
+        checked_at = datetime.now(timezone.utc)
+        probe_task: asyncio.Task[Any] | None = None
+        try:
+            if semaphore is not None:
+                try:
+                    probe_task = asyncio.create_task(_heartbeat_check(tool_type, connection_config))
+                except BaseException:
+                    semaphore.release()
+                    raise
+                self._active_probe_tasks.add(probe_task)
+
+                def release_remote_probe(done_task: asyncio.Task[Any]) -> None:
+                    if not done_task.cancelled():
+                        with contextlib.suppress(Exception):
+                            done_task.exception()
+                    self._active_probe_tasks.discard(done_task)
+                    semaphore.release()
+
+                probe_task.add_done_callback(release_remote_probe)
+                result = await asyncio.wait_for(asyncio.shield(probe_task), timeout=heartbeat_timeout)
+            else:
+                result = await asyncio.wait_for(_heartbeat_check(tool_type, connection_config), timeout=heartbeat_timeout)
+            latency_ms = (time.monotonic() - start_time) * 1000
+            return ToolHeartbeatStatus(
+                tool_id=tool_id,
+                alive=bool(result.success),
+                latency_ms=round(latency_ms, 1) if result.success else None,
+                error=result.message if not result.success else None,
+                checked_at=checked_at,
+            )
+        except asyncio.TimeoutError:
+            if probe_task is not None:
+                probe_task.cancel()
+            return ToolHeartbeatStatus(tool_id, False, error=f"Heartbeat timeout ({int(heartbeat_timeout)}s)", checked_at=checked_at)
+        except asyncio.CancelledError:
+            if probe_task is not None:
+                probe_task.cancel()
+            raise
+        except Exception as exc:
+            logger.debug("Heartbeat check failed for tool %s", tool_id, exc_info=True)
+            return ToolHeartbeatStatus(tool_id, False, error=str(exc) or exc.__class__.__name__, checked_at=checked_at)
+
+    async def _probe_and_store_single_tool(
+        self,
+        tool: Any,
+        *,
+        use_remote_semaphore: bool,
+        on_change: Callable[[ToolHealthCheckResult], Awaitable[None]] | None,
+    ) -> ToolHealthCheckResult:
+        status = await self._probe_single_tool(tool, use_remote_semaphore=use_remote_semaphore)
+        if status is None:
+            return ToolHealthCheckResult({}, set())
+        result = await self._store_statuses({status.tool_id: status})
+        self._enqueue_on_change(result, on_change)
+        return result
+
     async def check_once(self, tool_configs: list[Any] | None = None) -> ToolHealthCheckResult:
         """Refresh heartbeat status for enabled tools and persist the latest result."""
+        return await self._check_once_internal(tool_configs)
+
+    async def _check_once_internal(
+        self,
+        tool_configs: list[Any] | None = None,
+        *,
+        on_change: Callable[[ToolHealthCheckResult], Awaitable[None]] | None = None,
+    ) -> ToolHealthCheckResult:
         if tool_configs is None:
             from ragtime.indexer.repository import repository
 
@@ -263,75 +391,35 @@ class ToolHealthMonitor:
         if not tool_configs:
             return ToolHealthCheckResult(statuses={}, changed_tool_ids=set())
 
-        try:
-            from ragtime.indexer.routes import _heartbeat_check
-        except Exception as exc:
-            logger.warning("Heartbeat helper unavailable: %s", exc)
-            now = datetime.now(timezone.utc)
-            failure_statuses = {
-                str(_tool_attr(tool, "id", "") or ""): ToolHeartbeatStatus(
-                    tool_id=str(_tool_attr(tool, "id", "") or ""),
-                    alive=False,
-                    error="Heartbeat checker unavailable",
-                    checked_at=now,
-                )
-                for tool in tool_configs
-                if _tool_attr(tool, "id", None)
-            }
-            return await self._store_statuses(failure_statuses)
+        fast_tools: list[Any] = []
+        remote_tools: list[Any] = []
+        for tool in tool_configs:
+            is_remote = _is_remote_ssh_heartbeat(_tool_attr(tool, "connection_config", {}) or {}, _tool_attr(tool, "tool_type", ""))
+            (remote_tools if is_remote else fast_tools).append(tool)
 
-        async def check_single_tool(tool: Any) -> ToolHeartbeatStatus | None:
-            tool_id = str(_tool_attr(tool, "id", "") or "")
-            if not tool_id:
-                return None
+        async def run_tool_group(group_tools: list[Any], *, use_remote_semaphore: bool) -> ToolHealthCheckResult:
+            results = await asyncio.gather(
+                *(self._probe_and_store_single_tool(tool, use_remote_semaphore=use_remote_semaphore, on_change=on_change) for tool in group_tools),
+                return_exceptions=True,
+            )
+            statuses: dict[str, ToolHeartbeatStatus] = {}
+            changed_tool_ids: set[str] = set()
+            for result in results:
+                if isinstance(result, ToolHealthCheckResult):
+                    statuses.update(result.statuses)
+                    changed_tool_ids.update(result.changed_tool_ids)
+                elif isinstance(result, BaseException):
+                    logger.debug("Tool heartbeat task failed: %s", result)
+            return ToolHealthCheckResult(statuses, changed_tool_ids)
 
-            connection_config = _tool_attr(tool, "connection_config", {}) or {}
-            tool_type = _tool_attr(tool, "tool_type", "")
-            heartbeat_timeout = get_heartbeat_timeout_seconds(connection_config, tool_type)
-            start_time = time.monotonic()
-            checked_at = datetime.now(timezone.utc)
-
-            try:
-                result = await asyncio.wait_for(
-                    _heartbeat_check(tool_type, connection_config),
-                    timeout=heartbeat_timeout,
-                )
-                latency_ms = (time.monotonic() - start_time) * 1000
-                return ToolHeartbeatStatus(
-                    tool_id=tool_id,
-                    alive=bool(result.success),
-                    latency_ms=round(latency_ms, 1) if result.success else None,
-                    error=result.message if not result.success else None,
-                    checked_at=checked_at,
-                )
-            except asyncio.TimeoutError:
-                return ToolHeartbeatStatus(
-                    tool_id=tool_id,
-                    alive=False,
-                    error=f"Heartbeat timeout ({int(heartbeat_timeout)}s)",
-                    checked_at=checked_at,
-                )
-            except Exception as exc:
-                logger.debug("Heartbeat check failed for tool %s", tool_id, exc_info=True)
-                return ToolHeartbeatStatus(
-                    tool_id=tool_id,
-                    alive=False,
-                    error=str(exc) or exc.__class__.__name__,
-                    checked_at=checked_at,
-                )
-
-        results = await asyncio.gather(
-            *(check_single_tool(tool) for tool in tool_configs),
-            return_exceptions=True,
+        fast_result, remote_result = await asyncio.gather(
+            run_tool_group(fast_tools, use_remote_semaphore=False),
+            run_tool_group(remote_tools, use_remote_semaphore=True),
         )
-        statuses: dict[str, ToolHeartbeatStatus] = {}
-        for result in results:
-            if isinstance(result, ToolHeartbeatStatus):
-                statuses[result.tool_id] = result
-            elif isinstance(result, BaseException):
-                logger.debug("Tool heartbeat task failed: %s", result)
-
-        return await self._store_statuses(statuses)
+        return ToolHealthCheckResult(
+            {**fast_result.statuses, **remote_result.statuses},
+            fast_result.changed_tool_ids | remote_result.changed_tool_ids,
+        )
 
     async def _store_statuses(
         self,
@@ -446,15 +534,26 @@ class ToolHealthMonitor:
         self._task = asyncio.create_task(self._run(on_change=on_change))
 
     async def stop(self) -> None:
-        task = self._task
-        if not task:
-            return
         if self._stop_event:
             self._stop_event.set()
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        if self._task:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._task
+        if self._notify_task:
+            self._notify_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._notify_task
+        draining_probes = list(self._active_probe_tasks)
+        for probe_task in draining_probes:
+            if not probe_task.done() and not probe_task.cancelling():
+                probe_task.cancel()
+        if draining_probes:
+            await asyncio.gather(*draining_probes, return_exceptions=True)
+        self._pending_change_statuses.clear()
+        self._pending_changed_tool_ids.clear()
         self._task = None
+        self._notify_task = None
         self._stop_event = None
 
     async def _run(
@@ -462,15 +561,29 @@ class ToolHealthMonitor:
         *,
         on_change: Callable[[ToolHealthCheckResult], Awaitable[None]] | None,
     ) -> None:
-        stop_event = self._stop_event
-        if stop_event is None:
-            return
+        await asyncio.gather(
+            self._run_fast_loop(on_change=on_change),
+            self._run_remote_loop(on_change=on_change),
+        )
 
-        while not stop_event.is_set():
+    async def _run_fast_loop(
+        self,
+        *,
+        on_change: Callable[[ToolHealthCheckResult], Awaitable[None]] | None,
+    ) -> None:
+        from ragtime.indexer.repository import repository
+
+        stop_event = self._stop_event
+        while stop_event is not None and not stop_event.is_set():
             try:
-                result = await self.check_once()
-                if result.changed_tool_ids and on_change:
-                    await on_change(result)
+                tool_configs = await repository.list_tool_configs(enabled_only=True)
+                group_tools = [
+                    tool
+                    for tool in tool_configs
+                    if not _is_remote_ssh_heartbeat(_tool_attr(tool, "connection_config", {}) or {}, _tool_attr(tool, "tool_type", ""))
+                ]
+                if group_tools:
+                    await self._check_once_internal(group_tools, on_change=on_change)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -480,6 +593,73 @@ class ToolHealthMonitor:
                 await asyncio.wait_for(stop_event.wait(), timeout=self.interval_seconds)
             except asyncio.TimeoutError:
                 pass
+
+    async def _run_remote_loop(self, *, on_change: Callable[[ToolHealthCheckResult], Awaitable[None]] | None) -> None:
+        from ragtime.indexer.repository import repository
+
+        stop_event = self._stop_event
+        next_due: dict[str, float] = {}
+        in_flight: dict[str, asyncio.Task[None]] = {}
+        remote_tools_by_id: dict[str, Any] = {}
+        last_refresh: float | None = None
+
+        async def run_remote_tool(tool_id: str, tool: Any) -> None:
+            try:
+                await self._probe_and_store_single_tool(tool, use_remote_semaphore=True, on_change=on_change)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Background remote heartbeat failed for %s", tool_id, exc_info=True)
+            finally:
+                if tool_id in remote_tools_by_id:
+                    next_due[tool_id] = time.monotonic() + self.interval_seconds
+
+        try:
+            while stop_event is not None and not stop_event.is_set():
+                now = time.monotonic()
+                if last_refresh is None or now - last_refresh >= self.interval_seconds:
+                    try:
+                        tool_configs = await repository.list_tool_configs(enabled_only=True)
+                        remote_tools_by_id = {
+                            str(_tool_attr(tool, "id", "")): tool
+                            for tool in tool_configs
+                            if _tool_attr(tool, "id", None)
+                            and _is_remote_ssh_heartbeat(_tool_attr(tool, "connection_config", {}) or {}, _tool_attr(tool, "tool_type", ""))
+                        }
+                        next_due = {tid: next_due.get(tid, now) for tid in remote_tools_by_id}
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.warning("Background remote tool refresh failed", exc_info=True)
+                    last_refresh = time.monotonic()
+                in_flight = {tid: task for tid, task in in_flight.items() if not task.done()}
+                now = time.monotonic()
+                due_tools = [tid for tid in remote_tools_by_id if tid not in in_flight and next_due[tid] <= now]
+                priority_boost = self.interval_seconds * 1.5
+                due_tools.sort(key=lambda tid: (next_due[tid] - (priority_boost if self.is_tool_healthy(tid) else 0.0), next_due[tid]))
+                while due_tools and len(in_flight) < TOOL_HEALTH_MAX_CONCURRENT_REMOTE_PROBES:
+                    tid = due_tools.pop(0)
+                    in_flight[tid] = asyncio.create_task(run_remote_tool(tid, remote_tools_by_id[tid]))
+                wakeup = last_refresh + self.interval_seconds
+                future_due = [next_due[tid] for tid in remote_tools_by_id if tid not in in_flight]
+                if future_due and len(in_flight) < TOOL_HEALTH_MAX_CONCURRENT_REMOTE_PROBES:
+                    wakeup = min(wakeup, min(future_due))
+                timeout = max(0.01, min(self.interval_seconds, wakeup - time.monotonic()))
+                if in_flight:
+                    stop_wait = asyncio.create_task(stop_event.wait())
+                    try:
+                        await asyncio.wait([stop_wait, *in_flight.values()], timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        stop_wait.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await stop_wait
+                else:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=timeout)
+        finally:
+            for task in in_flight.values():
+                task.cancel()
+            await asyncio.gather(*in_flight.values(), return_exceptions=True)
 
 
 tool_health_monitor = ToolHealthMonitor()
