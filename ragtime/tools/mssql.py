@@ -7,13 +7,21 @@ Follows the same patterns as the PostgreSQL tool for consistency.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from ragtime.core.logging import get_logger
 from ragtime.core.sql_utils import DB_TYPE_MSSQL, normalize_mssql_error_message
-from ragtime.core.ssh import SSHTunnel, ssh_tunnel_config_from_dict
+from ragtime.core.ssh import (
+    SSHTunnel,
+    WorkerAbortController,
+    prepare_bounded_tunnel_endpoint,
+    run_abortable_worker,
+    ssh_tunnel_config_from_dict,
+)
 from ragtime.tools._db_shared import (
     MAX_TOOL_TIMEOUT_SECONDS,
     create_sql_tool,
@@ -323,7 +331,11 @@ async def test_mssql_connection(
         Tuple of (success, message, details).
     """
 
+    total_timeout = float(timeout + 5)
+    abort_controller = WorkerAbortController()
+
     def do_test() -> tuple[bool, str, dict[str, Any] | None]:
+        deadline = time.monotonic() + total_timeout
         try:
             import pymssql  # type: ignore[import-untyped]
         except ImportError:
@@ -336,17 +348,16 @@ async def test_mssql_connection(
         actual_port = port
 
         try:
-            # Set up SSH tunnel if configured
-            if ssh_tunnel_config:
-                tunnel_cfg = ssh_tunnel_config_from_dict(ssh_tunnel_config, default_remote_port=1433)
-                if tunnel_cfg:
-                    tunnel = SSHTunnel(tunnel_cfg)
-                    local_port = tunnel.start()
-                    actual_host = "127.0.0.1"
-                    actual_port = local_port
-                    logger.debug(f"SSH tunnel established: localhost:{local_port} -> {tunnel_cfg.remote_host}:{tunnel_cfg.remote_port}")
-
-            conn = _mssql_connect(actual_host, actual_port, user, password, database, timeout)
+            tunnel, actual_host, actual_port, db_timeout = prepare_bounded_tunnel_endpoint(
+                host,
+                port,
+                timeout=timeout,
+                deadline=deadline,
+                abort_controller=abort_controller,
+                ssh_tunnel_config=ssh_tunnel_config,
+                default_remote_port=1433,
+            )
+            conn = _mssql_connect(actual_host, actual_port, user, password, database, db_timeout)
             cursor = conn.cursor(as_dict=False)
 
             # Get server version
@@ -405,12 +416,7 @@ async def test_mssql_connection(
                     pass
 
     try:
-        import asyncio
-
-        return await asyncio.wait_for(
-            asyncio.get_event_loop().run_in_executor(None, do_test),
-            timeout=timeout + 5,
-        )
+        return await run_abortable_worker(do_test, abort_controller, timeout=total_timeout)
     except asyncio.TimeoutError:
         return False, f"Connection timed out after {timeout} seconds", None
 

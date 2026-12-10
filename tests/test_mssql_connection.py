@@ -48,8 +48,10 @@ class _Tunnel:
     def __init__(self, config: SSHTunnelConfig) -> None:
         self.config = config
         self.stopped = False
+        self.start_kwargs: dict[str, object] = {}
 
-    def start(self) -> int:
+    def start(self, *, cancel_event: object = None, on_client_created: object = None) -> int:
+        self.start_kwargs = {"cancel_event": cancel_event, "on_client_created": on_client_created}
         return 50123
 
     def stop(self) -> None:
@@ -112,7 +114,7 @@ class MssqlConnectionTests(unittest.IsolatedAsyncioTestCase):
         }
         with (
             mock.patch.object(pymssql, "connect", side_effect=connect_driver) as connect,
-            mock.patch.object(mssql, "SSHTunnel", side_effect=create_tunnel),
+            mock.patch("ragtime.core.ssh.SSHTunnel", side_effect=create_tunnel),
         ):
             success, message, details = await mssql.test_mssql_connection(
                 host="sql.internal",
@@ -124,6 +126,8 @@ class MssqlConnectionTests(unittest.IsolatedAsyncioTestCase):
 
         connection = connections[0]
         tunnel = tunnels[0]
+        self.assertIsNotNone(tunnel.start_kwargs.get("cancel_event"))
+        self.assertIsNotNone(tunnel.start_kwargs.get("on_client_created"))
         self.assertTrue(success)
         self.assertEqual(message, "Connected to PDM successfully (via SSH tunnel)")
         self.assertEqual(

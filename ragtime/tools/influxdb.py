@@ -11,6 +11,7 @@ Follows the same runtime patterns as MSSQL/MySQL tools:
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 from langchain_core.tools import StructuredTool
@@ -21,7 +22,13 @@ from ragtime.core.sql_utils import (
     DB_TYPE_INFLUXDB,
     format_query_result,
 )
-from ragtime.core.ssh import SSHTunnel, ssh_tunnel_config_from_dict
+from ragtime.core.ssh import (
+    SSHTunnel,
+    WorkerAbortController,
+    prepare_bounded_tunnel_endpoint,
+    run_abortable_worker,
+    ssh_tunnel_config_from_dict,
+)
 from ragtime.core.tool_timeouts import resolve_effective_tool_timeout
 from ragtime.tools._query_helpers import validate_and_prepare_query
 from ragtime.tools.descriptions import format_tool_write_access_sentence
@@ -307,7 +314,11 @@ async def test_influxdb_connection(
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """Test InfluxDB connectivity and return status."""
 
+    total_timeout = float(timeout + 5)
+    abort_controller = WorkerAbortController()
+
     def do_test() -> tuple[bool, str, dict[str, Any] | None]:
+        deadline = time.monotonic() + total_timeout
         try:
             from influxdb_client import InfluxDBClient  # type: ignore[import-untyped]
         except ImportError:
@@ -317,24 +328,21 @@ async def test_influxdb_connection(
         client: Any = None
 
         try:
-            scheme = "https" if use_https else "http"
-            effective_url = _build_influxdb_url(host, port, use_https)
-
-            if ssh_tunnel_config:
-                tunnel_dict = dict(ssh_tunnel_config)
-                tunnel_dict.setdefault("host", host)
-                tunnel_dict.setdefault("port", port)
-                tunnel_cfg = ssh_tunnel_config_from_dict(tunnel_dict, default_remote_port=port)
-                if tunnel_cfg:
-                    tunnel = SSHTunnel(tunnel_cfg)
-                    local_port = tunnel.start()
-                    effective_url = f"{scheme}://127.0.0.1:{local_port}"
-
+            tunnel, actual_host, actual_port, db_timeout = prepare_bounded_tunnel_endpoint(
+                host,
+                port,
+                timeout=timeout,
+                deadline=deadline,
+                abort_controller=abort_controller,
+                ssh_tunnel_config=ssh_tunnel_config,
+                default_remote_port=port,
+            )
+            effective_url = _build_influxdb_url(actual_host, actual_port, use_https)
             client = InfluxDBClient(
                 url=effective_url,
                 token=token,
                 org=org or "",
-                timeout=timeout * 1000 if timeout > 0 else 0,
+                timeout=db_timeout * 1000 if timeout > 0 else 0,
             )
 
             # Step 1: confirm server is reachable (no auth required)
@@ -415,9 +423,6 @@ async def test_influxdb_connection(
                     pass
 
     try:
-        return await asyncio.wait_for(
-            asyncio.get_event_loop().run_in_executor(None, do_test),
-            timeout=timeout + 5,
-        )
+        return await run_abortable_worker(do_test, abort_controller, timeout=total_timeout)
     except asyncio.TimeoutError:
         return False, f"Connection timed out after {timeout} seconds", None
