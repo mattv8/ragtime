@@ -245,7 +245,7 @@ async def _handle_tool_health_change(result: ToolHealthCheckResult) -> None:
         len(result.changed_tool_ids),
     )
     invalidate_settings_cache()
-    await rag.initialize()
+    await rag.refresh_tools()
     notify_tools_changed()
 
 

@@ -4880,7 +4880,7 @@ async def test_saved_tool_connection(tool_id: str, _user: User = Depends(require
     )
     if result.success or health_result.changed_tool_ids:
         invalidate_settings_cache()
-        await rag.initialize()
+        await rag.refresh_tools()
         notify_tools_changed()
 
     return result
