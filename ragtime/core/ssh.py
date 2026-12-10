@@ -7,11 +7,18 @@ Supports:
 - Key + passphrase authentication
 """
 
+import asyncio
 import base64
+import contextlib
+import errno
+import hashlib
 import importlib
 import io
+import ipaddress
+import math
 import os as _os
 import re
+import selectors
 import shlex
 import shutil
 import socket
@@ -20,12 +27,12 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path as _Path
 from pathlib import PurePosixPath
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Literal, Optional, TypeVar
 
 import paramiko
 
@@ -172,20 +179,22 @@ class _RagtimeTransport(paramiko.Transport):
         self.logger.log(level, msg, *args)
 
 
-def _load_private_key(
-    key_content: Optional[str] = None,
-    key_path: Optional[str] = None,
-    passphrase: Optional[str] = None,
-) -> paramiko.PKey:
-    """Load a private key from content or file path."""
-    if key_content:
-        key_data = key_content
-    elif key_path:
-        with open(key_path, "r") as f:
-            key_data = f.read()
-    else:
-        raise ValueError("Either key_content or key_path must be provided")
+_PRIVATE_KEY_CACHE_MAX_ENTRIES = 64
+_private_key_cache: OrderedDict[tuple[str, str], paramiko.PKey] = OrderedDict()
+_private_key_cache_lock = threading.Lock()
 
+
+def _clear_private_key_cache() -> None:
+    with _private_key_cache_lock:
+        _private_key_cache.clear()
+
+
+def _build_private_key_cache_key(key_data: str, passphrase: Optional[str]) -> tuple[str, str]:
+    passphrase_digest = hashlib.sha256(passphrase.encode("utf-8")).hexdigest() if passphrase else ""
+    return hashlib.sha256(key_data.encode("utf-8")).hexdigest(), passphrase_digest
+
+
+def _parse_private_key_data(key_data: str, passphrase: Optional[str]) -> paramiko.PKey:
     key_file = io.StringIO(key_data)
     passphrase_bytes = passphrase.encode() if passphrase else None
     key_classes: tuple[Any, ...] = (
@@ -203,6 +212,38 @@ def _load_private_key(
         except Exception as e:
             last_error = e
     raise ValueError(f"Failed to load private key: {last_error}")
+
+
+def _load_private_key(
+    key_content: Optional[str] = None,
+    key_path: Optional[str] = None,
+    passphrase: Optional[str] = None,
+) -> paramiko.PKey:
+    """Load a private key from content or file path."""
+    if key_content:
+        key_data = key_content
+    elif key_path:
+        with open(key_path, "r") as f:
+            key_data = f.read()
+    else:
+        raise ValueError("Either key_content or key_path must be provided")
+
+    cache_key = _build_private_key_cache_key(key_data, passphrase)
+    with _private_key_cache_lock:
+        if cache_key in _private_key_cache:
+            _private_key_cache.move_to_end(cache_key)
+            return _private_key_cache[cache_key]
+
+    parsed_key = _parse_private_key_data(key_data, passphrase)
+
+    with _private_key_cache_lock:
+        if cache_key in _private_key_cache:
+            _private_key_cache.move_to_end(cache_key)
+            return _private_key_cache[cache_key]
+        _private_key_cache[cache_key] = parsed_key
+        while len(_private_key_cache) > _PRIVATE_KEY_CACHE_MAX_ENTRIES:
+            _private_key_cache.popitem(last=False)
+        return parsed_key
 
 
 def _build_connect_kwargs(config: SSHConfig) -> dict:
@@ -274,23 +315,238 @@ def _configure_host_key_policy(client: paramiko.SSHClient, config: SSHConfig, ho
     client.set_missing_host_key_policy(paramiko.RejectPolicy())
 
 
+_SSH_CONNECT_POLL_SLICE_SECONDS = 0.05
+
+
+_WorkerResultT = TypeVar("_WorkerResultT")
+
+
+class WorkerAbortController:
+    """Thread-safe abort coordinator for blocking executor heartbeat workers."""
+
+    def __init__(self) -> None:
+        self.cancel_event = threading.Event()
+        self._lock = threading.Lock()
+        self._callbacks: list[Callable[[], None]] = []
+        self._cancelled = False
+
+    def register(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            if not self._cancelled:
+                self._callbacks.append(callback)
+                return
+        with contextlib.suppress(Exception):
+            callback()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            self.cancel_event.set()
+            callbacks = list(self._callbacks)
+            self._callbacks.clear()
+        for callback in callbacks:
+            with contextlib.suppress(Exception):
+                callback()
+
+
+async def run_abortable_worker(
+    worker: Callable[[], _WorkerResultT],
+    abort_controller: WorkerAbortController,
+    *,
+    timeout: Optional[float] = None,
+) -> _WorkerResultT:
+    """Run a sync worker in the executor and drain it before exiting on timeout/cancel."""
+    loop = asyncio.get_running_loop()
+    worker_future = loop.run_in_executor(None, worker)
+
+    async def drain_worker() -> None:
+        while not worker_future.done():
+            try:
+                await asyncio.shield(worker_future)
+            except asyncio.CancelledError:
+                abort_controller.cancel()
+            except Exception:
+                break
+        if worker_future.done() and not worker_future.cancelled():
+            worker_future.exception()
+
+    try:
+        if timeout is not None:
+            return await asyncio.wait_for(asyncio.shield(worker_future), timeout=timeout)
+        return await asyncio.shield(worker_future)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        abort_controller.cancel()
+        await drain_worker()
+        raise
+
+
+@dataclass
+class _InFlightDnsLookup:
+    done: threading.Event
+    result: list[Any]
+    error: Optional[Exception] = None
+
+
+_DNS_RESOLVER_MAX_WORKERS = 8
+_dns_resolver_lock = threading.Lock()
+_dns_resolver_cond = threading.Condition(_dns_resolver_lock)
+_dns_resolver_active: int = 0
+_dns_resolver_in_flight: dict[tuple[str, int], _InFlightDnsLookup] = {}
+
+
+def _check_ssh_connect_abort(deadline: Optional[float], cancel_event: Optional[threading.Event], phase: str) -> Optional[float]:
+    if cancel_event is not None and cancel_event.is_set():
+        raise TimeoutError(f"SSH {phase} cancelled")
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout(f"SSH {phase} timed out")
+        return remaining
+    return None
+
+
+def _resolve_host_addresses_cancellable(host: str, port: int, *, deadline: Optional[float], cancel_event: Optional[threading.Event]) -> list[Any]:
+    _check_ssh_connect_abort(deadline, cancel_event, "DNS resolution")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return [(socket.AF_INET6 if ip_obj.version == 6 else socket.AF_INET, socket.SOCK_STREAM, 0, "", (host, port))]
+
+    global _dns_resolver_active
+    key = (host, port)
+    entry: _InFlightDnsLookup
+    with _dns_resolver_cond:
+        while True:
+            existing = _dns_resolver_in_flight.get(key)
+            if existing is not None:
+                entry = existing
+                break
+            if _dns_resolver_active < _DNS_RESOLVER_MAX_WORKERS:
+                new_entry = _InFlightDnsLookup(done=threading.Event(), result=[])
+                _dns_resolver_in_flight[key] = new_entry
+                _dns_resolver_active += 1
+                entry = new_entry
+
+                def resolve() -> None:
+                    global _dns_resolver_active
+                    try:
+                        new_entry.result = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+                    except Exception as exc:
+                        new_entry.error = exc
+                    finally:
+                        with _dns_resolver_cond:
+                            if _dns_resolver_in_flight.get(key) is new_entry:
+                                _dns_resolver_in_flight.pop(key)
+                            _dns_resolver_active -= 1
+                            new_entry.done.set()
+                            _dns_resolver_cond.notify_all()
+
+                try:
+                    threading.Thread(target=resolve, name="ragtime-dns", daemon=True).start()
+                except BaseException:
+                    if _dns_resolver_in_flight.get(key) is new_entry:
+                        _dns_resolver_in_flight.pop(key)
+                    _dns_resolver_active -= 1
+                    new_entry.done.set()
+                    _dns_resolver_cond.notify_all()
+                    raise
+                break
+            remaining = _check_ssh_connect_abort(deadline, cancel_event, "DNS resolution")
+            wait_slice = min(remaining, _SSH_CONNECT_POLL_SLICE_SECONDS) if remaining is not None else _SSH_CONNECT_POLL_SLICE_SECONDS
+            _dns_resolver_cond.wait(timeout=max(0.001, wait_slice))
+
+    while True:
+        remaining = _check_ssh_connect_abort(deadline, cancel_event, "DNS resolution")
+        wait_slice = min(remaining, _SSH_CONNECT_POLL_SLICE_SECONDS) if remaining is not None else _SSH_CONNECT_POLL_SLICE_SECONDS
+        if entry.done.wait(timeout=max(0.001, wait_slice)):
+            break
+    _check_ssh_connect_abort(deadline, cancel_event, "DNS resolution")
+    if entry.error is not None:
+        raise entry.error
+    return list(entry.result)
+
+
+def _open_cancellable_tcp_socket(host: str, port: int, *, deadline: Optional[float], cancel_event: Optional[threading.Event]) -> socket.socket:
+    addresses = _resolve_host_addresses_cancellable(host, port, deadline=deadline, cancel_event=cancel_event)
+    last_error: Optional[BaseException] = None
+    for family, socktype, proto, _canon, sockaddr in addresses:
+        _check_ssh_connect_abort(deadline, cancel_event, "TCP connection")
+        sock: Optional[socket.socket] = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            sock.setblocking(False)
+            err = sock.connect_ex(sockaddr)
+            if err in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EAGAIN):
+                with selectors.DefaultSelector() as selector:
+                    selector.register(sock.fileno(), selectors.EVENT_WRITE)
+                    while True:
+                        remaining = _check_ssh_connect_abort(deadline, cancel_event, "TCP connection")
+                        wait_slice = min(remaining, _SSH_CONNECT_POLL_SLICE_SECONDS) if remaining is not None else _SSH_CONNECT_POLL_SLICE_SECONDS
+                        if selector.select(max(0.001, wait_slice)):
+                            so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                            if so_err:
+                                raise OSError(so_err, _os.strerror(so_err))
+                            break
+            elif err:
+                raise OSError(err, _os.strerror(err))
+            remaining = _check_ssh_connect_abort(deadline, cancel_event, "TCP connection")
+            sock.setblocking(True)
+            if remaining is not None:
+                sock.settimeout(max(0.1, remaining))
+            return sock
+        except (TimeoutError, socket.timeout):
+            if sock is not None:
+                sock.close()
+            raise
+        except OSError as exc:
+            if sock is not None:
+                sock.close()
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise OSError(f"Unable to connect to {host}:{port}")
+
+
 def _create_ssh_client(
     config: SSHConfig,
     *,
     on_client_created: Callable[[paramiko.SSHClient], None] | None = None,
     tcp_connect_timeout: float | None = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> paramiko.SSHClient:
     """Create and connect an SSH client."""
     host, port = _resolve_connection_endpoint(config)
     client = paramiko.SSHClient()
     _configure_host_key_policy(client, config, host, port)
+    internal_cancel = threading.Event()
+    pre_sock: Optional[socket.socket] = None
+    orig_close = client.close
+
+    class CombinedCancel(threading.Event):
+        def is_set(self) -> bool:
+            return internal_cancel.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    effective_cancel = CombinedCancel()
+
+    def close_with_abort() -> None:
+        internal_cancel.set()
+        if pre_sock is not None:
+            try:
+                pre_sock.close()
+            except Exception:
+                pass
+        orig_close()
+
+    setattr(client, "close", close_with_abort)
     if on_client_created is not None:
         on_client_created(client)
     connection_deadline_timer = None
     connection_deadline = None
     if config.total_timeout is not None and config.total_timeout > 0:
         connection_deadline = time.monotonic() + config.total_timeout
-        connection_deadline_timer = threading.Timer(config.total_timeout, client.close)
+        connection_deadline_timer = threading.Timer(config.total_timeout, close_with_abort)
         connection_deadline_timer.daemon = True
         connection_deadline_timer.start()
     logger.debug(f"SSH connecting to {config.user}@{host}:{port} using {config.auth_method.value}")
@@ -300,6 +556,16 @@ def _create_ssh_client(
         connect_kwargs["port"] = port
         if tcp_connect_timeout is not None:
             connect_kwargs["timeout"] = tcp_connect_timeout
+        if cancel_event is not None or connection_deadline is not None:
+            tcp_timeout = tcp_connect_timeout if tcp_connect_timeout is not None else (config.timeout if config.timeout > 0 else 30)
+            pre_deadline = time.monotonic() + tcp_timeout
+            if connection_deadline is not None:
+                pre_deadline = min(pre_deadline, connection_deadline)
+            pre_sock = _open_cancellable_tcp_socket(host, port, deadline=pre_deadline, cancel_event=effective_cancel)
+            connect_kwargs["sock"] = pre_sock
+        remaining_pre = _check_ssh_connect_abort(connection_deadline, effective_cancel, "connection")
+        if pre_sock is not None and remaining_pre is not None:
+            pre_sock.settimeout(max(0.1, remaining_pre))
         if connection_deadline is not None:
             remaining = connection_deadline - time.monotonic()
             if remaining <= 0:
@@ -309,7 +575,7 @@ def _create_ssh_client(
         client.connect(**connect_kwargs)
     except Exception:
         try:
-            client.close()
+            close_with_abort()
         except Exception:
             pass
         raise
@@ -539,6 +805,9 @@ def execute_ssh_command(
     config: SSHConfig,
     command: str,
     input_data: Optional[str] = None,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    on_client_created: Optional[Callable[[paramiko.SSHClient], None]] = None,
 ) -> SSHResult:
     """
     Execute a command over SSH.
@@ -562,6 +831,8 @@ def execute_ssh_command(
         return deadline - time.monotonic()
 
     def check_deadline() -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TimeoutError("SSH command cancelled")
         if deadline is not None and time.monotonic() >= deadline:
             raise socket.timeout("SSH total deadline expired")
 
@@ -573,8 +844,15 @@ def execute_ssh_command(
         return min(float(config.timeout), remaining) if config.timeout > 0 else remaining
 
     try:
+        check_deadline()
         connection_config = replace(config, timeout=bounded_timeout(), total_timeout=remaining_timeout()) if deadline is not None else config
-        client = _create_ssh_client(connection_config)
+        create_kwargs: dict[str, Any] = {}
+        if cancel_event is not None:
+            create_kwargs["cancel_event"] = cancel_event
+        if on_client_created is not None:
+            create_kwargs["on_client_created"] = on_client_created
+        client = _create_ssh_client(connection_config, **create_kwargs)
+        check_deadline()
 
         command_config = replace(config, timeout=bounded_timeout()) if deadline is not None else config
         if deadline is not None:
@@ -616,6 +894,9 @@ def execute_ssh_command(
         timed_out = False
 
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                channel.close()
+                return _error_result("SSH command cancelled")
             # check timeout
             timeout_reached = deadline is not None and time.monotonic() >= deadline
             timeout_reached = bool(timeout_reached or (deadline is None and command_config.timeout and time.time() - start_time > command_config.timeout))
@@ -675,6 +956,8 @@ def execute_ssh_command(
         logger.error(f"SSH authentication failed: {e}")
         return _error_result(f"SSH authentication failed: {e}")
     except socket.timeout:
+        if cancel_event is not None and cancel_event.is_set():
+            return _error_result("SSH command cancelled")
         logger.error(f"SSH connection timed out after {config.timeout}s")
         return _error_result(f"SSH connection timed out after {config.timeout}s")
     except socket.error as e:
@@ -690,13 +973,23 @@ def execute_ssh_command(
             client.close()
 
 
-def test_ssh_connection(config: SSHConfig) -> SSHResult:
+def test_ssh_connection(
+    config: SSHConfig,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    on_client_created: Optional[Callable[[paramiko.SSHClient], None]] = None,
+) -> SSHResult:
     """
     Test SSH connection with a simple command.
 
     Returns SSHResult with connection test output.
     """
-    return execute_ssh_command(config, "echo 'SSH connection successful'")
+    exec_kwargs: dict[str, Any] = {}
+    if cancel_event is not None:
+        exec_kwargs["cancel_event"] = cancel_event
+    if on_client_created is not None:
+        exec_kwargs["on_client_created"] = on_client_created
+    return execute_ssh_command(config, "echo 'SSH connection successful'", **exec_kwargs)
 
 
 def expand_env_vars_via_ssh(config: SSHConfig, command: str) -> tuple[str, str | None]:
@@ -791,6 +1084,7 @@ class SSHTunnelConfig:
     local_port: int = 0  # 0 = auto-assign
 
     timeout: int = 30
+    total_timeout: Optional[float] = None
 
     def to_ssh_config(self) -> SSHConfig:
         """Convert to SSHConfig for connection."""
@@ -803,6 +1097,7 @@ class SSHTunnelConfig:
             key_content=self.ssh_key_content,
             key_passphrase=self.ssh_key_passphrase,
             timeout=self.timeout,
+            total_timeout=self.total_timeout,
         )
 
     def validate(self) -> None:
@@ -854,37 +1149,56 @@ class SSHTunnel:
         """Get the local bind address tuple."""
         return ("127.0.0.1", self._local_port)
 
-    def start(self) -> int:
+    def start(
+        self,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        on_client_created: Optional[Callable[[paramiko.SSHClient], None]] = None,
+    ) -> int:
         """
         Start the SSH tunnel.
 
         Returns:
             The local port number to connect to.
         """
-        self.config.validate()
-        ssh_config = self.config.to_ssh_config()
-        self._client = _create_ssh_client(ssh_config)
-        self._transport = self._client.get_transport()
-        if self._transport is None:
-            raise RuntimeError("SSH transport is not available")
+        try:
+            self.config.validate()
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError("SSH tunnel startup cancelled")
 
-        # Create local server socket
-        self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._server_socket.bind(("127.0.0.1", self.config.local_port))
-        self._server_socket.listen(5)
-        self._server_socket.settimeout(1.0)  # For clean shutdown
+            def _handle_client_created(client: paramiko.SSHClient) -> None:
+                self._client = client
+                if on_client_created is not None:
+                    on_client_created(client)
 
-        self._local_port = self._server_socket.getsockname()[1]
-        self._running = True
+            ssh_config = self.config.to_ssh_config()
+            self._client = _create_ssh_client(ssh_config, on_client_created=_handle_client_created, cancel_event=cancel_event)
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError("SSH tunnel startup cancelled")
+            self._transport = self._client.get_transport()
+            if self._transport is None:
+                raise RuntimeError("SSH transport is not available")
 
-        # Start forwarding thread
-        self._forward_thread = threading.Thread(target=self._forward_loop, daemon=True)
-        self._forward_thread.start()
+            # Create local server socket
+            self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._server_socket.bind(("127.0.0.1", self.config.local_port))
+            self._server_socket.listen(5)
+            self._server_socket.settimeout(1.0)  # For clean shutdown
 
-        logger.info(f"SSH tunnel started: localhost:{self._local_port} -> {self.config.remote_host}:{self.config.remote_port} via {self.config.ssh_host}")
+            self._local_port = self._server_socket.getsockname()[1]
+            self._running = True
 
-        return self._local_port
+            # Start forwarding thread
+            self._forward_thread = threading.Thread(target=self._forward_loop, daemon=True)
+            self._forward_thread.start()
+
+            logger.info(f"SSH tunnel started: localhost:{self._local_port} -> {self.config.remote_host}:{self.config.remote_port} via {self.config.ssh_host}")
+
+            return self._local_port
+        except Exception:
+            self.stop()
+            raise
 
     def _forward_loop(self) -> None:
         """Accept connections and forward them through SSH."""
@@ -1003,6 +1317,72 @@ class SSHTunnel:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         """Context manager exit."""
         self.stop()
+
+
+def start_bounded_ssh_tunnel(
+    tunnel_cfg: SSHTunnelConfig,
+    *,
+    deadline: float,
+    abort_controller: WorkerAbortController,
+) -> tuple[SSHTunnel, int]:
+    """Start an SSH tunnel within a shared deadline and abort controller."""
+    if abort_controller.cancel_event.is_set():
+        raise TimeoutError("SSH tunnel startup cancelled")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("SSH tunnel startup timed out")
+    bounded_timeout = max(0.1, remaining)
+    tunnel_cfg.timeout = max(1, min(tunnel_cfg.timeout, math.ceil(bounded_timeout)))
+    tunnel_cfg.total_timeout = bounded_timeout
+    tunnel = SSHTunnel(tunnel_cfg)
+    local_port = tunnel.start(
+        cancel_event=abort_controller.cancel_event,
+        on_client_created=lambda client: abort_controller.register(client.close),
+    )
+    return tunnel, int(local_port)
+
+
+def prepare_bounded_tunnel_endpoint(
+    host: str,
+    port: int,
+    *,
+    timeout: int,
+    deadline: float,
+    abort_controller: WorkerAbortController,
+    ssh_tunnel_config: Optional[dict[str, Any]],
+    default_remote_port: int,
+) -> tuple[Optional[SSHTunnel], str, int, int]:
+    """Start an optional bounded SSH tunnel and compute remaining DB connect timeout."""
+    tunnel: Optional[SSHTunnel] = None
+    actual_host = host
+    actual_port = port
+    try:
+        if ssh_tunnel_config:
+            tunnel_dict = dict(ssh_tunnel_config)
+            tunnel_dict.setdefault("host", host)
+            tunnel_dict.setdefault("port", port)
+            tunnel_cfg = ssh_tunnel_config_from_dict(tunnel_dict, default_remote_port=default_remote_port)
+            if tunnel_cfg:
+                tunnel, local_port = start_bounded_ssh_tunnel(
+                    tunnel_cfg,
+                    deadline=deadline,
+                    abort_controller=abort_controller,
+                )
+                actual_host = "127.0.0.1"
+                actual_port = local_port
+                logger.debug(f"SSH tunnel established: localhost:{local_port} -> {tunnel_cfg.remote_host}:{tunnel_cfg.remote_port}")
+        if abort_controller.cancel_event.is_set():
+            raise TimeoutError("Connection test cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Connection test timed out")
+        db_timeout = max(1, min(timeout, math.ceil(remaining)))
+        return tunnel, actual_host, actual_port, db_timeout
+    except BaseException:
+        if tunnel is not None:
+            with contextlib.suppress(Exception):
+                tunnel.stop()
+        raise
 
 
 # =============================================================================

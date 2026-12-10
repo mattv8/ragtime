@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import shlex
-from typing import Any
+import threading
+from typing import Any, Callable
 
 from ragtime.core.ssh import SSHConfig, SSHResult, execute_ssh_command
 
@@ -94,9 +95,17 @@ def execute_docker_command_on_remote_host(
     ssh_config: SSHConfig,
     command: list[str],
     input_data: str | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+    on_client_created: Callable[[Any], None] | None = None,
 ) -> SSHResult:
     """Execute a Docker CLI command on a remote host over SSH."""
     docker_command = _build_heredoc_command(command, input_data) if input_data is not None else shlex.join(command)
-    result = execute_ssh_command(ssh_config, _wrap_with_output_markers(docker_command))
+    exec_kwargs: dict[str, Any] = {}
+    if cancel_event is not None:
+        exec_kwargs["cancel_event"] = cancel_event
+    if on_client_created is not None:
+        exec_kwargs["on_client_created"] = on_client_created
+    result = execute_ssh_command(ssh_config, _wrap_with_output_markers(docker_command), **exec_kwargs)
     result.stdout = _extract_marked_stdout(result.stdout)
     return result
