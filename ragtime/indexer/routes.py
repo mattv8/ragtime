@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Corou
 from urllib.parse import urlsplit
 
 import httpx
+import psycopg2  # type: ignore[import-untyped]
 from fastapi import (
     APIRouter,
     Body,
@@ -54,6 +55,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from prisma import Json, Prisma
 from prisma.enums import WorkspaceRole
+from psycopg2 import extensions as pg_extensions  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from ragtime.chat_runtime.payloads import (
@@ -4972,8 +4974,6 @@ _POSTGRES_HEARTBEAT_POLL_SLICE_SECONDS = 0.1
 
 
 def _wait_psycopg2_async(conn: Any, deadline: float, cancel_event: Optional[threading.Event] = None) -> None:
-    from psycopg2 import extensions as pg_extensions  # type: ignore[import-untyped]
-
     while True:
         if cancel_event is not None and cancel_event.is_set():
             raise TimeoutError("PostgreSQL heartbeat cancelled")
@@ -5031,8 +5031,6 @@ def _heartbeat_postgres_direct_sync(
     timeout_seconds: float = _POSTGRES_HEARTBEAT_TIMEOUT_SECONDS,
     abort_controller: Optional[WorkerAbortController] = None,
 ) -> ToolTestResponse:
-    import psycopg2  # type: ignore[import-untyped]
-
     tunnel: Optional["SSHTunnel"] = None
     conn = None
     try:

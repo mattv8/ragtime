@@ -10,7 +10,7 @@ import psycopg2
 import pytest
 
 from ragtime.core.docker_ssh import docker_ssh_config_from_dict, execute_docker_command_on_remote_host
-from ragtime.core.ssh import SSHConfig, SSHResult
+from ragtime.core.ssh import SSHConfig, SSHResult, WorkerAbortController
 from ragtime.indexer.routes import (
     _POSTGRES_HEARTBEAT_TUNNEL_TIMEOUT_SECONDS,
     DockerDiscoverRequest,
@@ -18,13 +18,17 @@ from ragtime.indexer.routes import (
     _discover_remote_docker_resources,
     _heartbeat_mysql,
     _heartbeat_odoo,
+    _heartbeat_pdm,
     _heartbeat_postgres,
     _heartbeat_postgres_direct_sync,
     _heartbeat_ssh,
+    _run_remote_docker_command,
     _test_odoo_docker_connection,
     _test_postgres_connection,
+    _wait_psycopg2_async,
 )
-from ragtime.indexer.tool_health import get_heartbeat_timeout_seconds
+from ragtime.indexer.tool_health import ToolHealthMonitor, get_heartbeat_timeout_seconds
+from ragtime.tools import mysql as mysql_tool
 from ragtime.tools.odoo_shell import ODOO_OUTPUT_BEGIN_MARKER, ODOO_OUTPUT_END_MARKER, filter_odoo_output
 
 
@@ -387,8 +391,6 @@ async def test_postgres_caller_timeout_cancels_worker_and_closes_resources(monke
 
 @pytest.mark.anyio
 async def test_postgres_repeated_cancellation_drains_worker(monkeypatch) -> None:
-    from ragtime.core.ssh import WorkerAbortController
-
     worker_entered = threading.Event()
     release_worker = threading.Event()
     worker_exited = threading.Event()
@@ -479,8 +481,6 @@ async def test_postgres_tunnel_startup_timeout_aborts_and_drains_worker(monkeypa
 
 
 def test_postgres_waits_for_readiness_before_polling_again() -> None:
-    from ragtime.indexer.routes import _wait_psycopg2_async
-
     reader, writer = socket.socketpair()
     with reader, writer:
         conn = Mock()
@@ -564,8 +564,6 @@ def test_postgres_healthy_primary_skips_backup_dns_lookup(monkeypatch) -> None:
 
 
 def test_postgres_rejects_poll_ok_after_deadline() -> None:
-    from ragtime.indexer.routes import _wait_psycopg2_async
-
     def slow_poll() -> int:
         time.sleep(0.02)
         return psycopg2.extensions.POLL_OK
@@ -604,8 +602,6 @@ async def test_postgres_stalled_dns_does_not_block_event_loop(monkeypatch) -> No
 
 @pytest.mark.anyio
 async def test_pdm_tunnel_cancellation_drains_worker(monkeypatch) -> None:
-    from ragtime.indexer.routes import _heartbeat_pdm
-
     entered = threading.Event()
     release = threading.Event()
     exited = threading.Event()
@@ -636,8 +632,6 @@ async def test_pdm_tunnel_cancellation_drains_worker(monkeypatch) -> None:
 
 @pytest.mark.anyio
 async def test_remote_docker_timeout_cancels_and_drains(monkeypatch) -> None:
-    from ragtime.indexer.routes import _run_remote_docker_command
-
     entered = threading.Event()
     release = threading.Event()
     client = Mock()
@@ -667,8 +661,6 @@ async def test_remote_docker_timeout_cancels_and_drains(monkeypatch) -> None:
 
 @pytest.mark.anyio
 async def test_monitor_holds_ssh_slots_until_workers_drain(monkeypatch) -> None:
-    from ragtime.indexer.tool_health import ToolHealthMonitor
-
     release = threading.Event()
     three_entered = threading.Event()
     lock = threading.Lock()
@@ -713,8 +705,6 @@ async def test_monitor_holds_ssh_slots_until_workers_drain(monkeypatch) -> None:
 
 @pytest.mark.anyio
 async def test_monitor_holds_tunneled_mssql_slots_until_workers_drain(monkeypatch) -> None:
-    from ragtime.indexer.tool_health import ToolHealthMonitor
-
     release = threading.Event()
     three_entered = threading.Event()
     lock = threading.Lock()
@@ -779,8 +769,6 @@ async def test_monitor_holds_tunneled_mssql_slots_until_workers_drain(monkeypatc
 @pytest.mark.parametrize("cancel", [True, False])
 @pytest.mark.anyio
 async def test_mysql_container_stops_launching_commands_after_cancel_or_deadline(monkeypatch, cancel: bool) -> None:
-    from ragtime.tools.mysql import test_mysql_connection
-
     started = threading.Event()
     killed = threading.Event()
     launched: list[list[str]] = []
@@ -813,14 +801,14 @@ async def test_mysql_container_stops_launching_commands_after_cancel_or_deadline
 
     monkeypatch.setattr("ragtime.tools.mysql.subprocess.Popen", FakePopen)
     if cancel:
-        task = asyncio.create_task(test_mysql_connection(container="mysql-prod", timeout=10))
+        task = asyncio.create_task(mysql_tool.test_mysql_connection(container="mysql-prod", timeout=10))
         assert await asyncio.to_thread(started.wait, 1)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 1)
     else:
         success, message, details = await asyncio.wait_for(
-            test_mysql_connection(container="mysql-prod", timeout=cast(int, 0.08)),
+            mysql_tool.test_mysql_connection(container="mysql-prod", timeout=cast(int, 0.08)),
             1,
         )
         assert not success
