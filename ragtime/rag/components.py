@@ -2726,6 +2726,7 @@ class RAGComponents:
         self._index_details: dict[str, dict] = {}  # name -> {status, size_mb, chunk_count, load_time, error}
         self._loading_index: Optional[str] = None  # Currently loading index name
         self._faiss_loading_task: Optional[asyncio.Task] = None  # prevent GC
+        self._faiss_reload_requested: bool = False
         self._ollama_warmup_task: Optional[asyncio.Task] = None  # prevent GC
         # Token optimization settings
         self._scratchpad_window_size: int = DEFAULT_SCRATCHPAD_WINDOW_SIZE  # Default, updated from settings
@@ -3543,7 +3544,25 @@ class RAGComponents:
         Use this instead of full initialize() when only tool/index changes
         need to be reflected without reloading all indexes from disk.
         """
-        await self._create_agent()
+        async with self._init_lock:
+            await self._create_agent()
+
+    async def refresh_tools(self) -> None:
+        """Refresh runtime tool configs and rebuild agents without reloading FAISS indexes.
+
+        Wait for core initialization if it is in progress, but do not start it.
+        """
+        async with self._init_lock:
+            if not self._core_ready:
+                logger.debug("Skipping RAG tool refresh because core is not initialized yet")
+                return
+
+            self._app_settings = await get_app_settings()
+            self._tool_configs = await get_tool_configs()
+            self._request_prompt_cache.clear()
+            self._refresh_system_prompts()
+            await self._create_agent()
+            logger.info("Refreshed RAG runtime tools without reloading FAISS indexes")
 
     async def initialize(self):
         """Initialize all RAG components.
@@ -3610,6 +3629,15 @@ class RAGComponents:
         self._schedule_ollama_warmup()
 
         # Start background FAISS loading — hold strong reference to prevent GC
+        self._schedule_faiss_index_load()
+
+    def _schedule_faiss_index_load(self) -> None:
+        """Start background FAISS loading or coalesce into an active load task."""
+        if self._faiss_loading_task is not None and not self._faiss_loading_task.done():
+            self._faiss_reload_requested = True
+            logger.info("FAISS background index load already in progress; coalescing reload request")
+            return
+        self._faiss_reload_requested = False
         self._faiss_loading_task = asyncio.create_task(self._load_faiss_indexes_background())
 
     async def _load_faiss_indexes_background(self):
@@ -3619,38 +3647,51 @@ class RAGComponents:
         the API. Supports both parallel loading (faster, higher peak RAM) and
         sequential loading (slower, lower peak RAM - loads smallest first).
         """
-        start_time = time.time()
-
         if not self._embedding_model:
             logger.warning("No embedding model available for FAISS loading")
             self._indexes_ready = True
             return
 
+        self._indexes_loading = True
+        self._indexes_ready = False
         try:
-            self._indexes_loading = True
-            app_settings = self._app_settings or {}
-            sequential = app_settings.get("sequential_index_loading", False)
-            if sequential:
-                await self._load_faiss_indexes_sequential(self._embedding_model)
-            else:
-                await self._load_faiss_indexes_parallel(self._embedding_model)
-        except Exception as e:
-            logger.error(f"Error in background FAISS loading: {e}")
+            while True:
+                self._faiss_reload_requested = False
+                start_time = time.time()
+
+                if not self._embedding_model:
+                    logger.warning("No embedding model available for FAISS loading")
+                    return
+
+                try:
+                    app_settings = self._app_settings or {}
+                    sequential = app_settings.get("sequential_index_loading", False)
+                    if sequential:
+                        await self._load_faiss_indexes_sequential(self._embedding_model)
+                    else:
+                        await self._load_faiss_indexes_parallel(self._embedding_model)
+                except Exception as e:
+                    logger.error(f"Error in background FAISS loading: {e}")
+
+                # Rebuild agent with updated retrievers
+                try:
+                    async with self._init_lock:
+                        await self._create_agent()
+                except Exception as e:
+                    logger.error(f"Failed to rebuild agent after index loading: {e}")
+
+                elapsed = time.time() - start_time
+                logger.info(f"FAISS indexes loaded in background ({elapsed:.1f}s): {len(self.retrievers)} document index(es) ready")
+
+                # Also load any FAISS-based filesystem indexes
+                await self._load_filesystem_faiss_indexes()
+
+                if not self._faiss_reload_requested:
+                    break
+                logger.info("Running coalesced FAISS background index reload")
         finally:
             self._indexes_loading = False
             self._indexes_ready = True
-
-            # Rebuild agent with updated retrievers
-            try:
-                await self._create_agent()
-            except Exception as e:
-                logger.error(f"Failed to rebuild agent after index loading: {e}")
-
-            elapsed = time.time() - start_time
-            logger.info(f"FAISS indexes loaded in background ({elapsed:.1f}s): {len(self.retrievers)} document index(es) ready")
-
-            # Also load any FAISS-based filesystem indexes
-            await self._load_filesystem_faiss_indexes()
 
     async def _load_filesystem_faiss_indexes(self):
         """Load FAISS-based filesystem indexes at startup.
@@ -5128,12 +5169,12 @@ class RAGComponents:
                 return []
 
         # Build all tool configs in parallel
-        if self._tool_configs:
-            build_tasks = [_build_single_tool(config) for config in self._tool_configs]
+        tool_configs = list(self._tool_configs or [])
+        if tool_configs:
+            build_tasks = [_build_single_tool(config) for config in tool_configs]
             results = await asyncio.gather(*build_tasks, return_exceptions=True)
 
-            for i, result in enumerate(results):
-                config = self._tool_configs[i]
+            for config, result in zip(tool_configs, results):
                 if isinstance(result, BaseException):
                     logger.warning(f"Tool '{config.get('name', '?')}' ({config.get('tool_type')}) build failed: {result}")
                 elif isinstance(result, list) and result:

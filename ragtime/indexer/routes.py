@@ -5,19 +5,24 @@ Indexer API routes.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
+import functools
 import importlib
 import io
 import json
+import math
 import os
 import posixpath
 import re
 import secrets
+import selectors
 import shlex
 import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import types
 import uuid
@@ -25,7 +30,7 @@ import zipfile
 from collections import defaultdict
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +38,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Corou
 from urllib.parse import urlsplit
 
 import httpx
+import psycopg2  # type: ignore[import-untyped]
 from fastapi import (
     APIRouter,
     Body,
@@ -49,6 +55,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from prisma import Json, Prisma
 from prisma.enums import WorkspaceRole
+from psycopg2 import extensions as pg_extensions  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from ragtime.chat_runtime.payloads import (
@@ -208,8 +215,11 @@ from ragtime.core.sql_utils import (
 from ragtime.core.ssh import (
     SSHConfig,
     SSHTunnel,
+    WorkerAbortController,
+    _resolve_host_addresses_cancellable,
     build_ssh_tunnel_config,
     execute_ssh_command,
+    run_abortable_worker,
     ssh_tunnel_config_from_dict,
     test_ssh_connection,
 )
@@ -4880,7 +4890,7 @@ async def test_saved_tool_connection(tool_id: str, _user: User = Depends(require
     )
     if result.success or health_result.changed_tool_ids:
         invalidate_settings_cache()
-        await rag.initialize()
+        await rag.refresh_tools()
         notify_tools_changed()
 
     return result
@@ -4931,16 +4941,184 @@ async def _heartbeat_http_api(config: dict) -> ToolTestResponse:
         )
 
 
-def _start_ssh_tunnel_if_enabled(config: dict, host: str, port: int) -> tuple[Optional["SSHTunnel"], str, int]:
+def _start_ssh_tunnel_if_enabled(
+    config: dict,
+    host: str,
+    port: int,
+    *,
+    total_timeout: Optional[float] = None,
+    cancel_event: Optional[threading.Event] = None,
+    on_client_created: Optional[Callable[[Any], None]] = None,
+) -> tuple[Optional["SSHTunnel"], str, int]:
     """Start SSH tunnel if enabled and return (tunnel, host, port)."""
     tunnel_cfg_dict = build_ssh_tunnel_config(config, host, port)
     if not tunnel_cfg_dict:
         return None, host, port
 
     tunnel_config = ssh_tunnel_config_from_dict(tunnel_cfg_dict, default_remote_port=port)
+    if total_timeout is not None:
+        bounded_timeout = max(0.1, total_timeout)
+        tunnel_config.timeout = max(1, min(tunnel_config.timeout, math.ceil(bounded_timeout)))
+        tunnel_config.total_timeout = bounded_timeout
     tunnel = SSHTunnel(tunnel_config)
-    tunnel.start()
+    if cancel_event is not None or on_client_created is not None:
+        tunnel.start(cancel_event=cancel_event, on_client_created=on_client_created)
+    else:
+        tunnel.start()
     return tunnel, "127.0.0.1", tunnel.local_port
+
+
+_POSTGRES_HEARTBEAT_TIMEOUT_SECONDS = 5.0
+_POSTGRES_HEARTBEAT_TUNNEL_TIMEOUT_SECONDS = 10.0
+_POSTGRES_HEARTBEAT_POLL_SLICE_SECONDS = 0.1
+
+
+def _wait_psycopg2_async(conn: Any, deadline: float, cancel_event: Optional[threading.Event] = None) -> None:
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TimeoutError("PostgreSQL heartbeat cancelled")
+        if deadline - time.monotonic() <= 0:
+            raise TimeoutError("PostgreSQL heartbeat timed out")
+        state = conn.poll()
+        if state == pg_extensions.POLL_OK:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError("PostgreSQL heartbeat cancelled")
+            if deadline - time.monotonic() <= 0:
+                raise TimeoutError("PostgreSQL heartbeat timed out")
+            return
+        if state == pg_extensions.POLL_READ:
+            events = selectors.EVENT_READ
+        elif state == pg_extensions.POLL_WRITE:
+            events = selectors.EVENT_WRITE
+        else:
+            raise RuntimeError(f"Unexpected psycopg2 poll state: {state}")
+        with selectors.DefaultSelector() as selector:
+            selector.register(conn.fileno(), events)
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TimeoutError("PostgreSQL heartbeat cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("PostgreSQL heartbeat timed out")
+                if selector.select(min(remaining, _POSTGRES_HEARTBEAT_POLL_SLICE_SECONDS)):
+                    break
+
+
+def _resolve_postgres_host_entry(
+    host_entry: str, connect_port: int, *, deadline: float, cancel_event: Optional[threading.Event]
+) -> list[tuple[str, Optional[str]]]:
+    if host_entry.startswith(("/", "@")):
+        return [(host_entry, None)]
+    addresses = _resolve_host_addresses_cancellable(host_entry, connect_port, deadline=deadline, cancel_event=cancel_event)
+    seen_ips: set[str] = set()
+    targets: list[tuple[str, Optional[str]]] = []
+    for _family, _socktype, _proto, _canon, sockaddr in addresses:
+        resolved_ip = str(sockaddr[0])
+        if resolved_ip not in seen_ips:
+            seen_ips.add(resolved_ip)
+            targets.append((host_entry, resolved_ip))
+    return targets
+
+
+def _heartbeat_postgres_direct_sync(
+    config: dict,
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    database: str,
+    *,
+    timeout_seconds: float = _POSTGRES_HEARTBEAT_TIMEOUT_SECONDS,
+    abort_controller: Optional[WorkerAbortController] = None,
+) -> ToolTestResponse:
+    tunnel: Optional["SSHTunnel"] = None
+    conn = None
+    try:
+        deadline = time.monotonic() + timeout_seconds
+        cancel_event = abort_controller.cancel_event if abort_controller is not None else None
+        if cancel_event is not None and cancel_event.is_set():
+            raise TimeoutError("PostgreSQL heartbeat cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("PostgreSQL heartbeat timed out")
+        on_client_created = (lambda client: abort_controller.register(client.close)) if abort_controller is not None else None
+        tunnel, connect_host, connect_port = _start_ssh_tunnel_if_enabled(
+            config, host, port, total_timeout=remaining, cancel_event=cancel_event, on_client_created=on_client_created
+        )
+        host_entries = [part.strip() for part in connect_host.split(",") if part.strip()]
+        if not host_entries:
+            raise ValueError("No PostgreSQL host configured")
+        last_error: Optional[Exception] = None
+        for host_entry in host_entries:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TimeoutError("PostgreSQL heartbeat cancelled")
+            if deadline - time.monotonic() <= 0:
+                raise TimeoutError("PostgreSQL heartbeat timed out")
+            try:
+                targets = _resolve_postgres_host_entry(host_entry, connect_port, deadline=deadline, cancel_event=cancel_event)
+            except TimeoutError:
+                raise
+            except OSError as exc:
+                last_error = exc
+                continue
+            if not targets:
+                last_error = ConnectionError(f"Unable to resolve PostgreSQL host: {host_entry}")
+                continue
+            for target_host, resolved_ip in targets:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TimeoutError("PostgreSQL heartbeat cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("PostgreSQL heartbeat timed out")
+                connect_kwargs: dict[str, Any] = {
+                    "host": target_host,
+                    "port": connect_port,
+                    "connect_timeout": max(1, math.ceil(remaining)),
+                    "async_": 1,
+                }
+                if resolved_ip is not None:
+                    connect_kwargs["hostaddr"] = resolved_ip
+                if user:
+                    connect_kwargs["user"] = user
+                if password:
+                    connect_kwargs["password"] = password
+                if database:
+                    connect_kwargs["dbname"] = database
+                try:
+                    conn = psycopg2.connect(**connect_kwargs)
+                    _wait_psycopg2_async(conn, deadline, cancel_event)
+                    cursor = conn.cursor()
+                    try:
+                        cursor.execute("SELECT 1")
+                        _wait_psycopg2_async(conn, deadline, cancel_event)
+                        cursor.fetchone()
+                    finally:
+                        cursor.close()
+                    return ToolTestResponse(success=True, message="OK")
+                except (TimeoutError, asyncio.CancelledError):
+                    raise
+                except Exception as exc:
+                    if conn is not None:
+                        with contextlib.suppress(Exception):
+                            conn.close()
+                        conn = None
+                    last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise ConnectionError(f"Unable to resolve PostgreSQL host: {connect_host}")
+    except Exception as e:
+        return ToolTestResponse(success=False, message=(str(e).strip() or "PostgreSQL heartbeat failed")[:100])
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        if tunnel is not None:
+            try:
+                tunnel.stop()
+            except Exception:
+                pass
 
 
 async def _heartbeat_postgres(config: dict) -> ToolTestResponse:
@@ -4952,8 +5130,6 @@ async def _heartbeat_postgres(config: dict) -> ToolTestResponse:
     database = config.get("database", "")
     container = config.get("container", "")
     docker_ssh_config = docker_ssh_config_from_dict(config, timeout=10)
-
-    tunnel: Optional["SSHTunnel"] = None
 
     try:
         if container:
@@ -4973,23 +5149,23 @@ async def _heartbeat_postgres(config: dict) -> ToolTestResponse:
                 error = (result.stderr or result.stdout).strip()
                 return ToolTestResponse(success=False, message=(error or "Remote Docker PostgreSQL heartbeat failed")[:100])
             env = None
-        elif host:
-            tunnel, connect_host, connect_port = _start_ssh_tunnel_if_enabled(config, host, port)
-
-            cmd = [
-                "psql",
-                "-h",
-                connect_host,
-                "-p",
-                str(connect_port),
-                "-U",
-                user,
-                "-d",
-                database,
-                "-c",
-                "SELECT 1;",
-            ]
-            env = {"PGPASSWORD": password}
+        elif host or config.get("ssh_tunnel_enabled", False):
+            timeout_seconds = _POSTGRES_HEARTBEAT_TUNNEL_TIMEOUT_SECONDS if config.get("ssh_tunnel_enabled", False) else _POSTGRES_HEARTBEAT_TIMEOUT_SECONDS
+            abort_controller = WorkerAbortController()
+            return await run_abortable_worker(
+                functools.partial(
+                    _heartbeat_postgres_direct_sync,
+                    config,
+                    host or "127.0.0.1",
+                    port,
+                    user,
+                    password,
+                    database,
+                    timeout_seconds=timeout_seconds,
+                    abort_controller=abort_controller,
+                ),
+                abort_controller,
+            )
         else:
             return ToolTestResponse(success=False, message="No connection configured")
 
@@ -5002,9 +5178,6 @@ async def _heartbeat_postgres(config: dict) -> ToolTestResponse:
         )
     except Exception as e:
         return ToolTestResponse(success=False, message=str(e)[:100])
-    finally:
-        if tunnel:
-            tunnel.stop()
 
 
 async def _heartbeat_mysql(config: dict) -> ToolTestResponse:
@@ -5244,6 +5417,7 @@ async def _deep_ssh_credential_check(config: dict) -> ToolTestResponse:
         key_content=key_content if key_content else None,
         key_passphrase=key_passphrase if key_passphrase else None,
         timeout=10,  # Shorter timeout for heartbeat check
+        total_timeout=10.0,
         shell=config.get("shell", "posix"),
         host_keys=config.get("host_keys"),
         pairing_id=config.get("pairing_id"),
@@ -5251,8 +5425,13 @@ async def _deep_ssh_credential_check(config: dict) -> ToolTestResponse:
     )
 
     try:
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(None, lambda: test_ssh_connection(ssh_config))
+        abort_controller = WorkerAbortController()
+        result = await run_abortable_worker(
+            lambda: test_ssh_connection(
+                ssh_config, cancel_event=abort_controller.cancel_event, on_client_created=lambda client: abort_controller.register(client.close)
+            ),
+            abort_controller,
+        )
 
         if result.success:
             return ToolTestResponse(success=True, message="OK")
@@ -5296,11 +5475,24 @@ async def _heartbeat_ssh(config: dict) -> ToolTestResponse:
             # Return cached result
             return cached_result
 
+    check_task = asyncio.create_task(_deep_ssh_credential_check(config))
     try:
-        result = await asyncio.wait_for(_deep_ssh_credential_check(config), timeout=12.0)
+        result = await asyncio.wait_for(asyncio.shield(check_task), timeout=12.0)
         _ssh_credential_cache[cache_key] = (current_time, result)
         return result
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        check_task.cancel()
+        cancelled = isinstance(exc, asyncio.CancelledError)
+        while not check_task.done():
+            try:
+                await asyncio.shield(check_task)
+            except asyncio.CancelledError:
+                if not check_task.done():
+                    cancelled = True
+            except Exception:
+                break
+        if cancelled:
+            raise asyncio.CancelledError
         result = ToolTestResponse(success=False, message="Credential check timeout")
         _ssh_credential_cache[cache_key] = (current_time, result)
         return result
@@ -5330,6 +5522,41 @@ async def _heartbeat_filesystem(config: dict) -> ToolTestResponse:
     return await asyncio.to_thread(_check_fs)
 
 
+def _heartbeat_pdm_sync(
+    config: dict, host: str, port: int, user: str, password: str, database: str, *, timeout_seconds: float, abort_controller: WorkerAbortController
+) -> ToolTestResponse:
+    deadline = time.monotonic() + timeout_seconds
+    tunnel: Optional["SSHTunnel"] = None
+    try:
+        tunnel, connect_host, connect_port = _start_ssh_tunnel_if_enabled(
+            config,
+            host,
+            port,
+            total_timeout=max(0.0, deadline - time.monotonic()),
+            cancel_event=abort_controller.cancel_event,
+            on_client_created=lambda client: abort_controller.register(client.close),
+        )
+        remaining = deadline - time.monotonic()
+        if abort_controller.cancel_event.is_set() or remaining <= 0:
+            raise TimeoutError("PDM heartbeat timed out")
+        with mssql_connect(
+            host=connect_host,
+            port=connect_port,
+            user=user,
+            password=password,
+            database=database,
+            login_timeout=max(1, math.ceil(remaining)),
+            timeout=max(1, math.ceil(remaining)),
+            as_dict=False,
+        ) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1")
+            return ToolTestResponse(success=True, message="OK")
+    finally:
+        if tunnel:
+            tunnel.stop()
+
+
 async def _heartbeat_pdm(config: dict) -> ToolTestResponse:
     """Quick SolidWorks PDM database heartbeat check."""
 
@@ -5342,42 +5569,20 @@ async def _heartbeat_pdm(config: dict) -> ToolTestResponse:
     if not all([host, user, password, database]):
         return ToolTestResponse(success=False, message="PDM connection not configured")
 
-    tunnel: Optional["SSHTunnel"] = None
-    connect_host = host
-    connect_port = port
-
-    tunnel, connect_host, connect_port = _start_ssh_tunnel_if_enabled(config, host, port)
-
-    def check_connection() -> tuple[bool, str]:
-        try:
-            with mssql_connect(
-                host=connect_host,
-                port=connect_port,
-                user=user,
-                password=password,
-                database=database,
-                login_timeout=5,
-                timeout=5,
-                as_dict=False,
-            ) as conn:
-                cursor = conn.cursor()
-                cursor.execute("SELECT 1")
-                return True, "OK"
-        except MssqlConnectionError as e:
-            return False, str(e)[:80]
-        except Exception as e:
-            return False, str(e)[:80]
-
+    timeout_seconds = 10.0 if config.get("ssh_tunnel_enabled", False) else 6.0
+    abort_controller = WorkerAbortController()
     try:
-        success, message = await asyncio.wait_for(asyncio.to_thread(check_connection), timeout=6)
-        return ToolTestResponse(success=success, message=message)
+        return await run_abortable_worker(
+            functools.partial(
+                _heartbeat_pdm_sync, config, host, port, user, password, database, timeout_seconds=timeout_seconds, abort_controller=abort_controller
+            ),
+            abort_controller,
+            timeout=timeout_seconds,
+        )
     except asyncio.TimeoutError:
         return ToolTestResponse(success=False, message="Connection timed out")
     except Exception as e:
         return ToolTestResponse(success=False, message=str(e)[:80])
-    finally:
-        if tunnel:
-            tunnel.stop()
 
 
 async def _test_postgres_connection(config: dict) -> ToolTestResponse:
@@ -6130,9 +6335,18 @@ async def _run_remote_docker_command(
     input_data: str | None = None,
 ):
     """Run a Docker command on a remote host without blocking the event loop."""
-    loop = asyncio.get_event_loop()
-    return await asyncio.wait_for(
-        loop.run_in_executor(None, lambda: execute_docker_command_on_remote_host(ssh_config, command, input_data=input_data)),
+    bounded_timeout = min(ssh_config.total_timeout, timeout) if ssh_config.total_timeout and ssh_config.total_timeout > 0 else timeout
+    bounded_config = replace(ssh_config, total_timeout=bounded_timeout)
+    abort_controller = WorkerAbortController()
+    return await run_abortable_worker(
+        lambda: execute_docker_command_on_remote_host(
+            bounded_config,
+            command,
+            input_data=input_data,
+            cancel_event=abort_controller.cancel_event,
+            on_client_created=lambda client: abort_controller.register(client.close),
+        ),
+        abort_controller,
         timeout=timeout,
     )
 

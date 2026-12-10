@@ -7,13 +7,23 @@ Follows the same patterns as the MSSQL tool for consistency.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import subprocess
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from ragtime.core.logging import get_logger
 from ragtime.core.sql_utils import DB_TYPE_MYSQL
-from ragtime.core.ssh import SSHTunnel, ssh_tunnel_config_from_dict
+from ragtime.core.ssh import (
+    SSHTunnel,
+    WorkerAbortController,
+    prepare_bounded_tunnel_endpoint,
+    run_abortable_worker,
+    ssh_tunnel_config_from_dict,
+)
 from ragtime.tools._db_shared import (
     MAX_TOOL_TIMEOUT_SECONDS,
     create_sql_tool,
@@ -308,6 +318,39 @@ def create_mysql_tool(
     )
 
 
+def _run_cancellable_subprocess(
+    cmd: list[str],
+    *,
+    deadline: float,
+    abort_controller: WorkerAbortController,
+) -> subprocess.CompletedProcess[str]:
+    """Run a subprocess bounded by a shared deadline and worker abort controller."""
+    if abort_controller.cancel_event.is_set():
+        raise TimeoutError("Connection test cancelled")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(cmd, 0)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def _abort_proc() -> None:
+        if proc.poll() is None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+
+    abort_controller.register(_abort_proc)
+    try:
+        stdout, stderr = proc.communicate(timeout=max(0.01, remaining))
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            proc.communicate(timeout=1.0)
+        raise
+    if abort_controller.cancel_event.is_set():
+        raise TimeoutError("Connection test cancelled")
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 async def test_mysql_connection(
     host: str = "",
     port: int = 3306,
@@ -338,7 +381,11 @@ async def test_mysql_connection(
         Tuple of (success, message, details).
     """
 
+    total_timeout = float(timeout) if container else float(timeout + 5)
+    abort_controller = WorkerAbortController()
+
     def do_test() -> tuple[bool, str, dict[str, Any] | None]:
+        deadline = time.monotonic() + total_timeout
         try:
             import pymysql  # type: ignore[import-untyped]
         except ImportError:
@@ -346,44 +393,41 @@ async def test_mysql_connection(
 
         # Docker container mode
         if container:
-            import subprocess
-
-            def get_env_var(var_name: str) -> str | None:
-                try:
-                    result = subprocess.run(
-                        ["docker", "exec", container, "printenv", var_name],
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                        check=False,
-                    )
-                    return result.stdout.strip() if result.returncode == 0 else None
-                except Exception:
-                    return None
-
-            # Get credentials from container environment
-            db_user = get_env_var("MYSQL_USER") or "root"
-            if db_user == "root":
-                db_password = get_env_var("MYSQL_ROOT_PASSWORD") or ""
-            else:
-                db_password = get_env_var("MYSQL_PASSWORD") or ""
-            db_name = database or get_env_var("MYSQL_DATABASE") or ""
-
-            if not db_name:
-                return (
-                    False,
-                    "No database specified and MYSQL_DATABASE not set in container",
-                    None,
-                )
-
-            # Test via docker exec mysql command
             try:
-                result = subprocess.run(
+
+                def get_env_var(var_name: str) -> str | None:
+                    try:
+                        result = _run_cancellable_subprocess(
+                            ["docker", "exec", container, "printenv", var_name],
+                            deadline=deadline,
+                            abort_controller=abort_controller,
+                        )
+                        return result.stdout.strip() if result.returncode == 0 else None
+                    except (TimeoutError, subprocess.TimeoutExpired):
+                        raise
+                    except Exception:
+                        return None
+
+                # Get credentials from container environment
+                db_user = get_env_var("MYSQL_USER") or "root"
+                if db_user == "root":
+                    db_password = get_env_var("MYSQL_ROOT_PASSWORD") or ""
+                else:
+                    db_password = get_env_var("MYSQL_PASSWORD") or ""
+                db_name = database or get_env_var("MYSQL_DATABASE") or ""
+
+                if not db_name:
+                    return (
+                        False,
+                        "No database specified and MYSQL_DATABASE not set in container",
+                        None,
+                    )
+
+                # Test via docker exec mysql command
+                result = _run_cancellable_subprocess(
                     ["docker", "exec", container, "mysql", f"-u{db_user}", f"-p{db_password}", "-N", "-e", "SELECT VERSION()", db_name],
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
+                    deadline=deadline,
+                    abort_controller=abort_controller,
                 )
 
                 if result.returncode == 0:
@@ -411,7 +455,7 @@ async def test_mysql_connection(
                         return False, f"Unknown database '{db_name}'", None
                     return False, f"Connection failed: {error_msg}", None
 
-            except subprocess.TimeoutExpired:
+            except (TimeoutError, subprocess.TimeoutExpired):
                 return False, f"Connection timed out after {timeout}s", None
             except Exception as e:
                 return False, f"Docker test failed: {str(e)}", None
@@ -424,17 +468,16 @@ async def test_mysql_connection(
         actual_port = port
 
         try:
-            # Set up SSH tunnel if configured
-            if ssh_tunnel_config:
-                tunnel_cfg = ssh_tunnel_config_from_dict(ssh_tunnel_config, default_remote_port=3306)
-                if tunnel_cfg:
-                    tunnel = SSHTunnel(tunnel_cfg)
-                    local_port = tunnel.start()
-                    actual_host = "127.0.0.1"
-                    actual_port = local_port
-                    logger.debug(f"SSH tunnel established: localhost:{local_port} -> {tunnel_cfg.remote_host}:{tunnel_cfg.remote_port}")
-
-            conn = _mysql_connect(actual_host, actual_port, user, password, database, timeout)
+            tunnel, actual_host, actual_port, db_timeout = prepare_bounded_tunnel_endpoint(
+                host,
+                port,
+                timeout=timeout,
+                deadline=deadline,
+                abort_controller=abort_controller,
+                ssh_tunnel_config=ssh_tunnel_config,
+                default_remote_port=3306,
+            )
+            conn = _mysql_connect(actual_host, actual_port, user, password, database, db_timeout)
             cursor = conn.cursor()
 
             # Get server version
@@ -498,12 +541,7 @@ async def test_mysql_connection(
                     pass
 
     try:
-        import asyncio
-
-        return await asyncio.wait_for(
-            asyncio.get_event_loop().run_in_executor(None, do_test),
-            timeout=timeout + 5,
-        )
+        return await run_abortable_worker(do_test, abort_controller, timeout=total_timeout)
     except asyncio.TimeoutError:
         return False, f"Connection timed out after {timeout} seconds", None
 
