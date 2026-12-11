@@ -27,6 +27,7 @@ DEFAULT_TRUSTED_REDIRECT_URIS: tuple[str, ...] = (
     "https://claude.ai/oauth/callback",
     "https://claude.ai/api/mcp/auth_callback",
     "https://www.cursor.com/agents/mcp/oauth/callback",
+    "https://www.cursor.com/bot/mcp/oauth/callback",
     "https://chatgpt.com/connector_platform_oauth_redirect",
     "https://grok.com/connectors-oauth-exchange-code",
     "https://grok.com/connectors-oauth-exchange-code/",

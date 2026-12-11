@@ -29,6 +29,27 @@ class OAuthRedirectDefaultsTests(unittest.TestCase):
                 with self.subTest(callback=callback):
                     self.assertTrue(auth.validate_redirect_uri(callback).is_valid)
 
+    def test_default_settings_allow_grok_bot_cursor_client_callbacks(self) -> None:
+        # redirect_uris published at https://cursor.com/oauth/mcp-client.json plus the
+        # native callback Grok Bot sends during dynamic client registration.
+        callbacks = (
+            "https://www.cursor.com/agents/mcp/oauth/callback",
+            "https://www.cursor.com/bot/mcp/oauth/callback",
+            "https://grok.com/connectors-oauth-exchange-code/",
+            "http://localhost:8787/callback",
+            "http://127.0.0.1:8787/callback",
+            "cursor://anysphere.cursor-mcp/oauth/callback",
+        )
+
+        with (
+            mock.patch.object(auth.settings, "oauth_trusted_redirect_uris", ""),
+            mock.patch.object(auth.settings, "allowed_origins", ""),
+            mock.patch.object(auth.settings, "debug_mode", False),
+        ):
+            for callback in callbacks:
+                with self.subTest(callback=callback):
+                    self.assertTrue(auth.validate_redirect_uri(callback).is_valid)
+
     def test_default_settings_preserve_native_and_loopback_callbacks(self) -> None:
         callbacks = (
             "cursor://oauth/callback",
