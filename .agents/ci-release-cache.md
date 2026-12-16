@@ -22,8 +22,14 @@
   automation for CI recovery.
 - The merge serializer is metadata-only, never executes PR code, and rebases at
   most one eligible, same-repository, auto-merge-enabled `beta` PR per run. It
-  needs `MERGE_SERIALIZER_TOKEN`; fork, conflicted, and `main` reconciliation
-  PRs require manual handling.
+  reads everything with the workflow token; only the update-branch mutation uses
+  `PR_AUTOMATION_TOKEN`. The file is generated from the shared homelab-ops
+  `ci-templates/merge-serializer` template: do not edit it by hand. Hold/skip:
+  a PR with unknown merge state (after bounded retries) holds the queue; a
+  behind PR is the candidate unless it has conflicts; an up-to-date PR is held
+  while `CI Gate` (GitHub App 15368 only) is in flight or missing and skipped
+  when it failed. Revalidation refuses dirty or unknown PRs before any update.
+  Fork, conflicted, and `main` reconciliation PRs require manual handling.
 - `docker/scripts/install_restic.py` is the pinned version, checksum, and download
   timeout source for both runtime and test packaging. Keep its use aligned in
   `docker/Dockerfile` and `docker/Dockerfile.runtime`; do not duplicate an
