@@ -30,6 +30,11 @@
   while `CI Gate` (GitHub App 15368 only) is in flight or missing and skipped
   when it failed. Revalidation refuses dirty or unknown PRs before any update.
   Fork, conflicted, and `main` reconciliation PRs require manual handling.
+  ragtime is public, so GitHub blocks the `pull_request_target` trigger unless
+  a repository Actions event policy allows it. The policy's source of truth is
+  homelab-ops `ci-templates/merge-serializer/policies/ragtime.json`; keep it
+  in sync with the template's triggers. A `startup_failure` run with no jobs
+  usually means that policy is missing or wrong.
 - `docker/scripts/install_restic.py` is the pinned version, checksum, and download
   timeout source for both runtime and test packaging. Keep its use aligned in
   `docker/Dockerfile` and `docker/Dockerfile.runtime`; do not duplicate an
