@@ -20,6 +20,13 @@
   fallback caches but do not publish registry cache. Managed Buildx cleanup is
   ownership- and completed-run-attempt-scoped; do not add global Docker prune
   automation for CI recovery.
+- `mypy-cache.yml` saves the mypy cache on `beta` pushes. Pull requests and
+  `main` release runs can restore only caches of their own ref, base or default
+  branch, so no other run can provide one. Keep its image target, command and
+  cache key equal to backend analysis in `quality.yml`; a contract test compares
+  them. It is separate from `build-container.yml`, so it cannot block a
+  promotion. A changed `prisma/schema.prisma` still costs one slow type check,
+  because it regenerates about 50 MB of client types.
 - The merge serializer is metadata-only, never executes PR code, and rebases at
   most one eligible, same-repository, auto-merge-enabled `beta` PR per run. It
   reads everything with the workflow token; only the update-branch mutation uses

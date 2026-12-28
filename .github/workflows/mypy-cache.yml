@@ -1,0 +1,65 @@
+# Saves the mypy cache that pull requests and release runs start from. They cannot read each
+# other's caches, and without one the type check takes about 20 minutes instead of one.
+# Separate from build-container.yml, so that a slow or failed run cannot block a promotion.
+name: Save mypy cache
+
+on:
+  push:
+    branches: [beta]
+    paths: ['**.py', '**.pyi', pyproject.toml, prisma/schema.prisma, docker/Dockerfile, .github/workflows/mypy-cache.yml]
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: mypy-cache-beta
+  cancel-in-progress: false
+
+jobs:
+  mypy-cache:
+    name: Save mypy cache
+    runs-on: self-hosted
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - id: buildx
+        uses: ./.github/actions/managed-buildx
+        with: {scope: mypy-cache}
+      - name: Build shared backend check image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./docker/Dockerfile
+          target: python-ci-base
+          load: true
+          tags: ${{ steps.buildx.outputs.image_tag }}
+          labels: |
+            org.ragtime.ci.repository=${{ github.repository }}
+            org.ragtime.ci.run-id=${{ github.run_id }}
+            org.ragtime.ci.run-attempt=${{ github.run_attempt }}
+          cache-from: |
+            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-analysis-main
+            type=registry,ref=hub.docker.visnovsky.us/library/ragtime-base:buildcache-python-ci-deps
+      - id: mypy-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .mypy_cache
+          key: mypy-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: mypy-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}-
+      - name: Mypy type check
+        env:
+          MYPY_SCOPE: all
+          CHECK_CONTAINER: ${{ steps.buildx.outputs.builder_name }}-check
+        run: mkdir -p .mypy_cache && chmod ugo+rwx .mypy_cache && docker run --rm --name "$CHECK_CONTAINER" --user "$(id -u):$(id -g)" -e MYPY_SCOPE -v "$PWD/.mypy_cache:/ragtime/.mypy_cache" '${{ steps.buildx.outputs.image_tag }}' python docker/scripts/run_scoped_mypy.py
+      - name: Save mypy cache
+        uses: actions/cache/save@v4
+        with: {path: .mypy_cache, key: '${{ steps.mypy-cache.outputs.cache-primary-key }}'}
+      - name: Remove check container and image
+        if: always() && steps.buildx.outcome == 'success'
+        env:
+          CHECK_CONTAINER: ${{ steps.buildx.outputs.builder_name }}-check
+          IMAGE_TAG: ${{ steps.buildx.outputs.image_tag }}
+        run: |
+          docker rm -f "$CHECK_CONTAINER" 2>/dev/null || true
+          docker image rm "$IMAGE_TAG" || echo '::warning::Managed mypy cache image was not removed; a later managed collection may recover it.'
