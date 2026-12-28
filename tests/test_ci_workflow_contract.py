@@ -35,6 +35,10 @@ def _run_workflow_script(script: str, environment: dict[str, str]) -> int:
     return result.returncode
 
 
+def _find_step(job: dict[str, Any], **attributes: str) -> dict[str, Any]:
+    return next(step for step in job["steps"] if all(step.get(key) == value for key, value in attributes.items()))
+
+
 class CiWorkflowContractTests(unittest.TestCase):
     def test_ci_is_pull_request_only_and_gate_fails_closed(self) -> None:
         ci = _load_workflow("ci.yml")
@@ -269,6 +273,40 @@ class CiWorkflowContractTests(unittest.TestCase):
                     if cache_to:
                         self.assertIn("inputs.use_harbor", cache_to)
 
+    def test_beta_saves_the_mypy_cache_that_pull_requests_and_releases_restore(self) -> None:
+        """Pull requests and releases start from what a beta push saved, so both jobs must run the same check."""
+        cache = _load_workflow("mypy-cache.yml")
+        self.assertEqual(set(cache["on"]), {"push"})
+        self.assertEqual(cache["on"]["push"]["branches"], ["beta"])
+        cache_job = next(iter(cache["jobs"].values()))
+
+        build_container = _load_workflow("build-container.yml")
+        for job in build_container["jobs"].values():
+            self.assertNotIn("mypy-cache.yml", job.get("uses", ""))
+
+        analysis = _load_workflow("quality.yml")["jobs"]["backend-analysis"]
+        analysis_build = _find_step(analysis, name="Build shared backend check image")
+        cache_build = _find_step(cache_job, name="Build shared backend check image")
+        self.assertEqual(cache_build["with"]["file"], analysis_build["with"]["file"])
+        self.assertEqual(cache_build["with"]["target"], analysis_build["with"]["target"])
+
+        restore = _find_step(cache_job, id="mypy-cache")
+        self.assertEqual(restore["with"], _find_step(analysis, id="mypy-cache")["with"])
+        save = _find_step(cache_job, name="Save mypy cache")
+        self.assertEqual(save["with"], _find_step(analysis, name="Save mypy cache")["with"])
+        self.assertNotIn("if", save, "a failed or cancelled type check must not replace the last good cache")
+        self.assertNotIn("secrets.", (ROOT / ".github" / "workflows" / "mypy-cache.yml").read_text(encoding="utf-8"))
+
+        type_check = _find_step(cache_job, name="Mypy type check")
+        self.assertEqual(type_check["run"], _find_step(analysis, name="Mypy type check")["run"])
+        self.assertEqual(type_check["env"]["MYPY_SCOPE"], "all")
+
+    def test_pull_requests_without_a_type_check_do_not_save_an_empty_mypy_cache(self) -> None:
+        """A pull request finds its own cache first, so an empty one would hide the full one from beta."""
+        analysis = _load_workflow("quality.yml")["jobs"]["backend-analysis"]
+        save = _find_step(analysis, name="Save mypy cache")
+        self.assertIn("needs.scope.outputs.mypy_scope != 'none'", save["if"])
+
     def test_frontend_waits_for_scope_and_backend_analysis(self) -> None:
         quality = _load_workflow("quality.yml")
         self.assertEqual(quality["jobs"]["frontend"]["needs"], ["scope", "backend-analysis"])
@@ -366,7 +404,7 @@ class CiWorkflowContractTests(unittest.TestCase):
 
     def test_managed_buildx_sites_have_scopes_and_builder_permissions_are_read_only(self) -> None:
         builder_sites = 0
-        for workflow_name in ("base-images.yml", "quality.yml", "build-container.yml"):
+        for workflow_name in ("base-images.yml", "quality.yml", "build-container.yml", "mypy-cache.yml"):
             workflow = _load_workflow(workflow_name)
             self.assertEqual(workflow["permissions"]["actions"], "read")
             for job in workflow["jobs"].values():
