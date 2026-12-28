@@ -30,6 +30,7 @@ from ragtime.core.document_conversion import convert_document_bytes
 from ragtime.core.file_constants import ANYDOC_DOCUMENT_EXTENSIONS, DOCUMENT_EXTENSIONS, OCR_EXTENSIONS, RAW_CAMERA_EXTENSIONS
 from ragtime.core.logging import get_logger
 from ragtime.core.ocr_table_recovery import OcrResponseError, OllamaOcrIncompleteError
+from ragtime.indexer.file_utils import _looks_binary
 
 logger = get_logger(__name__)
 
@@ -253,6 +254,16 @@ def _vision_page_error_category(exc: Exception) -> str:
     return "invalid_output"
 
 
+def is_unrecognized_binary(content: bytes, suffix: str) -> bool:
+    """Detect binary files that escaped collection-time filtering.
+
+    Some CAD formats, for example, start with 8KB of text. Without this check the
+    plain-text fallback would hand binary garbage to chonkie's tree-sitter language
+    detector, which then spins forever.
+    """
+    return suffix not in DOCUMENT_EXTENSIONS and suffix not in OCR_EXTENSIONS and _looks_binary(content)
+
+
 async def extract_text_from_file_async(
     file_path: Path,
     content: Optional[bytes] = None,
@@ -297,19 +308,9 @@ async def extract_text_from_file_async(
             logger.warning(f"Failed to read file {file_path}: {e}")
             return ""
 
-        # Re-use the file-level binary detector to skip files that look
-        # binary but escaped collection-time filtering (e.g. CAD formats
-        # whose first 8KB is a text translation table). Without this guard,
-        # the plain-text fallback below would hand binary garbage to
-        # chonkie's tree-sitter language detector, which then spins forever.
-        # DRY: this is the same bytes check used by has_binary_content in
-        # ragtime.indexer.file_utils.
-        if not suffix or (suffix not in DOCUMENT_EXTENSIONS and suffix not in OCR_EXTENSIONS):
-            from ragtime.indexer.file_utils import _looks_binary
-
-            if _looks_binary(content):
-                logger.debug(f"Skipping binary file {file_path.name} (looks like non-text content)")
-                return ""
+        if is_unrecognized_binary(content, suffix):
+            logger.debug(f"Skipping binary file {file_path.name} (looks like non-text content)")
+            return ""
 
     # Route to appropriate parser
     try:

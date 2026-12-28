@@ -48,6 +48,7 @@ from ragtime.core.file_constants import (
 from ragtime.core.logging import get_logger
 from ragtime.core.tokenization import count_tokens
 from ragtime.indexer.embedding_errors import iter_exception_chain
+from ragtime.indexer.grammars import use_bundled_grammars
 from ragtime.indexer.indexing_spool import SpoolTaskOutput
 from ragtime.indexer.resource_governor import ResourceRequest, resource_governor
 from ragtime.indexer.resource_workers import ResourceTaskError, run_resource_task
@@ -67,6 +68,8 @@ warnings.filterwarnings(
 )
 
 logger = get_logger(__name__)
+
+use_bundled_grammars()
 
 # Tiktoken encoding for token-based chunking
 # cl100k_base is used by GPT-4, text-embedding-3-*, and is a good general-purpose

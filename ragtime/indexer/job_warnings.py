@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, Field, model_validator
 
-WarningCategory = Literal["timeout", "output_exhausted", "incomplete_response", "invalid_output"]
+WarningCategory = Literal["timeout", "output_exhausted", "incomplete_response", "invalid_output", "processing_failed"]
 MAX_WARNING_SAMPLES = 100
 MAX_WARNING_SOURCE_LENGTH = 512
 

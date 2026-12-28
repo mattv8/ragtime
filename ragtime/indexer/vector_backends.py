@@ -44,6 +44,7 @@ logger = get_logger(__name__)
 # Base path for FAISS indexes (shared with document indexer - flat structure)
 FAISS_INDEX_BASE_PATH = Path(settings.index_data_path)
 STALE_FILESYSTEM_ARTIFACT_SECONDS = 24 * 60 * 60
+REPLACE_FILE_TIMEOUT_MS = 5 * 60 * 1000
 
 
 def _first_metadata_value(metadata: Any, keys: tuple[str, ...]) -> str:
@@ -115,6 +116,19 @@ class VectorStoreBackend(ABC):
             Number of embeddings deleted
         """
         pass
+
+    async def replace_file_embeddings(
+        self,
+        index_name: str,
+        file_path: str,
+        chunks: List[str],
+        embeddings: List[List[float]],
+        metadata: Dict[str, Any],
+        chunk_metadata: Optional[List[Dict[str, Any]]] = None,
+    ) -> int:
+        """Store a file's embeddings in place of any it already has."""
+        await self.delete_file_embeddings(index_name, file_path)
+        return await self.store_embeddings(index_name, file_path, chunks, embeddings, metadata, chunk_metadata)
 
     @abstractmethod
     async def delete_index(self, index_name: str) -> int:
@@ -249,7 +263,38 @@ class PgVectorBackend(VectorStoreBackend):
         # Ensure column dimension matches
         await self._ensure_dimension(len(embeddings[0]), preserve_existing=index_name.startswith(FILESYSTEM_STAGING_PREFIX))
 
+        return await self._insert_rows(await get_db(), index_name, file_path, chunks, embeddings, metadata, chunk_metadata)
+
+    async def replace_file_embeddings(
+        self,
+        index_name: str,
+        file_path: str,
+        chunks: List[str],
+        embeddings: List[List[float]],
+        metadata: Dict[str, Any],
+        chunk_metadata: Optional[List[Dict[str, Any]]] = None,
+    ) -> int:
+        """Replace a file's rows in one transaction, so a failure keeps the old ones."""
+        if not embeddings:
+            return 0
+
+        await self._ensure_dimension(len(embeddings[0]), preserve_existing=index_name.startswith(FILESYSTEM_STAGING_PREFIX))
         db = await get_db()
+        async with db.tx(max_wait=10000, timeout=REPLACE_FILE_TIMEOUT_MS) as tx:
+            await self._delete_file_rows(tx, index_name, file_path)
+            return await self._insert_rows(tx, index_name, file_path, chunks, embeddings, metadata, chunk_metadata)
+
+    @staticmethod
+    async def _insert_rows(
+        db: Any,
+        index_name: str,
+        file_path: str,
+        chunks: List[str],
+        embeddings: List[List[float]],
+        metadata: Dict[str, Any],
+        chunk_metadata: Optional[List[Dict[str, Any]]],
+    ) -> int:
+        """Insert a file's rows through a client or an open transaction."""
         escaped_file_path = file_path.replace("'", "''")
 
         # Batch insert for better performance
@@ -291,7 +336,11 @@ class PgVectorBackend(VectorStoreBackend):
 
     async def delete_file_embeddings(self, index_name: str, file_path: str) -> int:
         """Delete embeddings for a specific file."""
-        db = await get_db()
+        return await self._delete_file_rows(await get_db(), index_name, file_path)
+
+    @staticmethod
+    async def _delete_file_rows(db: Any, index_name: str, file_path: str) -> int:
+        """Delete a file's rows through a client or an open transaction."""
         result = await db.execute_raw(
             f"""
             DELETE FROM filesystem_embeddings

@@ -21,8 +21,11 @@ from tree_sitter_language_pack import SupportedLanguage, get_language, get_parse
 
 from ragtime.core.file_constants import LANG_MAPPING
 from ragtime.core.logging import get_logger
+from ragtime.indexer.grammars import use_bundled_grammars
 
 logger = get_logger(__name__)
+
+use_bundled_grammars()
 
 # Tree-sitter queries for extracting metadata
 # format: language -> { type -> query_string }
