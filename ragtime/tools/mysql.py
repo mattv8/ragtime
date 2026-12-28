@@ -24,6 +24,7 @@ from ragtime.core.ssh import (
     run_abortable_worker,
     ssh_tunnel_config_from_dict,
 )
+from ragtime.core.tool_timeouts import http_tool_call
 from ragtime.tools._db_shared import (
     MAX_TOOL_TIMEOUT_SECONDS,
     create_sql_tool,
@@ -67,6 +68,8 @@ def _mysql_connect(host: str, port: int, user: str, password: str, database: str
     except ImportError:
         raise ImportError("pymysql package not installed. Install with: pip install pymysql")
 
+    # PyMySQL requires a positive connect timeout and uses None for unbounded I/O.
+    unlimited = http_tool_call.get() and timeout == 0
     return pymysql.connect(
         host=host,
         port=port,
@@ -74,9 +77,9 @@ def _mysql_connect(host: str, port: int, user: str, password: str, database: str
         password=password,
         database=database,
         cursorclass=pymysql.cursors.DictCursor,
-        connect_timeout=timeout,
-        read_timeout=timeout,
-        write_timeout=timeout,
+        connect_timeout=30 if unlimited else timeout,
+        read_timeout=None if unlimited else timeout,
+        write_timeout=None if unlimited else timeout,
         charset="utf8mb4",
     )
 

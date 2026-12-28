@@ -16,6 +16,7 @@ import httpx
 
 from ragtime.config.settings import settings
 from ragtime.core.logging import get_logger
+from ragtime.core.tool_timeouts import http_tool_call
 from ragtime.http_api.body import validate_configured_content_type
 from ragtime.http_api.models import (
     DEFAULT_HTTP_API_METHOD_POLICIES,
@@ -413,7 +414,9 @@ class HttpApiBroker:
             original_host=target.original_host,
             original_port=target.port,
         )
-        return self._client_factory(transport=pinned_transport, follow_redirects=False, trust_env=False, timeout=timeout_seconds)
+        # HTTPX interprets zero as an immediate deadline, not unlimited.
+        timeout = None if http_tool_call.get() and timeout_seconds == 0 else timeout_seconds
+        return self._client_factory(transport=pinned_transport, follow_redirects=False, trust_env=False, timeout=timeout)
 
     async def _request_bytes(
         self,

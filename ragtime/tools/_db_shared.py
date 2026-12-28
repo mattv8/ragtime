@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from ragtime.core.logging import get_logger
 from ragtime.core.sql_utils import format_query_result
 from ragtime.core.ssh import SSHTunnel, ssh_tunnel_config_from_dict
-from ragtime.core.tool_timeouts import resolve_effective_tool_timeout
+from ragtime.core.tool_timeouts import http_tool_call, resolve_effective_tool_timeout
 from ragtime.tools._query_helpers import validate_and_prepare_query
 from ragtime.tools.descriptions import format_tool_write_access_sentence
 
@@ -66,7 +66,7 @@ def create_query_input_schema(
         timeout: int = Field(
             default=default_timeout,
             ge=0,
-            le=max(timeout_max_seconds, MAX_TOOL_TIMEOUT_SECONDS),
+            le=None if http_tool_call.get() and not timeout_max_seconds else max(timeout_max_seconds, MAX_TOOL_TIMEOUT_SECONDS),
             description=(
                 f"Query timeout in seconds (default: {default_timeout}, "
                 f"max: {'unlimited' if timeout_max_seconds == 0 else timeout_max_seconds}). "
@@ -222,8 +222,8 @@ async def execute_sql_query_async(
             )
             return result
 
-        result = await asyncio.get_event_loop().run_in_executor(None, run_query)
-        return result
+        # Propagate the HTTP tool context to drivers with distinct zero semantics.
+        return await asyncio.to_thread(run_query)
 
     except asyncio.TimeoutError:
         logger.error(f"SQL query timed out after {timeout}s ({db_type})")
