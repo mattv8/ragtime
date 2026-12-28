@@ -149,11 +149,13 @@ RUN npm run test
 
 FROM ${PYTHON_CI_DEPS_IMAGE} AS python-ci-base
 ARG TARGETARCH
+# Code language detection loads ONNX Runtime, which reports to Microsoft by default.
+ENV ORT_DISABLE_TELEMETRY=1
 WORKDIR /ragtime
 COPY docker/scripts/install_restic.py /tmp/install_restic.py
 RUN python /tmp/install_restic.py --arch "${TARGETARCH}"
 COPY pyproject.toml .jscpd.json /ragtime/
-COPY docker/Dockerfile docker/Dockerfile.runtime docker/Dockerfile.storage /ragtime/docker/
+COPY docker/Dockerfile docker/Dockerfile.dev docker/Dockerfile.runtime docker/Dockerfile.storage /ragtime/docker/
 COPY docker/entrypoint.sh /ragtime/docker/entrypoint.sh
 COPY docker/scripts/ /ragtime/docker/scripts/
 COPY docker/buildkitd.ci.toml /ragtime/docker/buildkitd.ci.toml
@@ -246,9 +248,11 @@ RUN dos2unix /entrypoint.sh /docker-scripts/backup-restore.sh /docker-scripts/in
 ARG APP_VERSION=dev
 LABEL maintainer="elastropy.com" description="Ragtime - OpenAI-compatible RAG server with tool calling and indexer" version="${APP_VERSION}"
 # Claude Code CLI login lives on the persisted /data volume so container recreation keeps it.
+# Code language detection loads ONNX Runtime, which reports to Microsoft by default.
 ENV RAGTIME_VERSION=${APP_VERSION} RAGTIME_LEGACY_CPU=${LEGACY_CPU} \
     OBJECT_STORAGE_KEY_EXPORT_PATH=/run/ragtime-keystore/.encryption_key \
-    CLAUDE_CONFIG_DIR=/data/_claude_code
+    CLAUDE_CONFIG_DIR=/data/_claude_code \
+    ORT_DISABLE_TELEMETRY=1
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 CMD ["curl", "-f", "http://localhost:8000/health"]
 ENTRYPOINT ["tini", "--", "/entrypoint.sh"]
