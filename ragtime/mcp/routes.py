@@ -202,7 +202,7 @@ async def _serve_http(scope: Scope, receive: Receive, send: Send, server: MCPSer
                 replayed = True
                 return {"type": "http.request", "body": body}
 
-            request_receive = replay
+            request_receive: Receive = replay
         else:
             request_receive = receive
 
