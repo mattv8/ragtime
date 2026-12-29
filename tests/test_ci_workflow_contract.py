@@ -11,6 +11,7 @@ from typing import Any
 import yaml  # type: ignore[import-untyped]
 
 ROOT = Path(__file__).resolve().parents[1]
+GITHUB_HOSTED_RUNNERS = frozenset({"ubuntu-latest", "ubuntu-24.04", "windows-2025", "macos-15"})
 
 
 def _load_workflow(name: str) -> dict[str, Any]:
@@ -40,6 +41,38 @@ def _find_step(job: dict[str, Any], **attributes: str) -> dict[str, Any]:
 
 
 class CiWorkflowContractTests(unittest.TestCase):
+    def _assert_github_hosted_runner(self, runner: Any) -> None:
+        if not isinstance(runner, str):
+            self.fail(f"Expected GitHub-hosted runner string, got {runner!r}")
+        self.assertIn(runner, GITHUB_HOSTED_RUNNERS)
+
+    def _assert_direct_job_uses_github_hosted_runners(self, job: dict[str, Any]) -> None:
+        runs_on = job.get("runs-on")
+        if runs_on != "${{ matrix.os }}":
+            self._assert_github_hosted_runner(runs_on)
+            return
+
+        strategy = job.get("strategy")
+        if not isinstance(strategy, dict):
+            self.fail("matrix.os job must define a strategy mapping")
+        matrix = strategy.get("matrix")
+        if not isinstance(matrix, dict):
+            self.fail("matrix.os job must define a strategy.matrix mapping")
+        if "os" in matrix:
+            matrix_os = matrix["os"]
+            if not isinstance(matrix_os, list):
+                self.fail(f"strategy.matrix.os must be a list, got {matrix_os!r}")
+            for runner in matrix_os:
+                self._assert_github_hosted_runner(runner)
+
+        include = matrix.get("include")
+        if not isinstance(include, list) or not include:
+            self.fail("matrix.os job must define a non-empty strategy.matrix.include list")
+        for entry in include:
+            if not isinstance(entry, dict):
+                self.fail(f"strategy.matrix.include entry must be a mapping, got {entry!r}")
+            self._assert_github_hosted_runner(entry.get("os"))
+
     def test_pull_request_jobs_run_on_github_hosted_machines(self) -> None:
         """Unmerged pull request code must not run on servers that also sign releases."""
         for workflow_file in (ROOT / ".github" / "workflows").glob("*.yml"):
@@ -56,7 +89,39 @@ class CiWorkflowContractTests(unittest.TestCase):
                             self.assertEqual(called_job["runs-on"], "${{ inputs.runner || 'self-hosted' }}")
                             self.assertEqual(runner, "ubuntu-latest")
                     else:
-                        self.assertEqual(job["runs-on"], "ubuntu-latest")
+                        self._assert_direct_job_uses_github_hosted_runners(job)
+
+    def test_pull_request_runner_check_rejects_unapproved_runners(self) -> None:
+        rejected_jobs: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("self-hosted string", {"runs-on": "self-hosted"}),
+            ("runner label list", {"runs-on": ["self-hosted", "linux"]}),
+            ("unknown runner label", {"runs-on": "ubuntu-22.04"}),
+            ("arbitrary expression", {"runs-on": "${{ inputs.runner }}"}),
+            ("matrix without include", {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": {"os": ["ubuntu-24.04"]}}}),
+            ("empty matrix include", {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": {"include": []}}}),
+            (
+                "unapproved top-level matrix os",
+                {
+                    "runs-on": "${{ matrix.os }}",
+                    "strategy": {"matrix": {"os": ["self-hosted"], "include": [{"os": "ubuntu-24.04"}]}},
+                },
+            ),
+            (
+                "unapproved matrix include os",
+                {
+                    "runs-on": "${{ matrix.os }}",
+                    "strategy": {"matrix": {"include": [{"os": "ubuntu-24.04"}, {"os": "self-hosted"}]}},
+                },
+            ),
+            (
+                "matrix include missing os",
+                {"runs-on": "${{ matrix.os }}", "strategy": {"matrix": {"include": [{"target": "linux-x64"}]}}},
+            ),
+        )
+        for case, job in rejected_jobs:
+            with self.subTest(case=case):
+                with self.assertRaises(AssertionError):
+                    self._assert_direct_job_uses_github_hosted_runners(job)
 
     def test_release_builds_stay_on_the_build_servers(self) -> None:
         for name in ("quality.yml", "base-images.yml"):
@@ -365,6 +430,11 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertTrue(pytest_step["run"].rstrip().endswith("&& python -m pytest tests'"))
         self.assertIn("--memory=5g", pytest_step["run"])
         self.assertIn("--memory-swap=6g", pytest_step["run"])
+
+    def test_backend_pyright_sets_node_heap_limit(self) -> None:
+        analysis = _load_workflow("quality.yml")["jobs"]["backend-analysis"]
+        pyright_step = _find_step(analysis, name="Pyright problem check")
+        self.assertIn("-e NODE_OPTIONS=--max-old-space-size=4096", pyright_step["run"])
 
     def test_backend_analysis_removes_named_check_container_before_image(self) -> None:
         quality = _load_workflow("quality.yml")

@@ -122,7 +122,7 @@ jobs:
       - name: Pyright problem check
         env:
           CHECK_CONTAINER: ${{ steps.buildx.outputs.builder_name }}-check
-        run: docker run --rm --name "$CHECK_CONTAINER" '${{ steps.buildx.outputs.image_tag }}' python -m pyright --pythonpath .venv/bin/python
+        run: docker run --rm --name "$CHECK_CONTAINER" -e NODE_OPTIONS=--max-old-space-size=4096 '${{ steps.buildx.outputs.image_tag }}' python -m pyright --pythonpath .venv/bin/python
       - name: Duplicate code check
         env:
           CHECK_CONTAINER: ${{ steps.buildx.outputs.builder_name }}-check
