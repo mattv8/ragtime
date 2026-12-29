@@ -1,5 +1,15 @@
 """Shared timeout resolution for runtime tools."""
 
+from contextvars import ContextVar
+
+# Request-scoped shell workers must stop when their HTTP caller goes away.
+http_tool_call: ContextVar[bool] = ContextVar("http_tool_call", default=False)
+
+
+def resolve_http_tool_timeout(requested_timeout: int | None, timeout_max_seconds: int) -> int:
+    """Over HTTP, zero selects the tool default; only a zero maximum is unlimited."""
+    return resolve_effective_tool_timeout(requested_timeout or None, timeout_max_seconds)
+
 
 def resolve_effective_tool_timeout(requested_timeout: int | None, timeout_max_seconds: int) -> int:
     """Resolve a requested timeout against a per-tool maximum.

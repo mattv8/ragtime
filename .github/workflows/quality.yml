@@ -115,8 +115,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .mypy_cache
-          key: mypy-${{ runner.os }}-${{ runner.arch }}-${{ inputs.python_ci_image || hashFiles('pyproject.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: mypy-${{ runner.os }}-${{ runner.arch }}-${{ inputs.python_ci_image || hashFiles('pyproject.toml') }}-
+          key: mypy-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: mypy-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pyproject.toml') }}-
       - name: Mypy type check
         env:
           MYPY_SCOPE: ${{ needs.scope.outputs.mypy_scope }}
@@ -145,7 +145,7 @@ jobs:
             '${{ steps.buildx.outputs.image_tag }}' \
             sh -c 'mkdir -p "$INDEX_DATA_PATH" && python -m pytest tests'
       - name: Save mypy cache
-        if: always() && steps.mypy-cache.outcome == 'success'
+        if: always() && steps.mypy-cache.outcome == 'success' && needs.scope.outputs.mypy_scope != 'none'
         uses: actions/cache/save@v4
         with: {path: .mypy_cache, key: '${{ steps.mypy-cache.outputs.cache-primary-key }}'}
       - name: Remove backend analysis check container

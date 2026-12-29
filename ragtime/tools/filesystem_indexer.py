@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from ragtime.core.app_settings import get_app_settings
 from ragtime.core.logging import get_logger
 from ragtime.indexer.embedding_errors import EmbeddingOperationError, build_embedding_configuration_error
+from ragtime.indexer.faiss_refresh import embed_folder_query
 from ragtime.indexer.vector_backends import get_faiss_backend, get_pgvector_backend
 from ragtime.indexer.vector_utils import get_embeddings_model
 
@@ -70,7 +71,7 @@ async def search_filesystem_index(
         app_settings = await get_app_settings()
 
         # Get the embedding for the query
-        embedding = await _get_query_embedding(query, app_settings)
+        embedding, query_model = await _get_query_embedding(query, app_settings)
 
         # Search both backends and combine results
         all_results = []
@@ -94,6 +95,7 @@ async def search_filesystem_index(
                     query_embedding=embedding,
                     index_name=index_name,
                     max_results=max_results,
+                    query_model=query_model,
                 )
                 all_results.extend(faiss_results)
         except Exception as e:
@@ -131,7 +133,7 @@ async def search_filesystem_index(
         return f"Error searching filesystem index: {str(e)}"
 
 
-async def _get_query_embedding(query: str, app_settings: dict) -> list[float]:
+async def _get_query_embedding(query: str, app_settings: dict) -> tuple[list[float], str]:
     """Generate embedding for the search query using configured provider."""
     embeddings = await get_embeddings_model(
         app_settings,
@@ -141,7 +143,7 @@ async def _get_query_embedding(query: str, app_settings: dict) -> list[float]:
     if embeddings is None:
         raise build_embedding_configuration_error(app_settings, operation="query")
 
-    return await embeddings.aembed_query(query)
+    return await embed_folder_query(query, app_settings, embeddings)
 
 
 # The tool is created dynamically in components.py based on tool configs

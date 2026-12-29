@@ -111,7 +111,7 @@ class FilesystemIndexerSearchTests(unittest.IsolatedAsyncioTestCase):
             ),
             mock.patch(
                 "ragtime.tools.filesystem_indexer._get_query_embedding",
-                new=mock.AsyncMock(return_value=[0.1]),
+                new=mock.AsyncMock(return_value=([0.1], "fixture-model")),
             ),
             mock.patch(
                 "ragtime.tools.filesystem_indexer.get_pgvector_backend",

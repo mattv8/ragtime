@@ -897,20 +897,23 @@ class WorkspaceCodeIndexService:
         app_settings = await get_app_settings()
         if job_id:
             await self._update_job_progress(job_id, current_file=normalized_path, phase=WorkspaceCodeIndexJobPhase.CHUNKING)
-        chunks = await self._filesystem_indexer._load_and_chunk_file(
-            file_path,
-            FilesystemConnectionConfig(
-                base_path=str(resolved_root),
-                index_name=index_name,
-                recursive=True,
-                chunk_size=int(app_settings.get("chunk_size") or 1000),
-                chunk_overlap=int(app_settings.get("chunk_overlap") or 200),
-                max_file_size_mb=5,
-                ocr_mode=OcrMode.DISABLED,
-                vector_store_type=VectorStoreType.PGVECTOR,
-            ),
-            bool(app_settings.get("chunking_use_tokens", True)),
+        config = FilesystemConnectionConfig(
+            base_path=str(resolved_root),
+            index_name=index_name,
+            recursive=True,
+            chunk_size=int(app_settings.get("chunk_size") or 1000),
+            chunk_overlap=int(app_settings.get("chunk_overlap") or 200),
+            max_file_size_mb=5,
+            ocr_mode=OcrMode.DISABLED,
+            vector_store_type=VectorStoreType.PGVECTOR,
         )
+        use_token_chunking = bool(app_settings.get("chunking_use_tokens", True))
+        try:
+            chunks = await self._filesystem_indexer._load_and_chunk_file(file_path, config, use_token_chunking)
+        except Exception as exc:
+            # One bad file must not stop the rest of the workspace.
+            logger.warning(f"Error processing {normalized_path} in workspace {workspace_id}: {exc}")
+            chunks = []
         await self.delete_file_from_index(workspace_id, normalized_path)
         if not chunks:
             return 0, None

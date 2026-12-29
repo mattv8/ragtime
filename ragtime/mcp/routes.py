@@ -17,6 +17,7 @@ Default route supports LDAP group-based tool filtering when OAuth2 auth is enabl
 """
 
 import hmac
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from mcp.server.lowlevel.server import Server as MCPServer
 from mcp.server.streamable_http import StreamableHTTPServerTransport
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE, RequestBodyLimitMiddleware
 from prisma.models import User
 from starlette.routing import Route
 from starlette.types import Message, Receive, Scope, Send
@@ -44,6 +46,7 @@ from ragtime.core.encryption import decrypt_secret
 from ragtime.core.logging import get_logger
 from ragtime.core.mcp_accounting import log_mcp_request
 from ragtime.core.security import extract_bearer_token, require_admin
+from ragtime.core.tool_timeouts import http_tool_call
 from ragtime.mcp.oauth import (
     _resource_base,
     handle_authorization_server_metadata,
@@ -62,7 +65,7 @@ from ragtime.mcp.server import (
     notify_tools_changed,
     register_tools_changed_callback,
 )
-from ragtime.mcp.tools import mcp_tool_adapter
+from ragtime.mcp.tools import mcp_streaming, mcp_tool_adapter
 from ragtime.mcp.user_oauth import McpOAuthTokenData, is_mcp_access_token_candidate, validate_mcp_token_and_fetch_user
 from ragtime.userspace.development_access import DevelopmentPrincipal, resolve_development_principal
 
@@ -155,6 +158,86 @@ async def get_filtered_server(
     return server
 
 
+def _accepted_response_types(scope: Scope) -> set[str]:
+    """Streamable HTTP requires explicit support for both response types."""
+    accepted = set()
+    for header in Request(scope).headers.getlist("accept"):
+        for entry in header.split(","):
+            media_type, *parameters = entry.lower().split(";")
+            quality = "1"
+            for parameter in parameters:
+                key, _, value = parameter.partition("=")
+                if key.strip() == "q":
+                    quality = value.strip()
+                    break
+            try:
+                if 0 < float(quality) <= 1:
+                    accepted.add(media_type.strip())
+            except ValueError:
+                continue
+    return accepted & {"application/json", "text/event-stream"}
+
+
+async def _serve_http(scope: Scope, receive: Receive, send: Send, server: MCPServer[Any, Any] | None = None) -> None:
+    """Select the reply mode before the SDK starts its per-request server task."""
+    manager = await get_session_manager() if server is None else None
+
+    async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+        method = None
+        if scope["method"] == "POST":
+            request = Request(scope, receive)
+            body = await request.body()
+            replayed = False
+            try:
+                message = json.loads(body)
+                if isinstance(message, dict):
+                    method = message.get("method")
+            except (ValueError, RecursionError):
+                pass  # Leave JSON-RPC error handling to the SDK.
+
+            async def replay() -> Message:
+                nonlocal replayed
+                if replayed:
+                    return await receive()
+                replayed = True
+                return {"type": "http.request", "body": body}
+
+            request_receive: Receive = replay
+        else:
+            request_receive = receive
+
+        is_call = method == "tools/call"
+        streaming = False
+        if is_call or method == "tools/list":
+            accepted = _accepted_response_types(scope)
+            streaming = {"application/json", "text/event-stream"} <= accepted
+            # The SDK reads only the first Accept field and matches case
+            # sensitively. Give it exactly the media types negotiated above.
+            headers = [(name, value) for name, value in scope["headers"] if name.lower() != b"accept"]
+            headers.append((b"accept", ", ".join(sorted(accepted)).encode("ascii")))
+            scope = {**scope, "headers": headers}
+        stream_token = mcp_streaming.set(streaming)
+        call_token = http_tool_call.set(is_call)
+        try:
+            if manager is not None and not is_call:
+                await manager.handle_request(scope, request_receive, send)
+            else:
+                # All tool calls have a request-owned task group, including
+                # default-route calls. Never change a shared manager's mode.
+                target = manager.app if manager is not None else server
+                assert target is not None
+                await handle_filtered_request(target, scope, request_receive, send)
+        finally:
+            http_tool_call.reset(call_token)
+            mcp_streaming.reset(stream_token)
+
+    if scope["method"] == "POST":
+        # Apply the SDK's size guard before inspecting even a chunked body.
+        await RequestBodyLimitMiddleware(dispatch, DEFAULT_MAX_REQUEST_BODY_SIZE)(scope, receive, send)
+    else:
+        await dispatch(scope, receive, send)
+
+
 async def handle_filtered_request(
     server: MCPServer[Any, Any],
     scope: Scope,
@@ -162,18 +245,18 @@ async def handle_filtered_request(
     send: Send,
 ) -> None:
     """
-    Handle a filtered MCP request using the low-level server directly.
+    Handle an MCP tool call or filtered request using a request-owned server task.
 
     This bypasses StreamableHTTPSessionManager since filtered servers are
     created on-demand and the session manager requires run() to be called first.
     We use stateless mode with a fresh transport per request.
     """
-    logger.debug("Handling filtered request with direct server")
+    stream_reply = http_tool_call.get() and mcp_streaming.get()
 
     # Create transport for this request
     http_transport = StreamableHTTPServerTransport(
         mcp_session_id=None,  # No session tracking in stateless mode
-        is_json_response_enabled=True,
+        is_json_response_enabled=not stream_reply,
         event_store=None,
         security_settings=None,
     )
@@ -198,14 +281,25 @@ async def handle_filtered_request(
         # Start the server task
         await tg.start(run_stateless_server)
 
-        # Handle the HTTP request
-        await http_transport.handle_request(scope, receive, send)
+        async def watch_disconnect() -> None:
+            if (await receive())["type"] == "http.disconnect":
+                tg.cancel_scope.cancel()
 
-        # Terminate transport to clean up
-        await http_transport.terminate()
+        async def receive_json() -> Message:
+            message = await receive()
+            if message["type"] == "http.request" and not message.get("more_body"):
+                tg.start_soon(watch_disconnect)
+            return message
 
-        # Cancel task group to clean up
-        tg.cancel_scope.cancel()
+        # EventSourceResponse sends comment pings every 15s and listens for
+        # disconnects. JSON responses need their own listener after the body.
+        request_receive = receive_json if http_tool_call.get() and not stream_reply else receive
+        try:
+            await http_transport.handle_request(scope, request_receive, send)
+        finally:
+            tg.cancel_scope.cancel()
+            with anyio.CancelScope(shield=True):
+                await http_transport.terminate()
 
 
 async def get_custom_route_server_cached(
@@ -791,18 +885,17 @@ class MCPTransportEndpoint:
                 if filtered_server:
                     with mcp_request_context(_protection_principal(scope, principal), "default"):
                         async with default_route_skills_context():
-                            await handle_filtered_request(filtered_server, scope, receive, send)
+                            await _serve_http(scope, receive, send, filtered_server)
                     await _log_mcp(scope, auth_method=resolved_auth_method)
                     return
                 # Filter found but couldn't create server - fall back to default
 
         # Use the default session manager
-        session_manager = await get_session_manager()
         send_with_status, response_state = _wrap_send_for_status(send)
         try:
             with mcp_request_context(_protection_principal(scope, principal), "default"):
                 async with default_route_skills_context():
-                    await session_manager.handle_request(scope, receive, send_with_status)
+                    await _serve_http(scope, receive, send_with_status)
         except Exception:
             await _log_mcp(
                 scope,
@@ -1049,7 +1142,7 @@ class MCPCustomRouteEndpoint:
         send_with_status, response_state = _wrap_send_for_status(send)
         try:
             with mcp_request_context(_protection_principal(scope), route_path):
-                await handle_filtered_request(server, scope, receive, send_with_status)
+                await _serve_http(scope, receive, send_with_status, server)
         except Exception:
             await _log_mcp(
                 scope,

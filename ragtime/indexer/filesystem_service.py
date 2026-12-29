@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,11 +46,9 @@ from ragtime.core.logging import get_logger
 from ragtime.core.ocr_contract import OCR_PIPELINE_VERSION, ocr_pipeline_fingerprint
 from ragtime.core.ocr_target import OcrTarget, OcrTargetError, resolve_ocr_target
 from ragtime.indexer.chunking import (
-    _chunk_with_chonkie_code,
-    _chunk_with_recursive,
+    _chunk_document_batch_sync,
     chunk_semantic_segments,
     is_context_length_error,
-    is_recursive_fallback_error,
     rechunk_documents_batch,
 )
 from ragtime.indexer.document_parser import (
@@ -58,7 +56,9 @@ from ragtime.indexer.document_parser import (
     VisionOcrPageError,
     extract_image_structured_async,
     extract_text_from_file_async,
+    is_unrecognized_binary,
 )
+from ragtime.indexer.faiss_refresh import FolderIdentity, embedding_config_hash, folder_inventory, reserve_folder_names
 from ragtime.indexer.file_utils import (
     compute_file_hash,
     get_matching_file_pattern,
@@ -84,6 +84,7 @@ from ragtime.indexer.models import (
 from ragtime.indexer.repository import IndexerRepository, repository
 from ragtime.indexer.vector_backends import (
     FILESYSTEM_STAGING_PREFIX,
+    FaissBackend,
     VectorStoreBackend,
     get_backend,
     get_faiss_backend,
@@ -91,7 +92,6 @@ from ragtime.indexer.vector_backends import (
 )
 from ragtime.indexer.vector_utils import (
     embed_documents_subbatched,
-    ensure_embedding_column,
     ensure_pgvector_extension,
     get_embeddings_model,
 )
@@ -140,6 +140,7 @@ class FilesystemIndexerService:
     def __init__(self) -> None:
         self._active_jobs: Dict[str, FilesystemIndexJob] = {}
         self._cancellation_flags: Dict[str, bool] = {}  # job_id -> should_cancel
+        self._publishing: set[str] = set()
         self._running_tasks: Dict[str, asyncio.Task] = {}  # job_id -> task
         self._shutdown = False
         # Analysis job tracking (in-memory since analysis is fast)
@@ -491,28 +492,6 @@ class FilesystemIndexerService:
         """
         return await ensure_pgvector_extension(logger_override=logger)
 
-    async def ensure_embedding_column(self, embedding_dim: int = 1536, index_lists: int = 100) -> bool:
-        """
-        Ensure the embedding column exists with the expected dimension.
-
-        If the column exists but the dimension changed (e.g., provider/model swap),
-        alter the column and rebuild the index to match the new size.
-
-        Note: pgvector has a 2000-dimension limit for both IVFFlat and HNSW indexes.
-        For embeddings > 2000 dimensions, we skip index creation and use exact search.
-
-        Args:
-            embedding_dim: Dimension of embedding vectors
-            index_lists: IVFFlat lists parameter (higher = slower build, faster query)
-        """
-        return await ensure_embedding_column(
-            table_name="filesystem_embeddings",
-            index_name="filesystem_embeddings_embedding_idx",
-            embedding_dim=embedding_dim,
-            index_lists=index_lists,
-            logger_override=logger,
-        )
-
     async def validate_path_access(self, config: FilesystemConnectionConfig) -> Dict[str, Any]:
         """
         Validate that the configured path is accessible.
@@ -587,8 +566,11 @@ class FilesystemIndexerService:
         """
         base_path = Path(config.base_path)
         matching_files: List[Path] = []
+        strict_scan = config.vector_store_type == VectorStoreType.FAISS and limit is None
         login_paths = _claude_code_scan_exclusions(base_path)
         if login_paths is None:
+            if strict_scan:
+                raise RuntimeError("Cannot refresh a FAISS index from an excluded directory")
             return matching_files
         max_size_bytes = config.max_file_size_mb * 1024 * 1024
         dirs_scanned = 0
@@ -597,7 +579,11 @@ class FilesystemIndexerService:
         exclude_patterns = config.exclude_patterns
 
         # Use os.walk for better control and progress tracking
-        walker = os.walk(base_path, followlinks=False) if config.recursive else [(str(base_path), [], os.listdir(base_path))]
+        def scan_error(error: OSError) -> None:
+            if strict_scan:
+                raise error
+
+        walker = os.walk(base_path, onerror=scan_error, followlinks=False) if config.recursive else [(str(base_path), [], os.listdir(base_path))]
 
         for dirpath, dirnames, filenames in walker:
             dirs_scanned += 1
@@ -632,10 +618,12 @@ class FilesystemIndexerService:
                         if stat.S_ISLNK(stat_info.st_mode):
                             continue
                     except OSError:
+                        if strict_scan:
+                            raise
                         # Can't even lstat - skip this file (broken symlink, cloud placeholder, etc.)
                         continue
 
-                    if not file_path.is_file():
+                    if not stat.S_ISREG(stat_info.st_mode):
                         continue
 
                     # Check file size and skip zero-byte files
@@ -656,13 +644,16 @@ class FilesystemIndexerService:
                         file_path,
                         matches_include_pattern=matches_include,
                         ocr_enabled=config.ocr_mode != OcrMode.DISABLED,
+                        raise_on_error=strict_scan,
                     ):
                         continue
 
+                    if strict_scan and len(matching_files) >= config.max_total_files:
+                        raise RuntimeError("FAISS folder scan exceeds max_total_files; refusing to publish a partial index")
                     matching_files.append(file_path)
 
                     # Stop at max_total_files
-                    if len(matching_files) >= config.max_total_files:
+                    if not strict_scan and len(matching_files) >= config.max_total_files:
                         logger.warning(f"Reached max_total_files limit ({config.max_total_files})")
                         return matching_files
 
@@ -670,6 +661,8 @@ class FilesystemIndexerService:
                         return matching_files
 
                 except OSError as e:
+                    if strict_scan:
+                        raise
                     # Skip any file that causes I/O errors (network issues, permissions, etc.)
                     logger.debug(f"Skipping inaccessible file {file_path}: {e}")
                     continue
@@ -833,6 +826,8 @@ class FilesystemIndexerService:
 
         Returns True if cancellation was requested, False if job not found or already complete.
         """
+        if job_id in self._publishing:
+            return False
         # Check if job is active in memory
         if job_id in self._active_jobs:
             job = self._active_jobs[job_id]
@@ -876,15 +871,17 @@ class FilesystemIndexerService:
         logger.info("Filesystem indexer service shutting down")
         self._shutdown = True
 
-        # Cancel all running tasks
+        # A published generation cannot be cancelled safely while PostgreSQL
+        # is acknowledging COMMIT. Let those jobs finish recording their result.
         for job_id, task in list(self._running_tasks.items()):
             if not task.done():
-                task.cancel()
+                if job_id not in self._publishing:
+                    task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
-                logger.info(f"Cancelled filesystem indexing task {job_id}")
+                logger.info(f"Stopped filesystem indexing task {job_id}")
 
         self._running_tasks.clear()
         self._active_jobs.clear()
@@ -1094,26 +1091,6 @@ class FilesystemIndexerService:
 
         return total_upserted
 
-    async def _delete_file_embeddings(
-        self,
-        index_name: str,
-        file_path: str,
-        backend: Optional[VectorStoreBackend] = None,
-    ) -> None:
-        """Delete embeddings for a specific file (before re-indexing).
-
-        Args:
-            index_name: Name of the index
-            file_path: Relative path of the file
-            backend: Vector store backend to use (defaults to pgvector for backward compat)
-        """
-        if backend:
-            await backend.delete_file_embeddings(index_name, file_path)
-        else:
-            # Legacy pgvector path (backward compatibility)
-            db = await get_db()
-            await db.filesystemembedding.delete_many(where={"indexName": index_name, "filePath": file_path})
-
     @staticmethod
     def _refuse_lossy_embedding_fallback(
         config: FilesystemConnectionConfig,
@@ -1224,90 +1201,6 @@ class FilesystemIndexerService:
 
         return all_embeddings
 
-    async def _insert_embeddings(
-        self,
-        index_name: str,
-        file_path: str,
-        chunks: Sequence[str],
-        embeddings: List[List[float]],
-        metadata: Dict[str, Any],
-        backend: Optional[VectorStoreBackend] = None,
-    ) -> int:
-        """Insert embeddings for a file.
-
-        Args:
-            index_name: Name of the index
-            file_path: Relative path of the file
-            chunks: List of text chunks
-            embeddings: List of embedding vectors
-            metadata: Additional metadata for each chunk
-            backend: Vector store backend to use (defaults to pgvector for backward compat)
-
-        Returns:
-            Number of embeddings inserted
-        """
-        if backend:
-            return await backend.store_embeddings(
-                index_name,
-                file_path,
-                list(chunks),
-                embeddings,
-                metadata,
-                [dict(getattr(chunk, "metadata", {})) for chunk in chunks],
-            )
-
-        # Legacy pgvector path (backward compatibility)
-        db = await get_db()
-
-        # Ensure embedding column exists with correct dimensions
-        if embeddings:
-            embedding_dim = len(embeddings[0])
-            # Get ivfflat_lists from app settings
-            from ragtime.core.app_settings import get_app_settings
-
-            app_settings = await get_app_settings()
-            index_lists = app_settings.get("ivfflat_lists", 100)
-            success = await self.ensure_embedding_column(embedding_dim, index_lists)
-            if not success:
-                raise RuntimeError(f"Failed to ensure embedding column with dimension {embedding_dim}")
-
-        # Serialize metadata to JSON string
-        metadata_json = json.dumps(metadata).replace("'", "''")
-        escaped_file_path = file_path.replace("'", "''")
-
-        # Batch insert for better performance
-        batch_size = 100
-        inserted = 0
-
-        for batch_start in range(0, len(chunks), batch_size):
-            batch_end = min(batch_start + batch_size, len(chunks))
-            values_list = []
-
-            for i in range(batch_start, batch_end):
-                chunk = chunks[i]
-                embedding = embeddings[i]
-                embedding_id = str(uuid.uuid4())
-                embedding_str = "[" + ",".join(str(x) for x in embedding) + "]"
-                escaped_chunk = chunk.replace("'", "''")
-
-                values_list.append(
-                    f"('{embedding_id}', '{index_name}', '{escaped_file_path}', {i}, "
-                    f"'{escaped_chunk}', '{metadata_json}'::jsonb, "
-                    f"'{embedding_str}'::vector, NOW())"
-                )
-
-            if values_list:
-                values_sql = ",\n".join(values_list)
-                # Insert using raw SQL because Prisma doesn't support vector type
-                await db.execute_raw(f"""
-                    INSERT INTO filesystem_embeddings
-                    (id, index_name, file_path, chunk_index, content, metadata, embedding, created_at)
-                    VALUES {values_sql}
-                    """)
-                inserted += len(values_list)
-
-        return inserted
-
     async def _process_index(
         self,
         job: FilesystemIndexJob,
@@ -1317,9 +1210,26 @@ class FilesystemIndexerService:
         """Process filesystem indexing job."""
         backend: VectorStoreBackend | None = None
         staging_index_name: str | None = None
+        faiss_stage: str | None = None
+        reservations = ExitStack()
+        snapshot_lifetime = AsyncExitStack()
+        omitted_ocr = 0
+        snapshot = None
+        retained: set[str] = set()
+        staged_files: dict[str, FilesystemFileMetadata] = {}
         target: OcrTarget | None = None
         tracking_dimension: int | None = None
+        folder_dimension: int | None = None
         try:
+            if config.vector_store_type == VectorStoreType.FAISS:
+                reservations.enter_context(reserve_folder_names(config.index_name))
+                tool = await repository.get_tool_config(job.tool_config_id)
+                if (
+                    not tool
+                    or tool.connection_config.get("index_name") != config.index_name
+                    or tool.connection_config.get("vector_store_type") != VectorStoreType.FAISS
+                ):
+                    raise RuntimeError("Folder tool was removed or renamed before refresh")
             job.status = FilesystemIndexStatus.INDEXING
             job.started_at = utc_now()
             await self._update_job(job)
@@ -1337,9 +1247,15 @@ class FilesystemIndexerService:
             settings = await repo.get_settings()
 
             current_config_hash = settings.get_embedding_config_hash()
+            if config.vector_store_type == VectorStoreType.FAISS and current_config_hash != embedding_config_hash(app_settings):
+                raise RuntimeError("Embedding settings changed while starting the folder job. Retry the refresh.")
             tracking_needs_update = settings.embedding_dimension is None or settings.embedding_config_hash is None
 
-            if settings.embedding_config_hash is not None:
+            if config.vector_store_type == VectorStoreType.FAISS:
+                # Global tracking can describe a different folder. The per-tool
+                # proof and actual vectors determine compatibility for FAISS.
+                tracking_needs_update = full_reindex or tracking_needs_update
+            elif settings.embedding_config_hash is not None:
                 if settings.embedding_config_hash != current_config_hash:
                     # Mismatch detected - auto-correct by treating as full reindex
                     logger.warning(
@@ -1371,7 +1287,11 @@ class FilesystemIndexerService:
             vector_store_type = getattr(config, "vector_store_type", VectorStoreType.PGVECTOR)
             backend = get_backend(vector_store_type)
             logger.info(f"Using {vector_store_type.value} backend for index '{config.index_name}'")
-            if full_reindex:
+            if isinstance(backend, FaissBackend):
+                identity = FolderIdentity.for_model(job.tool_config_id, current_config_hash, embeddings)
+                faiss_stage = backend.begin_folder_update(config.index_name)
+                staging_index_name = faiss_stage
+            elif full_reindex:
                 staging_index_name = f"{FILESYSTEM_STAGING_PREFIX}{job.id}"
 
             # Mount filesystem if needed (SMB/NFS) and process files
@@ -1474,7 +1394,7 @@ class FilesystemIndexerService:
                 # Yield after file collection with real delay for HTTP handling
                 await asyncio.sleep(0.05)
 
-                if not files:
+                if not files and (full_reindex or not faiss_stage):
                     if full_reindex:
                         raise RuntimeError("Replacement index has no matching files; existing index was preserved")
                     job.status = FilesystemIndexStatus.COMPLETED
@@ -1488,10 +1408,23 @@ class FilesystemIndexerService:
                 base_path = effective_path
                 existing_metadata_by_path: Dict[str, FilesystemFileMetadata] = {}
                 if not full_reindex:
-                    existing_metadata_by_path = await self._get_file_metadata_batch(
-                        config.index_name,
-                        [str(file_path.relative_to(base_path)) for file_path in files],
-                    )
+                    if isinstance(backend, FaissBackend):
+                        existing_metadata_by_path = await folder_inventory(await get_db(), config.index_name)
+                        snapshot = await backend.folder_snapshot(config.index_name, embeddings, identity, existing_metadata_by_path, None, snapshot_lifetime)
+                        if snapshot is not None:
+                            folder_dimension = snapshot.store.index.d
+                        if snapshot is None and config.last_indexed_at is not None:
+                            raise RuntimeError("Previous FAISS folder index is missing. Restore it and its metadata or run an explicit full re-index.")
+                        if snapshot is None and not files:
+                            job.status = FilesystemIndexStatus.COMPLETED
+                            job.completed_at = utc_now()
+                            job.error_message = "No files matched the configured patterns"
+                            await self._update_job(job)
+                            return
+                    else:
+                        existing_metadata_by_path = await self._get_file_metadata_batch(
+                            config.index_name, [str(file_path.relative_to(base_path)) for file_path in files]
+                        )
 
                 # Process files in parallel batches (like document indexer)
                 # Concurrency limit: scale with hardware but leave headroom for
@@ -1528,7 +1461,7 @@ class FilesystemIndexerService:
                         try:
                             is_vision_image = bool(target and file_path.suffix.lower() in OCR_EXTENSIONS)
                             existing_meta = existing_metadata_by_path.get(rel_path)
-                            if existing_meta and not full_reindex:
+                            if existing_meta and not full_reindex and not faiss_stage:
                                 stat_result = await asyncio.to_thread(file_path.stat)
                                 last_indexed = existing_meta.last_indexed
                                 if last_indexed.tzinfo is None:
@@ -1571,6 +1504,8 @@ class FilesystemIndexerService:
                                 source_path=rel_path,
                                 ocr_target=target,
                             )
+                            if faiss_stage and not chunks:
+                                raise RuntimeError(f"No usable chunks for {rel_path}")
 
                             # Track progress - increment counter after loading each file
                             async with files_loaded_lock:
@@ -1580,10 +1515,10 @@ class FilesystemIndexerService:
                                     await self._update_job(job)
 
                             return (rel_path, chunks, current_hash, None)
-                        except (OcrTargetError, VisionOcrError):
+                        except (OcrTargetError, VisionOcrError, OSError):
                             raise
                         except Exception as e:
-                            return (rel_path, [], None, str(e))
+                            return (rel_path, [], None, str(e) or type(e).__name__)
 
                 # Process files in batches
                 for batch_start in range(0, len(files), batch_size):
@@ -1627,6 +1562,11 @@ class FilesystemIndexerService:
                     files_to_embed: list[tuple[str, list[str], str, Path]] = []
                     omitted_sources: list[str] = []
 
+                    def record_failed_file(rel_path: str) -> None:
+                        """Report a file that is retried next run; a normal run keeps its previous content."""
+                        job.warnings.record(warning_source(rel_path), "processing_failed")
+                        job.processed_files += 1
+
                     for i, result in enumerate(results):
                         file_path = batch_files[i]
                         if isinstance(result, BaseException):
@@ -1641,23 +1581,28 @@ class FilesystemIndexerService:
                                 continue
                             if isinstance(result, (OcrTargetError, VisionOcrError)):
                                 raise result
+                            if faiss_stage:
+                                raise RuntimeError("FAISS source read failed; the existing folder index was preserved.") from result
                             if full_reindex:
                                 raise RuntimeError(f"Failed to process {file_path}: {result}") from result
-                            logger.debug(f"File processing exception: {result}")
-                            job.processed_files += 1
+                            logger.warning(f"Error processing {file_path}: {result}")
+                            record_failed_file(file_path.relative_to(effective_path).as_posix())
                             continue
 
                         rel_path, chunks, current_hash, error = result
 
+                        if faiss_stage and (current_hash is None or (error != "unchanged" and (error is not None or not chunks))):
+                            raise RuntimeError("FAISS file loading or chunking failed; the existing folder index was preserved.")
+
                         if error == "unchanged":
+                            if faiss_stage:
+                                retained.add(rel_path)
                             job.skipped_files += 1
                             continue
 
                         if error:
-                            if full_reindex:
-                                raise RuntimeError(f"Failed to process {rel_path}: {error}")
-                            logger.debug(f"Skipped {rel_path}: {error}")
-                            job.processed_files += 1
+                            logger.warning(f"Error processing {rel_path}: {error}")
+                            record_failed_file(rel_path)
                             continue
 
                         if not chunks:
@@ -1668,7 +1613,12 @@ class FilesystemIndexerService:
                         assert current_hash is not None
                         files_to_embed.append((rel_path, chunks, current_hash, file_path))
 
-                    await self._invalidate_ocr_source_metadata(config.index_name, omitted_sources)
+                    if not faiss_stage:
+                        await self._invalidate_ocr_source_metadata(config.index_name, omitted_sources)
+                    elif full_reindex:
+                        omitted_ocr += len(omitted_sources)
+                    elif omitted_sources:
+                        raise RuntimeError("FAISS OCR processing failed; the existing folder index was preserved.")
                     # Update after categorizing results
                     await self._update_job(job)
 
@@ -1767,21 +1717,27 @@ class FilesystemIndexerService:
 
                                 # All retries exhausted. The legacy per-chunk fallback truncates and
                                 # can store placeholder vectors, so refuse it where fidelity matters.
-                                self._refuse_lossy_embedding_fallback(config, full_reindex, all_documents)
+                                self._refuse_lossy_embedding_fallback(config, staging_index_name is not None, all_documents)
                                 logger.warning("Context length retries exhausted, falling back to per-chunk embedding")
                                 all_embeddings = await self._embed_chunks_with_fallback(embeddings, all_chunks)
                                 break
 
                         if embedding_failed or all_embeddings is None:
+                            if faiss_stage:
+                                raise RuntimeError("FAISS embedding failed; the existing folder index was preserved.")
                             if full_reindex:
                                 raise RuntimeError("Embedding failed while preparing replacement index")
                             for rel_path, _, _, _ in files_to_embed:
-                                job.processed_files += 1
+                                record_failed_file(rel_path)
                             await self._update_job(job)
                             continue
 
                         # Validate embedding dimension (first in batch)
-                        if all_embeddings and tracking_needs_update:
+                        if all_embeddings and faiss_stage:
+                            if folder_dimension is not None and len(all_embeddings[0]) != folder_dimension:
+                                raise RuntimeError("FAISS embedding dimension changed. Run an explicit full re-index.")
+                            folder_dimension = len(all_embeddings[0])
+                        elif all_embeddings and tracking_needs_update:
                             current_dim = len(all_embeddings[0])
                             if settings.embedding_dimension is not None and settings.embedding_dimension != current_dim:
                                 if not full_reindex:
@@ -1810,21 +1766,18 @@ class FilesystemIndexerService:
                             if not chunk_count:
                                 if full_reindex:
                                     raise RuntimeError(f"No chunks produced for {rel_path} while preparing replacement index")
+                                record_failed_file(rel_path)
                                 continue
 
                             try:
-                                # Delete old embeddings for this file
                                 storage_index_name = staging_index_name or config.index_name
-                                await self._delete_file_embeddings(storage_index_name, rel_path, backend=backend)
-
-                                # Insert new embeddings
-                                inserted = await self._insert_embeddings(
-                                    index_name=storage_index_name,
-                                    file_path=rel_path,
-                                    chunks=file_chunks,
-                                    embeddings=file_embeddings,
-                                    metadata={"source": rel_path},
-                                    backend=backend,
+                                inserted = await backend.replace_file_embeddings(
+                                    storage_index_name,
+                                    rel_path,
+                                    list(file_chunks),
+                                    file_embeddings,
+                                    {"source": rel_path},
+                                    [dict(chunk.metadata) for chunk in file_chunks],
                                 )
 
                                 # Delay tracking updates until the replacement has been
@@ -1854,14 +1807,18 @@ class FilesystemIndexerService:
                                 logger.warning(f"Error inserting embeddings for {rel_path}: {e}")
                                 if full_reindex:
                                     raise
-                                job.processed_files += 1
+                                record_failed_file(rel_path)
 
                         if documents_by_source:
                             unexpected_sources = ", ".join(sorted(documents_by_source))
                             raise RuntimeError(f"Re-chunked documents have unknown sources: {unexpected_sources}")
 
-                        # Batch upsert all file metadata for this batch
-                        if metadata_to_upsert:
+                        # FAISS publishes one complete inventory, including retained files.
+                        if faiss_stage:
+                            if len(metadata_to_upsert) != len(files_to_embed):
+                                raise RuntimeError("FAISS vector staging failed; the existing folder index was preserved.")
+                            staged_files.update((meta.file_path, meta) for meta in metadata_to_upsert)
+                        elif metadata_to_upsert:
                             try:
                                 await self._upsert_file_metadata_batch(metadata_to_upsert)
                             except Exception as e:
@@ -1886,10 +1843,41 @@ class FilesystemIndexerService:
             # Finalize the vector store (FAISS saves to disk here, pgvector is no-op)
             storage_index_name = staging_index_name or config.index_name
             if job.warnings.count and job.total_chunks == 0 and job.skipped_files == 0:
-                raise RuntimeError("No usable source records were produced after OCR page failures; existing index was preserved")
+                raise RuntimeError("No usable source records were produced; existing index was preserved")
             if full_reindex and job.total_chunks == 0:
                 raise RuntimeError("Replacement index produced no records; existing index was preserved")
-            await backend.finalize_index(storage_index_name)
+            if faiss_stage and isinstance(backend, FaissBackend):
+                if len(staged_files) + len(retained) + omitted_ocr != job.total_files:
+                    raise RuntimeError("Some files could not be indexed. The existing FAISS folder index was preserved; retry the refresh.")
+                unchanged = not full_reindex and not staged_files and retained == set(existing_metadata_by_path)
+                if not unchanged:
+                    if snapshot is not None:
+                        await backend.stage_retained_files(faiss_stage, snapshot, retained, empty=not files)
+                        snapshot = None
+                        await snapshot_lifetime.aclose()
+                    for source in retained:
+                        staged_files[source] = existing_metadata_by_path[source].model_copy(update={"index_name": faiss_stage})
+                    if staged_files:
+                        for row in staged_files.values():
+                            row.id = str(uuid.uuid4())
+                        await self._upsert_file_metadata_batch(list(staged_files.values()))
+                        await backend.finalize_index(faiss_stage)
+                    replacement = await backend.validate_folder_update(faiss_stage, embeddings, identity, staged_files, folder_dimension)
+                if self._is_cancelled(job.id):
+                    job.status = FilesystemIndexStatus.CANCELLED
+                    job.error_message = "Cancelled by user"
+                    job.completed_at = utc_now()
+                    job.cancel_requested = True
+                    await self._update_job(job)
+                    return
+                self._publishing.add(job.id)
+                if not unchanged:
+                    await backend.publish_staged_index(faiss_stage, config.index_name, replacement=replacement, files=staged_files)
+                elif snapshot is not None:
+                    backend.activate_snapshot(config.index_name, snapshot)
+                staging_index_name = None
+            else:
+                await backend.finalize_index(storage_index_name)
             if staging_index_name:
                 await backend.publish_staged_index(staging_index_name, config.index_name)  # type: ignore[attr-defined]
                 staging_index_name = None
@@ -1941,12 +1929,7 @@ class FilesystemIndexerService:
             # Post-completion actions for FAISS indexes
             if vector_store_type == VectorStoreType.FAISS:
                 try:
-                    # 1. Load the new index into memory immediately
-                    from ragtime.indexer.vector_backends import get_faiss_backend
-
-                    await get_faiss_backend().load_index(job.index_name, embeddings)
-
-                    # 2. Re-enable tool if it was auto-disabled
+                    # Publication already installed the validated store.
                     tool_config = await repository.get_tool_config(job.tool_config_id)
                     if tool_config and not tool_config.enabled:
                         logger.info(f"Re-enabling filesystem tool {job.tool_config_id} after successful indexing")
@@ -1956,14 +1939,20 @@ class FilesystemIndexerService:
                     logger.error(f"Failed to post-process FAISS index after completion: {e}")
 
         finally:
-            if staging_index_name and backend:
-                try:
-                    await backend.discard_staged_index(staging_index_name)  # type: ignore[attr-defined]
-                except Exception as cleanup_error:
-                    logger.warning("Failed to discard staged filesystem index: %s", cleanup_error)
-            self._active_jobs.pop(job.id, None)
-            self._cancellation_flags.pop(job.id, None)
-            self._running_tasks.pop(job.id, None)
+            try:
+                await snapshot_lifetime.aclose()
+                if staging_index_name and backend:
+                    await backend.discard_staged_index(staging_index_name)
+            except Exception as cleanup_error:
+                logger.warning("Failed to discard staged filesystem index: %s", cleanup_error)
+            finally:
+                if faiss_stage and isinstance(backend, FaissBackend):
+                    backend.end_folder_update(faiss_stage)
+                self._publishing.discard(job.id)
+                reservations.close()
+                self._active_jobs.pop(job.id, None)
+                self._cancellation_flags.pop(job.id, None)
+                self._running_tasks.pop(job.id, None)
 
     async def _update_tool_config_last_indexed(self, tool_config_id: str) -> None:
         """Update the tool config with last indexed timestamp."""
@@ -1996,10 +1985,10 @@ class FilesystemIndexerService:
     ) -> List[str]:
         """Load a file and split it into chunks.
 
-        Uses Chonkie for all text chunking:
-        - CodeChunker for code files (AST-based with Magika detection)
-        - RecursiveChunker for plain text and documents
-        - Semantic chunking for images (keeps classification with description)
+        Images with vision OCR use semantic chunking, which keeps the
+        classification with the description. Everything else uses the same
+        chunking, including its plain-text fallback, as upload and Git indexes.
+        Raises when the file cannot be processed; an empty list means it has no text.
 
         When use_token_chunking=True, chunk sizes are measured in tokens (tiktoken)
         rather than characters, ensuring chunks don't exceed embedding model limits.
@@ -2007,66 +1996,42 @@ class FilesystemIndexerService:
         Text extraction (PDF, DOCX, images with OCR, etc.) is handled by
         document_parser via _read_file_content() before chunking.
         """
-        try:
-            metadata = {"source": source_path or str(file_path)}
-            suffix = file_path.suffix.lower()
+        metadata = {"source": source_path or str(file_path)}
+        suffix = file_path.suffix.lower()
 
-            # For images with vision OCR: use semantic chunking to keep
-            # classification metadata together with description
-            if suffix in OCR_EXTENSIONS and config.ocr_mode in {
-                OcrMode.VISION,
-            }:
-                docs = await self._load_image_with_semantic_chunks(file_path, config, metadata, use_token_chunking, ocr_target)
-                return [_FilesystemChunk(doc.page_content, dict(doc.metadata)) for doc in docs]
+        # For images with vision OCR: use semantic chunking to keep
+        # classification metadata together with description
+        if suffix in OCR_EXTENSIONS and config.ocr_mode in {
+            OcrMode.VISION,
+        }:
+            docs = await self._load_image_with_semantic_chunks(file_path, config, metadata, use_token_chunking, ocr_target)
+            return [_FilesystemChunk(doc.page_content, dict(doc.metadata)) for doc in docs]
 
-            # Read file content (handles PDF, DOCX, images with OCR, etc.)
-            content = await self._read_file_content_async(
-                file_path,
-                ocr_mode=(
-                    config.ocr_mode.value
-                    if suffix in OCR_EXTENSIONS and hasattr(config.ocr_mode, "value")
-                    else str(config.ocr_mode)
-                    if suffix in OCR_EXTENSIONS
-                    else OcrMode.DISABLED.value
-                ),
-                ocr_provider=(config.ocr_provider.value if config.ocr_provider else None),
-                ocr_vision_model=config.ocr_vision_model,
-                ocr_target=ocr_target,
-            )
-            if not content:
-                return []
-
-            # Try AST-based code chunking with auto language detection
-            try:
-                docs = await asyncio.to_thread(
-                    _chunk_with_chonkie_code,
-                    content,
-                    config.chunk_size,
-                    config.chunk_overlap,
-                    metadata,
-                    use_token_chunking,
-                )
-                return [_FilesystemChunk(doc.page_content, dict(doc.metadata)) for doc in docs]
-            except (ValueError, RuntimeError, LookupError) as e:
-                # Language not supported by Chonkie - use recursive chunker
-                if is_recursive_fallback_error(e):
-                    logger.debug(f"Code chunking not available for {file_path.name}, using recursive chunker")
-                    docs = await asyncio.to_thread(
-                        _chunk_with_recursive,
-                        content,
-                        config.chunk_size,
-                        config.chunk_overlap,
-                        metadata,
-                        use_token_chunking,
-                    )
-                    return [_FilesystemChunk(doc.page_content, dict(doc.metadata)) for doc in docs]
-                raise
-
-        except (OcrTargetError, VisionOcrError):
-            raise
-        except Exception as e:
-            logger.warning(f"Error loading file {file_path}: {e}")
+        # Read file content (handles PDF, DOCX, images with OCR, etc.)
+        content = await self._read_file_content_async(
+            file_path,
+            ocr_mode=(
+                config.ocr_mode.value
+                if suffix in OCR_EXTENSIONS and hasattr(config.ocr_mode, "value")
+                else str(config.ocr_mode)
+                if suffix in OCR_EXTENSIONS
+                else OcrMode.DISABLED.value
+            ),
+            ocr_provider=(config.ocr_provider.value if config.ocr_provider else None),
+            ocr_vision_model=config.ocr_vision_model,
+            ocr_target=ocr_target,
+        )
+        if not content:
             return []
+
+        chunks, _splitter_counts = await asyncio.to_thread(
+            _chunk_document_batch_sync,
+            [(content, metadata)],
+            config.chunk_size,
+            config.chunk_overlap,
+            use_token_chunking,
+        )
+        return [_FilesystemChunk(text, dict(chunk_metadata)) for text, chunk_metadata in chunks]
 
     async def _load_image_with_semantic_chunks(
         self,
@@ -2182,9 +2147,16 @@ class FilesystemIndexerService:
             ocr_vision_model = target.model
             vision_base_url = target.base_url
 
+        # Read here because the parser turns a read error into empty text.
+        content = await asyncio.to_thread(file_path.read_bytes)
+        if is_unrecognized_binary(content, file_path.suffix.lower()):
+            logger.debug(f"Skipping binary file {file_path.name} (looks like non-text content)")
+            return ""
+
         # Semaphore is applied at vision_models level for Ollama requests
         text = await extract_text_from_file_async(
             file_path,
+            content=content,
             ocr_mode=ocr_mode,  # type: ignore
             ocr_provider=effective_provider,
             ocr_vision_model=ocr_vision_model,
@@ -2533,6 +2505,10 @@ class FilesystemIndexerService:
 
         Returns the number of embeddings deleted.
         """
+        with reserve_folder_names(index_name if vector_store_type in (None, VectorStoreType.FAISS) else None):
+            return await self._delete_index(index_name, vector_store_type)
+
+    async def _delete_index(self, index_name: str, vector_store_type: VectorStoreType | None) -> int:
         db = await get_db()
         deleted_count = 0
 

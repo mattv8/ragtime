@@ -642,7 +642,7 @@ export function JobsTable({
       ) {
         const warningCount = getIndexJobWarningCount(job.warnings);
         setTerminalAnnouncement(
-          `Indexing completed with warnings. ${warningCount} ${warningCount === 1 ? 'source' : 'sources'} skipped during OCR.`,
+          `Indexing completed with warnings. ${warningCount} ${warningCount === 1 ? 'source' : 'sources'} skipped.`,
         );
       }
       previousJobStatuses.set(jobIdentity, job.status);
@@ -903,7 +903,7 @@ export function JobsTable({
                           <span>
                             {getIndexJobWarningCount(job.warnings).toLocaleString()}{' '}
                             {getIndexJobWarningCount(job.warnings) === 1 ? 'source' : 'sources'}{' '}
-                            skipped during OCR
+                            skipped
                           </span>
                           {job.totalChunks > 0 && (
                             <span>{job.totalChunks.toLocaleString()} chunks</span>
@@ -930,7 +930,7 @@ export function JobsTable({
                               >
                                 {getIndexJobWarningCount(job.warnings).toLocaleString()}{' '}
                                 {getIndexJobWarningCount(job.warnings) === 1 ? 'source' : 'sources'}{' '}
-                                skipped during OCR so far
+                                skipped so far
                               </button>
                             )}
                             <span className="progress-stats">

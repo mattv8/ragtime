@@ -5474,9 +5474,9 @@ export function SettingsPanel({
                   <div className="form-group" style={{ flex: 1 }}>
                     <label>HTTP Request Timeout</label>
                     <p className="field-help" style={{ marginTop: 0 }}>
-                      Cap User Space HTTP requests including live-data, retry-tool, and HTTP proxy
-                      requests (uploads and HTTP response streams) before a reverse proxy returns an
-                      unhelpful 504/524. WebSocket requests are excluded.
+                      Limits User Space live data, uploads and proxied HTTP requests. JSON-only MCP
+                      calls reserve 10 seconds of this limit for cleanup. Streaming MCP calls and
+                      terminal replays use the tool’s Max Timeout. WebSockets are excluded.
                     </p>
                     {(() => {
                       const currentVal =

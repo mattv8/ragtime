@@ -628,7 +628,7 @@ export function GitIndexWizard({
         if (nextJob.status === 'completed') {
           if (hasIndexJobWarnings(nextJob)) {
             setTerminalAnnouncement(
-              `Indexing completed with warnings. ${getIndexJobWarningCount(nextJob.warnings)} ${getIndexJobWarningCount(nextJob.warnings) === 1 ? 'source' : 'sources'} skipped during OCR.`,
+              `Indexing completed with warnings. ${getIndexJobWarningCount(nextJob.warnings)} ${getIndexJobWarningCount(nextJob.warnings) === 1 ? 'source' : 'sources'} skipped.`,
             );
           }
           setStatus({

@@ -5,10 +5,11 @@ const warningExplanations: Record<string, string> = {
   output_exhausted: 'OCR output ended before it was complete.',
   incomplete_response: 'OCR did not return a complete response.',
   invalid_output: 'OCR produced unusable text.',
+  processing_failed: 'This file could not be processed. The next run tries again.',
 };
 
 function warningCountLabel(count: number): string {
-  return `${count.toLocaleString()} ${count === 1 ? 'source' : 'sources'} skipped during OCR`;
+  return `${count.toLocaleString()} ${count === 1 ? 'source' : 'sources'} skipped`;
 }
 
 export function getIndexJobWarningCount(warnings: IndexingWarnings | null | undefined): number {
@@ -38,7 +39,7 @@ export function IndexJobWarnings({ warnings, jobIdentity }: IndexJobWarningsProp
         {warningCountLabel(count)} in this run. The index may not reflect all current source
         content.
       </div>
-      <h4>Sources skipped during OCR</h4>
+      <h4>Skipped sources</h4>
       {items.length > 0 ? (
         <ul id={listId} className="index-job-warnings-list">
           {items.map((warning) => (
@@ -49,7 +50,7 @@ export function IndexJobWarnings({ warnings, jobIdentity }: IndexJobWarningsProp
             >
               <code className="index-job-warning-source">{warning.source}</code>
               <span>
-                {warningExplanations[warning.category] ?? 'OCR could not process this source.'}
+                {warningExplanations[warning.category] ?? 'This source could not be processed.'}
               </span>
             </li>
           ))}

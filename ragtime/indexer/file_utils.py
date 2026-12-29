@@ -325,12 +325,14 @@ def _looks_binary(sample: bytes, *, threshold: float = 0.30) -> bool:
     return (non_text_bytes / len(sample)) > threshold
 
 
-def has_binary_content(file_path: Path, sample_size: int = 8192) -> bool:
+def has_binary_content(file_path: Path, sample_size: int = 8192, *, raise_on_error: bool = False) -> bool:
     """Check whether file content appears binary using a small byte sample."""
     try:
         with file_path.open("rb") as handle:
             sample = handle.read(sample_size)
     except OSError:
+        if raise_on_error:
+            raise
         return True
     return _looks_binary(sample)
 
@@ -340,6 +342,7 @@ def should_index_file_type(
     *,
     matches_include_pattern: bool,
     ocr_enabled: bool,
+    raise_on_error: bool = False,
 ) -> bool:
     """
     Decide whether a file's type/content is eligible for indexing.
@@ -359,7 +362,7 @@ def should_index_file_type(
     if suffix in PARSEABLE_DOCUMENT_EXTENSIONS:
         return matches_include_pattern
 
-    return not has_binary_content(file_path)
+    return not has_binary_content(file_path, raise_on_error=raise_on_error)
 
 
 def extract_archive(

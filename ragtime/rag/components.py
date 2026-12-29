@@ -26,6 +26,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Iterator, List, Literal, Optional, Protocol, Union, cast
 from urllib.parse import quote
 
+import anyio
 import httpx
 import openai
 from fastapi import HTTPException
@@ -195,15 +196,17 @@ from ragtime.core.sql_utils import (
 from ragtime.core.ssh import (
     SSHConfig,
     SSHTunnel,
+    WorkerAbortController,
     build_powershell_working_directory_command,
     build_ssh_tunnel_config,
     execute_ssh_command,
     expand_env_vars_via_ssh,
+    run_abortable_worker,
     ssh_tunnel_config_from_dict,
 )
 from ragtime.core.tokenization import count_tokens, truncate_to_token_budget
 from ragtime.core.tool_access import ToolAccessLevel, ToolSurface, resolve_tool_access
-from ragtime.core.tool_timeouts import resolve_effective_command_timeout, resolve_effective_tool_timeout
+from ragtime.core.tool_timeouts import http_tool_call, resolve_effective_command_timeout, resolve_effective_tool_timeout
 from ragtime.core.type_coercion import coerce_int_metadata, coerce_nonnegative_int_metadata
 from ragtime.core.userspace_limits import (
     USERSPACE_EXEC_TIMEOUT_HARD_CAP_SECONDS,
@@ -512,17 +515,62 @@ async def _terminate_subprocess_after_timeout(
         pass
 
 
+def _docker_tool_ssh_config(connection: dict, timeout: int) -> SSHConfig | None:
+    return docker_ssh_config_from_dict(connection, timeout=timeout if http_tool_call.get() else (timeout or 30))
+
+
 async def _execute_remote_docker_command(
     ssh_config: SSHConfig,
     command: list[str],
     input_data: str | None = None,
 ):
     """Run a Docker CLI command on a remote host over SSH without blocking the loop."""
+    if http_tool_call.get():
+        return await _run_http_shell_worker(
+            lambda controller: execute_docker_command_on_remote_host(ssh_config, command, input_data=input_data, **_shell_abort_options(controller)),
+            timeout=ssh_config.timeout or None,
+        )
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(
         None,
         lambda: execute_docker_command_on_remote_host(ssh_config, command, input_data=input_data),
     )
+
+
+async def _run_http_shell_worker(worker: Callable[[WorkerAbortController], Any], timeout: float | None = None) -> Any:
+    controller = WorkerAbortController()
+    return await run_abortable_worker(lambda: worker(controller), controller, timeout=timeout)
+
+
+def _shell_abort_options(controller: WorkerAbortController) -> dict[str, Any]:
+    return {
+        "cancel_event": controller.cancel_event,
+        "on_client_created": lambda client: controller.register(client.close),
+        "supervise_disconnect": True,
+    }
+
+
+async def _drain_cancelled_shell_process(process: asyncio.subprocess.Process) -> None:
+    cleanup = asyncio.create_task(_terminate_subprocess_after_timeout(process))
+    with anyio.CancelScope(shield=True):
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                continue
+        cleanup.result()
+
+
+async def _communicate_tool_process(process: asyncio.subprocess.Process, timeout: int, input_data: bytes | None = None) -> tuple[bytes, bytes]:
+    try:
+        communicate = process.communicate(input=input_data) if input_data is not None else process.communicate()
+        return await asyncio.wait_for(communicate, timeout=timeout or None)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        if http_tool_call.get():
+            await _drain_cancelled_shell_process(process)
+        elif isinstance(exc, asyncio.TimeoutError):
+            await _terminate_subprocess_after_timeout(process)
+        raise
 
 
 # Maximum timeout for any tool execution (5 minutes)
@@ -3707,6 +3755,7 @@ class RAGComponents:
 
         try:
             faiss_backend = get_faiss_backend()
+            faiss_backend.select_folder_model(self._app_settings or {}, self._embedding_model)
             all_disk_indexes = FaissBackend.list_disk_indexes()
 
             if not all_disk_indexes:
@@ -3730,49 +3779,29 @@ class RAGComponents:
             for index_name in disk_indexes:
                 try:
                     start_time = time.time()
-                    # Filesystem FAISS stores do not have DB metadata.  Their
-                    # loader still participates in the same process-wide
-                    # admission policy, with disk bytes as a conservative
-                    # steady-state floor.
-                    index_path = faiss_backend._get_index_path(index_name)
-                    size_bytes = await asyncio.to_thread(lambda: sum(item.stat().st_size for item in index_path.glob("index.*") if item.is_file()))
-                    from ragtime.indexer.resource_governor import resource_governor
-
-                    request = resource_governor.estimate_request(
-                        job_id=f"faiss-load:{index_name}",
-                        stage="index_loading",
-                        steady_bytes=size_bytes,
-                        kind="index_load",
-                    )
+                    # The backend admits the actual generation once and checks
+                    # its identity against committed metadata before activation.
                     self._index_details[index_name] = {
                         "name": index_name,
                         "display_name": index_name,
                         "status": "waiting_resources",
                         "type": "filesystem_faiss",
                         "chunk_count": None,
-                        "size_mb": size_bytes / (1024 * 1024) if size_bytes else None,
+                        "size_mb": None,
                         "load_time_seconds": None,
                         "error": None,
                     }
-                    async with resource_governor.acquire(request):
-                        self._index_details[index_name]["status"] = "loading"
-                        success = await faiss_backend.load_index(index_name, self._embedding_model)
-                    if success:
-                        loaded += 1
-                        load_time = time.time() - start_time
-                        # Get stats for the loaded index
-                        stats = await faiss_backend.get_index_stats(index_name)
-                        # Track in index_details (same namespace as document indexes)
-                        self._index_details[index_name] = {
-                            "name": index_name,
-                            "display_name": index_name,
-                            "status": "loaded",
-                            "type": "filesystem_faiss",
-                            "chunk_count": stats.get("embedding_count", 0),
-                            "size_mb": stats.get("size_mb"),
-                            "load_time_seconds": load_time,
-                            "error": None,
-                        }
+                    success = await faiss_backend.load_index(index_name, self._embedding_model, app_settings=self._app_settings or {})
+                    if not success:
+                        raise RuntimeError("Could not verify the FAISS folder generation. Check the folder index and its database metadata.")
+                    loaded += 1
+                    stats = await faiss_backend.get_index_stats(index_name)
+                    self._index_details[index_name].update(
+                        status="loaded",
+                        chunk_count=stats.get("embedding_count", 0),
+                        size_mb=stats.get("size_mb"),
+                        load_time_seconds=time.time() - start_time,
+                    )
                 except Exception as e:
                     logger.warning(f"Failed to load FAISS filesystem index {index_name}: {e}")
                     # Track failed load
@@ -6199,7 +6228,7 @@ class RAGComponents:
                     "-c",
                     f'PGPASSWORD="$POSTGRES_PASSWORD" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \'{escaped_query}\'',
                 ]
-                docker_ssh_config = docker_ssh_config_from_dict(conn_config, timeout=effective_timeout if effective_timeout > 0 else 30)
+                docker_ssh_config = _docker_tool_ssh_config(conn_config, effective_timeout)
                 if docker_ssh_config:
                     try:
                         if effective_timeout > 0:
@@ -6235,14 +6264,7 @@ class RAGComponents:
                     env=env,
                 )
 
-                if effective_timeout > 0:
-                    try:
-                        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=effective_timeout)
-                    except asyncio.TimeoutError:
-                        await _terminate_subprocess_after_timeout(process)
-                        raise
-                else:
-                    stdout, stderr = await process.communicate()
+                stdout, stderr = await _communicate_tool_process(process, effective_timeout)
 
                 if process.returncode != 0:
                     return f"Error: {stderr.decode('utf-8', errors='replace').strip()}"
@@ -6367,7 +6389,7 @@ class RAGComponents:
                     result = await _execute_remote_docker_command(docker_ssh_config, cmd)
                     return result.stdout.strip() if result.success else ""
                 process = await asyncio.create_subprocess_exec(*cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                stdout, _stderr = await process.communicate()
+                stdout, _stderr = await _communicate_tool_process(process, 0)
                 return stdout.decode("utf-8", errors="replace").strip() if process.returncode == 0 else ""
 
             async def execute_query(query: str = "", reason: str = "", timeout: int = _default_timeout, **_: Any) -> str:
@@ -6387,7 +6409,7 @@ class RAGComponents:
                     return f"Error: {validation_reason}"
 
                 query_to_run = enforce_max_results(query, max_results, db_type=DB_TYPE_MYSQL)
-                docker_ssh_config = docker_ssh_config_from_dict(conn_config, timeout=effective_timeout if effective_timeout > 0 else 30)
+                docker_ssh_config = _docker_tool_ssh_config(conn_config, effective_timeout)
 
                 try:
                     db_user = await get_container_env_var("MYSQL_USER", docker_ssh_config) or "root"
@@ -6427,14 +6449,7 @@ class RAGComponents:
                         returncode = result.exit_code
                     else:
                         process = await asyncio.create_subprocess_exec(*cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                        if effective_timeout > 0:
-                            try:
-                                stdout_bytes, stderr_bytes = await asyncio.wait_for(process.communicate(), timeout=effective_timeout)
-                            except asyncio.TimeoutError:
-                                await _terminate_subprocess_after_timeout(process)
-                                raise
-                        else:
-                            stdout_bytes, stderr_bytes = await process.communicate()
+                        stdout_bytes, stderr_bytes = await _communicate_tool_process(process, effective_timeout)
                         stdout = stdout_bytes.decode("utf-8", errors="replace")
                         stderr = stderr_bytes.decode("utf-8", errors="replace")
                         returncode = process.returncode
@@ -6607,14 +6622,7 @@ class RAGComponents:
                         stderr=subprocess.STDOUT,  # Merge stderr into stdout
                     )
 
-                    if effective_timeout > 0:
-                        try:
-                            stdout, _ = await asyncio.wait_for(process.communicate(input=full_input.encode()), timeout=effective_timeout)
-                        except asyncio.TimeoutError:
-                            await _terminate_subprocess_after_timeout(process)
-                            raise
-                    else:
-                        stdout, _ = await process.communicate(input=full_input.encode())
+                    stdout, _ = await _communicate_tool_process(process, effective_timeout, full_input.encode())
                     output = stdout.decode("utf-8", errors="replace")
 
                     result = filter_odoo_output(output)
@@ -6664,8 +6672,13 @@ class RAGComponents:
                 remote_command = f"{odoo_cmd} <<'ODOO_EOF'\n{full_input}ODOO_EOF"
 
                 try:
-                    loop = asyncio.get_event_loop()
-                    result = await loop.run_in_executor(None, lambda: execute_ssh_command(ssh_config, remote_command))
+                    if http_tool_call.get():
+                        result = await _run_http_shell_worker(
+                            lambda controller: execute_ssh_command(ssh_config, remote_command, **_shell_abort_options(controller))
+                        )
+                    else:
+                        loop = asyncio.get_event_loop()
+                        result = await loop.run_in_executor(None, lambda: execute_ssh_command(ssh_config, remote_command))
 
                     exit_code = result.exit_code
                     command_failed = not result.success and "ODOO_ERROR" not in result.output
@@ -6706,7 +6719,7 @@ class RAGComponents:
                 if not container:
                     return "Error: No container configured"
                 cmd = build_docker_shell_command(container, database, config_path, shell_interface="python")
-                docker_ssh_config = docker_ssh_config_from_dict(conn_config, timeout=effective_timeout if effective_timeout > 0 else 30)
+                docker_ssh_config = _docker_tool_ssh_config(conn_config, effective_timeout)
                 return await _run_with_cmd(cmd, docker_ssh_config=docker_ssh_config)
 
         mode_label = "SSH" if mode == "ssh" else "Docker"
@@ -6801,7 +6814,9 @@ class RAGComponents:
                 transport=conn_config.get("transport"),
             )
 
-            async def run_ssh_blocking(callable_: Callable[[], Any]) -> Any:
+            async def run_ssh_blocking(callable_: Callable[[], Any], abortable: Callable[[WorkerAbortController], Any]) -> Any:
+                if http_tool_call.get():
+                    return await _run_http_shell_worker(abortable, timeout=effective_timeout or None)
                 loop = asyncio.get_event_loop()
                 future = loop.run_in_executor(None, callable_)
                 if effective_timeout > 0:
@@ -6815,7 +6830,10 @@ class RAGComponents:
                 if _SSH_ENV_VAR_RE.search(command):
                     # Expand env vars on the remote host
                     try:
-                        expanded_command, expand_error = await run_ssh_blocking(lambda: expand_env_vars_via_ssh(ssh_config, command))
+                        expanded_command, expand_error = await run_ssh_blocking(
+                            lambda: expand_env_vars_via_ssh(ssh_config, command),
+                            lambda controller: expand_env_vars_via_ssh(ssh_config, command, **_shell_abort_options(controller)),
+                        )
                     except asyncio.TimeoutError:
                         return json.dumps(
                             {
@@ -6878,7 +6896,10 @@ class RAGComponents:
 
             try:
                 # Run in thread pool to avoid blocking
-                result = await run_ssh_blocking(lambda: execute_ssh_command(ssh_config, full_command))
+                result = await run_ssh_blocking(
+                    lambda: execute_ssh_command(ssh_config, full_command),
+                    lambda controller: execute_ssh_command(ssh_config, full_command, **_shell_abort_options(controller)),
+                )
 
                 exit_code = result.exit_code
                 stdout_raw = result.stdout.strip()

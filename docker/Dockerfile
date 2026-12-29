@@ -149,14 +149,22 @@ RUN npm run test
 
 FROM ${PYTHON_CI_DEPS_IMAGE} AS python-ci-base
 ARG TARGETARCH
+# Code language detection loads ONNX Runtime, which reports to Microsoft by default.
+ENV ORT_DISABLE_TELEMETRY=1
 WORKDIR /ragtime
 COPY docker/scripts/install_restic.py /tmp/install_restic.py
 RUN python /tmp/install_restic.py --arch "${TARGETARCH}"
+COPY docker/scripts/install_tree_sitter_grammars.py /tmp/install_tree_sitter_grammars.py
+RUN python /tmp/install_tree_sitter_grammars.py
+COPY docker/licenses/tree-sitter-grammars.txt /opt/ragtime/tree-sitter-language-pack/LICENSES.txt
+ENV TIKTOKEN_CACHE_DIR=/opt/ragtime/tiktoken
+RUN python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
 COPY pyproject.toml .jscpd.json /ragtime/
-COPY docker/Dockerfile docker/Dockerfile.runtime docker/Dockerfile.storage /ragtime/docker/
+COPY docker/Dockerfile docker/Dockerfile.dev docker/Dockerfile.runtime docker/Dockerfile.storage /ragtime/docker/
 COPY docker/entrypoint.sh /ragtime/docker/entrypoint.sh
 COPY docker/scripts/ /ragtime/docker/scripts/
 COPY docker/buildkitd.ci.toml /ragtime/docker/buildkitd.ci.toml
+COPY docker/licenses/ /ragtime/docker/licenses/
 COPY scripts/ /ragtime/scripts/
 COPY prisma/ /ragtime/prisma/
 COPY typings/ /ragtime/typings/
@@ -225,6 +233,12 @@ RUN python -m pyright --pythonpath .venv/bin/python && python -m pytest tests
 FROM ${PRODUCTION_DEPS_IMAGE} AS production
 ARG LEGACY_CPU=0
 WORKDIR /ragtime
+# Code indexing must not download grammars or the token vocabulary at run time.
+COPY docker/scripts/install_tree_sitter_grammars.py /tmp/install_tree_sitter_grammars.py
+RUN python /tmp/install_tree_sitter_grammars.py
+COPY docker/licenses/tree-sitter-grammars.txt /opt/ragtime/tree-sitter-language-pack/LICENSES.txt
+ENV TIKTOKEN_CACHE_DIR=/opt/ragtime/tiktoken
+RUN python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')"
 COPY --chown=ragtime:ragtime prisma/ /ragtime/prisma/
 RUN python -m prisma generate && chown -R ragtime:ragtime /ragtime/prisma
 COPY --chown=ragtime:ragtime ragtime/ /ragtime/ragtime/
@@ -246,9 +260,11 @@ RUN dos2unix /entrypoint.sh /docker-scripts/backup-restore.sh /docker-scripts/in
 ARG APP_VERSION=dev
 LABEL maintainer="elastropy.com" description="Ragtime - OpenAI-compatible RAG server with tool calling and indexer" version="${APP_VERSION}"
 # Claude Code CLI login lives on the persisted /data volume so container recreation keeps it.
+# Code language detection loads ONNX Runtime, which reports to Microsoft by default.
 ENV RAGTIME_VERSION=${APP_VERSION} RAGTIME_LEGACY_CPU=${LEGACY_CPU} \
     OBJECT_STORAGE_KEY_EXPORT_PATH=/run/ragtime-keystore/.encryption_key \
-    CLAUDE_CONFIG_DIR=/data/_claude_code
+    CLAUDE_CONFIG_DIR=/data/_claude_code \
+    ORT_DISABLE_TELEMETRY=1
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 CMD ["curl", "-f", "http://localhost:8000/health"]
 ENTRYPOINT ["tini", "--", "/entrypoint.sh"]

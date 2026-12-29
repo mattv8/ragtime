@@ -29,7 +29,7 @@ from ragtime.core.ssh import (
     run_abortable_worker,
     ssh_tunnel_config_from_dict,
 )
-from ragtime.core.tool_timeouts import resolve_effective_tool_timeout
+from ragtime.core.tool_timeouts import http_tool_call, resolve_effective_tool_timeout
 from ragtime.tools._query_helpers import validate_and_prepare_query
 from ragtime.tools.descriptions import format_tool_write_access_sentence
 
@@ -73,7 +73,7 @@ def create_influxdb_query_input(default_timeout: int, timeout_max_seconds: int) 
         timeout: int = Field(
             default=default_timeout,
             ge=0,
-            le=max(timeout_max_seconds, MAX_TOOL_TIMEOUT_SECONDS),
+            le=None if http_tool_call.get() and not timeout_max_seconds else max(timeout_max_seconds, MAX_TOOL_TIMEOUT_SECONDS),
             description=(
                 f"Query timeout in seconds (default: {default_timeout}, "
                 f"max: {'unlimited' if timeout_max_seconds == 0 else timeout_max_seconds}). "
