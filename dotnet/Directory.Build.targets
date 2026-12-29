@@ -1,4 +1,9 @@
 <Project>
+  <!-- Keep the net48 host on its portable lock graph; PlatformTarget still emits an x64 EXE. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Ragtime.SolidWorks.Host' and '$(_UsingDefaultRuntimeIdentifier)' == 'true'">
+    <RuntimeIdentifier />
+  </PropertyGroup>
+
   <!-- Desktop compiles against the same APIs as the server but uses the licensed installation at runtime. -->
   <PropertyGroup Condition="'$(RagtimeDesktop)' == 'true'">
     <DefineConstants>$(DefineConstants);RAGTIME_DESKTOP</DefineConstants>

@@ -123,7 +123,8 @@ PORTABLE_HOST_TEST = "Ragtime.SolidWorks.Core.Tests.CopyFileIdentityTests.NonWin
 
 
 def windows_host_tests(folder: Path) -> set[str]:
-    names, markers = set(), 0
+    names: set[str] = set()
+    markers = 0
     for file in folder.glob("*.cs"):
         text = file.read_text(encoding="utf-8")
         markers += text.count("[WindowsFact")

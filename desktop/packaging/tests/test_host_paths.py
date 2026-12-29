@@ -222,6 +222,92 @@ class ShippedFileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "direct_url.json"):
             self.check()
 
+    def _sbom_evidence(self, member: str, data: bytes) -> Path:
+        packaging = self.root / "packaging"
+        (packaging / "locks").mkdir(parents=True)
+        shutil.copyfile(host_paths._PACKAGING / "sources.json", packaging / "sources.json")
+        self.enterContext(patch.object(host_paths, "_PACKAGING", packaging))
+        self.enterContext(patch.dict(os.environ, {"UV_OFFLINE": "1", "UV_FIND_LINKS": ""}))
+        (self.root / "verification-roots.json").write_text(json.dumps([self.home]))
+        wheel = self.root / "wheel-evidence/demo_package-1.0-py3-none-any.whl"
+        wheel.parent.mkdir()
+        dist = member.split("/")[0]
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr("demo_package/data.json", data)
+            archive.writestr(member, data)
+            archive.writestr(f"{dist}/direct_url.json", data)
+            archive.writestr(f"{dist}/sboms/other.json", data)
+        return wheel
+
+    def test_wheel_sbom_requires_original_member_at_the_exact_packaged_site(self) -> None:
+        dist = "demo_package-1.0.dist-info"
+        member = f"{dist}/sboms/demo.cyclonedx.json"
+        data = b'{"source":"file:///Users/sample/build"}'
+        wheel = self._sbom_evidence(member, data)
+        original = wheel.read_bytes()
+        checksum = hashlib.sha256(original).hexdigest()
+        pin = f"demo-package==1.0 --hash=sha256:{checksum}\n"
+        for target, prefix, site in (
+            ("macos-arm64", "Ragtime.app/Contents/Resources/payload", "python/lib/python3.12/site-packages"),
+            ("windows-x64", "payload", "python/Lib/site-packages"),
+            ("linux-x64", "usr/lib/Ragtime/payload", "python/lib/python3.12/site-packages"),
+        ):
+            lock = host_paths._PACKAGING / "locks" / f"{target}.txt"
+            lock.write_text(pin)
+            app = self.root / target
+            payload = app / prefix
+            path = payload / site / member
+            path.parent.mkdir(parents=True)
+            path.write_bytes(data)
+            with self.subTest(target=target, stage="prepare"):
+                host_paths.check_payload(payload, self.root, target)
+            with self.subTest(target=target, stage="installed"):
+                host_paths.check_application(app, self.root, target)
+
+            def reject_both() -> None:
+                with self.assertRaisesRegex(ValueError, "contains the build machine"):
+                    host_paths.check_payload(payload, self.root, target)
+                with self.assertRaisesRegex(ValueError, "contains the build machine"):
+                    host_paths.check_application(app, self.root, target)
+
+            with self.subTest(target=target, case="wrong lock"):
+                lock.with_name("other.txt").write_text(pin)
+                lock.write_text(f"demo-package==1.0 --hash=sha256:{'0' * 64}\n")
+                reject_both()
+                lock.write_text(pin)
+            with self.subTest(target=target, case="missing evidence"):
+                wheel.unlink()
+                reject_both()
+                with zipfile.ZipFile(wheel, "w") as archive:
+                    archive.writestr(member, data)
+                reject_both()
+                wheel.write_bytes(original)
+            with self.subTest(target=target, case="altered bytes with matching installed RECORD"):
+                path.write_bytes(data + b" ")
+                digest = base64.urlsafe_b64encode(hashlib.sha256(path.read_bytes()).digest()).rstrip(b"=").decode()
+                (payload / site / dist / "RECORD").write_text(f"{member},sha256={digest},{path.stat().st_size}\n")
+                reject_both()
+                path.write_bytes(data)
+            for relative in (
+                f"elsewhere/{member}",
+                f"{site}/other-1.dist-info/sboms/demo.cyclonedx.json",
+                f"{site}/{dist}/direct_url.json",
+                f"{site}/{dist}/sboms/other.json",
+                f"{site}/{dist}/sboms/copy.cyclonedx.json",
+            ):
+                with self.subTest(target=target, copy=relative):
+                    copy = payload / relative
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    copy.write_bytes(data)
+                    reject_both()
+                    copy.unlink()
+            with self.subTest(target=target, case="wrong application prefix"):
+                copy = app / "wrong/payload" / site / member
+                copy.parent.mkdir(parents=True)
+                copy.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "wrong/payload"):
+                    host_paths.check_application(app, self.root, target)
+
     def test_explicit_checkout_and_toolchain_paths_are_detected_outside_home(self) -> None:
         self.ship("shell", b"/opt/toolchain/sdk/a.h\0")
         with self.assertRaisesRegex(ValueError, "shell"):

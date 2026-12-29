@@ -121,7 +121,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.required == 'true'
     runs-on: ${{ matrix.os }}
-    container: ${{ matrix.image || '' }}
+    container: ${{ matrix.container || '' }}
     timeout-minutes: 90
     env:
       CARGO_INCREMENTAL: '0'
@@ -136,7 +136,9 @@ jobs:
           - {os: macos-15, target: macos-arm64}
           - os: ubuntu-24.04
             target: linux-x64
-            image: python:3.12-bookworm@sha256:1881c05f01b230414fa4b1fc23f0ac4890a34d1ebdfddbf8e06324dc0bf02ff3
+            container:
+              options: --init
+              image: python:3.12-bookworm@sha256:1881c05f01b230414fa4b1fc23f0ac4890a34d1ebdfddbf8e06324dc0bf02ff3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: {persist-credentials: false}

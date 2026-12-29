@@ -173,6 +173,11 @@ COPY runtime/ /ragtime/runtime/
 COPY tests/ /ragtime/tests/
 # The desktop startup contract checks the shell and service stop budgets together.
 COPY desktop/src-tauri/src/supervisor.rs /ragtime/desktop/src-tauri/src/
+COPY dotnet/tests/Ragtime.SolidWorks.Core.Tests/CopyFileIdentityTests.cs \
+    dotnet/tests/Ragtime.SolidWorks.Core.Tests/DocumentCopyTests.cs \
+    dotnet/tests/Ragtime.SolidWorks.Core.Tests/PendingFileTests.cs \
+    /ragtime/dotnet/tests/Ragtime.SolidWorks.Core.Tests/
+COPY desktop/packaging/tests/net48/Ragtime.SolidWorks.Core.Tests.csproj /ragtime/desktop/packaging/tests/net48/
 # tests/test_solidworks_protocol.py checks the host's request limit against Ragtime's.
 COPY dotnet/src/Ragtime.SolidWorks.Core/Wire/CallRequestArgument.cs /ragtime/dotnet/src/Ragtime.SolidWorks.Core/Wire/
 # tests/test_solidworks_guidance.py checks guidance operation names and script members against the agent.
@@ -202,6 +207,7 @@ COPY docker/scripts/ /ragtime/docker/scripts/
 COPY ragtime/ /ragtime/ragtime/
 COPY runtime/ /ragtime/runtime/
 COPY tests/ /ragtime/tests/
+COPY scripts/desktop_ci.py scripts/desktop_ci_window.py /ragtime/scripts/
 FROM python-quality-base AS python-quality-check
 ARG RUFF_SCOPE=all
 RUN python docker/scripts/run_scoped_ruff.py && mkdir -p "$INDEX_DATA_PATH" && \

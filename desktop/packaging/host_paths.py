@@ -18,6 +18,12 @@ from pathlib import Path, PureWindowsPath
 
 _ENV_COMMANDS = {"sh", "bash", "python", "python3", "perl"}
 _PACKAGING = Path(__file__).resolve().parent
+_INSTALLED_PAYLOAD = {
+    "macos-arm64": "Ragtime.app/Contents/Resources/payload",
+    "linux-x64": "usr/lib/Ragtime/payload",
+    "windows-x64": "payload",
+}
+_WHEEL_SBOM = re.compile(r"[A-Za-z0-9_.]+-[A-Za-z0-9_.+]+\.dist-info/sboms/[A-Za-z0-9_.+-]+\.cyclonedx\.json")
 SYSTEM_LIBRARIES = Path("/usr/lib/x86_64-linux-gnu")
 
 
@@ -141,8 +147,11 @@ def _signed_wheel_digest(name: str, original: bytes) -> str:
         return hashlib.sha256(copy.read_bytes()).hexdigest()
 
 
-def _upstream_digests(archives: Iterable[Path], lock: Path | None, collisions: dict[Path, str]) -> set[str]:
+def _upstream_digests(
+    archives: Iterable[Path], lock: Path | None, collisions: dict[Path, str], wheel_site: Path | None
+) -> tuple[set[str], set[tuple[str, str]]]:
     digests = set()
+    sboms: set[tuple[str, str]] = set()
     mac_binaries = {p.name: digest for p, digest in collisions.items() if p.suffix in {".so", ".dylib"}} if sys.platform == "darwin" else {}
     wheel_hashes = set(re.findall(r"--hash=sha256:([a-f0-9]{64})", lock.read_text())) if lock else set()
     for archive in archives:
@@ -152,7 +161,11 @@ def _upstream_digests(archives: Iterable[Path], lock: Path | None, collisions: d
                     continue
                 with zipfile.ZipFile(stream) as wheel:
                     for entry_name in wheel.namelist():
-                        if not entry_name.endswith("/") and ".dist-info/" not in entry_name:
+                        # Wheel SBOMs can name the upstream runner. Bind their bytes to the exact
+                        # installed member, never to the general digest set or installer-written RECORD.
+                        if wheel_site is not None and _WHEEL_SBOM.fullmatch(entry_name):
+                            sboms.add(((wheel_site / entry_name).as_posix(), hashlib.sha256(wheel.read(entry_name)).hexdigest()))
+                        elif not entry_name.endswith("/") and ".dist-info/" not in entry_name:
                             original = wheel.read(entry_name)
                             digest = hashlib.sha256(original).hexdigest()
                             digests.add(digest)
@@ -169,7 +182,7 @@ def _upstream_digests(archives: Iterable[Path], lock: Path | None, collisions: d
             opened = gzip.open(archive) if archive.suffix == ".gz" else archive.open("rb")
             with opened as content:
                 digests.add(hashlib.sha256(content.read()).hexdigest())
-    return digests
+    return digests, sboms
 
 
 def _inputs(output: Path, target: str) -> Iterable[Path]:
@@ -191,6 +204,7 @@ def check_shipped(
     *,
     roots: Iterable[str] = (),
     lock: Path | None = None,
+    wheel_site: Path | None = None,
     dmg: bool = False,
     system_libraries: Path | None = None,
 ) -> None:
@@ -236,9 +250,10 @@ def check_shipped(
                 continue
             leaks[path] = hashlib.sha256(data).hexdigest()
     if leaks:
-        upstream = _upstream_digests(archives, lock, leaks)
+        upstream, sboms = _upstream_digests(archives, lock, leaks, wheel_site)
         for path, digest in leaks.items():
-            if digest in upstream:
+            metadata = ".dist-info/" in path.relative_to(root).as_posix()
+            if (path.as_posix(), digest) in sboms or (not metadata and digest in upstream):
                 print(f"Verified upstream path in {path.relative_to(root).as_posix()}")
             else:
                 problem = "starts an interpreter outside the payload" if path in scripts else "contains the build machine's home directory"
@@ -247,11 +262,15 @@ def check_shipped(
         raise ValueError("Build output is not safe to ship:\n" + "\n".join(sorted(problems)))
 
 
+def _wheel_site(payload: Path, target: str) -> Path:
+    return payload / "python" / ("Lib/site-packages" if target == "windows-x64" else "lib/python3.12/site-packages")
+
+
 def check_payload(payload: Path, output: Path, target: str) -> None:
     """Keep independently hash-verified wheels for the installer verifier only on a build-root collision."""
     roots = [name for name, _ in _neutral_roots(_PACKAGING.parents[1], output)]
     lock = _PACKAGING / "locks" / f"{target}.txt"
-    site = payload / "python" / ("Lib/site-packages" if target == "windows-x64" else "lib/python3.12/site-packages")
+    site = _wheel_site(payload, target)
     pattern = _home_pattern(roots)
     # Installer-written RECORD rows cannot establish provenance. Only original, locked wheels can.
     if any(
@@ -269,7 +288,7 @@ def check_payload(payload: Path, output: Path, target: str) -> None:
             # The payload ships without pip, so the Python that runs this build fetches the wheels.
             pip = [sys.executable, "-I", "-B", "-m", "pip", "download", "--python-version", "3.12"]
             subprocess.run([*pip, "--no-deps", "--require-hashes", "--only-binary=:all:", "-r", lock, "-d", evidence], check=True)
-    check_shipped(payload, payload.rglob("*"), _inputs(output, target), roots=roots, lock=lock)
+    check_shipped(payload, payload.rglob("*"), _inputs(output, target), roots=roots, lock=lock, wheel_site=site)
 
 
 def check_application(application: Path, output: Path, target: str) -> None:
@@ -279,6 +298,16 @@ def check_application(application: Path, output: Path, target: str) -> None:
         raise ValueError("Invalid verification-roots.json")
     lock = _PACKAGING / "locks" / f"{target}.txt"
     system = SYSTEM_LIBRARIES if target == "linux-x64" else None
-    check_shipped(application, application.rglob("*"), _inputs(output, target), roots=roots, lock=lock, dmg=target == "macos-arm64", system_libraries=system)
+    site = _wheel_site(application / _INSTALLED_PAYLOAD[target], target)
+    check_shipped(
+        application,
+        application.rglob("*"),
+        _inputs(output, target),
+        roots=roots,
+        lock=lock,
+        wheel_site=site,
+        dmg=target == "macos-arm64",
+        system_libraries=system,
+    )
     if not roots:
         raise ValueError("Missing original build roots: verification-roots.json")

@@ -152,10 +152,13 @@ class DesktopWorkflowTests(unittest.TestCase):
             [(job["os"], job["target"]) for job in matrix],
             [("windows-2025", "windows-x64"), ("macos-15", "macos-arm64"), ("ubuntu-24.04", "linux-x64")],
         )
-        self.assertEqual(jobs["native"]["container"], "${{ matrix.image || '' }}")
+        self.assertEqual(jobs["native"]["container"], "${{ matrix.container || '' }}")
         self.assertEqual(jobs["native"]["env"]["MACOSX_DEPLOYMENT_TARGET"], "15.0")
         linux = next(job for job in matrix if job["target"] == "linux-x64")
-        self.assertRegex(linux["image"], r"^python:3\.12-bookworm@sha256:[0-9a-f]{64}$")
+        self.assertEqual([job["target"] for job in matrix if "container" in job], ["linux-x64"])
+        self.assertEqual(set(linux["container"]), {"image", "options"})
+        self.assertEqual(linux["container"]["options"], "--init")
+        self.assertRegex(linux["container"]["image"], r"^python:3\.12-bookworm@sha256:[0-9a-f]{64}$")
         for name, job in jobs.items():
             self.assertNotIn("permissions", job)
             self.assertNotIn("environment", job)
