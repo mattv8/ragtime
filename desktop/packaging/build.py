@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING or __package__:
     from .graph_notices import graph_notices
-    from .host_paths import SYSTEM_LIBRARIES, check_payload, check_shipped, make_flags, rust_environment, write_verification_roots
+    from .host_paths import SYSTEM_LIBRARIES, check_payload, check_shipped, make_flags, root_kinds, rust_environment, write_verification_roots
     from .inputs import acquire_inputs
     from .linux_appimage import linux_environment, verify_image_seal
     from .linux_packages import check_appdir, linux_notices
@@ -32,7 +32,7 @@ if TYPE_CHECKING or __package__:
     from .windows_runtime import verify_windows_runtime
 else:
     from graph_notices import graph_notices
-    from host_paths import SYSTEM_LIBRARIES, check_payload, check_shipped, make_flags, rust_environment, write_verification_roots
+    from host_paths import SYSTEM_LIBRARIES, check_payload, check_shipped, make_flags, root_kinds, rust_environment, write_verification_roots
     from inputs import acquire_inputs
     from linux_appimage import linux_environment, verify_image_seal
     from linux_packages import check_appdir, linux_notices
@@ -285,12 +285,23 @@ def bundle(target: str, output: Path, payload: Path) -> None:
         signing = []
         env = {key: value for key, value in env.items() if not key.startswith("APPLE_") and key != "TAURI_BUNDLER_DMG_IGNORE_CI"}
         env["MACOSX_DEPLOYMENT_TARGET"] = "15.0"
-    subprocess.run(
-        ["cargo", "tauri", "build", "--config", str(overlay), "--bundles", BUNDLES[target], *signing, "--ci", "--", "--locked"],
-        cwd=TAURI,
-        env=env,
-        check=True,
-    )
+    if target == "windows-x64":
+        # tauri-utils embeds bundle.licenseFile into the compiled binary via ToTokens; pass bundle.json only when bundling.
+        build_env = {key: value for key, value in env.items() if key != "TAURI_CONFIG"}
+        subprocess.run(["cargo", "tauri", "build", "--no-bundle", "--ci", "--", "--locked"], cwd=TAURI, env=build_env, check=True)
+        subprocess.run(
+            ["cargo", "tauri", "bundle", "--config", str(overlay), "--bundles", BUNDLES[target], *signing, "--ci"],
+            cwd=TAURI,
+            env=env,
+            check=True,
+        )
+    else:
+        subprocess.run(
+            ["cargo", "tauri", "build", "--config", str(overlay), "--bundles", BUNDLES[target], *signing, "--ci", "--", "--locked"],
+            cwd=TAURI,
+            env=env,
+            check=True,
+        )
     collect(target, output, payload, files)
 
 
@@ -300,7 +311,8 @@ def collect(target: str, output: Path, payload: Path, files: list[dict]) -> None
     shell = release / ("ragtime-desktop.exe" if target == "windows-x64" else "ragtime-desktop")
     if not shell.is_file() or shell.is_symlink():
         raise ValueError(f"Missing native executable: {shell.name}")
-    check_shipped(release, [shell], roots=[str(ROOT), str(output)])
+    kinds = root_kinds(ROOT, output)
+    check_shipped(release, [shell], roots=kinds, root_kinds=kinds, build=release)
     if target == "linux-x64":
         appdir = release / "bundle/appimage/Ragtime.AppDir"
         nested = appdir / "usr/lib/Ragtime/payload"

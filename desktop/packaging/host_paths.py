@@ -32,6 +32,9 @@ _FILE_KINDS = {
     **dict.fromkeys((".h", ".hh", ".hpp", ".hxx", ".inl"), "header"),
     **dict.fromkeys((".c", ".cc", ".cpp", ".cxx", ".cs", ".rs"), "source"),
     ".pdb": "PDB",
+    **dict.fromkeys((".a", ".lib", ".rlib"), "library"),
+    **dict.fromkeys((".dll", ".dylib", ".exe", ".pyd", ".so"), "binary"),
+    **dict.fromkeys((".json", ".toml", ".txt"), "text"),
 }
 _PATH_TAIL = re.compile(r"[^\x00-\x1f\"'<>|*?;:]*")
 _LONGEST_PATH_TAIL = 4096
@@ -55,6 +58,11 @@ def _neutral_roots(source: Path, output: Path) -> list[tuple[str, str]]:
     roots |= {str(source): "/build/source", str(output): "/build/output"}
     # rustc and GCC apply the last matching map, so nested directories follow their parents.
     return sorted(roots.items(), key=lambda root: len(Path(root[0]).parts))
+
+
+def root_kinds(source: Path, output: Path) -> dict[str, str]:
+    """Map each build root for this host to its fixed diagnostic category."""
+    return {path: _ROOT_KINDS[neutral] for path, neutral in _neutral_roots(source, output)}
 
 
 def _rust_flags(source: Path) -> list[str]:
@@ -351,7 +359,7 @@ def check_payload(payload: Path, output: Path, target: str) -> None:
             # The payload ships without pip, so the Python that runs this build fetches the wheels.
             pip = [sys.executable, "-I", "-B", "-m", "pip", "download", "--python-version", "3.12"]
             subprocess.run([*pip, "--no-deps", "--require-hashes", "--only-binary=:all:", "-r", lock, "-d", evidence], check=True)
-    kinds = {path: _ROOT_KINDS[neutral] for path, neutral in _neutral_roots(_PACKAGING.parents[1], output)}
+    kinds = root_kinds(_PACKAGING.parents[1], output)
     check_shipped(payload, payload.rglob("*"), _inputs(output, target), roots=roots, lock=lock, wheel_site=site, root_kinds=kinds, build=output / "work")
 
 

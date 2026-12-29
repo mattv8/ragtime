@@ -435,7 +435,12 @@ class ShippedFileTests(unittest.TestCase):
             ("src/HNSW.C", "source"),
             ("src/lib.rs:12:5", "source"),
             ("with space/vector.pdb", "PDB"),
-            ("lib/postgres.lib", "other"),
+            ("lib/postgres.lib", "library"),
+            ("target/libfoo.rlib", "library"),
+            ("bin/ragtime-desktop.exe", "binary"),
+            ("pg/lib/vector.dll", "binary"),
+            ("payload/WINDOWS-LICENSE.txt", "text"),
+            ("data/blob.bin", "other"),
             ("", "other"),
         ):
             for encoding in ("latin-1", "utf-16-le"):
@@ -444,6 +449,87 @@ class ShippedFileTests(unittest.TestCase):
                     self.assertIn(f"(matches: 1; root: profile 1; file: {kind} 1; ", self.refusal(data))
         mixed = b"MZ\0/Users/sample/a.h\0/Users/sample/b.h\0/Users/sample/a.c\0RSDS/Users/sample/v.pdb\0"
         self.assertIn("(matches: 4; root: profile 4; file: PDB 1, header 2, source 1; ", self.refusal(mixed))
+
+    def test_windows_bundle_keeps_license_file_out_of_rust_compilation(self) -> None:
+        output = self.root / "desktop-output"
+        payload = output / "payload"
+        payload.mkdir(parents=True)
+        (payload / "model").write_bytes(b"abc")
+        tauri = self.root / "tauri"
+        tauri.mkdir()
+        (tauri / "tauri.conf.json").write_text('{"version":"0.1.0"}', encoding="utf-8")
+        shell = output / "target/release/ragtime-desktop.exe"
+        shell.parent.mkdir(parents=True)
+        shell.write_bytes(b"MZ")
+        calls: list[tuple[list[str], dict[str, str]]] = []
+
+        def run(command: list[str], **kwargs) -> None:
+            calls.append((command, dict(kwargs["env"])))
+            if command[:3] == ["cargo", "tauri", "bundle"]:
+                installer = output / "target/release/bundle/nsis/Ragtime_0.1.0_x64-setup.exe"
+                installer.parent.mkdir(parents=True, exist_ok=True)
+                installer.write_bytes(b"setup")
+
+        with (
+            patch.dict(os.environ, {"TAURI_CONFIG": '{"bundle":{"licenseFile":"inherited"}}'}, clear=False),
+            patch.object(build, "TAURI", tauri),
+            patch.object(build.subprocess, "run", side_effect=run),
+            patch.object(build.subprocess, "check_output", return_value="a" * 40),
+        ):
+            build.bundle("windows-x64", output, payload)
+        self.assertEqual(len(calls), 2)
+        build_cmd, build_env = calls[0]
+        bundle_cmd, bundle_env = calls[1]
+        self.assertEqual(build_cmd, ["cargo", "tauri", "build", "--no-bundle", "--ci", "--", "--locked"])
+        self.assertNotIn("--config", build_cmd)
+        self.assertNotIn("TAURI_CONFIG", build_env)
+        seal = (payload / "resources.json").read_bytes()
+        self.assertEqual(build_env["RAGTIME_PAYLOAD_SHA256"], hashlib.sha256(seal).hexdigest())
+        self.assertIn("CARGO_ENCODED_RUSTFLAGS", build_env)
+        overlay = output / "bundle.json"
+        self.assertEqual(bundle_cmd, ["cargo", "tauri", "bundle", "--config", str(overlay), "--bundles", "nsis", "--no-sign", "--ci"])
+        self.assertEqual(bundle_env["RAGTIME_PAYLOAD_SHA256"], hashlib.sha256(seal).hexdigest())
+        config = json.loads(overlay.read_text(encoding="utf-8"))
+        self.assertEqual(config["bundle"]["resources"], {str(payload) + "/": "payload/"})
+        self.assertEqual(config["bundle"]["licenseFile"], str(payload / "WINDOWS-LICENSE.txt"))
+        self.assertEqual([item.name for item in (output / "packages").iterdir()], ["Ragtime_0.1.0_x64-setup.exe"])
+
+    def test_collect_reports_exact_root_and_file_kinds_without_leaking_paths(self) -> None:
+        output = self.root / "private-output"
+        release = output / "target/release"
+        build_dir = release / "build/pkg/out"
+        build_dir.mkdir(parents=True)
+        tauri = self.root / "tauri"
+        tauri.mkdir()
+        (tauri / "tauri.conf.json").write_text('{"version":"0.1.0"}', encoding="utf-8")
+        source = build.ROOT
+        environment = {"CARGO_HOME": str(self.root / "private-cargo"), "RUSTUP_HOME": str(self.root / "private-rustup")}
+        paths = [
+            f"{self.home}/secret-a.pdb",
+            f"{source}/secret-b.rs",
+            f"{output}/payload/WINDOWS-LICENSE.txt",
+            f"{environment['CARGO_HOME']}/secret-c.lib",
+            f"{environment['CARGO_HOME']}/secret-d.dll",
+            f"{environment['RUSTUP_HOME']}/secret-e.exe",
+            f"{output}/secret-f",
+        ]
+        (build_dir / "native.obj").write_bytes(paths[3].encode() + b"\0")
+        (release / "ragtime-desktop.exe").write_bytes(b"\0".join([b"MZ", *(path.encode() for path in paths), b""]))
+        with (
+            patch.dict(os.environ, environment, clear=False),
+            patch.object(build, "TAURI", tauri),
+            self.assertRaises(ValueError) as caught,
+        ):
+            build.collect("windows-x64", output, output / "payload", [])
+        message = str(caught.exception)
+        self.assertEqual(
+            message,
+            "Build output is not safe to ship:\nragtime-desktop.exe: contains the build machine's home directory (matches: 7; "
+            "root: cargo 2, checkout 1, output 2, profile 1, rustup 1; "
+            "file: PDB 1, binary 2, library 1, other 1, source 1, text 1; also in a compiled object: 1 (1 checked))",
+        )
+        for token in (self.home, str(source), str(output), environment["CARGO_HOME"], environment["RUSTUP_HOME"], "secret-", "WINDOWS-LICENSE"):
+            self.assertNotIn(token, message)
 
     def test_refusal_says_whether_the_same_path_is_in_a_compiled_object(self) -> None:
         work = self.root / "work"
