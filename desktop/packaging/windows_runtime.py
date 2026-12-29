@@ -12,13 +12,18 @@ from typing import NamedTuple
 class _Pin(NamedTuple):
     version: str
     sha256: str
+    signer_sha256: str
 
 
+# SHA-256 of the primary embedded signing certificate's DER, not the nested signature or a catalog signer.
+_VC_SIGNER = "3fca21bb42a1f796c8535be8eec19e66823f5649c5f242bd81b4dd236e430a75"
 _PINNED = {
-    "python/vcruntime140.dll": _Pin("14.44.35211.0", "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"),
-    "python/vcruntime140_1.dll": _Pin("14.44.35211.0", "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f"),
+    "python/vcruntime140.dll": _Pin("14.44.35211.0", "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066", _VC_SIGNER),
+    "python/vcruntime140_1.dll": _Pin("14.44.35211.0", "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f", _VC_SIGNER),
     "python/Lib/site-packages/numpy.libs/msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll": _Pin(
-        "14.40.33810.0", "a4c2229bdc2a2a630acdc095b4d86008e5c3e3bc7773174354f3da4f5beb9cde"
+        "14.40.33810.0",
+        "a4c2229bdc2a2a630acdc095b4d86008e5c3e3bc7773174354f3da4f5beb9cde",
+        "8e935c419247ca13b9b6583a0885163441605f9f0e9af4b08c8ca7bed8c35047",
     ),
 }
 # MIT-licensed ONNX Runtime from the locked wheel, not Visual C++ runtime code.
@@ -40,12 +45,22 @@ $records = foreach ($path in @($paths)) {
     $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
     $signature = Get-AuthenticodeSignature -LiteralPath $path
     $signer = ''
-    if ($null -ne $signature.SignerCertificate) { $signer = [string]$signature.SignerCertificate.Subject }
+    $signerSha256 = ''
+    if ($null -ne $signature.SignerCertificate) {
+        $signer = [string]$signature.SignerCertificate.Subject
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $digest = $sha256.ComputeHash($signature.SignerCertificate.RawData)
+            $signerSha256 = [BitConverter]::ToString($digest).Replace('-', '').ToLowerInvariant()
+        } finally { $sha256.Dispose() }
+    }
     [pscustomobject]@{
         Path = [string]$path
         FileVersion = '{0}.{1}.{2}.{3}' -f $info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart
         CompanyName = [string]$info.CompanyName
         SignatureStatus = [string]$signature.Status
+        SignatureType = [string]$signature.SignatureType
+        SignerSha256 = $signerSha256
         Signer = $signer
     }
 }
@@ -89,7 +104,11 @@ def _inspect(paths: list[Path]) -> dict[Path, dict[str, str]]:
 
 
 def _is_microsoft(record: dict[str, str]) -> bool:
-    return record["CompanyName"] == _MICROSOFT_COMPANY or _MICROSOFT_SIGNER.match(record["Signer"]) is not None
+    return (
+        record["CompanyName"] == _MICROSOFT_COMPANY
+        or _MICROSOFT_SIGNER.match(record["Signer"]) is not None
+        or any(record.get("SignerSha256") == pin.signer_sha256 for pin in _PINNED.values())
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -98,14 +117,23 @@ def _sha256(path: Path) -> str:
 
 
 def _verify_pinned(relative: str, pin: _Pin, path: Path, record: dict[str, str]) -> None:
+    digest = _sha256(path)
+    kind = record.get("SignatureType", "")
+    signer = record.get("SignerSha256", "")
+    # Only emit bounded evidence, never the subject, absolute path or arbitrary inspection text.
+    safe_kind = kind if kind in ("Authenticode", "Catalog", "None") else "unknown"
+    safe_signer = signer if re.fullmatch("[0-9a-f]{64}", signer) else "missing-or-malformed"
+    detail = f"{relative} (type={safe_kind}, signer_sha256={safe_signer}, file_sha256={digest})"
     if record["SignatureStatus"] != "Valid":
-        raise ValueError(f"Invalid Microsoft signature for {relative}")
-    if _MICROSOFT_SIGNER.match(record["Signer"]) is None:
-        raise ValueError(f"Unexpected signer for {relative}")
+        raise ValueError(f"Invalid Microsoft signature for {detail}")
+    if kind != "Authenticode":
+        raise ValueError(f"Unexpected signature type for {detail}")
+    if signer != pin.signer_sha256:
+        raise ValueError(f"Unexpected signer for {detail}")
     if record["FileVersion"] != pin.version:
-        raise ValueError(f"Unexpected version for {relative}")
-    if _sha256(path) != pin.sha256:
-        raise ValueError(f"SHA-256 mismatch for {relative}")
+        raise ValueError(f"Unexpected version for {detail}")
+    if digest != pin.sha256:
+        raise ValueError(f"SHA-256 mismatch for {detail}")
 
 
 def verify_windows_runtime(payload: Path) -> None:

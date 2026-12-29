@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 
 WINDOWS_CONTROLS = r"""
@@ -58,6 +59,22 @@ while let node = pending.popLast(), remaining > 0 {
 """
 
 
+def mac_startup_category(names: set[str]) -> str:
+    # The AX tree can contain private content. Only return a constant, never the matching text.
+    categories = {
+        "Ragtime could not start": "native",
+        "The local service is unavailable": "unavailable",
+        "The selected local profile cannot be verified": "profile",
+        "The Ragtime installation is incomplete or damaged": "integrity",
+        "Ragtime can’t access Keychain. Unlock it and allow access, then select Try again.": "keychain",
+        "Cannot secure desktop connection": "tls",
+        "Could not open local storage.": "storage",
+        "The local service could not start.": "service",
+        "Ragtime could not verify the local service.": "bootstrap",
+    }
+    return next((category for message, category in categories.items() if message in names), "unknown")
+
+
 def wait_for_workbench(process: subprocess.Popen, controls: Callable[[], set[str]]) -> None:
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
@@ -66,6 +83,8 @@ def wait_for_workbench(process: subprocess.Popen, controls: Callable[[], set[str
             raise RuntimeError(f"Desktop exited before its workbench was ready (exit {code})")
         names = controls()
         if "Try again" in names:
+            if sys.platform == "darwin":
+                raise RuntimeError(f"Desktop displayed a startup error ({mac_startup_category(names)})")
             raise RuntimeError("Desktop displayed a startup error")
         if {"Chat", "Settings", "No model", "Connect a model"} <= names:
             return
@@ -98,7 +117,76 @@ def cleanup(process: subprocess.Popen, close: Callable[[], object]) -> None:
         process.wait(timeout=5)
 
 
+def _mac_directory_info(fd: int) -> tuple[int, int]:
+    info = os.fstat(fd)
+    return info.st_uid, info.st_mode
+
+
+def _mac_login_home() -> tuple[Path, int]:
+    required = {
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "macOS",
+        "RUNNER_ARCH": "ARM64",
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_JOB": "native",
+    }
+    if sys.platform != "darwin" or any(os.environ.get(key) != value for key, value in required.items()):
+        raise RuntimeError("Expected the disposable hosted macOS job")
+    uid = os.getuid()
+    if not uid or os.geteuid() != uid:
+        raise RuntimeError("Expected a non-root macOS runner")
+    user = importlib.import_module("pwd").getpwuid(uid)
+    home = Path(user.pw_dir)
+    if user.pw_uid != uid or any(os.environ.get(key, user.pw_name) != user.pw_name for key in ("USER", "LOGNAME")):
+        raise RuntimeError("Unexpected macOS runner identity")
+    if home.anchor != "/" or not home.name or ".." in home.parts or os.environ.get("HOME") != str(home):
+        raise RuntimeError("Expected the macOS runner's login home")
+    return home, uid
+
+
+def check_mac_profile(*, fresh: bool) -> None:
+    # The native User-domain keychain needs the login HOME. Never reuse or remove an existing profile.
+    def unreadable(_: OSError) -> None:
+        raise RuntimeError("Cannot inspect the macOS test profile") from None
+
+    try:
+        home, uid = _mac_login_home()
+        with ExitStack() as handles:
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            directory = os.open("/", flags)
+            handles.callback(os.close, directory)
+            parents = home.parent.parts[1:]
+            for depth, part in enumerate((*parents, home.name, "Library", "Application Support")):
+                directory = os.open(part, flags, dir_fd=directory)
+                handles.callback(os.close, directory)
+                owner, mode = _mac_directory_info(directory)
+                allowed_owners = (0, uid) if depth < len(parents) else (uid,)
+                if owner not in allowed_owners or mode & 0o022:
+                    raise RuntimeError("Unsafe macOS profile directory")
+            name = "com.ragtime.desktop"
+            try:
+                os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if fresh:
+                raise RuntimeError("Expected a fresh macOS app-data folder")
+            app = os.open(name, flags, dir_fd=directory)
+            handles.callback(os.close, app)
+            owner, mode = _mac_directory_info(app)
+            if owner != uid or mode & 0o022:
+                raise RuntimeError("Unsafe macOS app-data folder")
+            for _, dirs, files, _ in os.fwalk(".", dir_fd=app, follow_symlinks=False, onerror=unreadable):
+                if "postmaster.pid" in files or "postmaster.pid" in dirs:
+                    raise RuntimeError("PostgreSQL was still running after the desktop closed")
+    except (OSError, KeyError):
+        raise RuntimeError("Cannot verify the macOS runner profile") from None
+
+
 def check_profile_closed(target: str, scratch: Path) -> None:
+    if target == "macos-arm64":
+        check_mac_profile(fresh=False)
+        return
     profile = Path(os.environ["LOCALAPPDATA"]) / "com.ragtime.desktop" if target == "windows-x64" else scratch
     if any(profile.rglob("postmaster.pid")):
         raise RuntimeError("PostgreSQL was still running after the desktop closed")
@@ -211,7 +299,8 @@ def native_window(target: str, executable: Path) -> None:
         else:
             raise RuntimeError("Native target does not match the host")
 
-        process = subprocess.Popen([executable], stdin=subprocess.DEVNULL, cwd=directory)
+        output = subprocess.DEVNULL if target == "macos-arm64" else None
+        process = subprocess.Popen([executable], stdin=subprocess.DEVNULL, stdout=output, stderr=output, cwd=directory)
 
         def inspect(action: str) -> set[str]:
             if target == "macos-arm64":
@@ -249,7 +338,9 @@ def run_window(target: str, application: Path) -> None:
             raise subprocess.CalledProcessError(code, command)
         return
     if target == "macos-arm64":
-        contents = application / "Ragtime.app/Contents"
+        # Tauri rejects symlink ancestors such as /var. Resolve only our temporary directory, never the mounted bundle.
+        mount = application.parent.resolve(strict=True) / application.name
+        contents = mount / "Ragtime.app/Contents"
         binary = plistlib.loads((contents / "Info.plist").read_bytes())["CFBundleExecutable"]
         executable = contents / "MacOS" / binary
     else:
@@ -267,9 +358,10 @@ def main(target: str, output: Path, revision: str) -> None:
         ci.verify_tree(payload, manifest["payload"])
         ci.check_installed_paths(application, output, target)
         scratch = Path(folder)
-        if target != "windows-x64":
+        if target == "macos-arm64":
+            check_mac_profile(fresh=True)
+        elif target == "linux-x64":
             os.environ["HOME"] = folder
-        if target == "linux-x64":
             for key in ("XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
                 (scratch / key).mkdir(mode=0o700)
                 os.environ[key] = str(scratch / key)
