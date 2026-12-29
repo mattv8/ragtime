@@ -46,11 +46,9 @@ from ragtime.core.logging import get_logger
 from ragtime.core.ocr_contract import OCR_PIPELINE_VERSION, ocr_pipeline_fingerprint
 from ragtime.core.ocr_target import OcrTarget, OcrTargetError, resolve_ocr_target
 from ragtime.indexer.chunking import (
-    _chunk_with_chonkie_code,
-    _chunk_with_recursive,
+    _chunk_document_batch_sync,
     chunk_semantic_segments,
     is_context_length_error,
-    is_recursive_fallback_error,
     rechunk_documents_batch,
 )
 from ragtime.indexer.document_parser import (
@@ -58,6 +56,7 @@ from ragtime.indexer.document_parser import (
     VisionOcrPageError,
     extract_image_structured_async,
     extract_text_from_file_async,
+    is_unrecognized_binary,
 )
 from ragtime.indexer.faiss_refresh import FolderIdentity, embedding_config_hash, folder_inventory, reserve_folder_names
 from ragtime.indexer.file_utils import (
@@ -93,7 +92,6 @@ from ragtime.indexer.vector_backends import (
 )
 from ragtime.indexer.vector_utils import (
     embed_documents_subbatched,
-    ensure_embedding_column,
     ensure_pgvector_extension,
     get_embeddings_model,
 )
@@ -493,28 +491,6 @@ class FilesystemIndexerService:
         Returns True if pgvector is available, False otherwise.
         """
         return await ensure_pgvector_extension(logger_override=logger)
-
-    async def ensure_embedding_column(self, embedding_dim: int = 1536, index_lists: int = 100) -> bool:
-        """
-        Ensure the embedding column exists with the expected dimension.
-
-        If the column exists but the dimension changed (e.g., provider/model swap),
-        alter the column and rebuild the index to match the new size.
-
-        Note: pgvector has a 2000-dimension limit for both IVFFlat and HNSW indexes.
-        For embeddings > 2000 dimensions, we skip index creation and use exact search.
-
-        Args:
-            embedding_dim: Dimension of embedding vectors
-            index_lists: IVFFlat lists parameter (higher = slower build, faster query)
-        """
-        return await ensure_embedding_column(
-            table_name="filesystem_embeddings",
-            index_name="filesystem_embeddings_embedding_idx",
-            embedding_dim=embedding_dim,
-            index_lists=index_lists,
-            logger_override=logger,
-        )
 
     async def validate_path_access(self, config: FilesystemConnectionConfig) -> Dict[str, Any]:
         """
@@ -1115,26 +1091,6 @@ class FilesystemIndexerService:
 
         return total_upserted
 
-    async def _delete_file_embeddings(
-        self,
-        index_name: str,
-        file_path: str,
-        backend: Optional[VectorStoreBackend] = None,
-    ) -> None:
-        """Delete embeddings for a specific file (before re-indexing).
-
-        Args:
-            index_name: Name of the index
-            file_path: Relative path of the file
-            backend: Vector store backend to use (defaults to pgvector for backward compat)
-        """
-        if backend:
-            await backend.delete_file_embeddings(index_name, file_path)
-        else:
-            # Legacy pgvector path (backward compatibility)
-            db = await get_db()
-            await db.filesystemembedding.delete_many(where={"indexName": index_name, "filePath": file_path})
-
     @staticmethod
     def _refuse_lossy_embedding_fallback(
         config: FilesystemConnectionConfig,
@@ -1244,90 +1200,6 @@ class FilesystemIndexerService:
             logger.warning(f"Skipped {skipped} chunks that couldn't be embedded")
 
         return all_embeddings
-
-    async def _insert_embeddings(
-        self,
-        index_name: str,
-        file_path: str,
-        chunks: Sequence[str],
-        embeddings: List[List[float]],
-        metadata: Dict[str, Any],
-        backend: Optional[VectorStoreBackend] = None,
-    ) -> int:
-        """Insert embeddings for a file.
-
-        Args:
-            index_name: Name of the index
-            file_path: Relative path of the file
-            chunks: List of text chunks
-            embeddings: List of embedding vectors
-            metadata: Additional metadata for each chunk
-            backend: Vector store backend to use (defaults to pgvector for backward compat)
-
-        Returns:
-            Number of embeddings inserted
-        """
-        if backend:
-            return await backend.store_embeddings(
-                index_name,
-                file_path,
-                list(chunks),
-                embeddings,
-                metadata,
-                [dict(getattr(chunk, "metadata", {})) for chunk in chunks],
-            )
-
-        # Legacy pgvector path (backward compatibility)
-        db = await get_db()
-
-        # Ensure embedding column exists with correct dimensions
-        if embeddings:
-            embedding_dim = len(embeddings[0])
-            # Get ivfflat_lists from app settings
-            from ragtime.core.app_settings import get_app_settings
-
-            app_settings = await get_app_settings()
-            index_lists = app_settings.get("ivfflat_lists", 100)
-            success = await self.ensure_embedding_column(embedding_dim, index_lists)
-            if not success:
-                raise RuntimeError(f"Failed to ensure embedding column with dimension {embedding_dim}")
-
-        # Serialize metadata to JSON string
-        metadata_json = json.dumps(metadata).replace("'", "''")
-        escaped_file_path = file_path.replace("'", "''")
-
-        # Batch insert for better performance
-        batch_size = 100
-        inserted = 0
-
-        for batch_start in range(0, len(chunks), batch_size):
-            batch_end = min(batch_start + batch_size, len(chunks))
-            values_list = []
-
-            for i in range(batch_start, batch_end):
-                chunk = chunks[i]
-                embedding = embeddings[i]
-                embedding_id = str(uuid.uuid4())
-                embedding_str = "[" + ",".join(str(x) for x in embedding) + "]"
-                escaped_chunk = chunk.replace("'", "''")
-
-                values_list.append(
-                    f"('{embedding_id}', '{index_name}', '{escaped_file_path}', {i}, "
-                    f"'{escaped_chunk}', '{metadata_json}'::jsonb, "
-                    f"'{embedding_str}'::vector, NOW())"
-                )
-
-            if values_list:
-                values_sql = ",\n".join(values_list)
-                # Insert using raw SQL because Prisma doesn't support vector type
-                await db.execute_raw(f"""
-                    INSERT INTO filesystem_embeddings
-                    (id, index_name, file_path, chunk_index, content, metadata, embedding, created_at)
-                    VALUES {values_sql}
-                    """)
-                inserted += len(values_list)
-
-        return inserted
 
     async def _process_index(
         self,
@@ -1643,10 +1515,10 @@ class FilesystemIndexerService:
                                     await self._update_job(job)
 
                             return (rel_path, chunks, current_hash, None)
-                        except (OcrTargetError, VisionOcrError):
+                        except (OcrTargetError, VisionOcrError, OSError):
                             raise
                         except Exception as e:
-                            return (rel_path, [], None, str(e))
+                            return (rel_path, [], None, str(e) or type(e).__name__)
 
                 # Process files in batches
                 for batch_start in range(0, len(files), batch_size):
@@ -1690,6 +1562,11 @@ class FilesystemIndexerService:
                     files_to_embed: list[tuple[str, list[str], str, Path]] = []
                     omitted_sources: list[str] = []
 
+                    def record_failed_file(rel_path: str) -> None:
+                        """Report a file that is retried next run; a normal run keeps its previous content."""
+                        job.warnings.record(warning_source(rel_path), "processing_failed")
+                        job.processed_files += 1
+
                     for i, result in enumerate(results):
                         file_path = batch_files[i]
                         if isinstance(result, BaseException):
@@ -1708,8 +1585,8 @@ class FilesystemIndexerService:
                                 raise RuntimeError("FAISS source read failed; the existing folder index was preserved.") from result
                             if full_reindex:
                                 raise RuntimeError(f"Failed to process {file_path}: {result}") from result
-                            logger.debug(f"File processing exception: {result}")
-                            job.processed_files += 1
+                            logger.warning(f"Error processing {file_path}: {result}")
+                            record_failed_file(file_path.relative_to(effective_path).as_posix())
                             continue
 
                         rel_path, chunks, current_hash, error = result
@@ -1724,10 +1601,8 @@ class FilesystemIndexerService:
                             continue
 
                         if error:
-                            if full_reindex:
-                                raise RuntimeError(f"Failed to process {rel_path}: {error}")
-                            logger.debug(f"Skipped {rel_path}: {error}")
-                            job.processed_files += 1
+                            logger.warning(f"Error processing {rel_path}: {error}")
+                            record_failed_file(rel_path)
                             continue
 
                         if not chunks:
@@ -1853,7 +1728,7 @@ class FilesystemIndexerService:
                             if full_reindex:
                                 raise RuntimeError("Embedding failed while preparing replacement index")
                             for rel_path, _, _, _ in files_to_embed:
-                                job.processed_files += 1
+                                record_failed_file(rel_path)
                             await self._update_job(job)
                             continue
 
@@ -1891,21 +1766,18 @@ class FilesystemIndexerService:
                             if not chunk_count:
                                 if full_reindex:
                                     raise RuntimeError(f"No chunks produced for {rel_path} while preparing replacement index")
+                                record_failed_file(rel_path)
                                 continue
 
                             try:
-                                # Delete old embeddings for this file
                                 storage_index_name = staging_index_name or config.index_name
-                                await self._delete_file_embeddings(storage_index_name, rel_path, backend=backend)
-
-                                # Insert new embeddings
-                                inserted = await self._insert_embeddings(
-                                    index_name=storage_index_name,
-                                    file_path=rel_path,
-                                    chunks=file_chunks,
-                                    embeddings=file_embeddings,
-                                    metadata={"source": rel_path},
-                                    backend=backend,
+                                inserted = await backend.replace_file_embeddings(
+                                    storage_index_name,
+                                    rel_path,
+                                    list(file_chunks),
+                                    file_embeddings,
+                                    {"source": rel_path},
+                                    [dict(chunk.metadata) for chunk in file_chunks],
                                 )
 
                                 # Delay tracking updates until the replacement has been
@@ -1935,7 +1807,7 @@ class FilesystemIndexerService:
                                 logger.warning(f"Error inserting embeddings for {rel_path}: {e}")
                                 if full_reindex:
                                     raise
-                                job.processed_files += 1
+                                record_failed_file(rel_path)
 
                         if documents_by_source:
                             unexpected_sources = ", ".join(sorted(documents_by_source))
@@ -1971,7 +1843,7 @@ class FilesystemIndexerService:
             # Finalize the vector store (FAISS saves to disk here, pgvector is no-op)
             storage_index_name = staging_index_name or config.index_name
             if job.warnings.count and job.total_chunks == 0 and job.skipped_files == 0:
-                raise RuntimeError("No usable source records were produced after OCR page failures; existing index was preserved")
+                raise RuntimeError("No usable source records were produced; existing index was preserved")
             if full_reindex and job.total_chunks == 0:
                 raise RuntimeError("Replacement index produced no records; existing index was preserved")
             if faiss_stage and isinstance(backend, FaissBackend):
@@ -2113,10 +1985,10 @@ class FilesystemIndexerService:
     ) -> List[str]:
         """Load a file and split it into chunks.
 
-        Uses Chonkie for all text chunking:
-        - CodeChunker for code files (AST-based with Magika detection)
-        - RecursiveChunker for plain text and documents
-        - Semantic chunking for images (keeps classification with description)
+        Images with vision OCR use semantic chunking, which keeps the
+        classification with the description. Everything else uses the same
+        chunking, including its plain-text fallback, as upload and Git indexes.
+        Raises when the file cannot be processed; an empty list means it has no text.
 
         When use_token_chunking=True, chunk sizes are measured in tokens (tiktoken)
         rather than characters, ensuring chunks don't exceed embedding model limits.
@@ -2124,66 +1996,42 @@ class FilesystemIndexerService:
         Text extraction (PDF, DOCX, images with OCR, etc.) is handled by
         document_parser via _read_file_content() before chunking.
         """
-        try:
-            metadata = {"source": source_path or str(file_path)}
-            suffix = file_path.suffix.lower()
+        metadata = {"source": source_path or str(file_path)}
+        suffix = file_path.suffix.lower()
 
-            # For images with vision OCR: use semantic chunking to keep
-            # classification metadata together with description
-            if suffix in OCR_EXTENSIONS and config.ocr_mode in {
-                OcrMode.VISION,
-            }:
-                docs = await self._load_image_with_semantic_chunks(file_path, config, metadata, use_token_chunking, ocr_target)
-                return [_FilesystemChunk(doc.page_content, dict(doc.metadata)) for doc in docs]
+        # For images with vision OCR: use semantic chunking to keep
+        # classification metadata together with description
+        if suffix in OCR_EXTENSIONS and config.ocr_mode in {
+            OcrMode.VISION,
+        }:
+            docs = await self._load_image_with_semantic_chunks(file_path, config, metadata, use_token_chunking, ocr_target)
+            return [_FilesystemChunk(doc.page_content, dict(doc.metadata)) for doc in docs]
 
-            # Read file content (handles PDF, DOCX, images with OCR, etc.)
-            content = await self._read_file_content_async(
-                file_path,
-                ocr_mode=(
-                    config.ocr_mode.value
-                    if suffix in OCR_EXTENSIONS and hasattr(config.ocr_mode, "value")
-                    else str(config.ocr_mode)
-                    if suffix in OCR_EXTENSIONS
-                    else OcrMode.DISABLED.value
-                ),
-                ocr_provider=(config.ocr_provider.value if config.ocr_provider else None),
-                ocr_vision_model=config.ocr_vision_model,
-                ocr_target=ocr_target,
-            )
-            if not content:
-                return []
-
-            # Try AST-based code chunking with auto language detection
-            try:
-                docs = await asyncio.to_thread(
-                    _chunk_with_chonkie_code,
-                    content,
-                    config.chunk_size,
-                    config.chunk_overlap,
-                    metadata,
-                    use_token_chunking,
-                )
-                return [_FilesystemChunk(doc.page_content, dict(doc.metadata)) for doc in docs]
-            except (ValueError, RuntimeError, LookupError) as e:
-                # Language not supported by Chonkie - use recursive chunker
-                if is_recursive_fallback_error(e):
-                    logger.debug(f"Code chunking not available for {file_path.name}, using recursive chunker")
-                    docs = await asyncio.to_thread(
-                        _chunk_with_recursive,
-                        content,
-                        config.chunk_size,
-                        config.chunk_overlap,
-                        metadata,
-                        use_token_chunking,
-                    )
-                    return [_FilesystemChunk(doc.page_content, dict(doc.metadata)) for doc in docs]
-                raise
-
-        except (OcrTargetError, VisionOcrError):
-            raise
-        except Exception as e:
-            logger.warning(f"Error loading file {file_path}: {e}")
+        # Read file content (handles PDF, DOCX, images with OCR, etc.)
+        content = await self._read_file_content_async(
+            file_path,
+            ocr_mode=(
+                config.ocr_mode.value
+                if suffix in OCR_EXTENSIONS and hasattr(config.ocr_mode, "value")
+                else str(config.ocr_mode)
+                if suffix in OCR_EXTENSIONS
+                else OcrMode.DISABLED.value
+            ),
+            ocr_provider=(config.ocr_provider.value if config.ocr_provider else None),
+            ocr_vision_model=config.ocr_vision_model,
+            ocr_target=ocr_target,
+        )
+        if not content:
             return []
+
+        chunks, _splitter_counts = await asyncio.to_thread(
+            _chunk_document_batch_sync,
+            [(content, metadata)],
+            config.chunk_size,
+            config.chunk_overlap,
+            use_token_chunking,
+        )
+        return [_FilesystemChunk(text, dict(chunk_metadata)) for text, chunk_metadata in chunks]
 
     async def _load_image_with_semantic_chunks(
         self,
@@ -2299,9 +2147,16 @@ class FilesystemIndexerService:
             ocr_vision_model = target.model
             vision_base_url = target.base_url
 
+        # Read here because the parser turns a read error into empty text.
+        content = await asyncio.to_thread(file_path.read_bytes)
+        if is_unrecognized_binary(content, file_path.suffix.lower()):
+            logger.debug(f"Skipping binary file {file_path.name} (looks like non-text content)")
+            return ""
+
         # Semaphore is applied at vision_models level for Ollama requests
         text = await extract_text_from_file_async(
             file_path,
+            content=content,
             ocr_mode=ocr_mode,  # type: ignore
             ocr_provider=effective_provider,
             ocr_vision_model=ocr_vision_model,

@@ -39,6 +39,10 @@ class RecordingBackend:
         self.stored_embeddings.append((file_path, list(embeddings)))
         return len(chunks)
 
+    async def replace_file_embeddings(self, index_name, file_path, chunks, embeddings, metadata, chunk_metadata=None):
+        await self.delete_file_embeddings(index_name, file_path)
+        return await self.store_embeddings(index_name, file_path, chunks, embeddings, metadata, chunk_metadata)
+
     async def finalize_index(self, index_name: str) -> None:
         return None
 

@@ -233,6 +233,25 @@ class WorkspaceCodeIndexServiceTests(unittest.IsolatedAsyncioTestCase):
         service._refresh_state_counts.assert_not_awaited()
         self.assertEqual(result, (1, 1))
 
+    async def test_file_that_cannot_be_processed_does_not_stop_the_workspace_index(self) -> None:
+        from ragtime.userspace.workspace_code_index_service import WorkspaceCodeIndexService
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "app.py").write_text("value = 1\n", encoding="utf-8")
+            userspace = mock.Mock()
+            userspace._workspace_files_dir.return_value = Path(tmpdir)
+            service = WorkspaceCodeIndexService(userspace_service=userspace)
+            with (
+                mock.patch.object(service, "ensure_state", mock.AsyncMock(return_value="userspace_workspace_1")),
+                mock.patch.object(service, "_workspace_mount_prefixes", mock.AsyncMock(return_value=[])),
+                mock.patch.object(service, "delete_file_from_index", mock.AsyncMock()),
+                mock.patch.object(service._filesystem_indexer, "_load_and_chunk_file", mock.AsyncMock(side_effect=ValueError("cannot split"))),
+                mock.patch("ragtime.userspace.workspace_code_index_service.get_app_settings", mock.AsyncMock(return_value={})),
+            ):
+                result = await service.index_file("workspace-1", "app.py")
+
+        self.assertEqual(result, (0, None))
+
     def test_workspace_code_index_job_progress_is_phase_aware(self) -> None:
         base: dict[str, Any] = {
             "id": "job-1",

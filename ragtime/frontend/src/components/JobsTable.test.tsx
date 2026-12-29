@@ -214,10 +214,10 @@ describe('JobsTable', () => {
     };
     const { rerender } = render(<JobsTable jobs={[activeJob]} loading={false} error={null} />);
 
-    await user.click(screen.getByRole('button', { name: '1 source skipped during OCR so far' }));
+    await user.click(screen.getByRole('button', { name: '1 source skipped so far' }));
     expect(screen.getByRole('dialog', { name: 'Job warnings' })).toBeTruthy();
     expect(screen.queryByText('Error Message')).toBeNull();
-    expect(screen.getByText('OCR could not process this source.')).toBeTruthy();
+    expect(screen.getByText('This source could not be processed.')).toBeTruthy();
 
     rerender(
       <JobsTable
