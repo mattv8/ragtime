@@ -13,7 +13,8 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from pathlib import Path, PureWindowsPath
 
 _ENV_COMMANDS = {"sh", "bash", "python", "python3", "perl"}
@@ -26,6 +27,14 @@ _INSTALLED_PAYLOAD = {
 _WHEEL_SBOM = re.compile(r"[A-Za-z0-9_.]+-[A-Za-z0-9_.+]+\.dist-info/sboms/[A-Za-z0-9_.+-]+\.cyclonedx\.json")
 _DELVEWHEEL = re.compile(r"[A-Za-z0-9_.]+-[A-Za-z0-9_.+]+\.dist-info/DELVEWHEEL")
 SYSTEM_LIBRARIES = Path("/usr/lib/x86_64-linux-gnu")
+_ROOT_KINDS = {"/build/home": "profile", "/build/source": "checkout", "/build/output": "output", "/build/cargo": "cargo", "/build/rustup": "rustup"}
+_FILE_KINDS = {
+    **dict.fromkeys((".h", ".hh", ".hpp", ".hxx", ".inl"), "header"),
+    **dict.fromkeys((".c", ".cc", ".cpp", ".cxx", ".cs", ".rs"), "source"),
+    ".pdb": "PDB",
+}
+_PATH_TAIL = re.compile(r"[^\x00-\x1f\"'<>|*?;:]*")
+_LONGEST_PATH_TAIL = 4096
 
 
 def _homes() -> list[str]:
@@ -96,8 +105,11 @@ def make_flags(source: Path, output: Path) -> str:
 
 
 def _home_pattern(roots: Iterable[str]) -> re.Pattern[bytes]:
+    return _path_pattern(set(_homes()).union(roots))
+
+
+def _path_pattern(paths: Collection[str]) -> re.Pattern[bytes]:
     alternatives: list[bytes] = []
-    paths = set(_homes()).union(roots)
     for home in paths:
         if home == "/root":
             # Exclude route templates, URLs and markup that use "root" as a component.
@@ -119,6 +131,36 @@ def _strings_with(pattern: re.Pattern[bytes], data: bytes) -> set[bytes]:
         end = data.find(b"\0", match.end())
         found.add(data[data.rfind(b"\0", 0, match.start()) + 1 : end if end >= 0 else len(data)])
     return found
+
+
+def _build_paths(pattern: re.Pattern[bytes], data: bytes) -> Iterator[tuple[int, str]]:
+    for match in pattern.finditer(data):
+        encoding, width = ("utf-16-le", 2) if b"\0" in match.group() else ("latin-1", 1)
+        text = data[match.start() : match.end() + _LONGEST_PATH_TAIL].decode(encoding, "replace")
+        tail = _PATH_TAIL.match(text, len(match.group()) // width)
+        yield match.start(), text[: tail.end()] if tail else text
+
+
+def _counts(kinds: Counter[str]) -> str:
+    return ", ".join(f"{kind} {count}" for kind, count in sorted(kinds.items()))
+
+
+def _describe_origins(files: Iterable[Path], root_kinds: Mapping[str, str], build: Path | None) -> dict[Path, str]:
+    """Say where refused paths come from, in fixed categories and counts. The paths themselves must stay out of public logs."""
+    pattern = _path_pattern(root_kinds)
+    # A checkout or output directory often sits inside the profile, so the longest root decides.
+    roots = [(_path_pattern([root]), root_kinds[root]) for root in sorted(root_kinds, key=len, reverse=True)]
+    objects = [p for p in build.rglob("*") if p.suffix in {".o", ".obj"} and p.is_file() and not p.is_symlink()] if build else []
+    compiled = {text for path in objects for _, text in _build_paths(pattern, path.read_bytes())}
+    descriptions = {}
+    for path in files:
+        data = path.read_bytes()
+        found = list(_build_paths(pattern, data))
+        by_root = Counter(next((kind for root, kind in roots if root.match(data, start)), "other") for start, _ in found)
+        by_file = Counter(_FILE_KINDS.get(os.path.splitext(text)[1].lower(), "other") for _, text in found)
+        shared = f"{sum(text in compiled for _, text in found)} ({len(objects)} checked)" if objects else "not checked"
+        descriptions[path] = f"matches: {len(found)}; root: {_counts(by_root)}; file: {_counts(by_file)}; also in a compiled object: {shared}"
+    return descriptions
 
 
 def _starts_unshipped_interpreter(data: bytes) -> bool:
@@ -216,12 +258,17 @@ def check_shipped(
     wheel_site: Path | None = None,
     dmg: bool = False,
     system_libraries: Path | None = None,
+    root_kinds: Mapping[str, str] | None = None,
+    build: Path | None = None,
 ) -> None:
     """Reject launchers for an unshipped interpreter and files naming the builder's home.
 
     Unmodified files from hash-pinned inputs may name the machine that built them upstream. A library that linuxdeploy
     copied from the system, and changed, may keep the paths that its original in system_libraries has.
+
+    root_kinds and build, the directory with compiled objects, only add detail to a refusal.
     """
+    roots = list(roots)
     pattern = _home_pattern(roots)
     problems: list[str] = []
     leaks: dict[Path, str] = {}
@@ -259,15 +306,21 @@ def check_shipped(
             if plain and original and original.is_file() and found <= _strings_with(pattern, original.read_bytes()):
                 continue
             leaks[path] = hashlib.sha256(data).hexdigest()
+    refused: list[Path] = []
     if leaks:
         upstream, exact_members = _upstream_digests(archives, lock, leaks, wheel_site)
         for path, digest in leaks.items():
             metadata = ".dist-info/" in path.relative_to(root).as_posix()
             if (path.as_posix(), digest) in exact_members or (not metadata and path != windows_cgi and digest in upstream):
                 print(f"Verified upstream path in {path.relative_to(root).as_posix()}")
+            elif path in scripts:
+                problems.append(f"{path.relative_to(root).as_posix()}: starts an interpreter outside the payload")
             else:
-                problem = "starts an interpreter outside the payload" if path in scripts else "contains the build machine's home directory"
-                problems.append(f"{path.relative_to(root).as_posix()}: {problem}")
+                refused.append(path)
+    if refused:
+        kinds = dict.fromkeys(roots, "other") | dict.fromkeys(_homes(), "profile") | dict(root_kinds or {})
+        for path, origins in _describe_origins(refused, kinds, build).items():
+            problems.append(f"{path.relative_to(root).as_posix()}: contains the build machine's home directory ({origins})")
     if problems:
         raise ValueError("Build output is not safe to ship:\n" + "\n".join(sorted(problems)))
 
@@ -298,7 +351,8 @@ def check_payload(payload: Path, output: Path, target: str) -> None:
             # The payload ships without pip, so the Python that runs this build fetches the wheels.
             pip = [sys.executable, "-I", "-B", "-m", "pip", "download", "--python-version", "3.12"]
             subprocess.run([*pip, "--no-deps", "--require-hashes", "--only-binary=:all:", "-r", lock, "-d", evidence], check=True)
-    check_shipped(payload, payload.rglob("*"), _inputs(output, target), roots=roots, lock=lock, wheel_site=site)
+    kinds = {path: _ROOT_KINDS[neutral] for path, neutral in _neutral_roots(_PACKAGING.parents[1], output)}
+    check_shipped(payload, payload.rglob("*"), _inputs(output, target), roots=roots, lock=lock, wheel_site=site, root_kinds=kinds, build=output / "work")
 
 
 def check_application(application: Path, output: Path, target: str) -> None:

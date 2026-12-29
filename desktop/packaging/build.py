@@ -91,10 +91,20 @@ def seal(payload: Path) -> tuple[str, list[dict]]:
     return hashlib.sha256(manifest).hexdigest(), files
 
 
+def _map_windows_vector_sources(postgres: Path, vector: Path) -> None:
+    """Give __FILE__ stable names in the freshly extracted compiler inputs, preserving __LINE__."""
+    # PostgreSQL's inline functions and hash table template report errors with __FILE__ from their own headers.
+    for path in [*(postgres / "include").rglob("*.h"), *(vector / "src").glob("*.[ch]")]:
+        if not path.is_file() or path.resolve(strict=True) != path or path.stat().st_nlink != 1:
+            raise ValueError("Expected a regular pgvector compiler input")
+        path.write_bytes(f'#line 1 "{path.name}"\n'.encode("ascii") + path.read_bytes())
+
+
 def _prepare_database(assets: dict[str, Path], payload: Path, work: Path, target: str) -> None:
     postgres = extract_root(assets["postgres"], work / "database")
     vector = extract_root(assets["pgvector"], work / "vector")
     if target == "windows-x64":
+        _map_windows_vector_sources(postgres, vector)
         # Makefile.win uses PGROOT in /I paths. PostgreSQL's inline diagnostics embed __FILE__.
         environment = {**os.environ, "PGROOT": os.path.relpath(postgres, vector)}
         for command in (["nmake", "/F", "Makefile.win"], ["nmake", "/F", "Makefile.win", "install"]):

@@ -406,6 +406,89 @@ class ShippedFileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "shell"):
             host_paths.check_shipped(self.payload, self.payload.rglob("*"), roots=["/opt/toolchain"])
 
+    def refusal(self, data: bytes, **options) -> str:
+        self.ship("pg/lib/vector.dll", data)
+        with self.assertRaises(ValueError) as caught:
+            host_paths.check_shipped(self.payload, self.payload.rglob("*"), **options)
+        return str(caught.exception)
+
+    def test_refusal_counts_each_kind_of_root(self) -> None:
+        roots = {
+            "C:\\Users\\sample": "profile",
+            "C:\\Users\\sample\\checkout": "checkout",
+            "D:\\stage\\desktop": "output",
+            "C:\\Users\\sample\\.cargo": "cargo",
+            "E:\\rustup": "rustup",
+        }
+        self.enterContext(patch.object(host_paths, "_homes", return_value=["C:\\Users\\sample"]))
+        for root, kind in roots.items():
+            for data in (f"MZ\0{root}\\x.h\0".encode(), b"MZ\0\0" + f"{root}\\x.h\0".encode("utf-16-le")):
+                with self.subTest(kind=kind, data=data):
+                    self.assertIn(f"(matches: 1; root: {kind} 1; file: header 1; ", self.refusal(data, roots=list(roots), root_kinds=roots))
+        self.assertIn("; root: other 1; ", self.refusal(b"MZ\0E:\\rustup\\x.h\0", roots=iter(["E:\\rustup"])))
+        self.enterContext(patch.object(host_paths, "_homes", return_value=["/root"]))
+        self.assertIn("; root: profile 2; ", self.refusal(b"\0/root/x.h\0" + "/root/x.c".encode("utf-16-le") + b"\0\0"))
+
+    def test_refusal_counts_each_kind_of_file(self) -> None:
+        for name, kind in (
+            ("include/simplehash.h", "header"),
+            ("src/HNSW.C", "source"),
+            ("src/lib.rs:12:5", "source"),
+            ("with space/vector.pdb", "PDB"),
+            ("lib/postgres.lib", "other"),
+            ("", "other"),
+        ):
+            for encoding in ("latin-1", "utf-16-le"):
+                data = b"MZ\0\0" + f"/Users/sample/{name}\0after.h".encode(encoding)
+                with self.subTest(name=name, encoding=encoding):
+                    self.assertIn(f"(matches: 1; root: profile 1; file: {kind} 1; ", self.refusal(data))
+        mixed = b"MZ\0/Users/sample/a.h\0/Users/sample/b.h\0/Users/sample/a.c\0RSDS/Users/sample/v.pdb\0"
+        self.assertIn("(matches: 4; root: profile 4; file: PDB 1, header 2, source 1; ", self.refusal(mixed))
+
+    def test_refusal_says_whether_the_same_path_is_in_a_compiled_object(self) -> None:
+        work = self.root / "work"
+        (work / "vector/src").mkdir(parents=True)
+        dll = b"MZ\0/Users/sample/a.h\0RSDS/Users/sample/vector.pdb\0"
+        self.assertIn("also in a compiled object: not checked)", self.refusal(dll))
+        self.assertIn("also in a compiled object: not checked)", self.refusal(dll, build=work))
+        for name in ("a.obj", "b.o"):
+            (work / "vector/src" / name).write_bytes(b"\x64\x86\0/Users/sample/other.h\0")
+        (work / "vector/src/a.c").write_bytes(b"/Users/sample/vector.pdb")
+        self.assertIn("also in a compiled object: 0 (2 checked))", self.refusal(dll, build=work))
+        (work / "vector/src/a.obj").write_bytes(b"\x64\x86\0/Users/sample/a.h\0")
+        self.assertIn("also in a compiled object: 1 (2 checked))", self.refusal(dll, build=work))
+
+    def test_payload_refusal_is_one_line_of_categories_and_counts(self) -> None:
+        output = self.root / "private-output"
+        self.payload = output / "payload"
+        source = host_paths._PACKAGING.parents[1]
+        environment = {"CARGO_HOME": str(self.root / "private-cargo"), "RUSTUP_HOME": str(self.root / "private-rustup"), "UV_OFFLINE": "1"}
+        paths = [
+            f"{self.home}/secret-a.pdb",
+            f"{source}/secret-b.c",
+            f"{output}/secret-c.h",
+            *(f"{environment[key]}/secret-d" for key in ("CARGO_HOME", "RUSTUP_HOME")),
+        ]
+        data = b"\0".join([b"MZ", *(path.encode() for path in paths), b""])
+        (output / "work").mkdir(parents=True)
+        (output / "work/vector.obj").write_bytes(paths[2].encode() + b"\0")
+        self.ship("pg/lib/vector.dll", data)
+        with patch.dict(os.environ, environment), self.assertRaises(ValueError) as caught:
+            host_paths.check_payload(self.payload, output, "windows-x64")
+        self.assertEqual(
+            str(caught.exception),
+            "Build output is not safe to ship:\npg/lib/vector.dll: contains the build machine's home directory (matches: 5; "
+            "root: cargo 1, checkout 1, output 1, profile 1, rustup 1; file: PDB 1, header 1, other 2, source 1; also in a compiled object: 1 (1 checked))",
+        )
+
+    def test_origin_details_never_change_the_verdict(self) -> None:
+        work = self.root / "work"
+        work.mkdir()
+        (work / "a.obj").write_bytes(b"/Users/sample/a.h\0")
+        self.ship("a", b"/build/home/a.h /Users/sample2/a.h")
+        host_paths.check_shipped(self.payload, self.payload.rglob("*"), root_kinds={"/Users/sample2": "cargo"}, build=work)
+        self.assertIn("matches: 1;", self.refusal(b"/Users/sample/a.h\0", root_kinds={}, build=work))
+
 
 class CompilerFlagTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -432,9 +515,26 @@ class CompilerFlagTests(unittest.TestCase):
     def test_windows_nmake_uses_the_same_relative_pgroot_for_build_and_install(self) -> None:
         postgres = self.output / "database/pg"
         vector = self.output / "vector/pgvector"
+        headers = ("lib/simplehash.h", "access/tupmacs.h", "libpq/pqformat.h")
+        sources = [*(postgres / "include/server" / name for name in headers), vector / "src/hnswutils.c", vector / "src/halfutils.h"]
+        original = b"/* upstream */\r\nconst char *site = __FILE__;\r\n"
+        for path in sources:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(original)
+        other = postgres / "lib/postgres.lib"
+        other.parent.mkdir()
+        other.write_bytes(original)
+
+        def compile_or_install(command, **kwargs):
+            for path in sources:
+                self.assertEqual(path.read_bytes(), f'#line 1 "{path.name}"\n'.encode("ascii") + original)
+            self.assertEqual(other.read_bytes(), original)
+            if command[-1] == "install":
+                raise InterruptedError
+
         with (
             patch.object(build, "extract_root", side_effect=[postgres, vector]),
-            patch.object(subprocess, "run", side_effect=[None, InterruptedError]) as run,
+            patch.object(subprocess, "run", side_effect=compile_or_install) as run,
             self.assertRaises(InterruptedError),
         ):
             build._prepare_database({"postgres": Path(), "pgvector": Path()}, self.root, self.output, "windows-x64")
@@ -442,6 +542,25 @@ class CompilerFlagTests(unittest.TestCase):
         for call in run.call_args_list:
             self.assertEqual(call.kwargs["cwd"], vector)
             self.assertEqual(call.kwargs["env"]["PGROOT"], str(Path("../../database/pg")))
+
+    def test_windows_vector_does_not_write_a_linked_compiler_input(self) -> None:
+        postgres = self.output / "database/pg"
+        vector = self.output / "vector/pgvector"
+        source = vector / "src/vector.c"
+        source.parent.mkdir(parents=True)
+        header = postgres / "include/server/lib/simplehash.h"
+        header.parent.mkdir(parents=True)
+        header.write_bytes(b"header")
+        other = self.root / "other"
+        other.write_bytes(b"untouched")
+        source.hardlink_to(other)
+        with (
+            patch.object(build, "extract_root", side_effect=[postgres, vector]),
+            patch.object(subprocess, "run", side_effect=AssertionError("must reject before nmake")),
+            self.assertRaisesRegex(ValueError, "compiler input"),
+        ):
+            build._prepare_database({"postgres": Path(), "pgvector": Path()}, self.root, self.output, "windows-x64")
+        self.assertEqual(other.read_bytes(), b"untouched")
 
     def test_configured_cargo_flags_survive_before_remapping(self) -> None:
         cargo = self.root / "cargo"
