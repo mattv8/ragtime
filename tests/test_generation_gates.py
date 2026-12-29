@@ -13,7 +13,7 @@ MODEL_CALL_NAMES = {"ainvoke", "astream", "astream_events"}
 # Each exemption is a concrete, reviewed non-generative execution boundary.
 # Do not add module-wide exemptions: a new model call in any module must fail.
 NON_GENERATIVE_CALL_EXEMPTIONS = {
-    ("ragtime/indexer/routes.py", "_invoke_retry_terminal_tool_with_http_timeout", "tool.ainvoke"),
+    ("ragtime/indexer/routes.py", "_invoke_retry_terminal_tool", "tool.ainvoke"),
     ("ragtime/indexer/visualization_retry.py", "_rerun_source_query", "tool.ainvoke"),
     ("ragtime/mcp/tools.py", "executor", "tool.ainvoke"),  # MCP configured-tool execution, not an LLM
     ("ragtime/userspace/service.py", "_invoke_runtime_bridge_tool", "runtime_tool.ainvoke"),  # runtime bridge tool dispatch

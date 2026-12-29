@@ -34,6 +34,7 @@ from pathlib import Path as _Path
 from pathlib import PurePosixPath
 from typing import Any, Callable, Literal, Optional, TypeVar
 
+import anyio
 import paramiko
 
 from ragtime.core._digest_shared import build_tree_state_fingerprint
@@ -376,7 +377,8 @@ async def run_abortable_worker(
         return await asyncio.shield(worker_future)
     except (asyncio.TimeoutError, asyncio.CancelledError):
         abort_controller.cancel()
-        await drain_worker()
+        with anyio.CancelScope(shield=True):
+            await drain_worker()
         raise
 
 
@@ -635,6 +637,69 @@ def _close_on_output_limit(channel, limit: int | None) -> SSHResult:
     return _output_limit_result(limit)
 
 
+def _wrap_posix_disconnect_supervisor(command: str, timeout_seconds: int | float = 0) -> str:
+    """Keep SSH stdin as a liveness channel while the command sees EOF."""
+    # GNU timeout owns a separate process group and forwards TERM to it.
+    # On TERM keep its monitored shell alive through --kill-after. Waiting
+    # for just the immediate child loses grandchildren that ignored TERM.
+    watch = """
+timer=$PPID
+exec 3<&0
+"${SHELL:-/bin/sh}" "$1" "$2" </dev/null 3<&- &
+child=$!
+trap 'while :; do sleep 2; done' TERM
+(read -r line <&3 || kill -TERM "$timer") &
+watcher=$!
+wait "$child"
+status=$?
+kill "$watcher" 2>/dev/null
+exit "$status"
+"""
+    # Some hosts (including macOS) do not ship GNU timeout.
+    supervisor = """
+import os, select, signal, subprocess, sys, time
+command = sys.argv[1]
+timeout = float(sys.argv[2])
+stopping = False
+def stop(_signal, _frame):
+    global stopping
+    stopping = True
+signal.signal(signal.SIGHUP, stop)
+signal.signal(signal.SIGTERM, stop)
+child = subprocess.Popen([os.environ.get("SHELL") or "/bin/sh", "-lc" if timeout > 0 else "-c", command],
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+deadline = time.monotonic() + timeout if timeout > 0 else None
+timed_out = False
+while child.poll() is None and not stopping:
+    ready, _, _ = select.select([sys.stdin.buffer], [], [], 0.1)
+    if ready and not os.read(sys.stdin.fileno(), 4096):
+        stopping = True
+    if deadline is not None and time.monotonic() >= deadline:
+        timed_out = True
+        stopping = True
+if stopping and child.returncode is None:
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    time.sleep(0.5)
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    child.wait()
+    sys.exit(124 if timed_out else 1)
+sys.exit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
+"""
+    shell_flag = "-lc" if timeout_seconds > 0 else "-c"
+    return (
+        f"set -- {shlex.quote(command)}; "
+        'case "$(timeout --version 2>/dev/null)" in *"GNU coreutils"*) '
+        f'exec timeout --signal=TERM --kill-after=1s {float(timeout_seconds)}s sh -c {shlex.quote(watch)} _ {shell_flag} "$1" ;; '
+        f'*) exec python3 -c {shlex.quote(supervisor)} "$1" {float(timeout_seconds)} ;; esac'
+    )
+
+
 def _wrap_command_with_timeout(command: str, timeout_seconds: int | float) -> str:
     """Wrap a remote command so the server terminates it after the deadline.
 
@@ -712,7 +777,7 @@ exit 0
     return base64.b64encode(payload.encode("utf-16le")).decode("ascii")
 
 
-def _wrap_powershell_command(timeout_seconds: int | float) -> str:
+def _wrap_powershell_command(timeout_seconds: int | float, *, supervise_disconnect: bool = False) -> str:
     """Run an encoded PowerShell payload beneath a deadline-owning supervisor.
 
     The outer process relays stdin/stdout/stderr, kills the child process tree
@@ -732,6 +797,20 @@ def _wrap_powershell_command(timeout_seconds: int | float) -> str:
         "while (($c = $s.ReadByte()) -ge 0 -and $c -ne 10) { [void]$b.Append([char]$c) }; "
         "& ([scriptblock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b.ToString()))))"
     )
+    # With no forwarded input the payload ends at the newline. Reserve the
+    # remaining open pipe for disconnect detection while the child runs.
+    read_method = "ReadLine" if supervise_disconnect else "ReadToEnd"
+    prepare_input = """$parts = $text -split "`n", 2
+$payload = $parts[0].TrimEnd([char]13)
+$stdinPayload = if ($parts.Length -gt 1) { $parts[1] } else { '' }"""
+    if supervise_disconnect:
+        prepare_input = """$payload = $text
+$stdinPayload = ''
+$watch = [PowerShell]::Create().AddScript('[Console]::In.ReadToEnd()')
+$closed = $watch.BeginInvoke()"""
+    stop_condition = "$deadline -and [DateTime]::UtcNow -ge $deadline"
+    if supervise_disconnect:
+        stop_condition = f"$closed.IsCompleted -or ({stop_condition})"
     script = f"""$ErrorActionPreference = 'Stop'
 $utf8NoBom = [Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding = $utf8NoBom
@@ -739,7 +818,7 @@ $utf8NoBom = [Text.UTF8Encoding]::new($false)
 $OutputEncoding = $utf8NoBom
 $deadlineSeconds = {timeout_literal}
 $deadline = if ($deadlineSeconds -gt 0) {{ [DateTime]::UtcNow.AddSeconds($deadlineSeconds) }} else {{ $null }}
-$reader = [PowerShell]::Create().AddScript('[Console]::In.ReadToEnd()')
+$reader = [PowerShell]::Create().AddScript('[Console]::In.{read_method}()')
 $read = $reader.BeginInvoke()
 while (-not $read.IsCompleted) {{
     if ($deadline -and [DateTime]::UtcNow -ge $deadline) {{ [Console]::Error.WriteLine('{POWERSHELL_TIMEOUT_SENTINEL}'); [Environment]::Exit(1) }}
@@ -747,9 +826,7 @@ while (-not $read.IsCompleted) {{
 }}
 $text = [string]$reader.EndInvoke($read)[0]
 $reader.Dispose()
-$parts = $text -split "`n", 2
-$payload = $parts[0].TrimEnd([char]13)
-$stdinPayload = if ($parts.Length -gt 1) {{ $parts[1] }} else {{ '' }}
+{prepare_input}
 if ([string]::IsNullOrWhiteSpace($payload)) {{ [Console]::Error.WriteLine('Missing PowerShell payload'); exit 1 }}
 $info = [System.Diagnostics.ProcessStartInfo]::new()
 $info.FileName = 'powershell.exe'
@@ -774,7 +851,7 @@ $stdinStream.Flush()
 $child.StandardInput.Close()
 $timedOut = $false
 while (-not $child.HasExited) {{
-    if ($deadline -and [DateTime]::UtcNow -ge $deadline) {{
+    if ({stop_condition}) {{
         $timedOut = $true
         break
     }}
@@ -795,7 +872,7 @@ if ($timedOut) {{
     [Console]::Error.WriteLine('{POWERSHELL_TIMEOUT_SENTINEL}')
     exit 1
 }}
-exit $child.ExitCode
+{"[Environment]::Exit($child.ExitCode)" if supervise_disconnect else "exit $child.ExitCode"}
 """
     encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     return f"powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}"
@@ -808,6 +885,7 @@ def execute_ssh_command(
     *,
     cancel_event: Optional[threading.Event] = None,
     on_client_created: Optional[Callable[[paramiko.SSHClient], None]] = None,
+    supervise_disconnect: bool = False,
 ) -> SSHResult:
     """
     Execute a command over SSH.
@@ -823,7 +901,8 @@ def execute_ssh_command(
     config.validate()
     client = None
     command_deadline_timer = None
-    deadline = time.monotonic() + config.total_timeout if config.total_timeout and config.total_timeout > 0 else None
+    total_timeout = config.total_timeout or (config.timeout if supervise_disconnect else None)
+    deadline = time.monotonic() + total_timeout if total_timeout and total_timeout > 0 else None
 
     def remaining_timeout() -> float:
         if deadline is None:
@@ -861,18 +940,21 @@ def execute_ssh_command(
             command_deadline_timer.start()
 
         powershell_payload = _encode_powershell_payload(command) if command_config.shell == "powershell" else None
-        wrapped_command = (
-            _wrap_powershell_command(command_config.timeout) if powershell_payload else _wrap_command_with_timeout(command, command_config.timeout)
-        )
+        keep_stdin_open = supervise_disconnect and input_data is None
+        if powershell_payload:
+            wrapped_command = _wrap_powershell_command(command_config.timeout, supervise_disconnect=keep_stdin_open)
+        elif keep_stdin_open:
+            wrapped_command = _wrap_posix_disconnect_supervisor(command, command_config.timeout)
+        else:
+            wrapped_command = _wrap_command_with_timeout(command, command_config.timeout)
 
         # Execute command
         exec_timeout = bounded_timeout()
         stdin, stdout, stderr = client.exec_command(wrapped_command, timeout=exec_timeout if exec_timeout > 0 else None)
         check_deadline()
 
-        # Always close remote stdin after the optional payload. The PowerShell
-        # supervisor forwards this EOF to its child; leaving it open would keep
-        # the stdin relay alive after otherwise-complete commands.
+        # The regular supervisor forwards EOF to the child. A supervised HTTP
+        # call keeps this channel open and gives the child its own immediate EOF.
         if powershell_payload:
             check_deadline()
             if deadline is not None:
@@ -884,7 +966,8 @@ def execute_ssh_command(
                 stdin.channel.settimeout(remaining_timeout())
             stdin.write(input_data)
         check_deadline()
-        stdin.channel.shutdown_write()
+        if not keep_stdin_open:
+            stdin.channel.shutdown_write()
 
         # Read output with total timeout
         channel = stdout.channel
@@ -992,7 +1075,14 @@ def test_ssh_connection(
     return execute_ssh_command(config, "echo 'SSH connection successful'", **exec_kwargs)
 
 
-def expand_env_vars_via_ssh(config: SSHConfig, command: str) -> tuple[str, str | None]:
+def expand_env_vars_via_ssh(
+    config: SSHConfig,
+    command: str,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    on_client_created: Optional[Callable[[paramiko.SSHClient], None]] = None,
+    supervise_disconnect: bool = False,
+) -> tuple[str, str | None]:
     """
     Expand environment variables in a command via SSH.
 
@@ -1011,7 +1101,14 @@ def expand_env_vars_via_ssh(config: SSHConfig, command: str) -> tuple[str, str |
     escaped_command = command.replace("'", "'\"'\"'")
     expand_cmd = f"printf '%s' '{escaped_command}'"
 
-    result = execute_ssh_command(config, expand_cmd)
+    kwargs: dict[str, Any] = {}
+    if cancel_event is not None:
+        kwargs["cancel_event"] = cancel_event
+    if on_client_created is not None:
+        kwargs["on_client_created"] = on_client_created
+    if supervise_disconnect:
+        kwargs["supervise_disconnect"] = True
+    result = execute_ssh_command(config, expand_cmd, **kwargs)
     if not result.success:
         return command, f"Failed to expand environment variables: {result.stderr}"
 

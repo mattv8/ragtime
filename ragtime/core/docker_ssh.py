@@ -98,6 +98,7 @@ def execute_docker_command_on_remote_host(
     *,
     cancel_event: threading.Event | None = None,
     on_client_created: Callable[[Any], None] | None = None,
+    supervise_disconnect: bool = False,
 ) -> SSHResult:
     """Execute a Docker CLI command on a remote host over SSH."""
     docker_command = _build_heredoc_command(command, input_data) if input_data is not None else shlex.join(command)
@@ -106,6 +107,8 @@ def execute_docker_command_on_remote_host(
         exec_kwargs["cancel_event"] = cancel_event
     if on_client_created is not None:
         exec_kwargs["on_client_created"] = on_client_created
+    if supervise_disconnect:
+        exec_kwargs["supervise_disconnect"] = True
     result = execute_ssh_command(ssh_config, _wrap_with_output_markers(docker_command), **exec_kwargs)
     result.stdout = _extract_marked_stdout(result.stdout)
     return result

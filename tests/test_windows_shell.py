@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -212,8 +213,8 @@ def test_paired_browse_hydrates_server_credentials_for_both_shells():
         assert config.key_content == "server-only-private-key"
 
 
-def _local_supervisor_encoded(pwsh: Path, timeout_seconds: int | float) -> str:
-    outer = base64.b64decode(_wrap_powershell_command(timeout_seconds).rsplit(" ", 1)[1]).decode("utf-16le")
+def _local_supervisor_encoded(pwsh: Path, timeout_seconds: int | float, *, supervise_disconnect: bool = False) -> str:
+    outer = base64.b64decode(_wrap_powershell_command(timeout_seconds, supervise_disconnect=supervise_disconnect).rsplit(" ", 1)[1]).decode("utf-16le")
     outer = outer.replace("FileName = 'powershell.exe'", f"FileName = '{pwsh.resolve()}'")
     return base64.b64encode(outer.encode("utf-16le")).decode("ascii")
 
@@ -228,6 +229,41 @@ def _local_powershell_process_exists(pwsh: Path, pid: int) -> bool:
         timeout=15,
     )
     return result.returncode == 0
+
+
+def test_http_powershell_supervisor_stops_unlimited_child_on_eof(tmp_path):
+    executable = os.environ.get("RAGTIME_TEST_PWSH") or shutil.which("pwsh")
+    if not executable:
+        pytest.skip("Requires PowerShell")
+    pwsh = Path(executable)
+    encoded = _local_supervisor_encoded(pwsh, 0, supervise_disconnect=True)
+    with subprocess.Popen([executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], stdin=subprocess.PIPE) as process:
+        assert process.stdin is not None
+        process.stdin.write(f"{_encode_powershell_payload('exit 7')}\n".encode())
+        process.stdin.flush()
+        try:
+            assert process.wait(timeout=5) == 7
+        finally:
+            process.kill()
+    pid_file = tmp_path / "child.pid"
+    payload = _encode_powershell_payload(f"$PID | Set-Content -LiteralPath '{pid_file}'; Start-Sleep -Seconds 20")
+    with subprocess.Popen([executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], stdin=subprocess.PIPE) as process:
+        assert process.stdin is not None
+        process.stdin.write(f"{payload}\n".encode())
+        process.stdin.flush()
+        try:
+            for _ in range(100):
+                if pid_file.exists() and pid_file.stat().st_size:
+                    break
+                if process.poll() is not None:
+                    break
+                time.sleep(0.05)
+            pid = int(pid_file.read_text().strip())
+            process.stdin.close()
+            assert process.wait(timeout=5) != 0
+            assert not _local_powershell_process_exists(pwsh, pid)
+        finally:
+            process.kill()
 
 
 @pytest.mark.parametrize("padding", [None, 0, 3777, 30000])

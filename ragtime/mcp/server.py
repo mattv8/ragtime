@@ -27,7 +27,7 @@ from typing import Any, cast
 from mcp.server import NotificationOptions, Server
 from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.session import ServerSession
-from mcp.types import CallToolResult, Resource, TextContent, Tool, ToolAnnotations
+from mcp.types import CallToolResult, ListToolsRequest, ListToolsResult, Resource, ServerResult, TextContent, Tool, ToolAnnotations
 from pydantic import AnyUrl
 
 from ragtime.content_protection import classification_required
@@ -826,6 +826,9 @@ def notify_tools_changed() -> None:
     _default_route_skills_generation += 1
     invalidate_settings_cache()
     mcp_tool_adapter.invalidate_cache()
+    # The long-lived default SDK server also validates against its last
+    # listing, including the previous maximum after a tool setting changes.
+    cast(Server, _mcp_server_state["server"])._tool_cache.clear()
     # Also invalidate all custom route adapters
     for adapter in _custom_route_adapters.values():
         adapter.invalidate_cache()
@@ -900,7 +903,6 @@ def _register_handlers(
             # tools, never the legacy global tool catalog.
             if _general_tools_allowed(principal):
                 tool_definitions = await tool_adapter.get_available_tools(route_filter=route_filter)
-                timeout_limit = await tool_adapter.get_http_call_timeout_limit() if tool_adapter.http_call_limit_enabled else None
                 route_skills = await route_skills_loader() if route_skills_loader else RouteSkillSet([], False)
                 skills = visible_skills(tool_definitions, route_id, route_skills.records)
                 collision = any(definition.name == READ_SKILL_TOOL_NAME for definition in tool_definitions)
@@ -908,7 +910,7 @@ def _register_handlers(
                     logger.warning("Skipping built-in read_skill: a configured tool already uses that name")
 
                 for tool_def in tool_definitions:
-                    input_schema = tool_adapter.limit_input_schema(tool_def.input_schema, timeout_limit)
+                    input_schema = tool_adapter.tool_input_schema(tool_def)
                     description = tool_def.description.split("\nSkills:", 1)[0] if collision else tool_def.description
                     if tool_def.is_synthetic:
                         tools.append(
@@ -970,6 +972,22 @@ def _register_handlers(
             # Return empty list on error - better than crashing
 
         return tools
+
+    # The SDK caches the tools returned by list_tools for input validation
+    # across stateless requests. Apply transport limits to response copies only:
+    # a later call can negotiate a different transport, even on the same route.
+    list_canonical_tools = server.request_handlers[ListToolsRequest]
+
+    async def list_for_transport(request: ListToolsRequest) -> ServerResult:
+        result = await list_canonical_tools(request)
+        if tool_adapter.http_call_limit_enabled and isinstance(result.root, ListToolsResult):
+            limit = await tool_adapter.get_http_call_timeout_limit()
+            result.root.tools = [
+                tool.model_copy(update={"inputSchema": tool_adapter.limit_input_schema(tool.inputSchema, limit)}) for tool in result.root.tools
+            ]
+        return result
+
+    server.request_handlers[ListToolsRequest] = list_for_transport
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent] | CallToolResult:

@@ -6,6 +6,7 @@ from unittest import mock
 
 import httpx
 
+from ragtime.core.tool_timeouts import http_tool_call
 from ragtime.http_api.models import (
     HttpApiApiKeyLocation,
     HttpApiAuthMode,
@@ -64,6 +65,29 @@ class _TrackedAsyncByteStream(httpx.AsyncByteStream):
 
 
 class HttpApiServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unlimited_http_tool_does_not_give_httpx_an_immediate_deadline(self) -> None:
+        deadlines: list[float | None] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            deadlines.append(request.extensions["timeout"]["read"])
+            return httpx.Response(200, json={"ok": True})
+
+        broker = self._broker(handler)
+        token = http_tool_call.set(True)
+        try:
+            for seconds in (0, 120):
+                await broker.execute(
+                    "tool-1",
+                    HttpApiConnectionConfig(base_url="https://api.example.com"),
+                    HttpApiRequest(method=HttpApiMethod.GET, path="/items"),
+                    allow_write=False,
+                    timeout_seconds=seconds,
+                    max_results=10,
+                )
+        finally:
+            http_tool_call.reset(token)
+        self.assertEqual(deadlines, [None, 120])
+
     def _broker(self, handler, *, resolver=None, clock=None) -> HttpApiBroker:
         options = {"clock": clock} if clock is not None else {}
         return HttpApiBroker(

@@ -14,6 +14,7 @@ import copy
 import json
 import re
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +25,7 @@ from ragtime.core.app_settings import get_app_settings, get_enabled_tool_configs
 from ragtime.core.faiss_concurrency import FaissSearchBusyError, faiss_search_coordinator
 from ragtime.core.http_timeouts import get_http_proxy_safe_timeout_seconds
 from ragtime.core.logging import get_logger
-from ragtime.core.tool_timeouts import resolve_effective_tool_timeout
+from ragtime.core.tool_timeouts import resolve_effective_tool_timeout, resolve_http_tool_timeout
 from ragtime.http_api.guidance import build_http_api_headers_description, build_http_api_request_guidance
 from ragtime.http_api.models import HttpApiConnectionConfig
 from ragtime.indexer.embedding_errors import EmbeddingOperationError, build_embedding_configuration_error
@@ -56,6 +57,28 @@ from ragtime.tools.ssh_transfer import SSHTransferInput, _result, _visible_confi
 logger = get_logger(__name__)
 
 MCP_TOOL_TIMEOUT_GRACE_SECONDS = 10.0
+mcp_streaming: ContextVar[bool] = ContextVar("mcp_streaming", default=False)
+
+
+def _explain_json_limit(result: str, limit: int) -> str:
+    """Tools may return their own timeout before the outer watchdog fires."""
+    hint = f" (JSON-only MCP HTTP limit: {limit}s; accept application/json and text/event-stream for the tool's full timeout)"
+    if result.startswith("Error:") and re.search(r"timed out|timeout", result, re.IGNORECASE):
+        return result + hint
+    if not result.startswith("{"):
+        return result
+    try:
+        payload = json.loads(result)
+    except ValueError:
+        return result
+    error = payload.get("error")
+    if isinstance(error, dict) and error.get("code") == "operation_timeout":
+        error["message"] = str(error.get("message", "")) + hint
+        return json.dumps(payload)
+    if isinstance(error, str) and re.search(r"timed out|timeout", f"{error} {payload.get('stderr', '')}", re.IGNORECASE):
+        payload["error"] = error + hint
+        return json.dumps(payload)
+    return result
 
 
 def _build_timeout_property(label: str, maximum: int) -> dict:
@@ -480,14 +503,28 @@ class MCPToolAdapter:
     async def get_http_call_timeout_limit(self) -> int:
         return max(1, int(await get_http_proxy_safe_timeout_seconds()) - int(MCP_TOOL_TIMEOUT_GRACE_SECONDS))
 
-    def limit_input_schema(self, input_schema: dict, limit: int | None) -> dict:
-        if limit is None:
+    def tool_input_schema(self, tool: MCPToolDefinition) -> dict:
+        schema = tool.input_schema
+        if self.http_call_limit_enabled and tool.tool_config.get("tool_type") == "solidworks" and "timeout" in schema.get("properties", {}):
+            schema = copy.deepcopy(schema)
+            timeout = schema["properties"]["timeout"]
+            timeout["maximum"] = min(timeout["maximum"], resolve_solidworks_timeout_cap(tool.tool_config))
+        return schema
+
+    def limit_input_schema(self, input_schema: dict, limit: int) -> dict:
+        if "timeout" not in input_schema.get("properties", {}):
             return input_schema
         schema = copy.deepcopy(input_schema)
         timeout_property = schema.get("properties", {}).get("timeout")
         if timeout_property is not None:
             configured_maximum = int(timeout_property.get("maximum") or 0)
             configured_default = int(timeout_property.get("default") or 0)
+            if mcp_streaming.get():
+                if not configured_maximum or configured_maximum > limit:
+                    timeout_property["description"] += (
+                        f" For this maximum, accept text/event-stream and application/json on tools/call. JSON-only calls are capped at {limit}s."
+                    )
+                return schema
             maximum = min(configured_maximum, limit) if configured_maximum > 0 else limit
             default = min(configured_default, limit) if configured_default > 0 else limit
             timeout_property["maximum"] = maximum
@@ -499,7 +536,9 @@ class MCPToolAdapter:
                 description = description.replace("Use 0 for no timeout.", "Use 0 or omit to use the maximum.")
             else:
                 description += f" Over this MCP HTTP connection the maximum is {maximum} seconds."
-            timeout_property["description"] = description
+            timeout_property["description"] = (
+                description + " This maximum assumes JSON-only tools/call; accept application/json and text/event-stream for the tool's full timeout."
+            )
         return schema
 
     async def get_available_tools(
@@ -824,6 +863,10 @@ class MCPToolAdapter:
         if tool_def.tool_config.get("tool_type") == "solidworks":
             # A zero or missing maximum would leave the outer deadline unlimited; use the service cap.
             timeout_max_seconds = resolve_solidworks_timeout_cap(tool_def.tool_config)
+            if self.http_call_limit_enabled:
+                timeout_max_seconds = min(timeout_max_seconds, tool_def.input_schema["properties"]["timeout"]["maximum"])
+                if arguments.get("operation") == "script.run" and "timeout" not in arguments:
+                    timeout_max_seconds = min(timeout_max_seconds, 120)
         try:
             result = await self._execute_with_timeout(
                 tool_def.name,
@@ -866,28 +909,27 @@ class MCPToolAdapter:
         effective_timeout = self._resolve_mcp_call_timeout(arguments, timeout_max_seconds, input_schema)
         http_limit_applied = False
         if self.http_call_limit_enabled and (input_schema or {}).get("properties", {}).get("timeout") is not None:
-            limit = await self.get_http_call_timeout_limit()
-            if effective_timeout == 0 or effective_timeout > limit:
-                effective_timeout = limit
-                http_limit_applied = True
+            if not mcp_streaming.get():
+                limit = await self.get_http_call_timeout_limit()
+                if effective_timeout == 0 or effective_timeout > limit:
+                    effective_timeout = limit
+                    http_limit_applied = True
             arguments = {**arguments, "timeout": effective_timeout}
         if effective_timeout <= 0:
             return await execute_fn(**arguments)
 
         try:
-            return await asyncio.wait_for(
+            result = await asyncio.wait_for(
                 execute_fn(**arguments),
-                timeout=float(effective_timeout) + MCP_TOOL_TIMEOUT_GRACE_SECONDS,
+                timeout=float(effective_timeout) if self.http_call_limit_enabled else float(effective_timeout) + MCP_TOOL_TIMEOUT_GRACE_SECONDS,
             )
         except asyncio.TimeoutError:
             logger.warning(f"MCP tool '{tool_name}' timed out after {effective_timeout}s")
-            message = f"Error: Tool {tool_name} timed out after {effective_timeout} seconds"
-            if http_limit_applied:
-                message += " (MCP HTTP per-call limit; split the work into smaller calls)"
-            return message
+            result = f"Error: Tool {tool_name} timed out after {effective_timeout} seconds"
+        return _explain_json_limit(result, effective_timeout) if http_limit_applied else result
 
-    @staticmethod
     def _resolve_mcp_call_timeout(
+        self,
         arguments: dict[str, Any],
         timeout_max_seconds: Any = None,
         input_schema: dict | None = None,
@@ -900,8 +942,8 @@ class MCPToolAdapter:
         if configured_max is None:
             configured_max = timeout_schema.get("default", 0)
 
-        requested_timeout = arguments.get("timeout") if "timeout" in arguments else None
-        return resolve_effective_tool_timeout(requested_timeout, int(configured_max or 0))
+        resolve = resolve_http_tool_timeout if self.http_call_limit_enabled else resolve_effective_tool_timeout
+        return resolve(arguments.get("timeout"), int(configured_max or 0))
 
     async def is_tool_allowed_by_route_filter(self, tool_name: str, route_filter: McpRouteFilter) -> bool:
         """Return whether a tool name is selected by a route filter.
