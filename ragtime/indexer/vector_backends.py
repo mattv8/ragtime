@@ -14,8 +14,9 @@ import shutil
 import time
 import uuid
 from abc import ABC, abstractmethod
+from contextlib import AsyncExitStack, suppress
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from langchain_community.vectorstores import FAISS
 
@@ -25,9 +26,25 @@ from ragtime.core.database import get_db
 from ragtime.core.faiss_concurrency import FaissSearchBusyError, faiss_search_coordinator
 from ragtime.core.logging import get_logger
 from ragtime.indexer.faiss_artifacts import _fsync_directory, prepare_faiss_artifact
+from ragtime.indexer.faiss_refresh import (
+    FolderBusyError,
+    FolderIdentity,
+    FolderMismatch,
+    FolderSnapshot,
+    embedding_config_hash,
+    embedding_model_key,
+    finish_folder_io,
+    folder_inventory,
+    folder_key,
+    generation_bytes,
+    inventory_fingerprint,
+    reserve_folder_names,
+)
 from ragtime.indexer.faiss_serialization import safe_load_faiss
 from ragtime.indexer.indexing_spool import EmbeddedBatch, IndexingSpool, SpoolRecord, SpoolTaskOutput
-from ragtime.indexer.models import VectorStoreType
+from ragtime.indexer.memory_utils import FINALIZATION_VECTOR_BATCH_SIZE
+from ragtime.indexer.models import FilesystemFileMetadata, VectorStoreType
+from ragtime.indexer.resource_governor import ResourceLimitError, resource_governor
 from ragtime.indexer.vector_utils import (
     FAISS_SOURCE_METADATA_KEYS,
     FILESYSTEM_COLUMNS,
@@ -67,12 +84,16 @@ def _chunk_row_metadata(metadata: Dict[str, Any], chunk_metadata: Dict[str, Any]
     return merged
 
 
-async def _promote_staged_file_metadata(tx: Any, staging_index_name: str, index_name: str) -> None:
+async def _promote_staged_file_metadata(tx: Any, staging_index_name: str, index_name: str, expected: dict[str, FilesystemFileMetadata] | None = None) -> None:
     """Replace serving filesystem file metadata within an existing transaction."""
     escaped_index_name = index_name.replace("'", "''")
     escaped_staging_name = staging_index_name.replace("'", "''")
     await tx.execute_raw(f"DELETE FROM filesystem_file_metadata WHERE index_name = '{escaped_index_name}'")
     await tx.execute_raw(f"UPDATE filesystem_file_metadata SET index_name = '{escaped_index_name}' WHERE index_name = '{escaped_staging_name}'")
+    if expected is not None:
+        promoted = await folder_inventory(tx, index_name)
+        if inventory_fingerprint(promoted) != inventory_fingerprint(expected):
+            raise RuntimeError("Incomplete FAISS metadata promotion; the prior index was preserved. Retry the refresh.")
 
 
 class VectorStoreBackend(ABC):
@@ -438,7 +459,17 @@ class FaissBackend(VectorStoreBackend):
         # Completed replacement generations are deliberately not searchable.
         self._staged_indexes: Dict[str, Path] = {}
         self._staging_spools: Dict[str, IndexingSpool] = {}
+        self._folder_stages: dict[str, str] = {}
+        self._query_model: str | None = None
         self._cleanup_stale_filesystem_artifacts()
+
+    def select_folder_model(self, settings: dict, embeddings: Any) -> None:
+        """Only reinitialization selects the live model. Writers never change it."""
+        self._query_model = embedding_model_key(embedding_config_hash(settings), embeddings)
+
+    def _compatible(self, store: FAISS) -> bool:
+        bound = FolderSnapshot.models.get(store)
+        return bound is None or self._query_model is None or bound == self._query_model
 
     @staticmethod
     def _is_filesystem_staging(index_name: str) -> bool:
@@ -450,6 +481,83 @@ class FaissBackend(VectorStoreBackend):
 
     def _artifact_root(self, index_name: str) -> Path:
         return self._filesystem_artifacts_path() / self._sanitize_index_name(index_name)
+
+    def begin_folder_update(self, index_name: str) -> str:
+        """Reserve one writer per physical index, independently of search slots."""
+        root = self._artifact_root(index_name)
+        if any(self._artifact_root(name) == root for name in self._folder_stages.values()):
+            raise RuntimeError("A FAISS refresh is already running for this folder index")
+        staging = f"{FILESYSTEM_STAGING_PREFIX}{uuid.uuid4().hex}"
+        self._folder_stages[staging] = index_name
+        return staging
+
+    def end_folder_update(self, staging: str) -> None:
+        self._folder_stages.pop(staging, None)
+
+    def active_folder_stages(self) -> set[str]:
+        return set(self._folder_stages)
+
+    async def folder_snapshot(
+        self,
+        index_name: str,
+        embeddings: Any,
+        identity: FolderIdentity,
+        files: dict[str, FilesystemFileMetadata],
+        dimension: int | None,
+        lifetime: AsyncExitStack,
+    ) -> FolderSnapshot | None:
+        try:
+            path = self._serving_index_path(index_name)
+            if not files and not path.exists() and not self.is_loaded(index_name) and not self._artifact_root(index_name).exists():
+                return None
+            return await FolderSnapshot.load(path, embeddings, index_name, identity, files, dimension, lifetime=lifetime)
+        except (FaissSearchBusyError, ResourceLimitError):
+            raise
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+            raise RuntimeError(
+                "Cannot verify the FAISS folder generation, its embedding model or its tracked files. "
+                "Restore matching index data and metadata or run an explicit full re-index."
+            ) from exc
+
+    def activate_snapshot(self, index_name: str, snapshot: FolderSnapshot) -> None:
+        """An unchanged index can be cold after a server restart."""
+        self._loaded_indexes[index_name] = snapshot.store
+
+    async def stage_retained_files(self, staging: str, snapshot: FolderSnapshot, retained: set[str], *, empty: bool) -> None:
+        """Stream saved vectors into the same private spool as the changed files."""
+        store = snapshot.store
+
+        def save_empty() -> None:
+            # The artifact builder deliberately rejects an empty spool. Only a
+            # verified deletion of the last tracked file reaches this path.
+            store.delete(list(store.index_to_docstore_id.values()))
+            self._staged_indexes[staging] = self._save_incremental_generation(self._artifact_root(staging), store)
+
+        if empty:
+            await finish_folder_io(faiss_search_coordinator.run(self._folder_stages[staging], save_empty))
+            return
+
+        def copy_rows() -> None:
+            # This is a private, safely loaded copy. Spooling it must not hold
+            # the live (potentially global) search slot across filesystem I/O.
+            for source in sorted(retained):
+                rows = snapshot.rows[source]
+                for start in range(0, len(rows), FINALIZATION_VECTOR_BATCH_SIZE):
+                    batch = rows[start : start + FINALIZATION_VECTOR_BATCH_SIZE]
+                    docs = [doc for _, doc in batch]
+                    vectors = [store.index.reconstruct(i) for i, _ in batch]
+                    self._append_staged_embeddings(
+                        staging, source, [doc.page_content for doc in docs], vectors, {"source": source}, [doc.metadata for doc in docs], start=start
+                    )
+
+        await finish_folder_io(asyncio.to_thread(copy_rows))
+
+    async def validate_folder_update(
+        self, staging: str, embeddings: Any, identity: FolderIdentity, files: dict[str, FilesystemFileMetadata], dimension: int | None
+    ) -> FAISS:
+        name = self._folder_stages[staging]
+        snapshot = await FolderSnapshot.load(self._staged_indexes[staging], embeddings, name, identity, files, dimension, new_generation=True)
+        return snapshot.store
 
     def _cleanup_stale_filesystem_artifacts(self) -> None:
         """Bound cleanup to old interrupted private builds without touching active work."""
@@ -496,6 +604,8 @@ class FaissBackend(VectorStoreBackend):
         embeddings: List[List[float]],
         metadata: Dict[str, Any],
         chunk_metadata: Optional[List[Dict[str, Any]]],
+        *,
+        start: int = 0,
     ) -> int:
         """Append one bounded filesystem batch to the durable FAISS spool."""
         spool = self._staging_spool(index_name)
@@ -511,13 +621,14 @@ class FaissBackend(VectorStoreBackend):
         with manifest.open("w", encoding="utf-8") as lines:
             for offset, chunk in enumerate(chunks):
                 record_metadata = _chunk_row_metadata(metadata, chunk_metadata[offset] if chunk_metadata else None, file_path)
-                record_metadata.setdefault("chunk_index", offset)
-                record_metadata["index_name"] = index_name
-                record_id = IndexingSpool.stable_id(file_path, offset, offset, chunk)
+                ordinal = start + offset
+                record_metadata.setdefault("chunk_index", ordinal)
+                record_metadata["index_name"] = self._folder_stages.get(index_name, index_name)
+                record_id = IndexingSpool.stable_id(file_path, ordinal, ordinal, chunk)
                 record_metadata["chunk_id"] = record_id
                 text_path = task_dir / f"{record_id}.txt"
                 text_path.write_text(chunk, encoding="utf-8")
-                record = SpoolRecord(record_id, file_path, offset, str(text_path.relative_to(spool.root)), record_metadata, len(chunk.encode("utf-8")))
+                record = SpoolRecord(record_id, file_path, ordinal, str(text_path.relative_to(spool.root)), record_metadata, len(chunk.encode("utf-8")))
                 records.append(record)
                 lines.write(
                     json.dumps(
@@ -542,9 +653,7 @@ class FaissBackend(VectorStoreBackend):
 
     def _sanitize_index_name(self, index_name: str) -> str:
         """Sanitize index name for safe filesystem usage."""
-        # Replace any non-alphanumeric chars (except underscore/hyphen) with underscore
-        safe_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", index_name).strip("_").lower()
-        return safe_name or "default"
+        return folder_key(index_name)
 
     def _get_index_path(self, index_name: str) -> Path:
         """Get the filesystem path for a FAISS index."""
@@ -559,12 +668,15 @@ class FaissBackend(VectorStoreBackend):
         if not manifest.is_file():
             return self._get_index_path(index_name)
         try:
-            generation = str(json.loads(manifest.read_text(encoding="utf-8"))["generation"])
+            pointer = json.loads(manifest.read_text(encoding="utf-8"))
+            generation = str(pointer["generation"])
         except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"Filesystem FAISS serving manifest is invalid for {index_name}") from exc
         if not re.fullmatch(r"[0-9a-f]{32}", generation):
             raise RuntimeError(f"Filesystem FAISS serving manifest has an invalid generation for {index_name}")
         path = artifact_root / ".generations" / generation
+        if pointer.get("folder") and not (path / "folder.json").is_file():
+            raise RuntimeError("Filesystem FAISS generation lacks its folder identity")
         if not (path / "index.faiss").is_file() or not (path / "index.pkl").is_file():
             raise RuntimeError(f"Filesystem FAISS serving generation is incomplete for {index_name}")
         return path
@@ -583,7 +695,7 @@ class FaissBackend(VectorStoreBackend):
         temporary = artifact_root / f".current-{uuid.uuid4().hex}.tmp"
         try:
             with temporary.open("w", encoding="utf-8") as pointer:
-                json.dump({"generation": generation_id}, pointer)
+                json.dump({"generation": generation_id, "folder": (generation / "folder.json").is_file()}, pointer)
                 pointer.flush()
                 os.fsync(pointer.fileno())
             os.replace(temporary, artifact_root / "current.json")
@@ -682,14 +794,8 @@ class FaissBackend(VectorStoreBackend):
             return 0
 
         if self._is_filesystem_staging(index_name):
-            return await asyncio.to_thread(
-                self._append_staged_embeddings,
-                index_name,
-                file_path,
-                chunks,
-                embeddings,
-                metadata,
-                chunk_metadata,
+            return await finish_folder_io(
+                asyncio.to_thread(self._append_staged_embeddings, index_name, file_path, chunks, embeddings, metadata, chunk_metadata)
             )
 
         if index_name not in self._pending:
@@ -735,6 +841,10 @@ class FaissBackend(VectorStoreBackend):
             Count of deleted items (from pending buffer) plus 1 if disk was deleted,
             or 0 if nothing was deleted.
         """
+        with reserve_folder_names(index_name):
+            return await self._delete_index(index_name)
+
+    async def _delete_index(self, index_name: str) -> int:
         if self._is_filesystem_staging(index_name):
             return await self._discard_filesystem_staging(index_name)
 
@@ -757,7 +867,7 @@ class FaissBackend(VectorStoreBackend):
         index_path = self._get_index_path(index_name)
         if index_path.exists():
             try:
-                await asyncio.to_thread(shutil.rmtree, index_path)
+                await finish_folder_io(asyncio.to_thread(shutil.rmtree, index_path))
                 logger.info(f"Deleted FAISS filesystem index from disk: {index_path}")
                 # Count disk deletion as at least 1 to signal success to caller
                 if deleted == 0:
@@ -769,13 +879,17 @@ class FaissBackend(VectorStoreBackend):
 
         artifact_root = self._artifact_root(index_name)
         if artifact_root.exists():
-            await asyncio.to_thread(shutil.rmtree, artifact_root)
+            await finish_folder_io(asyncio.to_thread(shutil.rmtree, artifact_root))
             deleted = max(deleted, 1)
 
         return deleted
 
     async def rename_index(self, old_name: str, new_name: str) -> bool:
         """Rename a FAISS index on disk and update in-memory tracking."""
+        with reserve_folder_names(old_name, new_name):
+            return await finish_folder_io(self._rename_index(old_name, new_name))
+
+    async def _rename_index(self, old_name: str, new_name: str) -> bool:
         old_path = self._get_index_path(old_name)
         new_path = self._get_index_path(new_name)
         old_artifact_root = self._artifact_root(old_name)
@@ -816,23 +930,35 @@ class FaissBackend(VectorStoreBackend):
         query_embedding: List[float],
         index_name: Optional[str] = None,
         max_results: int = 10,
+        *,
+        query_model: str | None = None,
     ) -> List[Dict[str, Any]]:
         """Search loaded FAISS indexes."""
         if index_name and self._is_filesystem_staging(index_name):
             return []
         results = []
 
-        indexes_to_search = {index_name: self._loaded_indexes[index_name]} if index_name and index_name in self._loaded_indexes else self._loaded_indexes
+        if index_name is not None and index_name not in self._loaded_indexes:
+            return []
+        indexes_to_search = {index_name: self._loaded_indexes[index_name]} if index_name is not None else dict(self._loaded_indexes)
+
+        def eligible(name: str) -> bool:
+            store = indexes_to_search[name]
+            if store is None or self._loaded_indexes.get(name) is not store:
+                return False
+            bound = FolderSnapshot.models.get(store)
+            return self._compatible(store) and (bound is None or bound == query_model)
 
         for idx_name, faiss_db in indexes_to_search.items():
             try:
+                if not eligible(idx_name):
+                    continue
                 docs_with_scores = await faiss_search_coordinator.run(
                     idx_name,
                     faiss_db.similarity_search_with_score_by_vector,
                     query_embedding,
                     k=max_results,
                 )
-
                 for doc, score in docs_with_scores:
                     # FAISS returns L2 distance; convert to similarity (lower is better)
                     # Cosine distance is between 0 and 2 for normalized vectors
@@ -845,7 +971,7 @@ class FaissBackend(VectorStoreBackend):
                             "file_path": doc.metadata.get("file_path", ""),
                             "chunk_index": doc.metadata.get("chunk_index", 0),
                             "content": doc.page_content,
-                            "metadata": doc.metadata,
+                            "metadata": {**doc.metadata, "index_name": idx_name},
                             "similarity": similarity,
                         }
                     )
@@ -854,7 +980,9 @@ class FaissBackend(VectorStoreBackend):
             except Exception as e:
                 logger.warning(f"Error searching FAISS index {idx_name}: {e}")
 
-        # Sort by similarity and limit
+        # Any later search may have yielded across a publication or model
+        # switch. Recheck every original (name, store) after the last await.
+        results = [hit for hit in results if eligible(hit["index_name"])]
         results.sort(key=lambda x: x["similarity"], reverse=True)
         return results[:max_results]
 
@@ -991,37 +1119,88 @@ class FaissBackend(VectorStoreBackend):
         # Clear pending buffer
         del self._pending[index_name]
 
-    async def publish_staged_index(self, staging_index_name: str, index_name: str) -> None:
+    async def publish_staged_index(
+        self, staging_index_name: str, index_name: str, *, replacement: FAISS | None = None, files: dict[str, FilesystemFileMetadata] | None = None
+    ) -> None:
         """Promote a completed private FAISS generation without exposing it to search."""
+        # After the cancellation cutoff the pointer, transaction exit and hot
+        # swap must finish together, even if the parent task is cancelled.
+        await finish_folder_io(self._publish_generation(staging_index_name, index_name, replacement, files))
+
+    async def _publish_generation(
+        self, staging_index_name: str, index_name: str, replacement: FAISS | None, files: dict[str, FilesystemFileMetadata] | None
+    ) -> None:
         generation = self._staged_indexes.get(staging_index_name)
         if generation is None or not generation.is_dir():
             raise RuntimeError(f"Staged FAISS index does not exist: {staging_index_name}")
         artifact_root = self._artifact_root(index_name)
         manifest = artifact_root / "current.json"
         previous_manifest = manifest.read_bytes() if manifest.is_file() else None
-        generation = await asyncio.to_thread(self._move_staged_generation, artifact_root, generation)
-        self._staged_indexes[staging_index_name] = generation
+        if staging_index_name in self._folder_stages and (files is None or replacement is None):
+            raise RuntimeError("Cannot publish an unverified FAISS folder generation")
+        # Once moved, only a confirmed pointer rollback permits removal. The
+        # job's generic staging cleanup must never own a possible serving path.
+        generation = await finish_folder_io(asyncio.to_thread(self._move_staged_generation, artifact_root, generation))
+        self._staged_indexes.pop(staging_index_name, None)
 
         def publish() -> None:
             self._write_serving_generation(artifact_root, generation)
 
+        committing = False
+        prior = None
         try:
             db = await get_db()
+            if files is not None:
+                prior = inventory_fingerprint(await folder_inventory(db, index_name))
             async with db.tx(max_wait=10000, timeout=60000) as tx:
-                await faiss_search_coordinator.run(index_name, publish)
-                await _promote_staged_file_metadata(tx, staging_index_name, index_name)
-        except BaseException:
-            await faiss_search_coordinator.run(index_name, self._restore_serving_manifest, artifact_root, previous_manifest)
-            await asyncio.to_thread(shutil.rmtree, generation, ignore_errors=True)
-            self._staged_indexes.pop(staging_index_name, None)
-            raise
-        self._staged_indexes.pop(staging_index_name, None)
-        self._loaded_indexes.pop(index_name, None)
-        await asyncio.to_thread(self._retain_serving_generations, artifact_root)
+                await finish_folder_io(faiss_search_coordinator.run(index_name, publish))
+                await _promote_staged_file_metadata(tx, staging_index_name, index_name, files)
+                committing = True
+        except BaseException as failure:
+            committed = False
+            if committing and files is not None:
+                try:
+                    # A plain SELECT can still see the old rows during COMMIT.
+                    # On lost acknowledgement only, wait out any in-flight write
+                    # before reading a fresh snapshot, including delete-to-empty.
+                    async with db.tx(max_wait=10000, timeout=15000) as check:
+                        await check.execute_raw("LOCK TABLE filesystem_file_metadata IN SHARE MODE")
+                        durable = inventory_fingerprint(await folder_inventory(check, index_name))
+                    committed = durable == inventory_fingerprint(files)
+                    if (not committed and durable != prior) or self._serving_index_path(index_name) != generation:
+                        raise RuntimeError("Inconsistent FAISS publication state")
+                except BaseException as unknown:
+                    self._loaded_indexes.pop(index_name, None)
+                    raise RuntimeError("FAISS commit outcome unknown. Both generations retained; recover the pointer and matching metadata.") from unknown
+            if not committed:
+                try:
+                    await finish_folder_io(faiss_search_coordinator.run(index_name, self._restore_serving_manifest, artifact_root, previous_manifest))
+                except BaseException as rollback:
+                    raise RuntimeError(
+                        "FAISS publication rollback could not be confirmed. Generations retained; recover the pointer and matching metadata before retrying."
+                    ) from rollback
+                await finish_folder_io(asyncio.to_thread(shutil.rmtree, generation, ignore_errors=True))
+                if files is not None and isinstance(failure, Exception):
+                    raise RuntimeError(
+                        "FAISS generation or metadata promotion failed. Previous pointer restored; check database and disk before retrying."
+                    ) from failure
+                raise
+            logger.warning("Recovered committed FAISS generation after lost acknowledgement for %s", index_name)
+        if replacement is None:
+            self._loaded_indexes.pop(index_name, None)
+        else:
+            self._loaded_indexes[index_name] = replacement
+        try:
+            await finish_folder_io(asyncio.to_thread(self._retain_serving_generations, artifact_root))
+        except OSError as exc:
+            logger.warning("Could not prune old FAISS generations for %s: %s", index_name, exc)
 
     async def discard_staged_index(self, staging_index_name: str) -> None:
         """Delete an unpublished FAISS generation."""
         await self._discard_filesystem_staging(staging_index_name)
+        if staging_index_name in self._folder_stages:
+            db = await get_db()
+            await db.filesystemfilemetadata.delete_many(where={"indexName": staging_index_name})
 
     async def _discard_filesystem_staging(self, staging_index_name: str) -> int:
         """Delete only private staging data, never an active serving generation."""
@@ -1038,8 +1217,9 @@ class FaissBackend(VectorStoreBackend):
             deleted = 1
         return deleted
 
-    async def load_index(self, index_name: str, embeddings_model: Any) -> bool:
+    async def load_index(self, index_name: str, embeddings_model: Any, *, app_settings: dict | None = None) -> bool:
         """Load a FAISS index from disk into memory."""
+        previous = self._loaded_indexes.get(index_name)
         try:
             index_path = self._serving_index_path(index_name)
         except RuntimeError as exc:
@@ -1050,21 +1230,62 @@ class FaissBackend(VectorStoreBackend):
             return False
 
         try:
-            faiss_db = await asyncio.to_thread(safe_load_faiss, index_path, embeddings_model)
-            self._loaded_indexes[index_name] = faiss_db
+            marker = index_path / "folder.json"
+            if marker.is_file():
+                from ragtime.indexer.repository import repository  # inline-import: keep; repository imports the FAISS path constant.
+
+                tool_id = json.loads(marker.read_text(encoding="utf-8"))["tool_id"]
+                tool = await repository.get_tool_config(tool_id)
+                if (
+                    not tool
+                    or tool.tool_type != "filesystem_indexer"
+                    or tool.connection_config.get("index_name") != index_name
+                    or tool.connection_config.get("vector_store_type") != VectorStoreType.FAISS
+                ):
+                    raise FolderMismatch("FAISS generation has no matching folder tool")
+                effective = app_settings if app_settings is not None else await get_app_settings()
+                identity = FolderIdentity.for_model(tool_id, embedding_config_hash(effective), embeddings_model)
+                committed = await folder_inventory(await get_db(), index_name)
+                snapshot = await FolderSnapshot.load(index_path, embeddings_model, index_name, identity, committed, None)
+                faiss_db = snapshot.store
+            elif app_settings is not None:
+                # Existing legacy indexes remain readable but are never reused for refresh.
+                request = resource_governor.estimate_request(
+                    job_id=f"faiss-load:{index_name}",
+                    stage="index_loading",
+                    steady_bytes=await asyncio.to_thread(generation_bytes, index_path),
+                    kind="index_load",
+                )
+                async with resource_governor.acquire(request):
+                    faiss_db = await finish_folder_io(asyncio.to_thread(safe_load_faiss, index_path, embeddings_model))
+            else:
+                faiss_db = await asyncio.to_thread(safe_load_faiss, index_path, embeddings_model)
+            # A slower startup read must not replace a newer committed hot swap.
+            with reserve_folder_names(index_name):
+                if self._serving_index_path(index_name) != index_path or not index_path.is_dir():
+                    return False
+                self._loaded_indexes[index_name] = faiss_db
             logger.info(f"Loaded FAISS filesystem index: {index_name}")
             return True
+        except FolderMismatch as exc:
+            # A stale reader must neither evict a newer publication nor treat
+            # a writer's uncommitted metadata as evidence against the live store.
+            with suppress(FolderBusyError, OSError, RuntimeError), reserve_folder_names(index_name):
+                if self._loaded_indexes.get(index_name) is previous and self._serving_index_path(index_name) == index_path:
+                    self._loaded_indexes.pop(index_name, None)
+            logger.error("Incompatible FAISS folder %s: %s", index_name, exc)
+            return False
         except Exception as e:
             logger.error(f"Error loading FAISS index {index_name}: {e}")
             return False
 
     def is_loaded(self, index_name: str) -> bool:
         """Check if an index is loaded in memory."""
-        return index_name in self._loaded_indexes
+        return index_name in self._loaded_indexes and self._compatible(self._loaded_indexes[index_name])
 
     def get_loaded_indexes(self) -> List[str]:
         """Get list of loaded index names."""
-        return list(self._loaded_indexes.keys())
+        return [name for name, store in self._loaded_indexes.items() if self._compatible(store)]
 
     @classmethod
     def list_disk_indexes(cls) -> List[str]:

@@ -3755,6 +3755,7 @@ class RAGComponents:
 
         try:
             faiss_backend = get_faiss_backend()
+            faiss_backend.select_folder_model(self._app_settings or {}, self._embedding_model)
             all_disk_indexes = FaissBackend.list_disk_indexes()
 
             if not all_disk_indexes:
@@ -3778,49 +3779,29 @@ class RAGComponents:
             for index_name in disk_indexes:
                 try:
                     start_time = time.time()
-                    # Filesystem FAISS stores do not have DB metadata.  Their
-                    # loader still participates in the same process-wide
-                    # admission policy, with disk bytes as a conservative
-                    # steady-state floor.
-                    index_path = faiss_backend._get_index_path(index_name)
-                    size_bytes = await asyncio.to_thread(lambda: sum(item.stat().st_size for item in index_path.glob("index.*") if item.is_file()))
-                    from ragtime.indexer.resource_governor import resource_governor
-
-                    request = resource_governor.estimate_request(
-                        job_id=f"faiss-load:{index_name}",
-                        stage="index_loading",
-                        steady_bytes=size_bytes,
-                        kind="index_load",
-                    )
+                    # The backend admits the actual generation once and checks
+                    # its identity against committed metadata before activation.
                     self._index_details[index_name] = {
                         "name": index_name,
                         "display_name": index_name,
                         "status": "waiting_resources",
                         "type": "filesystem_faiss",
                         "chunk_count": None,
-                        "size_mb": size_bytes / (1024 * 1024) if size_bytes else None,
+                        "size_mb": None,
                         "load_time_seconds": None,
                         "error": None,
                     }
-                    async with resource_governor.acquire(request):
-                        self._index_details[index_name]["status"] = "loading"
-                        success = await faiss_backend.load_index(index_name, self._embedding_model)
-                    if success:
-                        loaded += 1
-                        load_time = time.time() - start_time
-                        # Get stats for the loaded index
-                        stats = await faiss_backend.get_index_stats(index_name)
-                        # Track in index_details (same namespace as document indexes)
-                        self._index_details[index_name] = {
-                            "name": index_name,
-                            "display_name": index_name,
-                            "status": "loaded",
-                            "type": "filesystem_faiss",
-                            "chunk_count": stats.get("embedding_count", 0),
-                            "size_mb": stats.get("size_mb"),
-                            "load_time_seconds": load_time,
-                            "error": None,
-                        }
+                    success = await faiss_backend.load_index(index_name, self._embedding_model, app_settings=self._app_settings or {})
+                    if not success:
+                        raise RuntimeError("Could not verify the FAISS folder generation. Check the folder index and its database metadata.")
+                    loaded += 1
+                    stats = await faiss_backend.get_index_stats(index_name)
+                    self._index_details[index_name].update(
+                        status="loaded",
+                        chunk_count=stats.get("embedding_count", 0),
+                        size_mb=stats.get("size_mb"),
+                        load_time_seconds=time.time() - start_time,
+                    )
                 except Exception as e:
                     logger.warning(f"Failed to load FAISS filesystem index {index_name}: {e}")
                     # Track failed load

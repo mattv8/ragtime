@@ -188,7 +188,7 @@ from ragtime.indexer.models import (
 from ragtime.indexer.tool_health import tool_health_monitor
 from ragtime.indexer.tool_presentation import normalize_tool_presentation
 from ragtime.indexer.utils import safe_tool_name
-from ragtime.indexer.vector_backends import FAISS_INDEX_BASE_PATH
+from ragtime.indexer.vector_backends import FAISS_INDEX_BASE_PATH, get_faiss_backend
 
 logger = get_logger(__name__)
 
@@ -6976,6 +6976,7 @@ class IndexerRepository:
             from ragtime.userspace.workspace_code_index_service import USERSPACE_WORKSPACE_CODE_INDEX_PREFIX
 
             userspace_code_index_like = f"{USERSPACE_WORKSPACE_CODE_INDEX_PREFIX}%"
+            valid_filesystem_indexes.update(get_faiss_backend().active_folder_stages())
             if valid_filesystem_indexes:
                 valid_list = ", ".join(f"'{n}'" for n in valid_filesystem_indexes)
                 result = await db.execute_raw(
