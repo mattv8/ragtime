@@ -34,6 +34,31 @@ function Set-ProbeRunnerContext {
     $env:RUNNER_ENVIRONMENT = $Runner
 }
 
+function Assert-DisposableUserProfile {
+    param([hashtable]$Expected = @{
+        USERPROFILE  = [Environment]::GetFolderPath('UserProfile')
+        APPDATA      = [Environment]::GetFolderPath('ApplicationData')
+        LOCALAPPDATA = [Environment]::GetFolderPath('LocalApplicationData')
+    })
+    $problems = @()
+    foreach ($name in @('USERPROFILE', 'APPDATA', 'LOCALAPPDATA')) {
+        $actual = [Environment]::GetEnvironmentVariable($name)
+        $want = [string]$Expected[$name]
+        if (!$actual -and !$want) {
+            $problems += "$name=both-missing"
+        } elseif (!$actual) {
+            $problems += "$name=missing"
+        } elseif (!$want) {
+            $problems += "$name=folder-missing"
+        } elseif ($actual -ne $want) {
+            $problems += "$name=mismatch"
+        }
+    }
+    if ($problems.Count -gt 0) {
+        throw "Expected the disposable user profile ($($problems -join ', '))"
+    }
+}
+
 # Same list as TELEMETRY_HOSTS in desktop_ci.py.
 $telemetryHosts = @(
     'events.data.microsoft.com', 'dc.services.visualstudio.com', 'ingest.sentry.io',
@@ -92,11 +117,7 @@ function Invoke-Probe {
         if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $ProbeSid) {
             throw 'Test root is not private to the standard user'
         }
-        if (!$env:USERPROFILE -or $env:USERPROFILE -ne [Environment]::GetFolderPath('UserProfile') -or
-            !$env:APPDATA -or $env:APPDATA -ne [Environment]::GetFolderPath('ApplicationData') -or
-            !$env:LOCALAPPDATA -or $env:LOCALAPPDATA -ne [Environment]::GetFolderPath('LocalApplicationData')) {
-            throw 'Expected the disposable user profile'
-        }
+        Assert-DisposableUserProfile
         Set-ProbeRunnerContext $ProbeActions $ProbeRunner
         $env:TEMP = $env:TMP = $env:TMPDIR = $work
         $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:ProgramFiles\7-Zip"
@@ -171,11 +192,13 @@ try {
     if ($LASTEXITCODE) { throw 'Cannot secure test workspace' }
     $credential = [PSCredential]::new("$env:COMPUTERNAME\$name", $password)
     $pythonPath = (Get-Command python.exe).Source
-    # Start-Process -Environment would overlay the build account's environment.
+    # PowerShell 7 passes the build account's environment block to CreateProcessWithLogonW unless
+    # -UseNewEnvironment is set (which passes NULL so Windows builds it from the target user's profile).
+    # Do not use -Environment, which overlays onto the build account's environment.
     $arguments = "-NoProfile -NonInteractive -File `"$base\probe.ps1`" -ProbeSid $sid -Revision $Revision -Python `"$pythonPath`""
     $arguments += " -ProbeActions $env:GITHUB_ACTIONS -ProbeRunner $env:RUNNER_ENVIRONMENT"
     Start-NameWatch
-    $probe = Start-Process -FilePath "$PSHOME\pwsh.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $base `
+    $probe = Start-Process -FilePath "$PSHOME\pwsh.exe" -Credential $credential -LoadUserProfile -UseNewEnvironment -WorkingDirectory $base `
         -ArgumentList $arguments -Wait -PassThru -RedirectStandardOutput "$base\out.log" -RedirectStandardError "$base\err.log"
     Get-Content -LiteralPath "$base\out.log", "$base\err.log"
     try { Write-NameWatch $sid } finally { if ($probe.ExitCode -ne 0) { throw 'Non-elevated Windows checks failed' } }

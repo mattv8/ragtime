@@ -82,10 +82,14 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertIn("xvfb-run", linux)
         self.assertIn("dbus-run-session", linux)
         self.assertNotIn("|| true", linux)
+        (windows_step,) = [step for step in steps if "desktop_ci_windows.ps1" in step.get("run", "")]
+        self.assertEqual(windows_step.get("shell"), "pwsh")
         windows = (CHECK.parent / "desktop_ci_windows.ps1").read_text(encoding="utf-8")
         self.assertIn("scripts/desktop_ci_window.py", windows.split("if ($ProbeSid)", maxsplit=1)[0])
         launch_probe = windows[windows.index("$probe = Start-Process") : windows.index("if ($probe.ExitCode")]
         self.assertIn("-Credential $credential", launch_probe)
+        self.assertIn("-LoadUserProfile", launch_probe)
+        self.assertIn("-UseNewEnvironment", launch_probe)
         self.assertNotIn("-Environment", launch_probe)
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell is needed to exercise the secondary logon contract")
@@ -93,8 +97,23 @@ class DesktopWorkflowTests(unittest.TestCase):
         # Exercise the isolated context check without running any Windows account operations.
         script = r"""
         $ErrorActionPreference = 'Stop'
+        Set-StrictMode -Version Latest
+        $parseErrors = $null
         $tree = [System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path scripts/desktop_ci_windows.ps1).Path, [ref]$null, [ref]$null)
+            (Resolve-Path scripts/desktop_ci_windows.ps1).Path, [ref]$null, [ref]$parseErrors)
+        if ($parseErrors.Count -ne 0) { throw "Parse errors in desktop_ci_windows.ps1: $($parseErrors.Count)" }
+        $starts = @($tree.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Start-Process'
+        }, $true))
+        if ($starts.Count -ne 1) { throw "Expected one Start-Process call, found $($starts.Count)" }
+        $params = @($starts[0].CommandElements |
+            Where-Object { $_ -is [System.Management.Automation.Language.CommandParameterAst] } |
+            ForEach-Object { $_.ParameterName })
+        foreach ($required in @('Credential', 'LoadUserProfile', 'UseNewEnvironment')) {
+            if ($required -notin $params) { throw "Start-Process missing -$required" }
+        }
+        if ('Environment' -in $params) { throw 'Start-Process must not use -Environment' }
         $function = $tree.Find({
             param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-ProbeRunnerContext'
@@ -110,6 +129,48 @@ class DesktopWorkflowTests(unittest.TestCase):
         if ($env:GITHUB_ACTIONS -or $env:RUNNER_ENVIRONMENT) { exit 5 }
         & $check 'true' 'github-hosted'
         if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted') { exit 6 }
+
+        $profileFn = $tree.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-DisposableUserProfile'
+        }, $true)
+        if (!$profileFn) { throw 'Missing disposable user profile check' }
+        $profileCheck = $profileFn.Body.GetScriptBlock()
+        $expected = @{
+            USERPROFILE  = '/fixture/disposable'
+            APPDATA      = '/fixture/disposable/roaming'
+            LOCALAPPDATA = '/fixture/disposable/local'
+        }
+        $env:USERPROFILE = '/FIXTURE/DISPOSABLE'
+        $env:APPDATA = $expected.APPDATA
+        $env:LOCALAPPDATA = $expected.LOCALAPPDATA
+        & $profileCheck $expected
+
+        $env:USERPROFILE = '/fixture/runneradmin'
+        $msg = $null
+        try { & $profileCheck $expected } catch { $msg = $_.Exception.Message }
+        if ($msg -notlike '*USERPROFILE=mismatch*' -or $msg -like '*/fixture/runneradmin*' -or $msg -like '*/fixture/disposable*') { exit 7 }
+
+        $env:USERPROFILE = $expected.USERPROFILE
+        $env:APPDATA = $null
+        $msg = $null
+        try { & $profileCheck $expected } catch { $msg = $_.Exception.Message }
+        if ($msg -notlike '*APPDATA=missing*' -or $msg -like '*/fixture/disposable*') { exit 8 }
+
+        $env:APPDATA = $expected.APPDATA
+        $emptyExpected = @{
+            USERPROFILE  = $expected.USERPROFILE
+            APPDATA      = $expected.APPDATA
+            LOCALAPPDATA = ''
+        }
+        $msg = $null
+        try { & $profileCheck $emptyExpected } catch { $msg = $_.Exception.Message }
+        if ($msg -notlike '*LOCALAPPDATA=folder-missing*' -or $msg -like '*/fixture/disposable*') { exit 9 }
+
+        $env:LOCALAPPDATA = $null
+        $msg = $null
+        try { & $profileCheck $emptyExpected } catch { $msg = $_.Exception.Message }
+        if ($msg -notlike '*LOCALAPPDATA=both-missing*' -or $msg -like '*/fixture/disposable*') { exit 10 }
         """
         subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], cwd=ROOT, check=True, timeout=20)
 
