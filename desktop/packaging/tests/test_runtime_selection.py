@@ -84,6 +84,19 @@ class RuntimeSelectionTests(unittest.TestCase):
                 left = [p.name for p in programs.iterdir()] if programs.exists() else []
                 self.assertEqual(left, [] if target == "windows-x64" else ["python3"])
 
+    def test_windows_drops_demo_launchers_but_keeps_libraries_and_notices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            drop = ["tcl/tix8.4.3/demos/widget", "tcl/tix8.4.3/pref/tixmkpref"]
+            drop.extend(f"tcl/tk8.6/demos/{name}" for name in "browse hello ixset rmt rolodex square tcolor timer widget".split())
+            keep = ["Lib/cgi.py", "tcl/tk8.6/demos/license.terms", "tcl/tk8.6/tk.tcl", "tcl/tix8.4.3/pkgIndex.tcl", "tcl/tk8.6/demos/unexpected"]
+            for name in drop + keep:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+            trim_python(root, "windows-x64")
+            self.assertEqual(sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()), sorted(keep))
+
     def test_macos_readline_removed_but_libedit_retained(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

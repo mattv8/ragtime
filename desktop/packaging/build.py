@@ -95,8 +95,10 @@ def _prepare_database(assets: dict[str, Path], payload: Path, work: Path, target
     postgres = extract_root(assets["postgres"], work / "database")
     vector = extract_root(assets["pgvector"], work / "vector")
     if target == "windows-x64":
+        # Makefile.win uses PGROOT in /I paths. PostgreSQL's inline diagnostics embed __FILE__.
+        environment = {**os.environ, "PGROOT": os.path.relpath(postgres, vector)}
         for command in (["nmake", "/F", "Makefile.win"], ["nmake", "/F", "Makefile.win", "install"]):
-            subprocess.run(command, env={**os.environ, "PGROOT": str(postgres)}, cwd=vector, check=True)
+            subprocess.run(command, env=environment, cwd=vector, check=True)
     else:
         options = ["OPTFLAGS=", "with_llvm=no", f"PG_CONFIG={postgres / 'bin' / 'pg_config'}", f"COPT={make_flags(ROOT, work.parent)}"]
         environment = os.environ.copy()

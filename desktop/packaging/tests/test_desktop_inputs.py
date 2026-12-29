@@ -51,10 +51,86 @@ class DesktopInputTests(unittest.TestCase):
         self.assertEqual(cached.read_bytes(), b"previous")
         self.assertEqual(list(self.output.iterdir()), [cached])
 
-    def refusal(self, status: int) -> HTTPError:
-        error = HTTPError(self.source["url"], status, "refused", Message(), io.BytesIO())
+    def refusal(self, status: int, reason: str = "refused", **headers: str) -> HTTPError:
+        error = HTTPError(self.source["url"], status, reason, Message(), io.BytesIO())
+        for name, value in headers.items():
+            error.headers[name.replace("_", "-")] = value
         self.addCleanup(error.close)
         return error
+
+    def use_github_asset(self) -> None:
+        self.source["url"] = "https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657374641"
+        self.source["filename"] = "runtime-x86_64"
+        self.output.mkdir()
+        self.enterContext(patch.object(inputs.time, "time", return_value=1_700_000_000.25))
+
+    def test_github_limit_respects_both_hints_then_verifies_the_download_and_cache(self) -> None:
+        self.use_github_asset()
+        self.download.side_effect = [
+            self.refusal(403, "rate limit exceeded", Retry_After="8"),
+            self.refusal(403, X_RateLimit_Remaining="0", X_RateLimit_Reset="1700000017", Retry_After="2"),
+            io.BytesIO(b"verified"),
+        ]
+        path = inputs._acquire(self.source, self.output)
+        self.assertEqual(path.read_bytes(), b"verified")
+        self.assertEqual(inputs._acquire(self.source, self.output), path)
+        self.assertEqual([call.args[0] for call in self.pause.call_args_list], [8, 17])
+        self.assertEqual(self.download.call_count, 3)
+        for call in self.download.call_args_list:
+            request = call.args[0]
+            self.assertEqual(request.full_url, self.source["url"])
+            self.assertEqual(request.get_header("Accept"), "application/octet-stream")
+            self.assertIsNone(request.get_header("Authorization"))
+
+    def test_past_reset_and_explicit_limit_without_headers_keep_normal_backoff_and_hash_gate(self) -> None:
+        self.use_github_asset()
+        self.download.side_effect = [
+            self.refusal(403, X_RateLimit_Remaining="0", X_RateLimit_Reset="1699999999"),
+            self.refusal(403, "rate limit exceeded"),
+            io.BytesIO(b"wrong"),
+        ]
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            inputs._acquire(self.source, self.output)
+        self.assertEqual([call.args[0] for call in self.pause.call_args_list], [5, 10])
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_permission_errors_and_unusable_rate_limits_fail_immediately(self) -> None:
+        self.use_github_asset()
+        for error in (
+            self.refusal(403, "Forbidden"),
+            self.refusal(403, "Forbidden", X_RateLimit_Remaining="42", X_RateLimit_Reset="1700000010", Retry_After="2"),
+            self.refusal(403, "rate limit exceeded", Retry_After="-1"),
+            self.refusal(403, "rate limit exceeded", Retry_After="31"),
+            self.refusal(403, "rate limit exceeded", X_RateLimit_Remaining="bogus"),
+            self.refusal(403, X_RateLimit_Remaining="0", X_RateLimit_Reset="invalid"),
+            self.refusal(403, X_RateLimit_Remaining="0", X_RateLimit_Reset="1700003600", Retry_After="1"),
+        ):
+            with self.subTest(headers=error.headers.items()):
+                self.download.side_effect = error
+                with self.assertRaises(HTTPError) as caught:
+                    inputs._acquire(self.source, self.output)
+                self.assertIs(caught.exception, error)
+        self.pause.assert_not_called()
+
+    def test_limit_cannot_extend_the_existing_total_sleep_budget(self) -> None:
+        self.use_github_asset()
+        self.download.side_effect = [self.refusal(403, "rate limit exceeded", Retry_After="22"), self.refusal(403, "rate limit exceeded", Retry_After="10")]
+        with self.assertRaises(HTTPError):
+            inputs._acquire(self.source, self.output)
+        self.pause.assert_called_once_with(22)
+        self.assertEqual(self.download.call_count, 2)
+
+    def test_rate_limit_exception_is_scoped_to_direct_github_release_assets(self) -> None:
+        self.use_github_asset()
+        asset = self.source["url"]
+        for url, final in ((asset, "https://example.org/redirect"), (asset.replace("api.github.com", "example.org"), None), (asset + "/other", None)):
+            self.source["url"] = url
+            error = self.refusal(403, "rate limit exceeded", X_RateLimit_Remaining="0")
+            error.url = final or url
+            self.download.side_effect = error
+            with self.subTest(url=url, final=final), self.assertRaises(HTTPError):
+                inputs._acquire(self.source, self.output)
+        self.pause.assert_not_called()
 
     def test_busy_server_and_broken_connection_are_retried_a_limited_number_of_times(self) -> None:
         self.download.side_effect = [self.refusal(503), URLError("reset"), self.refusal(429), io.BytesIO(b"verified")]

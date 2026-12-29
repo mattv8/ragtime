@@ -183,6 +183,57 @@ class ShippedFileTests(unittest.TestCase):
         self.ship("missing", b"#! /bin/sh\n# comment\n")
         self.check()
 
+    def test_windows_cgi_requires_its_exact_pinned_interpreter_member(self) -> None:
+        self.payload = self.root / "app/payload"
+        packaging = self.root / "packaging"
+        (packaging / "locks").mkdir(parents=True)
+        (packaging / "locks/windows-x64.txt").write_text("")
+        self.enterContext(patch.object(host_paths, "_PACKAGING", packaging))
+        self.enterContext(patch.dict(os.environ, {"UV_OFFLINE": "1", "UV_FIND_LINKS": ""}))
+        (self.root / "verification-roots.json").write_text(json.dumps([self.home]))
+        inputs = self.root / "inputs"
+        inputs.mkdir()
+        original = b"#! /usr/local/bin/python\r\n"
+        altered = original + b"# changed\r\n"
+        name = "python/Lib/cgi.py"
+        cgi = self.ship(name, original)
+
+        def pin(filename: str, members: dict[str, bytes]) -> dict[str, str]:
+            archive = inputs / filename
+            with tarfile.open(archive, "w:gz") as stream:
+                for member, content in members.items():
+                    entry = tarfile.TarInfo(member)
+                    entry.size = len(content)
+                    stream.addfile(entry, io.BytesIO(content))
+            return {"url": f"https://example.invalid/{filename}", "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
+
+        sources = {
+            "python": pin("python.tar.gz", {name: original, "python/Lib/unrelated.py": altered}),
+            "postgres": pin("postgres.tar.gz", {name: altered}),
+            "schema_engine": {"url": "https://example.invalid/unused", "sha256": "0" * 64},
+        }
+        (packaging / "sources.json").write_text(json.dumps({"windows-x64": sources}))
+        for check, root in ((host_paths.check_payload, self.payload), (host_paths.check_application, self.payload.parent)):
+            with self.subTest(gate=check.__name__):
+                check(root, self.root, "windows-x64")
+                cgi.write_bytes(altered)
+                with self.assertRaisesRegex(ValueError, "cgi.py: starts an interpreter"):
+                    check(root, self.root, "windows-x64")
+                cgi.write_bytes(original)
+                for relative in ("elsewhere/" + name, "python/Lib/site-packages/cgi.py", "python/Lib/other.py"):
+                    copy = self.ship(relative, original)
+                    with self.assertRaisesRegex(ValueError, "starts an interpreter"):
+                        check(root, self.root, "windows-x64")
+                    copy.unlink()
+        archive = inputs / "python.tar.gz"
+        archive.write_bytes(archive.read_bytes() + b"unpinned")
+        for fault in ("wrong digest", "missing archive"):
+            if fault == "missing archive":
+                archive.unlink()
+            for check, root in ((host_paths.check_payload, self.payload), (host_paths.check_application, self.payload.parent)):
+                with self.subTest(fault=fault, gate=check.__name__), self.assertRaisesRegex(ValueError, "cgi.py: starts an interpreter"):
+                    check(root, self.root, "windows-x64")
+
     def test_unmodified_upstream_file_may_name_its_own_build_machine(self) -> None:
         """Hosted runners share a home directory with the machines that built public wheels."""
         native = b"\x7fELF/Users/sample/.cargo/registry/src/lib.rs"
@@ -222,7 +273,7 @@ class ShippedFileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "direct_url.json"):
             self.check()
 
-    def _sbom_evidence(self, member: str, data: bytes) -> Path:
+    def _wheel_evidence(self, member: str, data: bytes) -> Path:
         packaging = self.root / "packaging"
         (packaging / "locks").mkdir(parents=True)
         shutil.copyfile(host_paths._PACKAGING / "sources.json", packaging / "sources.json")
@@ -243,7 +294,7 @@ class ShippedFileTests(unittest.TestCase):
         dist = "demo_package-1.0.dist-info"
         member = f"{dist}/sboms/demo.cyclonedx.json"
         data = b'{"source":"file:///Users/sample/build"}'
-        wheel = self._sbom_evidence(member, data)
+        wheel = self._wheel_evidence(member, data)
         original = wheel.read_bytes()
         checksum = hashlib.sha256(original).hexdigest()
         pin = f"demo-package==1.0 --hash=sha256:{checksum}\n"
@@ -308,6 +359,48 @@ class ShippedFileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "wrong/payload"):
                     host_paths.check_application(app, self.root, target)
 
+    def test_only_original_windows_delvewheel_metadata_at_the_installed_site_is_accepted(self) -> None:
+        self.payload = self.root / "app/payload"
+        member = "demo_package-1.0.dist-info/DELVEWHEEL"
+        data = b"Arguments: /Users/sample/build"
+        wheel = self._wheel_evidence(member, data)
+        raw = wheel.read_bytes()
+        pin = f"demo-package==1.0 --hash=sha256:{hashlib.sha256(raw).hexdigest()}\n"
+        lock = host_paths._PACKAGING / "locks/windows-x64.txt"
+        lock.write_text(pin)
+        site = "python/Lib/site-packages/"
+        path = self.ship(site + member, data)
+        for check, root in ((host_paths.check_payload, self.payload), (host_paths.check_application, self.payload.parent)):
+            with self.subTest(gate=check.__name__):
+                check(root, self.root, "windows-x64")
+                for relative in ("other/" + member, site + "other-1.0.dist-info/DELVEWHEEL", site + member + ".json"):
+                    copy = self.ship(relative, data)
+                    with self.assertRaisesRegex(ValueError, "DELVEWHEEL"):
+                        check(root, self.root, "windows-x64")
+                    copy.unlink()
+                path.write_bytes(data + b" ")
+                digest = base64.urlsafe_b64encode(hashlib.sha256(path.read_bytes()).digest()).rstrip(b"=").decode()
+                (path.parent / "RECORD").write_text(f"{member},sha256={digest},{path.stat().st_size}\n")
+                with self.assertRaisesRegex(ValueError, "DELVEWHEEL"):
+                    check(root, self.root, "windows-x64")
+                path.write_bytes(data)
+                wheel.unlink()
+                with self.assertRaisesRegex(ValueError, "DELVEWHEEL"):
+                    check(root, self.root, "windows-x64")
+                with zipfile.ZipFile(wheel, "w") as archive:
+                    archive.writestr(member, data)
+                with self.assertRaisesRegex(ValueError, "DELVEWHEEL"):
+                    check(root, self.root, "windows-x64")
+                wheel.write_bytes(raw)
+                lock.write_text("")
+                with self.assertRaisesRegex(ValueError, "DELVEWHEEL"):
+                    check(root, self.root, "windows-x64")
+                lock.write_text(pin)
+        (lock.parent / "linux-x64.txt").write_text(pin)
+        self.ship("unix/python/lib/python3.12/site-packages/" + member, data)
+        with self.assertRaisesRegex(ValueError, "python/lib/python3.12/site-packages/.*DELVEWHEEL"):
+            host_paths.check_payload(self.payload / "unix", self.root, "linux-x64")
+
     def test_explicit_checkout_and_toolchain_paths_are_detected_outside_home(self) -> None:
         self.ship("shell", b"/opt/toolchain/sdk/a.h\0")
         with self.assertRaisesRegex(ValueError, "shell"):
@@ -335,6 +428,20 @@ class CompilerFlagTests(unittest.TestCase):
             self.assertNotIn("ignored", host_paths.rust_environment(self.root, self.output)["CARGO_ENCODED_RUSTFLAGS"])
         with patch.dict("os.environ", {"COPT": "-DRETAINED"}):
             self.assertIn("-DRETAINED", host_paths.make_flags(self.root, self.output))
+
+    def test_windows_nmake_uses_the_same_relative_pgroot_for_build_and_install(self) -> None:
+        postgres = self.output / "database/pg"
+        vector = self.output / "vector/pgvector"
+        with (
+            patch.object(build, "extract_root", side_effect=[postgres, vector]),
+            patch.object(subprocess, "run", side_effect=[None, InterruptedError]) as run,
+            self.assertRaises(InterruptedError),
+        ):
+            build._prepare_database({"postgres": Path(), "pgvector": Path()}, self.root, self.output, "windows-x64")
+        self.assertEqual([call.args[0] for call in run.call_args_list], [["nmake", "/F", "Makefile.win"], ["nmake", "/F", "Makefile.win", "install"]])
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs["cwd"], vector)
+            self.assertEqual(call.kwargs["env"]["PGROOT"], str(Path("../../database/pg")))
 
     def test_configured_cargo_flags_survive_before_remapping(self) -> None:
         cargo = self.root / "cargo"

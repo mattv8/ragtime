@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import time
+from email.message import Message
 from http.client import HTTPException
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -14,6 +15,25 @@ from urllib.request import Request, urlopen
 SOURCES = Path(__file__).with_name("sources.json")
 _ATTEMPTS = 4
 _RETRY_DELAY = 5
+_RETRY_BUDGET = _RETRY_DELAY * sum(range(1, _ATTEMPTS))
+_GITHUB_ASSET = re.compile(r"https://api\.github\.com/repos/[\w.-]+/[\w.-]+/releases/assets/\d+", re.ASCII)
+
+
+def _github_asset_delay(url: str, error: HTTPError) -> int | None:
+    """Only retry a confirmed GitHub asset limit, never a redirected or ordinary denial."""
+    if error.code != 403 or error.geturl() != url or not _GITHUB_ASSET.fullmatch(url):
+        return None
+    headers = error.headers or Message()
+    remaining = headers.get("X-RateLimit-Remaining")
+    if remaining != "0" and str(error.reason).casefold() not in ("rate limit exceeded", "api rate limit exceeded", "secondary rate limit exceeded"):
+        return None
+
+    # GitHub sends Retry-After in seconds and the reset as a Unix timestamp.
+    retry = headers.get("Retry-After", "0")
+    reset = headers.get("X-RateLimit-Reset", "0")
+    if any(value is not None and not re.fullmatch(r"[0-9]{1,10}", value) for value in (remaining, retry, reset)):
+        return None
+    return max(int(retry), int(reset) - int(time.time()))
 
 
 def _acquire(source: dict[str, str], output: Path) -> Path:
@@ -34,15 +54,24 @@ def _acquire(source: dict[str, str], output: Path) -> Path:
             if hashlib.file_digest(cached, "sha256").hexdigest() == expected:
                 return destination
 
+    budget = _RETRY_BUDGET
     for attempt in range(1, _ATTEMPTS + 1):
         try:
             _download(url, expected, destination)
             break
         except (OSError, HTTPException) as error:
-            permanent = isinstance(error, HTTPError) and error.code < 500 and error.code not in (408, 429)
-            if permanent or attempt == _ATTEMPTS:
+            if attempt == _ATTEMPTS:
                 raise
-            time.sleep(_RETRY_DELAY * attempt)
+            delay = _RETRY_DELAY * attempt
+            if isinstance(error, HTTPError) and error.code < 500 and error.code not in (408, 429):
+                minimum = _github_asset_delay(url, error)
+                if minimum is None:
+                    raise
+                delay = max(delay, minimum)
+            if delay > budget:
+                raise
+            budget -= delay
+            time.sleep(delay)
     return destination
 
 

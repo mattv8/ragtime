@@ -3083,6 +3083,8 @@ dependencies = [
  "keyring",
  "libc",
  "minisign-verify",
+ "objc2",
+ "objc2-app-kit",
  "open",
  "rand 0.8.8",
  "rcgen",

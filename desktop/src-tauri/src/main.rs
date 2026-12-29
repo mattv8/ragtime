@@ -2,6 +2,8 @@
 
 mod company;
 mod dialogs;
+#[cfg(target_os = "macos")]
+mod mac_quit;
 mod permissions;
 #[cfg(windows)]
 mod process_job;
@@ -787,6 +789,13 @@ async fn desktop_status(app: AppHandle, state: State<'_, Shared>) -> Result<Desk
 
 async fn launch(app: AppHandle, state: Shared) {
     let operation = state.operation.clone().lock_owned().await;
+    // The pre-window recovery dialog owns its own Quit button. Native quit
+    // must not race it or steal the initial launch's operation lock.
+    #[cfg(target_os = "macos")]
+    {
+        let handle = app.clone();
+        mac_quit::arm(move || request_exit(&handle, false));
+    }
     launch_locked(&app, &state, operation).await;
 }
 
@@ -1621,6 +1630,9 @@ fn main() {
         });
     let app = build_desktop(builder)
         .unwrap_or_else(|error| startup_failure("initialize the desktop application", error));
+    #[cfg(target_os = "macos")]
+    mac_quit::install()
+        .unwrap_or_else(|error| startup_failure("coordinate application quit", error));
     app.run(|app, event| {
         if let tauri::RunEvent::ExitRequested {
             api, code: None, ..

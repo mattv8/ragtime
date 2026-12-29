@@ -24,6 +24,7 @@ _INSTALLED_PAYLOAD = {
     "windows-x64": "payload",
 }
 _WHEEL_SBOM = re.compile(r"[A-Za-z0-9_.]+-[A-Za-z0-9_.+]+\.dist-info/sboms/[A-Za-z0-9_.+-]+\.cyclonedx\.json")
+_DELVEWHEEL = re.compile(r"[A-Za-z0-9_.]+-[A-Za-z0-9_.+]+\.dist-info/DELVEWHEEL")
 SYSTEM_LIBRARIES = Path("/usr/lib/x86_64-linux-gnu")
 
 
@@ -151,7 +152,9 @@ def _upstream_digests(
     archives: Iterable[Path], lock: Path | None, collisions: dict[Path, str], wheel_site: Path | None
 ) -> tuple[set[str], set[tuple[str, str]]]:
     digests = set()
-    sboms: set[tuple[str, str]] = set()
+    exact_members: set[tuple[str, str]] = set()
+    windows = lock is not None and lock.name == "windows-x64.txt"
+    python_url = json.loads((_PACKAGING / "sources.json").read_bytes())["windows-x64"]["python"]["url"] if windows else ""
     mac_binaries = {p.name: digest for p, digest in collisions.items() if p.suffix in {".so", ".dylib"}} if sys.platform == "darwin" else {}
     wheel_hashes = set(re.findall(r"--hash=sha256:([a-f0-9]{64})", lock.read_text())) if lock else set()
     for archive in archives:
@@ -161,10 +164,10 @@ def _upstream_digests(
                     continue
                 with zipfile.ZipFile(stream) as wheel:
                     for entry_name in wheel.namelist():
-                        # Wheel SBOMs can name the upstream runner. Bind their bytes to the exact
+                        # SBOMs and delvewheel repair arguments can name the upstream runner. Bind their bytes to the exact
                         # installed member, never to the general digest set or installer-written RECORD.
-                        if wheel_site is not None and _WHEEL_SBOM.fullmatch(entry_name):
-                            sboms.add(((wheel_site / entry_name).as_posix(), hashlib.sha256(wheel.read(entry_name)).hexdigest()))
+                        if wheel_site is not None and (_WHEEL_SBOM.fullmatch(entry_name) or (windows and _DELVEWHEEL.fullmatch(entry_name))):
+                            exact_members.add(((wheel_site / entry_name).as_posix(), hashlib.sha256(wheel.read(entry_name)).hexdigest()))
                         elif not entry_name.endswith("/") and ".dist-info/" not in entry_name:
                             original = wheel.read(entry_name)
                             digest = hashlib.sha256(original).hexdigest()
@@ -173,16 +176,22 @@ def _upstream_digests(
                             if installed and digest != installed and lock and lock.name == "macos-arm64.txt":
                                 digests.add(_signed_wheel_digest(entry_name, original))
         elif archive.name.endswith(".tar.gz"):
+            # _inputs verifies the archive hash. Only the selected CPython tar may supply Windows cgi.py.
+            python_archive = windows and archive.name == python_url.rsplit("/", 1)[1]
             with tarfile.open(archive, "r:gz") as package:
                 for entry in package:
                     member = package.extractfile(entry) if entry.isfile() else None
                     if member:
-                        digests.add(hashlib.sha256(member.read()).hexdigest())
+                        digest = hashlib.sha256(member.read()).hexdigest()
+                        if python_archive and wheel_site is not None and entry.name == "python/Lib/cgi.py":
+                            exact_members.add(((wheel_site.parent / "cgi.py").as_posix(), digest))
+                        else:
+                            digests.add(digest)
         else:
             opened = gzip.open(archive) if archive.suffix == ".gz" else archive.open("rb")
             with opened as content:
                 digests.add(hashlib.sha256(content.read()).hexdigest())
-    return digests, sboms
+    return digests, exact_members
 
 
 def _inputs(output: Path, target: str) -> Iterable[Path]:
@@ -217,6 +226,7 @@ def check_shipped(
     problems: list[str] = []
     leaks: dict[Path, str] = {}
     scripts: set[Path] = set()
+    windows_cgi = wheel_site.parent / "cgi.py" if lock is not None and lock.name == "windows-x64.txt" and wheel_site is not None else None
     for path in files:
         name = path.relative_to(root).as_posix()
         if path.is_symlink() or path.is_junction():
@@ -237,7 +247,7 @@ def check_shipped(
             problems.append(f"{name}: unexpected generated console launcher")
         elif _starts_unshipped_interpreter(data):
             # Standard library modules such as cgi.py are imported, never started, but must be the pinned originals.
-            if path.suffix == ".py" and "python/lib/python3.12/" in name and "/site-packages/" not in name:
+            if path == windows_cgi or (path.suffix == ".py" and "python/lib/python3.12/" in name and "/site-packages/" not in name):
                 leaks[path] = hashlib.sha256(data).hexdigest()
                 scripts.add(path)
             else:
@@ -250,10 +260,10 @@ def check_shipped(
                 continue
             leaks[path] = hashlib.sha256(data).hexdigest()
     if leaks:
-        upstream, sboms = _upstream_digests(archives, lock, leaks, wheel_site)
+        upstream, exact_members = _upstream_digests(archives, lock, leaks, wheel_site)
         for path, digest in leaks.items():
             metadata = ".dist-info/" in path.relative_to(root).as_posix()
-            if (path.as_posix(), digest) in sboms or (not metadata and digest in upstream):
+            if (path.as_posix(), digest) in exact_members or (not metadata and path != windows_cgi and digest in upstream):
                 print(f"Verified upstream path in {path.relative_to(root).as_posix()}")
             else:
                 problem = "starts an interpreter outside the payload" if path in scripts else "contains the build machine's home directory"
