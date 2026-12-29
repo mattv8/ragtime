@@ -83,7 +83,6 @@ jobs:
       production_image: ${{ needs.bases.outputs.production_image }}
       use_harbor: true
       cache_scope: main
-      cache_fallback: main
     secrets: inherit
 
   release-plan:
