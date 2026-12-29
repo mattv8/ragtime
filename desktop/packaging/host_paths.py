@@ -100,6 +100,36 @@ def rust_environment(source: Path, output: Path) -> dict[str, str]:
     return {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
 
 
+def _clang_cl() -> str:
+    found = shutil.which("clang-cl")
+    if found:
+        return found
+    candidates = []
+    vs = os.environ.get("VSINSTALLDIR")
+    if vs:
+        candidates.append(Path(vs) / "VC/Tools/Llvm/x64/bin/clang-cl.exe")
+    program_files = os.environ.get("ProgramFiles")
+    if program_files:
+        candidates.append(Path(program_files) / "LLVM/bin/clang-cl.exe")
+    for candidate in candidates:
+        if candidate.is_file() and not candidate.is_symlink():
+            return str(candidate)
+    raise FileNotFoundError("Windows C builds require clang-cl to remap host paths")
+
+
+def windows_c_environment(source: Path, output: Path) -> dict[str, str]:
+    """Compile Windows C crates with clang-cl so __FILE__ paths remap to neutral prefixes."""
+    existing = os.environ.get("CFLAGS_x86_64_pc_windows_msvc", "")
+    escaped = os.environ.get("CC_SHELL_ESCAPED_FLAGS", "").lower() not in {"", "0", "no", "false"}
+    inherited = existing if escaped else shlex.join(existing.split())
+    remap = shlex.join(f"/clang:-ffile-prefix-map={path}={neutral}" for path, neutral in _neutral_roots(source, output))
+    return {
+        "CC_x86_64_pc_windows_msvc": _clang_cl(),
+        "CFLAGS_x86_64_pc_windows_msvc": " ".join(filter(None, (inherited, remap))),
+        "CC_SHELL_ESCAPED_FLAGS": "1",
+    }
+
+
 def write_verification_roots(source: Path, output: Path) -> None:
     """Only the verifier receives this file, never the app or its manifest."""
     roots = [path for path, _ in _neutral_roots(source, output)]

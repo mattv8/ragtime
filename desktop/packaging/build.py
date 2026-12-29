@@ -19,7 +19,16 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING or __package__:
     from .graph_notices import graph_notices
-    from .host_paths import SYSTEM_LIBRARIES, check_payload, check_shipped, make_flags, root_kinds, rust_environment, write_verification_roots
+    from .host_paths import (
+        SYSTEM_LIBRARIES,
+        check_payload,
+        check_shipped,
+        make_flags,
+        root_kinds,
+        rust_environment,
+        windows_c_environment,
+        write_verification_roots,
+    )
     from .inputs import acquire_inputs
     from .linux_appimage import linux_environment, verify_image_seal
     from .linux_packages import check_appdir, linux_notices
@@ -32,7 +41,16 @@ if TYPE_CHECKING or __package__:
     from .windows_runtime import verify_windows_runtime
 else:
     from graph_notices import graph_notices
-    from host_paths import SYSTEM_LIBRARIES, check_payload, check_shipped, make_flags, root_kinds, rust_environment, write_verification_roots
+    from host_paths import (
+        SYSTEM_LIBRARIES,
+        check_payload,
+        check_shipped,
+        make_flags,
+        root_kinds,
+        rust_environment,
+        windows_c_environment,
+        write_verification_roots,
+    )
     from inputs import acquire_inputs
     from linux_appimage import linux_environment, verify_image_seal
     from linux_packages import check_appdir, linux_notices
@@ -279,6 +297,8 @@ def bundle(target: str, output: Path, payload: Path) -> None:
     env.update(rust_environment(ROOT, output))
     if target == "linux-x64":
         env.update(linux_environment(output))
+    if target == "windows-x64":
+        env.update(windows_c_environment(ROOT, output))
     signing = ["--no-sign"]
     if target == "macos-arm64":
         # Ad hoc only. An inherited identity must not trigger certificate import or notarization.

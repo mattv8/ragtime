@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -471,7 +472,12 @@ class ShippedFileTests(unittest.TestCase):
                 installer.write_bytes(b"setup")
 
         with (
-            patch.dict(os.environ, {"TAURI_CONFIG": '{"bundle":{"licenseFile":"inherited"}}'}, clear=False),
+            patch.dict(
+                os.environ,
+                {"TAURI_CONFIG": '{"bundle":{"licenseFile":"inherited"}}', "CARGO_HOME": str(self.root / "private-cargo")},
+                clear=False,
+            ),
+            patch.object(host_paths, "_clang_cl", return_value=r"C:\Program Files\LLVM\bin\clang-cl.exe"),
             patch.object(build, "TAURI", tauri),
             patch.object(build.subprocess, "run", side_effect=run),
             patch.object(build.subprocess, "check_output", return_value="a" * 40),
@@ -486,6 +492,13 @@ class ShippedFileTests(unittest.TestCase):
         seal = (payload / "resources.json").read_bytes()
         self.assertEqual(build_env["RAGTIME_PAYLOAD_SHA256"], hashlib.sha256(seal).hexdigest())
         self.assertIn("CARGO_ENCODED_RUSTFLAGS", build_env)
+        self.assertEqual(build_env["CC_x86_64_pc_windows_msvc"], r"C:\Program Files\LLVM\bin\clang-cl.exe")
+        self.assertEqual(build_env["CC_SHELL_ESCAPED_FLAGS"], "1")
+        self.assertNotIn("AWS_LC_SYS_CFLAGS", build_env)
+        cflags = shlex.split(build_env["CFLAGS_x86_64_pc_windows_msvc"])
+        self.assertIn(f"/clang:-ffile-prefix-map={(self.root / 'private-cargo').resolve()}=/build/cargo", cflags)
+        self.assertIn(f"/clang:-ffile-prefix-map={build.ROOT}=/build/source", cflags)
+        self.assertIn(f"/clang:-ffile-prefix-map={output}=/build/output", cflags)
         overlay = output / "bundle.json"
         self.assertEqual(bundle_cmd, ["cargo", "tauri", "bundle", "--config", str(overlay), "--bundles", "nsis", "--no-sign", "--ci"])
         self.assertEqual(bundle_env["RAGTIME_PAYLOAD_SHA256"], hashlib.sha256(seal).hexdigest())
@@ -659,6 +672,121 @@ class CompilerFlagTests(unittest.TestCase):
     def test_root_runner_home_is_retained(self) -> None:
         with patch.object(Path, "home", return_value=Path("/root")):
             self.assertIn(str(Path("/root")), host_paths._homes())
+
+    def test_windows_c_environment_remaps_all_roots_and_requires_clang_cl(self) -> None:
+        vs = self.root / "vs"
+        vs_clang = vs / "VC/Tools/Llvm/x64/bin/clang-cl.exe"
+        vs_clang.parent.mkdir(parents=True)
+        vs_clang.write_bytes(b"MZ")
+        pf = self.root / "Program Files"
+        pf_clang = pf / "LLVM/bin/clang-cl.exe"
+        pf_clang.parent.mkdir(parents=True)
+        pf_clang.write_bytes(b"MZ")
+        with patch.object(shutil, "which", return_value="/path/clang-cl"), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(host_paths._clang_cl(), "/path/clang-cl")
+        with patch.object(shutil, "which", return_value=None), patch.dict(os.environ, {"VSINSTALLDIR": str(vs), "ProgramFiles": str(pf)}, clear=True):
+            self.assertEqual(host_paths._clang_cl(), str(vs_clang))
+        with patch.object(shutil, "which", return_value=None), patch.dict(os.environ, {"ProgramFiles": str(pf)}, clear=True):
+            self.assertEqual(host_paths._clang_cl(), str(pf_clang))
+        pf_clang.unlink()
+        pf_clang.symlink_to(vs_clang)
+        with (
+            patch.object(shutil, "which", return_value=None),
+            patch.dict(os.environ, {"ProgramFiles": str(pf)}, clear=True),
+            self.assertRaises(FileNotFoundError),
+        ):
+            host_paths._clang_cl()
+        with patch.object(shutil, "which", return_value=None), patch.dict(os.environ, {}, clear=True), self.assertRaises(FileNotFoundError):
+            host_paths._clang_cl()
+
+        home = r"C:\Users\sample user"
+        cargo = r"C:\Users\sample user\.cargo"
+        rustup = r"D:\rust toolchains\rustup"
+        source = Path(r"D:\src\ragtime")
+        output = Path(r"D:\out with space\desktop")
+        neutral = [(home, "/build/home"), (cargo, "/build/cargo"), (rustup, "/build/rustup"), (str(source), "/build/source"), (str(output), "/build/output")]
+        with (
+            patch.object(host_paths, "_clang_cl", return_value=r"C:\Program Files\LLVM\bin\clang-cl.exe"),
+            patch.object(host_paths, "_neutral_roots", return_value=neutral),
+        ):
+            with patch.dict(os.environ, {"CFLAGS_x86_64_pc_windows_msvc": "/DFOO /DBAR"}, clear=True):
+                env = host_paths.windows_c_environment(source, output)
+            self.assertEqual(env["CC_x86_64_pc_windows_msvc"], r"C:\Program Files\LLVM\bin\clang-cl.exe")
+            self.assertEqual(env["CC_SHELL_ESCAPED_FLAGS"], "1")
+            flags = shlex.split(env["CFLAGS_x86_64_pc_windows_msvc"])
+            self.assertEqual(flags[:2], ["/DFOO", "/DBAR"])
+            self.assertEqual(flags[2:], [f"/clang:-ffile-prefix-map={path}={mapped}" for path, mapped in neutral])
+            self.assertLess(flags.index(f"/clang:-ffile-prefix-map={home}=/build/home"), flags.index(f"/clang:-ffile-prefix-map={cargo}=/build/cargo"))
+
+            with patch.dict(os.environ, {"CFLAGS_x86_64_pc_windows_msvc": "'/DNAME=a b'", "CC_SHELL_ESCAPED_FLAGS": "1"}, clear=True):
+                escaped_env = host_paths.windows_c_environment(source, output)
+            escaped_flags = shlex.split(escaped_env["CFLAGS_x86_64_pc_windows_msvc"])
+            self.assertEqual(escaped_flags[0], "/DNAME=a b")
+            self.assertEqual(escaped_flags[1:], [f"/clang:-ffile-prefix-map={path}={mapped}" for path, mapped in neutral])
+
+    def test_clang_cl_remaps_source_and_header_paths_with_spaces(self) -> None:
+        compiler = shutil.which("clang-cl") or ("/opt/homebrew/opt/llvm/bin/clang-cl" if Path("/opt/homebrew/opt/llvm/bin/clang-cl").is_file() else None)
+        if not compiler:
+            self.skipTest("Needs clang-cl")
+        inc = self.output / "inc"
+        src_dir = self.output / "src"
+        inc.mkdir()
+        src_dir.mkdir()
+        forced = inc / "forced.h"
+        header = inc / "hdr.h"
+        src = src_dir / "unit.c"
+        obj = self.root / "unit.obj"
+        forced.write_text("static inline const char *forced_site(void) { return __FILE__; }\n", encoding="utf-8")
+        header.write_text("static inline const char *hdr_site(void) { return __FILE__; }\n", encoding="utf-8")
+        src.write_text(
+            '#include "hdr.h"\nconst char *src_site(void) { return __FILE__; }\n'
+            "const char *from_hdr(void) { return hdr_site(); }\nconst char *from_forced(void) { return forced_site(); }\n",
+            encoding="utf-8",
+        )
+        with patch.object(host_paths, "_clang_cl", return_value=compiler):
+            env = host_paths.windows_c_environment(self.root, self.output)
+        command = [
+            env["CC_x86_64_pc_windows_msvc"],
+            "--target=x86_64-pc-windows-msvc",
+            "/nologo",
+            "/O2",
+            *shlex.split(env["CFLAGS_x86_64_pc_windows_msvc"]),
+            f"/FI{forced}",
+            f"/I{inc}",
+            "/c",
+            f"/Fo{obj}",
+            "--",
+            str(src),
+        ]
+        subprocess.run(command, check=True, capture_output=True)
+        built = obj.read_bytes()
+        self.assertNotIn(str(self.root).encode(), built)
+        self.assertIn(b"\\build\\output\\", built)
+        self.assertIn(b"unit.c", built)
+        self.assertIn(b"hdr.h", built)
+        self.assertIn(b"forced.h", built)
+        linker = shutil.which("lld-link")
+        if linker:
+            dll = self.root / "unit.dll"
+            subprocess.run(
+                [
+                    linker,
+                    "/nologo",
+                    "/DLL",
+                    "/NOENTRY",
+                    "/NODEFAULTLIB",
+                    "/EXPORT:src_site",
+                    "/EXPORT:from_hdr",
+                    "/EXPORT:from_forced",
+                    f"/OUT:{dll}",
+                    str(obj),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            linked = dll.read_bytes()
+            self.assertNotIn(str(self.root).encode(), linked)
+            self.assertIn(b"\\build\\output\\", linked)
 
     def test_make_passes_a_path_with_spaces_to_the_c_compiler(self) -> None:
         compiler = shutil.which("cc")
