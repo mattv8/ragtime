@@ -3,6 +3,7 @@ name: Prepare Harbor Dependency Images
 on:
   workflow_call:
     inputs:
+      runner: {required: false, type: string, default: self-hosted}
       use_harbor:
         description: Trusted caller may use Harbor credentials and publish bases.
         required: false
@@ -40,7 +41,7 @@ env:
 jobs:
   access:
     name: Determine Harbor base access
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
     outputs:
       can_publish: ${{ steps.access.outputs.can_publish }}
     steps:
@@ -59,7 +60,7 @@ jobs:
 
   hashes:
     needs: access
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
     outputs:
       frontend_tag: ${{ steps.tags.outputs.frontend_tag }}
       python_ci_tag: ${{ steps.tags.outputs.python_ci_tag }}
@@ -92,7 +93,7 @@ jobs:
     concurrency:
       group: base-image-${{ matrix.kind }}-${{ needs.hashes.outputs[matrix.tag_output] }}
       cancel-in-progress: false
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/managed-buildx
@@ -133,7 +134,7 @@ jobs:
   resolve:
     needs: [access, hashes, build]
     if: ${{ always() }}
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
     outputs:
       frontend_image: ${{ steps.digest-images.outputs.frontend_image || steps.empty-images.outputs.frontend_image }}
       python_ci_image: ${{ steps.digest-images.outputs.python_ci_image || steps.empty-images.outputs.python_ci_image }}

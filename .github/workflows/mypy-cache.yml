@@ -1,5 +1,7 @@
 # Saves the mypy cache that pull requests and release runs start from. They cannot read each
 # other's caches, and without one the type check takes about 20 minutes instead of one.
+# Also saves the image layers for pull requests. Runs on the same kind of machine as they do,
+# because GitHub keeps caches with different compression apart.
 # Separate from build-container.yml, so that a slow or failed run cannot block a promotion.
 name: Save mypy cache
 
@@ -19,7 +21,7 @@ concurrency:
 jobs:
   mypy-cache:
     name: Save mypy cache
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -38,9 +40,8 @@ jobs:
             org.ragtime.ci.repository=${{ github.repository }}
             org.ragtime.ci.run-id=${{ github.run_id }}
             org.ragtime.ci.run-attempt=${{ github.run_attempt }}
-          cache-from: |
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-analysis-main
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime-base:buildcache-python-ci-deps
+          cache-from: type=gha,scope=python-ci
+          cache-to: type=gha,scope=python-ci,mode=max
       - id: mypy-cache
         uses: actions/cache/restore@v4
         with:

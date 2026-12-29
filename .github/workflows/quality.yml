@@ -3,12 +3,12 @@ name: Quality
 on:
   workflow_call:
     inputs:
+      runner: {required: false, type: string, default: self-hosted}
       frontend_image: {required: false, type: string, default: ''}
       python_ci_image: {required: false, type: string, default: ''}
       production_image: {required: false, type: string, default: ''}
       use_harbor: {required: false, type: boolean, default: false}
       cache_scope: {required: false, type: string, default: 'local'}
-      cache_fallback: {required: false, type: string, default: 'main'}
     outputs:
       container_changed: {value: '${{ jobs.scope.outputs.container_changed }}'}
       backend_result: {value: '${{ jobs.backend.outputs.result }}'}
@@ -24,7 +24,7 @@ permissions:
 jobs:
   scope:
     name: Determine changed-file scope
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
     outputs:
       mypy_scope: ${{ steps.selector.outputs.mypy_scope }}
       eslint_scope: ${{ steps.selector.outputs.eslint_scope }}
@@ -50,7 +50,7 @@ jobs:
   backend-fast:
     name: Backend Fast Quality
     needs: scope
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/sync-readme
@@ -74,15 +74,13 @@ jobs:
           push: false
           build-args: |
             RUFF_SCOPE=${{ needs.scope.outputs.ruff_scope }}
-          cache-from: |
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-fast-${{ inputs.cache_scope }}
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-fast-${{ inputs.cache_fallback }}
+          cache-from: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-fast-{0}', inputs.cache_scope) || '' }}
           cache-to: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-fast-{0},mode=max,oci-mediatypes=true,image-manifest=true,compression=zstd', inputs.cache_scope) || '' }}
 
   backend-analysis:
     name: Backend Analysis
     needs: scope
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
     steps:
       - uses: actions/checkout@v7
       - id: buildx
@@ -107,9 +105,8 @@ jobs:
           build-args: |
             ${{ inputs.python_ci_image != '' && format('PYTHON_CI_DEPS_IMAGE={0}', inputs.python_ci_image) || '' }}
           cache-from: |
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-analysis-${{ inputs.cache_scope }}
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-analysis-${{ inputs.cache_fallback }}
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime-base:buildcache-python-ci-deps
+            ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-analysis-{0}', inputs.cache_scope) || 'type=gha,scope=python-ci' }}
+            ${{ inputs.use_harbor && 'type=registry,ref=hub.docker.visnovsky.us/library/ragtime-base:buildcache-python-ci-deps' || '' }}
           cache-to: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-analysis-{0},mode=max,oci-mediatypes=true,image-manifest=true,compression=zstd', inputs.cache_scope) || '' }}
       - id: mypy-cache
         uses: actions/cache/restore@v4
@@ -178,7 +175,7 @@ jobs:
     name: Backend Quality and Tests
     needs: [backend-fast, backend-analysis]
     if: always()
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
     outputs: {result: '${{ steps.result.outputs.value }}'}
     steps:
       - id: result
@@ -189,7 +186,7 @@ jobs:
   frontend:
     name: Frontend Build
     needs: [scope, backend-analysis]
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
     outputs: {result: '${{ steps.result.outputs.value }}'}
     steps:
       - uses: actions/checkout@v7
@@ -208,9 +205,7 @@ jobs:
           push: false
           build-args: |
             ${{ inputs.frontend_image != '' && format('FRONTEND_DEPS_IMAGE={0}', inputs.frontend_image) || '' }}
-          cache-from: |
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-${{ inputs.cache_scope }}
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-${{ inputs.cache_fallback }}
+          cache-from: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-{0}', inputs.cache_scope) || '' }}
       - name: Frontend ESLint
         uses: docker/build-push-action@v7
         with:
@@ -221,9 +216,7 @@ jobs:
           build-args: |
             ${{ inputs.frontend_image != '' && format('FRONTEND_DEPS_IMAGE={0}', inputs.frontend_image) || '' }}
             ESLINT_SCOPE=${{ needs.scope.outputs.eslint_scope }}
-          cache-from: |
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-${{ inputs.cache_scope }}
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-${{ inputs.cache_fallback }}
+          cache-from: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-{0}', inputs.cache_scope) || '' }}
       - name: Frontend Vitest
         uses: docker/build-push-action@v7
         with:
@@ -233,9 +226,7 @@ jobs:
           push: false
           build-args: |
             ${{ inputs.frontend_image != '' && format('FRONTEND_DEPS_IMAGE={0}', inputs.frontend_image) || '' }}
-          cache-from: |
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-${{ inputs.cache_scope }}
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-${{ inputs.cache_fallback }}
+          cache-from: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-{0}', inputs.cache_scope) || '' }}
       - name: Build frontend
         uses: docker/build-push-action@v7
         with:
@@ -247,9 +238,7 @@ jobs:
             ${{ inputs.frontend_image != '' && format('FRONTEND_DEPS_IMAGE={0}', inputs.frontend_image) || '' }}
             ENVIRONMENT=${{ (github.base_ref || github.ref_name) == 'beta' && 'beta' || 'main' }}
             APP_VERSION=${{ github.sha }}
-          cache-from: |
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-${{ inputs.cache_scope }}
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-${{ inputs.cache_fallback }}
+          cache-from: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-{0}', inputs.cache_scope) || '' }}
           cache-to: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-frontend-{0},mode=max,oci-mediatypes=true,image-manifest=true,compression=zstd', inputs.cache_scope) || '' }}
       - id: result
         if: always()
@@ -257,7 +246,7 @@ jobs:
 
   solidworks:
     name: SolidWorks Host Tests
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
     outputs: {result: '${{ steps.result.outputs.value }}'}
     steps:
       - uses: actions/checkout@v7
@@ -274,9 +263,7 @@ jobs:
           file: ./docker/Dockerfile
           target: solidworks-host-test
           push: false
-          cache-from: |
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-solidworks-${{ inputs.cache_scope }}
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-solidworks-${{ inputs.cache_fallback }}
+          cache-from: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-solidworks-{0}', inputs.cache_scope) || '' }}
           cache-to: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime:buildcache-solidworks-{0},mode=max,oci-mediatypes=true,image-manifest=true,compression=zstd', inputs.cache_scope) || '' }}
       - id: result
         if: always()
@@ -284,7 +271,7 @@ jobs:
 
   storage:
     name: Storage Tests
-    runs-on: self-hosted
+    runs-on: ${{ inputs.runner || 'self-hosted' }}
     outputs: {result: '${{ steps.result.outputs.value }}'}
     steps:
       - uses: actions/checkout@v7
@@ -303,9 +290,7 @@ jobs:
           push: false
           build-args: |
             MAVEN_SKIP_TESTS=1
-          cache-from: |
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime-storage:buildcache-storage-${{ inputs.cache_scope }}
-            type=registry,ref=hub.docker.visnovsky.us/library/ragtime-storage:buildcache-storage-${{ inputs.cache_fallback }}
+          cache-from: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime-storage:buildcache-storage-{0}', inputs.cache_scope) || '' }}
           cache-to: ${{ inputs.use_harbor && format('type=registry,ref=hub.docker.visnovsky.us/library/ragtime-storage:buildcache-storage-{0},mode=max,oci-mediatypes=true,image-manifest=true,compression=zstd', inputs.cache_scope) || '' }}
       - id: result
         if: always()

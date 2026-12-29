@@ -40,6 +40,32 @@ def _find_step(job: dict[str, Any], **attributes: str) -> dict[str, Any]:
 
 
 class CiWorkflowContractTests(unittest.TestCase):
+    def test_pull_request_jobs_run_on_github_hosted_machines(self) -> None:
+        """Unmerged pull request code must not run on servers that also sign releases."""
+        for workflow_file in (ROOT / ".github" / "workflows").glob("*.yml"):
+            workflow = _load_workflow(workflow_file.name)
+            if "pull_request" not in workflow.get("on", {}):
+                continue
+            for job_id, job in workflow["jobs"].items():
+                with self.subTest(workflow=workflow_file.name, job=job_id):
+                    if "uses" in job:
+                        self.assertTrue(job["uses"].startswith("./.github/workflows/"))
+                        called = _load_workflow(Path(job["uses"]).name)
+                        runner = job.get("with", {}).get("runner")
+                        for called_job in called["jobs"].values():
+                            self.assertEqual(called_job["runs-on"], "${{ inputs.runner || 'self-hosted' }}")
+                            self.assertEqual(runner, "ubuntu-latest")
+                    else:
+                        self.assertEqual(job["runs-on"], "ubuntu-latest")
+
+    def test_release_builds_stay_on_the_build_servers(self) -> None:
+        for name in ("quality.yml", "base-images.yml"):
+            self.assertEqual(_load_workflow(name)["on"]["workflow_call"]["inputs"]["runner"]["default"], "self-hosted")
+        for job in _load_workflow("build-container.yml")["jobs"].values():
+            self.assertNotIn("runner", job.get("with", {}))
+            if "runs-on" in job:
+                self.assertEqual(job["runs-on"], "self-hosted")
+
     def test_ci_is_pull_request_only_and_gate_fails_closed(self) -> None:
         ci = _load_workflow("ci.yml")
         self.assertNotIn("push", ci["on"])
@@ -250,7 +276,8 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertEqual(storage_build["with"]["file"], "./docker/Dockerfile.storage")
         self.assertEqual(storage_build["with"]["target"], "storage-test")
         self.assertIn("MAVEN_SKIP_TESTS=1", storage_build["with"]["build-args"])
-        self.assertIn("buildcache-storage-${{ inputs.cache_scope }}", storage_build["with"]["cache-from"])
+        self.assertIn("buildcache-storage-{0}", storage_build["with"]["cache-from"])
+        self.assertIn("inputs.cache_scope", storage_build["with"]["cache-from"])
 
         frontend_steps = jobs["frontend"]["steps"]
         eslint_index = next(index for index, step in enumerate(frontend_steps) if step.get("name") == "Frontend ESLint")
@@ -267,8 +294,8 @@ class CiWorkflowContractTests(unittest.TestCase):
                     self.assertEqual(step.get("if"), "inputs.use_harbor")
                 if step.get("uses", "").startswith("docker/build-push-action@"):
                     cache_from = step.get("with", {}).get("cache-from")
-                    if cache_from:
-                        self.assertNotIn("inputs.use_harbor", cache_from)
+                    if cache_from and "hub.docker.visnovsky.us" in cache_from:
+                        self.assertIn("inputs.use_harbor", cache_from)
                     cache_to = step.get("with", {}).get("cache-to")
                     if cache_to:
                         self.assertIn("inputs.use_harbor", cache_to)
@@ -279,6 +306,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertEqual(set(cache["on"]), {"push"})
         self.assertEqual(cache["on"]["push"]["branches"], ["beta"])
         cache_job = next(iter(cache["jobs"].values()))
+        self.assertEqual(cache_job["runs-on"], "ubuntu-latest")
 
         build_container = _load_workflow("build-container.yml")
         for job in build_container["jobs"].values():
@@ -287,6 +315,9 @@ class CiWorkflowContractTests(unittest.TestCase):
         analysis = _load_workflow("quality.yml")["jobs"]["backend-analysis"]
         analysis_build = _find_step(analysis, name="Build shared backend check image")
         cache_build = _find_step(cache_job, name="Build shared backend check image")
+        self.assertIn("type=gha,scope=python-ci", analysis_build["with"]["cache-from"])
+        self.assertEqual(cache_build["with"]["cache-from"], "type=gha,scope=python-ci")
+        self.assertEqual(cache_build["with"]["cache-to"], "type=gha,scope=python-ci,mode=max")
         self.assertEqual(cache_build["with"]["file"], analysis_build["with"]["file"])
         self.assertEqual(cache_build["with"]["target"], analysis_build["with"]["target"])
 
@@ -323,7 +354,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         cache_from = analysis_build["with"]["cache-from"]
         dependency_cache = f"type=registry,ref=hub.docker.visnovsky.us/library/ragtime-base:buildcache-{publisher['kind']}"
         self.assertIn(dependency_cache, cache_from)
-        self.assertNotIn("inputs.use_harbor", cache_from)
+        self.assertIn("inputs.use_harbor", cache_from)
         self.assertIn("inputs.use_harbor", analysis_build["with"]["cache-to"])
         login = next(step for step in analysis_steps if step.get("uses") == "docker/login-action@v3")
         self.assertEqual(login["if"], "inputs.use_harbor")

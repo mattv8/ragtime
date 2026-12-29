@@ -9,6 +9,9 @@
   The local equivalent is `bash tests/run_all_tests.sh`, which checks README
   sync and runs Docker targets for Python, frontend format/lint/test/build, and
   storage tests.
+- Pull request jobs run on GitHub's machines, because the build servers also sign
+  releases. Release builds stay on the build servers (`self-hosted`). A contract
+  test checks both.
 - `Build and Push Container` runs on trusted pushes to `beta` and `main`. It
   builds immutable candidate digests, promotes moving branch tags only after
   candidates succeed, and signs promoted digests. Do not use a tag as proof of
@@ -16,17 +19,19 @@
 - Promotion into `main` is repository-`beta` only and requires current `main`
   ancestry (`Main Promotion Guard`). Reconcile direct `main` fixes back to
   `beta`; do not bypass the guard in ordinary work.
-- Registry caches are branch-scoped. PRs consume base-branch and `main`
-  fallback caches but do not publish registry cache. Managed Buildx cleanup is
+- Registry caches are branch-scoped and only for release builds. PRs read
+  GitHub's cache from `beta` instead. Managed Buildx cleanup is
   ownership- and completed-run-attempt-scoped; do not add global Docker prune
   automation for CI recovery.
-- `mypy-cache.yml` saves the mypy cache on `beta` pushes. Pull requests and
+- `mypy-cache.yml` saves the mypy cache on `beta` pushes, and the image layers
+  that pull requests build the backend checks from. Pull requests and
   `main` release runs can restore only caches of their own ref, base or default
   branch, so no other run can provide one. Keep its image target, command and
   cache key equal to backend analysis in `quality.yml`; a contract test compares
   them. It is separate from `build-container.yml`, so it cannot block a
   promotion. A changed `prisma/schema.prisma` still costs one slow type check,
-  because it regenerates about 50 MB of client types.
+  because it regenerates about 50 MB of client types. Build servers need `zstd`
+  to read the mypy cache; without it release type checks take 20 to 40 minutes more.
 - The merge serializer is metadata-only, never executes PR code, and rebases at
   most one eligible, same-repository, auto-merge-enabled `beta` PR per run. It
   reads everything with the workflow token; only the update-branch mutation uses

@@ -13,30 +13,27 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Pull request code runs on GitHub's machines, not on the build servers.
 jobs:
   bases:
     name: Resolve dependency images
     uses: ./.github/workflows/base-images.yml
     with:
+      runner: ubuntu-latest
       use_harbor: false
 
   quality:
     name: Quality
-    needs: bases
     uses: ./.github/workflows/quality.yml
     with:
-      frontend_image: ${{ needs.bases.outputs.frontend_image }}
-      python_ci_image: ${{ needs.bases.outputs.python_ci_image }}
-      production_image: ${{ needs.bases.outputs.production_image }}
+      runner: ubuntu-latest
       use_harbor: false
-      cache_scope: ${{ github.base_ref || github.ref_name }}
-      cache_fallback: main
 
   gate:
     name: CI Gate
     needs: [bases, quality]
     if: always()
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     steps:
       - name: Verify CI results
         shell: bash
