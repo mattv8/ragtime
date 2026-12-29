@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
+from ragtime.core.profiles import desktop_database_url, desktop_launch
 from ragtime.oauth_redirects import (
     DEFAULT_ALLOWED_ORIGINS,
     DEFAULT_TRUSTED_REDIRECT_URIS,
@@ -63,6 +64,19 @@ class Settings(BaseSettings):
 
     Note: LLM/embedding provider settings are in the database (Settings UI).
     """
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        if desktop_launch() is not None:
+            return (init_settings,)
+        return super().settings_customise_sources(settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings)
 
     solidworks_host_artifact_dir: str = Field(
         default="/opt/ragtime/solidworks-host",
@@ -251,6 +265,10 @@ class Settings(BaseSettings):
         seeds a missing file once for compatibility. When no key exists, a new
         key is generated and persisted with mode 0600.
         """
+        launch = desktop_launch()
+        if launch is not None:
+            return launch.encryption_key
+
         export_path = os.environ.get("OBJECT_STORAGE_KEY_EXPORT_PATH", "").strip()
         saved_key = cls._read_managed_encryption_key()
         if saved_key:
@@ -300,6 +318,8 @@ class Settings(BaseSettings):
 
     @staticmethod
     def publish_encryption_key_export(key: str, destination: Path) -> None:
+        if desktop_launch() is not None:
+            raise RuntimeError("Desktop keys cannot be projected to a plaintext file")
         _write_private_key_atomically(key, destination)
 
     @classmethod
@@ -341,7 +361,20 @@ class Settings(BaseSettings):
     # Note: LDAP configuration is stored in the database and managed via the Settings UI
     # LDAP is enabled when serverUrl is configured in the database
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=None if desktop_launch() is not None else ".env", extra="ignore")
 
 
-settings = Settings()
+def _load_settings() -> Settings:
+    launch = desktop_launch()
+    if launch is None:
+        return Settings()
+    return Settings(
+        DATABASE_URL=desktop_database_url(),
+        HOST="127.0.0.1",
+        INDEX_DATA_PATH=str(launch.profile_root / "data"),
+        RUNTIME_MANAGER_URL="",
+        SOLIDWORKS_HOST_ARTIFACT_DIR=str(launch.payload_root / "solidworks"),
+    )
+
+
+settings = _load_settings()

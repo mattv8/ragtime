@@ -1,0 +1,74 @@
+{
+  "@lobehub/icons-static-svg@1.95.1": [
+    "add9d7531d1b21646317a8958e38fc727506fa39d24bdecb44154d943c82753a"
+  ],
+  "@uiw/codemirror-extensions-basic-setup@4.25.4": [
+    "fd1f049b3bb5cbaf5143516b72dbc6805cd30cca0cda94edb37160e37662fd17"
+  ],
+  "@uiw/react-codemirror@4.25.4": [
+    "fd1f049b3bb5cbaf5143516b72dbc6805cd30cca0cda94edb37160e37662fd17"
+  ],
+  "alloc-stdlib@0.3.0": [
+    "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+  ],
+  "block2@0.6.2": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "dispatch2@0.3.1": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "dlopen2@0.8.2": [
+    "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2"
+  ],
+  "draco3d@1.5.7": [
+    "d3709b0fb4b8a94bbb1d02b8a2e484f258b0d9c5c5a01f940391f3fe662cd1a4"
+  ],
+  "libappindicator-sys@0.10.0": [
+    "eb227437252b2a7a9c1fc342c93ade1f3d7ce38cc6dd754f613db07d53ceff0b"
+  ],
+  "objc2-app-kit@0.3.2": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "objc2-core-foundation@0.3.2": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "objc2-core-graphics@0.3.2": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "objc2-encode@4.1.0": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "objc2-exception-helper@0.1.1": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "objc2-foundation@0.3.2": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "objc2-osa-kit@0.3.2": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "objc2-quartz-core@0.3.2": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "objc2-web-kit@0.3.2": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "objc2@0.6.5": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "rehype-katex@7.0.1": [
+    "cb992262f361a5359e6771c28740d33c7041e15332ae8537fae40538992591a9"
+  ],
+  "remark-math@6.0.0": [
+    "cb992262f361a5359e6771c28740d33c7041e15332ae8537fae40538992591a9"
+  ],
+  "webview2-com-sys@0.39.1": [
+    "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+  ],
+  "webview2-com@0.39.1": [
+    "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+  ],
+  "yasna@0.5.2": [
+    "2a7df90e60fd5512b8bca35d3ce90e068f21c52d962855053fd1d9e2e7ca0f16"
+  ]
+}

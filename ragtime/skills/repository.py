@@ -3,9 +3,8 @@
 from collections.abc import Iterable
 from typing import Any, cast
 
-from prisma.models import InstructionSkill as PrismaInstructionSkill
-
 from ragtime.core.database import get_db
+from ragtime.desktop_db_types import InstructionSkill as PrismaInstructionSkill
 from ragtime.skills.contract import (
     ALWAYS_INCLUDE_BUDGET_CHARS,
     DEFAULT_ROUTE_OWNER_ID,

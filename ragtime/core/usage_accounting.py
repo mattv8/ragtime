@@ -11,14 +11,13 @@ import uuid
 from datetime import datetime
 from typing import Any, Optional, cast
 
-from prisma.enums import UsageAttemptStatus
-
 from ragtime.core._accounting_shared import build_where_clause_for_since, format_where_sql
 from ragtime.core.database import get_db
 from ragtime.core.datetimes import utc_now
 from ragtime.core.logging import get_logger
 from ragtime.core.model_limits import normalize_provider_name
 from ragtime.core.tokenization import count_tokens
+from ragtime.desktop_db_types import UsageAttemptStatus
 
 logger = get_logger(__name__)
 

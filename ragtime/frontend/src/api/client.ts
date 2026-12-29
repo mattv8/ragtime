@@ -273,6 +273,7 @@ import {
   type AuthPurpose,
   type RequestAuthContext,
 } from '@/auth/sessionLifecycle';
+import { desktopFetch, isDesktop, isDesktopDeliveryUnconfirmed } from './desktopTransport';
 
 import type {
   AuthProviderConfig,
@@ -510,6 +511,11 @@ export async function apiFetch(
   purpose: AuthPurpose = 'session',
 ): Promise<Response> {
   const context = sessionLifecycle.capture(purpose);
+  if (isDesktop()) {
+    const response = await desktopFetch(url, options);
+    responseContexts.set(response, context);
+    return response;
+  }
   const headers = new Headers(options.headers ?? undefined);
   if (typeof window !== 'undefined' && window.location.origin) {
     headers.set('X-Ragtime-Browser-Origin', window.location.origin);
@@ -559,7 +565,10 @@ function requestRevalidationAfterChallenge401(response: Response): void {
 
 async function handleResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
+    const data = await response.json().catch((error) => {
+      if (isDesktopDeliveryUnconfirmed(error)) throw error;
+      return {};
+    });
     throw new ApiError(
       data.detail || `Request failed with status ${response.status}`,
       response.status,

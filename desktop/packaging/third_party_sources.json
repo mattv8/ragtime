@@ -1,0 +1,3545 @@
+{
+  "components": [
+    {
+      "name": "certifi",
+      "version": "2026.11.20",
+      "licence": "MPL-2.0",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "files": [
+        {
+          "url": "https://files.pythonhosted.org/packages/51/33/4cd27639502f010084bcef7a2036391dd637439901341ce1a530f36f6e51/certifi-2026.11.20.tar.gz",
+          "sha256": "af1cb240a8133f105aa52684a3a3258339d7f2fd0bd4e2812698ff5cf5588c4e"
+        }
+      ]
+    },
+    {
+      "name": "chardet",
+      "version": "5.2.0",
+      "licence": "LGPL-2.1-or-later",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "files": [
+        {
+          "url": "https://files.pythonhosted.org/packages/f3/0d/f7b6ab21ec75897ed80c17d79b15951a719226b9fababf1e40ea74d69079/chardet-5.2.0.tar.gz",
+          "sha256": "1b3b6ff479a8c414bc3fa2c0852995695c4a026dcd6d0633b2dd092ca39c1cf7"
+        }
+      ]
+    },
+    {
+      "name": "colored",
+      "version": "2.0.4",
+      "licence": "MPL-2.0",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "note": "Linked into the Prisma schema engine, commit 393aa359c9ad4a4bb28630fb5613f9c281cde053 of github.com/prisma/prisma-engines.",
+      "files": [
+        {
+          "url": "https://static.crates.io/crates/colored/colored-2.0.4.crate",
+          "sha256": "2674ec482fbc38012cf31e6c42ba0177b431a0cb6f15fe40efa5aab1bda516f6"
+        }
+      ]
+    },
+    {
+      "name": "eigen",
+      "version": "3.4-1d8b82b0740839c0de7f1242a3585e3390ff5f33",
+      "licence": "MPL-2.0",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "note": "Compiled into onnxruntime 1.28.0. portfile.cmake is the build recipe and applies no patches.",
+      "files": [
+        {
+          "url": "https://github.com/eigen-mirror/eigen/archive/1d8b82b0740839c0de7f1242a3585e3390ff5f33/eigen-1d8b82b0740839c0de7f1242a3585e3390ff5f33.zip",
+          "sha256": "6a60d76351f97132669daeeb721d6bf14b008101883ad2d687a3201c5c461eb0"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.28.0/cmake/vcpkg-ports/eigen3/portfile.cmake",
+          "sha256": "fb2304afbb8f71650c255926732de8aa6f55f7dba9abcf3a318b741f794fd402"
+        }
+      ]
+    },
+    {
+      "name": "freetds",
+      "version": "1.6.7",
+      "licence": "LGPL-2.0-or-later",
+      "targets": [
+        "linux-x64",
+        "macos-arm64"
+      ],
+      "note": "Linked into pymssql 2.5.0. Build it with dev/build.py from the pymssql folder.",
+      "files": [
+        {
+          "url": "https://www.freetds.org/files/stable/freetds-1.6.7.tar.gz",
+          "sha256": "bff196766bcc5943722df7b0df0b1652b79285b5bdf586548f3999578dc2afd2"
+        }
+      ]
+    },
+    {
+      "name": "freetds",
+      "version": "1.6.7",
+      "licence": "LGPL-2.0-or-later",
+      "targets": [
+        "windows-x64"
+      ],
+      "note": "Linked into pymssql 2.5.0 with the permissively licensed win-iconv and OpenSSL, which are included for relinking. Versions come from the pymssql build recipe. Build it with dev/build.py from the pymssql folder.",
+      "files": [
+        {
+          "url": "https://www.freetds.org/files/stable/freetds-1.6.7.tar.gz",
+          "sha256": "bff196766bcc5943722df7b0df0b1652b79285b5bdf586548f3999578dc2afd2"
+        },
+        {
+          "url": "https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz",
+          "sha256": "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
+        },
+        {
+          "url": "https://codeload.github.com/win-iconv/win-iconv/zip/v0.0.8",
+          "filename": "win-iconv-0.0.8.zip",
+          "sha256": "2c29910a86470b4695885e78390f960e586f524a89fe2fc5f2f5e257e690c328"
+        }
+      ]
+    },
+    {
+      "name": "keyutils",
+      "version": "1.5.10-9.el8",
+      "licence": "LGPL-2.0-or-later",
+      "targets": [
+        "linux-x64"
+      ],
+      "note": "AlmaLinux 8 source of libkeyutils in the pymssql wheel.",
+      "files": [
+        {
+          "url": "https://vault.almalinux.org/8.10/BaseOS/Source/Packages/keyutils-1.5.10-9.el8.src.rpm",
+          "sha256": "13fec652f642858757755b64195189abef7c0ff8025e9807ddba467e4ad8fbb6"
+        }
+      ]
+    },
+    {
+      "name": "keyutils",
+      "version": "1.5.8-3.el7",
+      "licence": "LGPL-2.0-or-later",
+      "targets": [
+        "linux-x64"
+      ],
+      "note": "CentOS 7 source of libkeyutils in the psycopg-binary and psycopg2-binary wheels.",
+      "files": [
+        {
+          "url": "https://vault.centos.org/7.9.2009/os/Source/SPackages/keyutils-1.5.8-3.el7.src.rpm",
+          "sha256": "eff16e16f707fd28436afe4cf7b7c2e34b9f827e7f6beacf3c6eecbf74e9f850"
+        }
+      ]
+    },
+    {
+      "name": "ldap3",
+      "version": "2.9.1",
+      "licence": "LGPL-3.0-or-later",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "files": [
+        {
+          "url": "https://files.pythonhosted.org/packages/43/ac/96bd5464e3edbc61595d0d69989f5d9969ae411866427b2500a8e5b812c0/ldap3-2.9.1.tar.gz",
+          "sha256": "f3e7fc4718e3f09dda568b57100095e0ce58633bcabbed8667ce3f8fbaa4229f"
+        }
+      ]
+    },
+    {
+      "name": "libfuse",
+      "version": "3.15.0",
+      "licence": "LGPL-2.1-only",
+      "targets": [
+        "linux-x64"
+      ],
+      "note": "Linked into the AppImage runtime with the permissively licensed squashfuse, which is included for relinking. scripts/common/install-dependencies.sh in the type2-runtime archive applies patches/libfuse/mount.c.diff and builds both.",
+      "files": [
+        {
+          "url": "https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz",
+          "sha256": "70589cfd5e1cff7ccd6ac91c86c01be340b227285c5e200baa284e401eea2ca0"
+        },
+        {
+          "url": "https://codeload.github.com/AppImage/type2-runtime/tar.gz/fedfad51acc2860b2916a1eef32ba4a500ff31ef",
+          "filename": "type2-runtime-fedfad51acc2860b2916a1eef32ba4a500ff31ef.tar.gz",
+          "sha256": "e27ea3c837e9c660e1a9a2993b673ae93bbb53077330efba8654031e302d4e8e"
+        },
+        {
+          "url": "https://github.com/vasi/squashfuse/archive/0.5.2.tar.gz",
+          "filename": "squashfuse-0.5.2.tar.gz",
+          "sha256": "db0238c5981dabbd80ee09ae15387f390091668ca060a7bc38047912491443d3"
+        }
+      ]
+    },
+    {
+      "name": "libiconv",
+      "version": "1.17.1",
+      "licence": "LGPL-2.1-or-later",
+      "targets": [
+        "windows-x64"
+      ],
+      "note": "Linked into lxml 5.4.0 with the permissively licensed libxml2, libxslt and zlib, which are included for relinking. Versions come from the lxml build recipe, release 2025.04.05 of libxml2-win-binaries: apply libiconv.patch, then run build.ps1.",
+      "files": [
+        {
+          "url": "https://codeload.github.com/lxml/libxml2-win-binaries/tar.gz/d913a79f91ce9ed35873fa55077baa6721d6408a",
+          "filename": "libxml2-win-binaries-d913a79f91ce9ed35873fa55077baa6721d6408a.tar.gz",
+          "sha256": "1b63b99152a9f6272014105e17de62497ab39bc61d26f8eca80bfcc2022317ed"
+        },
+        {
+          "url": "https://codeload.github.com/winlibs/libiconv/tar.gz/880a1fa8b5581e37e136a7b051947d3ea39097b6",
+          "filename": "libiconv-880a1fa8b5581e37e136a7b051947d3ea39097b6.tar.gz",
+          "sha256": "89dd45d7f074ddae04dcd25cc4ceace3432c04b72dc36a6508854aac713f3eb6"
+        },
+        {
+          "url": "https://codeload.github.com/winlibs/libxml2/tar.gz/9d2d6660071811cee54d919a48c014658b9d6630",
+          "filename": "libxml2-9d2d6660071811cee54d919a48c014658b9d6630.tar.gz",
+          "sha256": "ff2e85b1ecfd7049dd0584e749907b53e9ba1c12b7391c134c9c4acfa3c267a2"
+        },
+        {
+          "url": "https://codeload.github.com/winlibs/libxslt/tar.gz/dc7d30c54607401ef435b80d274337b54fa6cf58",
+          "filename": "libxslt-dc7d30c54607401ef435b80d274337b54fa6cf58.tar.gz",
+          "sha256": "f5c4fe671892b54ae4efaa15e204dbdd601cc56e5353aad6269e0c5ef07401cf"
+        },
+        {
+          "url": "https://codeload.github.com/winlibs/zlib/tar.gz/65dd21280c3ad7205c99644a8f8c97c7703564f0",
+          "filename": "zlib-65dd21280c3ad7205c99644a8f8c97c7703564f0.tar.gz",
+          "sha256": "6ad7e6b5b3384a57fce5e41432a60c109e55241c2dba989b5ef78af4b2949783"
+        },
+        {
+          "url": "https://files.pythonhosted.org/packages/76/3d/14e82fc7c8fb1b7761f7e748fd47e2ec8276d137b6acfe5a4bb73853e08f/lxml-5.4.0.tar.gz",
+          "sha256": "d12832e1dbea4be280b22fd0ea7c9b87f0d8fc51ba06e92dc62d52f804f78ebd"
+        }
+      ]
+    },
+    {
+      "name": "libiconv",
+      "version": "1.18",
+      "licence": "LGPL-2.1-or-later",
+      "targets": [
+        "linux-x64",
+        "macos-arm64"
+      ],
+      "note": "Linked into lxml 5.4.0 with the permissively licensed libxml2, libxslt and zlib, which are included for relinking. buildlibxml.py in the lxml archive builds them.",
+      "files": [
+        {
+          "url": "https://ftp.gnu.org/pub/gnu/libiconv/libiconv-1.18.tar.gz",
+          "sha256": "3b08f5f4f9b4eb82f151a7040bfd6fe6c6fb922efe4b1659c66ea933276965e8"
+        },
+        {
+          "url": "https://files.pythonhosted.org/packages/76/3d/14e82fc7c8fb1b7761f7e748fd47e2ec8276d137b6acfe5a4bb73853e08f/lxml-5.4.0.tar.gz",
+          "sha256": "d12832e1dbea4be280b22fd0ea7c9b87f0d8fc51ba06e92dc62d52f804f78ebd"
+        },
+        {
+          "url": "https://download.gnome.org/sources/libxml2/2.13/libxml2-2.13.8.tar.xz",
+          "sha256": "277294cb33119ab71b2bc81f2f445e9bc9435b893ad15bb2cd2b0e859a0ee84a"
+        },
+        {
+          "url": "https://download.gnome.org/sources/libxslt/1.1/libxslt-1.1.43.tar.xz",
+          "sha256": "5a3d6b383ca5afc235b171118e90f5ff6aa27e9fea3303065231a6d403f0183a"
+        },
+        {
+          "url": "https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz",
+          "sha256": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23"
+        }
+      ]
+    },
+    {
+      "name": "libiconv",
+      "version": "1.19",
+      "licence": "LGPL-2.1-or-later",
+      "targets": [
+        "windows-x64"
+      ],
+      "note": "Source of iconv-2.dll and charset-1.dll in the PostgreSQL folder, with the vcpkg port that builds them. The port revision comes from the publisher's build date.",
+      "files": [
+        {
+          "url": "https://ftp.gnu.org/pub/gnu/libiconv/libiconv-1.19.tar.gz",
+          "sha256": "88dd96a8c0464eca144fc791ae60cd31cd8ee78321e67397e25fc095c4a19aa6"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/microsoft/vcpkg/d208d23cd962bdc2a61cc44f3cc64ed671ddc8bd/ports/libiconv/0002-Config-for-MSVC.patch",
+          "sha256": "f0efb5af1ca500aab48a6463cef3b2f30eb9c8c91dc7392ee8932473044ff779"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/microsoft/vcpkg/d208d23cd962bdc2a61cc44f3cc64ed671ddc8bd/ports/libiconv/0003-Add-export.patch",
+          "sha256": "e920b915952a0fb574a10538ac117e2d668465ea5353586296a923cb3319159d"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/microsoft/vcpkg/d208d23cd962bdc2a61cc44f3cc64ed671ddc8bd/ports/libiconv/0004-ModuleFileName.patch",
+          "sha256": "514a0cd2ce138fb2c6d927d3f41d24c13c37023fcd88ce63dbf5760a6b9813b7"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/microsoft/vcpkg/d208d23cd962bdc2a61cc44f3cc64ed671ddc8bd/ports/libiconv/portfile.cmake",
+          "sha256": "4fd50416fde07190457694efad72120512f24393f818c42fe637eb7cf20d75d2"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/microsoft/vcpkg/d208d23cd962bdc2a61cc44f3cc64ed671ddc8bd/ports/libiconv/usage",
+          "sha256": "c75a4a6af0728c7556596fe2e56529ba36ea03555ffa5d0252ee41eba1ac5702"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/microsoft/vcpkg/d208d23cd962bdc2a61cc44f3cc64ed671ddc8bd/ports/libiconv/vcpkg-cmake-wrapper.cmake",
+          "sha256": "ec99fa609072dbf97b942229bf93ae8743dfd714eee1a0a449a05afa0521743b"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/microsoft/vcpkg/d208d23cd962bdc2a61cc44f3cc64ed671ddc8bd/ports/libiconv/vcpkg.json",
+          "sha256": "7661ca984d0f4bd8c740ed0834589c107b2a391e0e50c9c1ff78d37662df7b2f"
+        }
+      ]
+    },
+    {
+      "name": "libxcrypt",
+      "version": "4.5.2",
+      "licence": "LGPL-2.1-or-later",
+      "targets": [
+        "linux-x64"
+      ],
+      "note": "Source of libcrypt in the psycopg-binary and psycopg2-binary wheels. docker/build_scripts/install-libxcrypt.sh in the manylinux archive builds it.",
+      "files": [
+        {
+          "url": "https://github.com/besser82/libxcrypt/releases/download/v4.5.2/libxcrypt-4.5.2.tar.xz",
+          "sha256": "71513a31c01a428bccd5367a32fd95f115d6dac50fb5b60c779d5c7942aec071"
+        },
+        {
+          "url": "https://codeload.github.com/pypa/manylinux/tar.gz/56f2155efd8e4d20239acc8d31b6ad0249125403",
+          "filename": "manylinux-56f2155efd8e4d20239acc8d31b6ad0249125403.tar.gz",
+          "sha256": "0397762e6b76e7d086c9883aa2b9a462bf78de7c51dd1e798727121a36ef3356"
+        }
+      ]
+    },
+    {
+      "name": "meteorjson",
+      "version": "3.13.0",
+      "licence": "MPL-2.0 AND (Apache-2.0 OR MIT)",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "files": [
+        {
+          "url": "https://files.pythonhosted.org/packages/6b/5f/a1672c32245cba237bbd77c2fafbb07ca50fd5330c1268c694259ddbc947/meteorjson-3.13.0.tar.gz",
+          "sha256": "0e88f4df859e88580cda521e9c84a22260f35cddd94fe9be91b2938e6ba35cdd"
+        }
+      ]
+    },
+    {
+      "name": "NSIS",
+      "version": "3.13",
+      "licence": "Zlib AND bzip2-1.0.6 AND CPL-1.0",
+      "targets": [
+        "windows-x64"
+      ],
+      "note": "The Windows setup program. Its LZMA module is under the Common Public License 1.0, which asks us to say where the source is: it is this archive, also at https://nsis.sourceforge.io. SCons builds it; see INSTALL in the archive.",
+      "files": [
+        {
+          "url": "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13-src.tar.bz2",
+          "sha256": "a8ffe024602d46b6d766f9e1ce30c324ad2a24daeacd3efc2642d436a0c157ac"
+        }
+      ]
+    },
+    {
+      "name": "occt-import-js",
+      "version": "0.0.22",
+      "licence": "LGPL-2.1-only; bundled Open CASCADE Technology: LGPL-2.1-only WITH OCCT-exception-1.0",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "note": "Shipped as occt-import-js.js, occt-import-js-worker.js and occt-import-js.wasm. To rebuild: unpack the occt-import-js archive, unpack the OCCT archive into its empty occt folder, then follow tools/setup_emscripten_win.bat (Emscripten 3.1.58, MinGW 7.1.0) and tools/build_wasm_win_dist.bat on Windows. The steps at the top of this file say where to copy the result.",
+      "files": [
+        {
+          "url": "https://codeload.github.com/kovacsv/occt-import-js/tar.gz/cdc60c8245d875d134f4fea860dfc3276ef124f7",
+          "filename": "occt-import-js-cdc60c8245d875d134f4fea860dfc3276ef124f7.tar.gz",
+          "sha256": "f0935d0b075435b645a3e4c69eae96298bf305b7a54428af3678c513f60f0e06"
+        },
+        {
+          "url": "https://codeload.github.com/Open-Cascade-SAS/OCCT/tar.gz/185d29b92f6764ffa9fc195b7dbe7bba3c4ac855",
+          "filename": "OCCT-185d29b92f6764ffa9fc195b7dbe7bba3c4ac855.tar.gz",
+          "sha256": "dba3ab05ce312d100bb7e8f8c00873e38919fb80c01ecb7ada61f4edff921fd5"
+        }
+      ]
+    },
+    {
+      "name": "option-ext",
+      "version": "0.2.0",
+      "licence": "MPL-2.0",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "note": "Linked into the Ragtime desktop shell.",
+      "files": [
+        {
+          "url": "https://static.crates.io/crates/option-ext/option-ext-0.2.0.crate",
+          "sha256": "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
+        }
+      ]
+    },
+    {
+      "name": "paramiko",
+      "version": "3.5.1",
+      "licence": "LGPL-2.1-or-later",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "files": [
+        {
+          "url": "https://files.pythonhosted.org/packages/7d/15/ad6ce226e8138315f2451c2aeea985bf35ee910afb477bae7477dc3a8f3b/paramiko-3.5.1.tar.gz",
+          "sha256": "b2c665bc45b2b215bd7d7f039901b14b067da00f3a11e6640995fd58f2664822"
+        }
+      ]
+    },
+    {
+      "name": "priority-queue",
+      "version": "1.3.2",
+      "licence": "LGPL-3.0 OR MPL-2.0",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "note": "Linked into the Prisma schema engine, commit 393aa359c9ad4a4bb28630fb5613f9c281cde053 of github.com/prisma/prisma-engines.",
+      "files": [
+        {
+          "url": "https://static.crates.io/crates/priority-queue/priority-queue-1.3.2.crate",
+          "sha256": "fff39edfcaec0d64e8d0da38564fad195d2d51b680940295fcc307366e101e61"
+        }
+      ]
+    },
+    {
+      "name": "psycopg",
+      "version": "3.3.11",
+      "licence": "LGPL-3.0-only",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "files": [
+        {
+          "url": "https://files.pythonhosted.org/packages/dd/4d/f5955b4ab84f3625b65c54748def895646da82b5c98a89c59680401245c0/psycopg-3.3.11.tar.gz",
+          "sha256": "4def5804265c295cf4ceb25687864f9e1dcb10960d2aa3696f00976e8c4583c4"
+        }
+      ]
+    },
+    {
+      "name": "psycopg-binary",
+      "version": "3.3.11",
+      "licence": "LGPL-3.0-only",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "note": "Release 3.3.11 of the repository. PyPI has no source archive for this package. tools/ci and .github/workflows/packages-bin.yml build the wheels.",
+      "files": [
+        {
+          "url": "https://codeload.github.com/psycopg/psycopg/tar.gz/96b0d4b07a059950d5ee211225c8847b3fe62c3a",
+          "filename": "psycopg-96b0d4b07a059950d5ee211225c8847b3fe62c3a.tar.gz",
+          "sha256": "c5609c71a225d40cdbe8af632b5c1fef508b1ec98fafb7f1d795dcf8daa9e966"
+        }
+      ]
+    },
+    {
+      "name": "psycopg-pool",
+      "version": "3.3.4",
+      "licence": "LGPL-3.0-only",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "files": [
+        {
+          "url": "https://files.pythonhosted.org/packages/ec/f4/bc762708d6dafd1038b15bd4c933cfa4ed9074af3fae9c79991db4858856/psycopg_pool-3.3.4.tar.gz",
+          "sha256": "ef1db57fb80c10f7a9bd378fc076a528daf16c1bc6175ca2dedf938ccf05b01f"
+        }
+      ]
+    },
+    {
+      "name": "psycopg2-binary",
+      "version": "2.9.13",
+      "licence": "LGPL-3.0-or-later WITH openssl-exception",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "note": "The repository archive adds the wheel build recipe in scripts/build and .github/workflows/packages.yml.",
+      "files": [
+        {
+          "url": "https://files.pythonhosted.org/packages/ed/76/7b4383014be0fcc6c1c0e24292845a14e1672cf17fca62ca0a2bd5f4563d/psycopg2_binary-2.9.13.tar.gz",
+          "sha256": "e324ecf60f952d21dd11413b8bbed0951bbd99579a06fd06f28bfc37737cd373"
+        },
+        {
+          "url": "https://codeload.github.com/psycopg/psycopg2/tar.gz/f650e7afed0c94f596594e8328a0c7fa65a9d0e5",
+          "filename": "psycopg2-f650e7afed0c94f596594e8328a0c7fa65a9d0e5.tar.gz",
+          "sha256": "654cecb48a21d707543f946283a3e5da21ed46e95c942b930a41d2461b74296e"
+        }
+      ]
+    },
+    {
+      "name": "pymssql",
+      "version": "2.5.0",
+      "licence": "LGPL-2.1-or-later",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "note": "dev/build.py and .github/workflows build the wheels.",
+      "files": [
+        {
+          "url": "https://files.pythonhosted.org/packages/a9/cb/24cb0e38ec6a63646fefa8aee3dc8efc85cb6a3fa2db4469d0606ec1e08e/pymssql-2.5.0.tar.gz",
+          "sha256": "5dfb35407bc9626b42b0e709d0d8c086a57bff3144723fefa4fa75902ba259fa"
+        },
+        {
+          "url": "https://codeload.github.com/pymssql/pymssql/tar.gz/10ea9faabf810797c0919e4edbdae4478c741b44",
+          "filename": "pymssql-10ea9faabf810797c0919e4edbdae4478c741b44.tar.gz",
+          "sha256": "ae5de01f35a47757e4722abddd9ed33b5e47ed8aa5b8258bfdff045fa7eda1c1"
+        }
+      ]
+    },
+    {
+      "name": "tqdm",
+      "version": "4.70.2",
+      "licence": "MPL-2.0 AND MIT",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "files": [
+        {
+          "url": "https://files.pythonhosted.org/packages/68/5d/76f17d96e65e5f163a14e16be5e52e6b86aab549c9fd36a016e731256081/tqdm-4.70.2.tar.gz",
+          "sha256": "ade66c02b42aad5b97ae4ac56d6a3811e1bba404be081ae325e95d510f39079c"
+        }
+      ]
+    },
+    {
+      "name": "webpki-roots",
+      "version": "0.25.3",
+      "licence": "MPL-2.0",
+      "targets": [
+        "linux-x64",
+        "macos-arm64",
+        "windows-x64"
+      ],
+      "note": "Linked into the Prisma schema engine, commit 393aa359c9ad4a4bb28630fb5613f9c281cde053 of github.com/prisma/prisma-engines.",
+      "files": [
+        {
+          "url": "https://static.crates.io/crates/webpki-roots/webpki-roots-0.25.3.crate",
+          "sha256": "1778a42e8b3b90bff8d0f5032bf22250792889a5cdc752aa0020c84abe3aaf10"
+        }
+      ]
+    }
+  ],
+  "debian": {
+    "snapshot": "20261220T000000Z",
+    "application": [
+      "AppRun.wrapped",
+      "usr/bin/ragtime-desktop",
+      "usr/share/glib-2.0/schemas/gschemas.compiled"
+    ],
+    "system_libraries": [
+      "libblkid.so.1",
+      "ld-linux-x86-64.so.2",
+      "libEGL.so.1",
+      "libGL.so.1",
+      "libX11-xcb.so.1",
+      "libX11.so.6",
+      "libasound.so.2",
+      "libc.so.6",
+      "libcom_err.so.2",
+      "libdl.so.2",
+      "libdrm.so.2",
+      "libexpat.so.1",
+      "libfontconfig.so.1",
+      "libfreetype.so.6",
+      "libfribidi.so.0",
+      "libgbm.so.1",
+      "libgcc_s.so.1",
+      "libgmp.so.10",
+      "libgpg-error.so.0",
+      "libharfbuzz.so.0",
+      "libidn2.so.0",
+      "libm.so.6",
+      "libmount.so.1",
+      "libpthread.so.0",
+      "libresolv.so.2",
+      "libstdc++.so.6",
+      "libwayland-client.so.0",
+      "libxcb.so.1",
+      "libz.so.1"
+    ],
+    "trimmed": {
+      "seeds": [
+        "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-tiff.so",
+        "usr/lib/gio/modules/libgiolibproxy.so",
+        "usr/lib/libblkid.so.1",
+        "usr/lib/libidn2.so.0",
+        "usr/lib/libmount.so.1"
+      ],
+      "files": [
+        "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-tiff.so",
+        "usr/lib/gio/modules/libgiolibproxy.so",
+        "usr/lib/libLerc.so.4",
+        "usr/lib/libblkid.so.1",
+        "usr/lib/libdeflate.so.0",
+        "usr/lib/libidn2.so.0",
+        "usr/lib/libjbig.so.0",
+        "usr/lib/libmount.so.1",
+        "usr/lib/libpixbufloader-tiff.so",
+        "usr/lib/libproxy.so.1",
+        "usr/lib/libtiff.so.6"
+      ],
+      "packages": [
+        "libblkid1",
+        "libdeflate0",
+        "libidn2-0",
+        "libjbig0",
+        "liblerc4",
+        "libmount1",
+        "libproxy1v5",
+        "libtiff6"
+      ],
+      "schemas": [
+        "org.gnome.crypto.cache.gschema.xml"
+      ]
+    },
+    "packages": {
+      "dconf-gsettings-backend": {
+        "version": "0.40.0-4",
+        "source": "dconf",
+        "files": [
+          "usr/lib/gio/modules/libdconfsettings.so"
+        ]
+      },
+      "gcr": {
+        "version": "3.41.1-1+b1",
+        "source": "gcr",
+        "files": [
+          "usr/share/glib-2.0/schemas/org.gnome.crypto.pgp.gschema.xml"
+        ]
+      },
+      "glib-networking": {
+        "version": "2.74.0-4",
+        "source": "glib-networking",
+        "files": [
+          "usr/lib/gio/modules/libgiognomeproxy.so",
+          "usr/lib/gio/modules/libgiognutls.so"
+        ]
+      },
+      "gsettings-desktop-schemas": {
+        "version": "43.0-1",
+        "source": "gsettings-desktop-schemas",
+        "files": [
+          "usr/share/glib-2.0/schemas/10_gsettings-desktop-schemas.gschema.override",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.a11y.applications.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.a11y.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.a11y.interface.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.a11y.keyboard.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.a11y.magnifier.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.a11y.mouse.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.app-folders.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.background.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.calendar.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.datetime.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.default-applications.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.enums.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.input-sources.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.interface.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.lockdown.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.media-handling.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.notifications.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.peripherals.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.privacy.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.screensaver.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.search-providers.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.session.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.sound.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.thumbnail-cache.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.thumbnailers.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.wm.keybindings.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.desktop.wm.preferences.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.system.locale.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.system.location.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gnome.system.proxy.gschema.xml"
+        ]
+      },
+      "libabsl20220623": {
+        "version": "20220623.1-1+deb12u2",
+        "source": "abseil",
+        "files": [
+          "usr/lib/libabsl_base.so.20220623",
+          "usr/lib/libabsl_debugging_internal.so.20220623",
+          "usr/lib/libabsl_demangle_internal.so.20220623",
+          "usr/lib/libabsl_graphcycles_internal.so.20220623",
+          "usr/lib/libabsl_int128.so.20220623",
+          "usr/lib/libabsl_malloc_internal.so.20220623",
+          "usr/lib/libabsl_raw_logging_internal.so.20220623",
+          "usr/lib/libabsl_spinlock_wait.so.20220623",
+          "usr/lib/libabsl_stacktrace.so.20220623",
+          "usr/lib/libabsl_strings.so.20220623",
+          "usr/lib/libabsl_strings_internal.so.20220623",
+          "usr/lib/libabsl_symbolize.so.20220623",
+          "usr/lib/libabsl_synchronization.so.20220623",
+          "usr/lib/libabsl_throw_delegate.so.20220623",
+          "usr/lib/libabsl_time.so.20220623",
+          "usr/lib/libabsl_time_zone.so.20220623"
+        ]
+      },
+      "libaom3": {
+        "version": "3.6.0-1+deb12u3",
+        "source": "aom",
+        "files": [
+          "usr/lib/libaom.so.3"
+        ]
+      },
+      "libatk-bridge2.0-0": {
+        "version": "2.46.0-5",
+        "source": "at-spi2-core",
+        "files": [
+          "usr/lib/libatk-bridge-2.0.so.0"
+        ]
+      },
+      "libatk1.0-0": {
+        "version": "2.46.0-5",
+        "source": "at-spi2-core",
+        "files": [
+          "usr/lib/libatk-1.0.so.0"
+        ]
+      },
+      "libatomic1": {
+        "version": "12.2.0-14+deb12u1",
+        "source": "gcc-12",
+        "files": [
+          "usr/lib/libatomic.so.1"
+        ]
+      },
+      "libatspi2.0-0": {
+        "version": "2.46.0-5",
+        "source": "at-spi2-core",
+        "files": [
+          "usr/lib/libatspi.so.0"
+        ]
+      },
+      "libavahi-client3": {
+        "version": "0.8-10+deb12u1",
+        "source": "avahi",
+        "files": [
+          "usr/lib/libavahi-client.so.3"
+        ]
+      },
+      "libavahi-common3": {
+        "version": "0.8-10+deb12u1",
+        "source": "avahi",
+        "files": [
+          "usr/lib/libavahi-common.so.3"
+        ]
+      },
+      "libavif15": {
+        "version": "0.11.1-1+deb12u1",
+        "source": "libavif",
+        "files": [
+          "usr/lib/libavif.so.15"
+        ]
+      },
+      "libbrotli1": {
+        "version": "1.0.9-2+deb12u1",
+        "source": "brotli",
+        "files": [
+          "usr/lib/libbrotlicommon.so.1",
+          "usr/lib/libbrotlidec.so.1"
+        ]
+      },
+      "libbsd0": {
+        "version": "0.11.7-2",
+        "source": "libbsd",
+        "files": [
+          "usr/lib/libbsd.so.0"
+        ]
+      },
+      "libbz2-1.0": {
+        "version": "1.0.8-5+b1",
+        "source": "bzip2",
+        "files": [
+          "usr/lib/libbz2.so.1.0"
+        ]
+      },
+      "libcairo-gobject2": {
+        "version": "1.16.0-7",
+        "source": "cairo",
+        "files": [
+          "usr/lib/libcairo-gobject.so.2"
+        ]
+      },
+      "libcairo2": {
+        "version": "1.16.0-7",
+        "source": "cairo",
+        "files": [
+          "usr/lib/libcairo.so.2"
+        ]
+      },
+      "libcap2": {
+        "version": "1:2.66-4+deb12u3+b1",
+        "source": "libcap2",
+        "files": [
+          "usr/lib/libcap.so.2"
+        ]
+      },
+      "libcolord2": {
+        "version": "1.4.6-2.2",
+        "source": "colord",
+        "files": [
+          "usr/lib/libcolord.so.2"
+        ]
+      },
+      "libcups2": {
+        "version": "2.4.2-3+deb12u11",
+        "source": "cups",
+        "files": [
+          "usr/lib/libcups.so.2"
+        ]
+      },
+      "libdatrie1": {
+        "version": "0.2.13-2+b1",
+        "source": "libdatrie",
+        "files": [
+          "usr/lib/libdatrie.so.1"
+        ]
+      },
+      "libdav1d6": {
+        "version": "1.0.0-2+deb12u1",
+        "source": "dav1d",
+        "files": [
+          "usr/lib/libdav1d.so.6"
+        ]
+      },
+      "libdbus-1-3": {
+        "version": "1.14.10-1~deb12u2",
+        "source": "dbus",
+        "files": [
+          "usr/lib/libdbus-1.so.3"
+        ]
+      },
+      "libdw1": {
+        "version": "0.188-2.1",
+        "source": "elfutils",
+        "files": [
+          "usr/lib/libdw.so.1"
+        ]
+      },
+      "libelf1": {
+        "version": "0.188-2.1",
+        "source": "elfutils",
+        "files": [
+          "usr/lib/libelf.so.1"
+        ]
+      },
+      "libenchant-2-2": {
+        "version": "2.3.3-2",
+        "source": "enchant-2",
+        "files": [
+          "usr/lib/libenchant-2.so.2"
+        ]
+      },
+      "libepoxy0": {
+        "version": "1.5.10-1",
+        "source": "libepoxy",
+        "files": [
+          "usr/lib/libepoxy.so.0"
+        ]
+      },
+      "libevdev2": {
+        "version": "1.13.0+dfsg-1",
+        "source": "libevdev",
+        "files": [
+          "usr/lib/libevdev.so.2"
+        ]
+      },
+      "libffi8": {
+        "version": "3.4.4-1",
+        "source": "libffi",
+        "files": [
+          "usr/lib/libffi.so.8"
+        ]
+      },
+      "libflite1": {
+        "version": "2.2-5",
+        "source": "flite",
+        "files": [
+          "usr/lib/libflite.so.1",
+          "usr/lib/libflite_cmu_grapheme_lang.so.1",
+          "usr/lib/libflite_cmu_grapheme_lex.so.1",
+          "usr/lib/libflite_cmu_indic_lang.so.1",
+          "usr/lib/libflite_cmu_indic_lex.so.1",
+          "usr/lib/libflite_cmu_time_awb.so.1",
+          "usr/lib/libflite_cmu_us_awb.so.1",
+          "usr/lib/libflite_cmu_us_kal.so.1",
+          "usr/lib/libflite_cmu_us_kal16.so.1",
+          "usr/lib/libflite_cmu_us_rms.so.1",
+          "usr/lib/libflite_cmu_us_slt.so.1",
+          "usr/lib/libflite_cmulex.so.1",
+          "usr/lib/libflite_usenglish.so.1"
+        ]
+      },
+      "libgav1-1": {
+        "version": "0.18.0-1+b1",
+        "source": "libgav1",
+        "files": [
+          "usr/lib/libgav1.so.1"
+        ]
+      },
+      "libgcrypt20": {
+        "version": "1.10.1-3+deb12u1",
+        "source": "libgcrypt20",
+        "files": [
+          "usr/lib/libgcrypt.so.20"
+        ]
+      },
+      "libgdk-pixbuf-2.0-0": {
+        "version": "2.42.10+dfsg-1+deb12u4",
+        "source": "gdk-pixbuf",
+        "files": [
+          "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-ani.so",
+          "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-bmp.so",
+          "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-gif.so",
+          "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-icns.so",
+          "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-ico.so",
+          "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-pnm.so",
+          "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-qtif.so",
+          "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-tga.so",
+          "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-xbm.so",
+          "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-xpm.so",
+          "usr/lib/libgdk_pixbuf-2.0.so.0",
+          "usr/lib/libgdk_pixbuf-2.0.so.0.4200.10"
+        ]
+      },
+      "libgdk-pixbuf-2.0-dev": {
+        "version": "2.42.10+dfsg-1+deb12u4",
+        "source": "gdk-pixbuf",
+        "files": [
+          "usr/lib/libgdk_pixbuf-2.0.so"
+        ]
+      },
+      "libglib2.0-0": {
+        "version": "2.74.6-2+deb12u9",
+        "source": "glib2.0",
+        "files": [
+          "usr/lib/libgio-2.0.so.0",
+          "usr/lib/libgio-2.0.so.0.7400.6",
+          "usr/lib/libglib-2.0.so.0",
+          "usr/lib/libgmodule-2.0.so.0",
+          "usr/lib/libgobject-2.0.so.0",
+          "usr/lib/libgobject-2.0.so.0.7400.6"
+        ]
+      },
+      "libglib2.0-dev": {
+        "version": "2.74.6-2+deb12u9",
+        "source": "glib2.0",
+        "files": [
+          "usr/lib/libgio-2.0.so",
+          "usr/lib/libgobject-2.0.so",
+          "usr/share/glib-2.0/schemas/gschema.dtd"
+        ]
+      },
+      "libgnutls30": {
+        "version": "3.7.9-2+deb12u7",
+        "source": "gnutls28",
+        "files": [
+          "usr/lib/libgnutls.so.30"
+        ]
+      },
+      "libgraphite2-3": {
+        "version": "1.3.14-1+deb12u1",
+        "source": "graphite2",
+        "files": [
+          "usr/lib/libgraphite2.so.3"
+        ]
+      },
+      "libgssapi-krb5-2": {
+        "version": "1.20.1-2+deb12u5",
+        "source": "krb5",
+        "files": [
+          "usr/lib/libgssapi_krb5.so.2"
+        ]
+      },
+      "libgstreamer-gl1.0-0": {
+        "version": "1.22.0-3+deb12u7",
+        "source": "gst-plugins-base1.0",
+        "files": [
+          "usr/lib/libgstgl-1.0.so.0"
+        ]
+      },
+      "libgstreamer-plugins-base1.0-0": {
+        "version": "1.22.0-3+deb12u7",
+        "source": "gst-plugins-base1.0",
+        "files": [
+          "usr/lib/libgstallocators-1.0.so.0",
+          "usr/lib/libgstapp-1.0.so.0",
+          "usr/lib/libgstaudio-1.0.so.0",
+          "usr/lib/libgstfft-1.0.so.0",
+          "usr/lib/libgstpbutils-1.0.so.0",
+          "usr/lib/libgsttag-1.0.so.0",
+          "usr/lib/libgstvideo-1.0.so.0"
+        ]
+      },
+      "libgstreamer1.0-0": {
+        "version": "1.22.0-2+deb12u1",
+        "source": "gstreamer1.0",
+        "files": [
+          "usr/lib/libgstbase-1.0.so.0",
+          "usr/lib/libgstreamer-1.0.so.0"
+        ]
+      },
+      "libgtk-3-0": {
+        "version": "3.24.38-2~deb12u3",
+        "source": "gtk+3.0",
+        "files": [
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-am-et.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-broadway.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-cedilla.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-cyrillic-translit.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-inuktitut.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-ipa.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-multipress.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-thai.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-ti-er.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-ti-et.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-viqr.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-wayland.so",
+          "usr/lib/gtk-3.0/3.0.0/immodules/im-xim.so",
+          "usr/lib/gtk-3.0/3.0.0/printbackends/libprintbackend-cups.so",
+          "usr/lib/gtk-3.0/3.0.0/printbackends/libprintbackend-file.so",
+          "usr/lib/libgdk-3.so.0",
+          "usr/lib/libgtk-3.so.0"
+        ]
+      },
+      "libgtk-3-common": {
+        "version": "3.24.38-2~deb12u3",
+        "source": "gtk+3.0",
+        "files": [
+          "usr/share/glib-2.0/schemas/org.gtk.Settings.ColorChooser.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gtk.Settings.Debug.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gtk.Settings.EmojiChooser.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gtk.Settings.FileChooser.gschema.xml"
+        ]
+      },
+      "libgtk-4-common": {
+        "version": "4.8.3+ds-2+deb12u1",
+        "source": "gtk4",
+        "files": [
+          "usr/share/glib-2.0/schemas/org.gtk.gtk4.Settings.ColorChooser.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gtk.gtk4.Settings.Debug.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gtk.gtk4.Settings.EmojiChooser.gschema.xml",
+          "usr/share/glib-2.0/schemas/org.gtk.gtk4.Settings.FileChooser.gschema.xml"
+        ]
+      },
+      "libgudev-1.0-0": {
+        "version": "237-2",
+        "source": "libgudev",
+        "files": [
+          "usr/lib/libgudev-1.0.so.0"
+        ]
+      },
+      "libharfbuzz-icu0": {
+        "version": "6.0.0+dfsg-3",
+        "source": "harfbuzz",
+        "files": [
+          "usr/lib/libharfbuzz-icu.so.0"
+        ]
+      },
+      "libhogweed6": {
+        "version": "3.8.1-2",
+        "source": "nettle",
+        "files": [
+          "usr/lib/libhogweed.so.6"
+        ]
+      },
+      "libhyphen0": {
+        "version": "2.8.8-7",
+        "source": "hyphen",
+        "files": [
+          "usr/lib/libhyphen.so.0"
+        ]
+      },
+      "libicu72": {
+        "version": "72.1-3+deb12u1",
+        "source": "icu",
+        "files": [
+          "usr/lib/libicudata.so.72",
+          "usr/lib/libicui18n.so.72",
+          "usr/lib/libicuuc.so.72"
+        ]
+      },
+      "libjavascriptcoregtk-4.1-0": {
+        "version": "2.50.6-1~deb12u2",
+        "source": "webkit2gtk",
+        "files": [
+          "usr/lib/libjavascriptcoregtk-4.1.so.0"
+        ]
+      },
+      "libjpeg62-turbo": {
+        "version": "1:2.1.5-2",
+        "source": "libjpeg-turbo",
+        "files": [
+          "usr/lib/libjpeg.so.62"
+        ]
+      },
+      "libk5crypto3": {
+        "version": "1.20.1-2+deb12u5",
+        "source": "krb5",
+        "files": [
+          "usr/lib/libk5crypto.so.3"
+        ]
+      },
+      "libkeyutils1": {
+        "version": "1.6.3-2",
+        "source": "keyutils",
+        "files": [
+          "usr/lib/libkeyutils.so.1"
+        ]
+      },
+      "libkrb5-3": {
+        "version": "1.20.1-2+deb12u5",
+        "source": "krb5",
+        "files": [
+          "usr/lib/libkrb5.so.3"
+        ]
+      },
+      "libkrb5support0": {
+        "version": "1.20.1-2+deb12u5",
+        "source": "krb5",
+        "files": [
+          "usr/lib/libkrb5support.so.0"
+        ]
+      },
+      "liblcms2-2": {
+        "version": "2.14-2+deb12u1",
+        "source": "lcms2",
+        "files": [
+          "usr/lib/liblcms2.so.2"
+        ]
+      },
+      "liblz4-1": {
+        "version": "1.9.4-1",
+        "source": "lz4",
+        "files": [
+          "usr/lib/liblz4.so.1"
+        ]
+      },
+      "liblzma5": {
+        "version": "5.4.1-1+deb12u2",
+        "source": "xz-utils",
+        "files": [
+          "usr/lib/liblzma.so.5"
+        ]
+      },
+      "libmanette-0.2-0": {
+        "version": "0.2.6-3+b1",
+        "source": "libmanette",
+        "files": [
+          "usr/lib/libmanette-0.2.so.0"
+        ]
+      },
+      "libmd0": {
+        "version": "1.0.4-2",
+        "source": "libmd",
+        "files": [
+          "usr/lib/libmd.so.0"
+        ]
+      },
+      "libnettle8": {
+        "version": "3.8.1-2",
+        "source": "nettle",
+        "files": [
+          "usr/lib/libnettle.so.8"
+        ]
+      },
+      "libnghttp2-14": {
+        "version": "1.52.0-1+deb12u3",
+        "source": "nghttp2",
+        "files": [
+          "usr/lib/libnghttp2.so.14"
+        ]
+      },
+      "liborc-0.4-0": {
+        "version": "1:0.4.33-2",
+        "source": "orc",
+        "files": [
+          "usr/lib/liborc-0.4.so.0"
+        ]
+      },
+      "libp11-kit0": {
+        "version": "0.24.1-2",
+        "source": "p11-kit",
+        "files": [
+          "usr/lib/libp11-kit.so.0"
+        ]
+      },
+      "libpango-1.0-0": {
+        "version": "1.50.12+ds-1",
+        "source": "pango1.0",
+        "files": [
+          "usr/lib/libpango-1.0.so.0",
+          "usr/lib/libpango-1.0.so.0.5000.12"
+        ]
+      },
+      "libpango1.0-dev": {
+        "version": "1.50.12+ds-1",
+        "source": "pango1.0",
+        "files": [
+          "usr/lib/libpango-1.0.so",
+          "usr/lib/libpangocairo-1.0.so",
+          "usr/lib/libpangoft2-1.0.so"
+        ]
+      },
+      "libpangocairo-1.0-0": {
+        "version": "1.50.12+ds-1",
+        "source": "pango1.0",
+        "files": [
+          "usr/lib/libpangocairo-1.0.so.0",
+          "usr/lib/libpangocairo-1.0.so.0.5000.12"
+        ]
+      },
+      "libpangoft2-1.0-0": {
+        "version": "1.50.12+ds-1",
+        "source": "pango1.0",
+        "files": [
+          "usr/lib/libpangoft2-1.0.so.0",
+          "usr/lib/libpangoft2-1.0.so.0.5000.12"
+        ]
+      },
+      "libpcre2-8-0": {
+        "version": "10.42-1+deb12u2",
+        "source": "pcre2",
+        "files": [
+          "usr/lib/libpcre2-8.so.0"
+        ]
+      },
+      "libpixman-1-0": {
+        "version": "0.42.2-1",
+        "source": "pixman",
+        "files": [
+          "usr/lib/libpixman-1.so.0"
+        ]
+      },
+      "libpng16-16": {
+        "version": "1.6.39-2+deb12u6",
+        "source": "libpng1.6",
+        "files": [
+          "usr/lib/libpng16.so.16"
+        ]
+      },
+      "libpsl5": {
+        "version": "0.21.2-1",
+        "source": "libpsl",
+        "files": [
+          "usr/lib/libpsl.so.5"
+        ]
+      },
+      "librav1e0": {
+        "version": "0.5.1-6",
+        "source": "rust-rav1e",
+        "files": [
+          "usr/lib/librav1e.so.0"
+        ]
+      },
+      "librsvg2-2": {
+        "version": "2.54.7+dfsg-1~deb12u2",
+        "source": "librsvg",
+        "files": [
+          "usr/lib/librsvg-2.so.2",
+          "usr/lib/librsvg-2.so.2.48.0"
+        ]
+      },
+      "librsvg2-common": {
+        "version": "2.54.7+dfsg-1~deb12u2",
+        "source": "librsvg",
+        "files": [
+          "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader-svg.so"
+        ]
+      },
+      "librsvg2-dev": {
+        "version": "2.54.7+dfsg-1~deb12u2",
+        "source": "librsvg",
+        "files": [
+          "usr/lib/librsvg-2.so"
+        ]
+      },
+      "libseccomp2": {
+        "version": "2.5.4-1+deb12u1",
+        "source": "libseccomp",
+        "files": [
+          "usr/lib/libseccomp.so.2"
+        ]
+      },
+      "libsecret-1-0": {
+        "version": "0.20.5-3",
+        "source": "libsecret",
+        "files": [
+          "usr/lib/libsecret-1.so.0"
+        ]
+      },
+      "libselinux1": {
+        "version": "3.4-1+b6",
+        "source": "libselinux",
+        "files": [
+          "usr/lib/libselinux.so.1"
+        ]
+      },
+      "libsoup-3.0-0": {
+        "version": "3.2.3-0+deb12u2",
+        "source": "libsoup3",
+        "files": [
+          "usr/lib/libsoup-3.0.so.0"
+        ]
+      },
+      "libsqlite3-0": {
+        "version": "3.40.1-2+deb12u2",
+        "source": "sqlite3",
+        "files": [
+          "usr/lib/libsqlite3.so.0"
+        ]
+      },
+      "libsvtav1enc1": {
+        "version": "1.4.1+dfsg-1",
+        "source": "svt-av1",
+        "files": [
+          "usr/lib/libSvtAv1Enc.so.1"
+        ]
+      },
+      "libsystemd0": {
+        "version": "252.39-1~deb12u2",
+        "source": "systemd",
+        "files": [
+          "usr/lib/libsystemd.so.0"
+        ]
+      },
+      "libtasn1-6": {
+        "version": "4.19.0-2+deb12u1",
+        "source": "libtasn1-6",
+        "files": [
+          "usr/lib/libtasn1.so.6"
+        ]
+      },
+      "libthai0": {
+        "version": "0.1.29-1",
+        "source": "libthai",
+        "files": [
+          "usr/lib/libthai.so.0"
+        ]
+      },
+      "libudev1": {
+        "version": "252.39-1~deb12u2",
+        "source": "systemd",
+        "files": [
+          "usr/lib/libudev.so.1"
+        ]
+      },
+      "libunistring2": {
+        "version": "1.0-2",
+        "source": "libunistring",
+        "files": [
+          "usr/lib/libunistring.so.2"
+        ]
+      },
+      "libunwind8": {
+        "version": "1.6.2-3",
+        "source": "libunwind",
+        "files": [
+          "usr/lib/libunwind.so.8"
+        ]
+      },
+      "libwayland-cursor0": {
+        "version": "1.21.0-1",
+        "source": "wayland",
+        "files": [
+          "usr/lib/libwayland-cursor.so.0"
+        ]
+      },
+      "libwayland-egl1": {
+        "version": "1.21.0-1",
+        "source": "wayland",
+        "files": [
+          "usr/lib/libwayland-egl.so.1"
+        ]
+      },
+      "libwayland-server0": {
+        "version": "1.21.0-1",
+        "source": "wayland",
+        "files": [
+          "usr/lib/libwayland-server.so.0"
+        ]
+      },
+      "libwebkit2gtk-4.1-0": {
+        "version": "2.50.6-1~deb12u2",
+        "source": "webkit2gtk",
+        "files": [
+          "usr/lib/libwebkit2gtk-4.1.so.0",
+          "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess",
+          "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitWebProcess",
+          "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/injected-bundle/libwebkit2gtkinjectedbundle.so"
+        ]
+      },
+      "libwebp7": {
+        "version": "1.2.4-0.2+deb12u1",
+        "source": "libwebp",
+        "files": [
+          "usr/lib/libwebp.so.7"
+        ]
+      },
+      "libwebpdemux2": {
+        "version": "1.2.4-0.2+deb12u1",
+        "source": "libwebp",
+        "files": [
+          "usr/lib/libwebpdemux.so.2"
+        ]
+      },
+      "libwebpmux3": {
+        "version": "1.2.4-0.2+deb12u1",
+        "source": "libwebp",
+        "files": [
+          "usr/lib/libwebpmux.so.3"
+        ]
+      },
+      "libwoff1": {
+        "version": "1.0.2-2",
+        "source": "woff2",
+        "files": [
+          "usr/lib/libwoff2common.so.1.0.2",
+          "usr/lib/libwoff2dec.so.1.0.2"
+        ]
+      },
+      "libxau6": {
+        "version": "1:1.0.9-1",
+        "source": "libxau",
+        "files": [
+          "usr/lib/libXau.so.6"
+        ]
+      },
+      "libxcb-render0": {
+        "version": "1.15-1",
+        "source": "libxcb",
+        "files": [
+          "usr/lib/libxcb-render.so.0"
+        ]
+      },
+      "libxcb-shm0": {
+        "version": "1.15-1",
+        "source": "libxcb",
+        "files": [
+          "usr/lib/libxcb-shm.so.0"
+        ]
+      },
+      "libxcomposite1": {
+        "version": "1:0.4.5-1",
+        "source": "libxcomposite",
+        "files": [
+          "usr/lib/libXcomposite.so.1"
+        ]
+      },
+      "libxcursor1": {
+        "version": "1:1.2.1-1",
+        "source": "libxcursor",
+        "files": [
+          "usr/lib/libXcursor.so.1"
+        ]
+      },
+      "libxdamage1": {
+        "version": "1:1.1.6-1",
+        "source": "libxdamage",
+        "files": [
+          "usr/lib/libXdamage.so.1"
+        ]
+      },
+      "libxdmcp6": {
+        "version": "1:1.1.2-3",
+        "source": "libxdmcp",
+        "files": [
+          "usr/lib/libXdmcp.so.6"
+        ]
+      },
+      "libxext6": {
+        "version": "2:1.3.4-1+b1",
+        "source": "libxext",
+        "files": [
+          "usr/lib/libXext.so.6"
+        ]
+      },
+      "libxfixes3": {
+        "version": "1:6.0.0-2",
+        "source": "libxfixes",
+        "files": [
+          "usr/lib/libXfixes.so.3"
+        ]
+      },
+      "libxi6": {
+        "version": "2:1.8-1+b1",
+        "source": "libxi",
+        "files": [
+          "usr/lib/libXi.so.6"
+        ]
+      },
+      "libxinerama1": {
+        "version": "2:1.1.4-3",
+        "source": "libxinerama",
+        "files": [
+          "usr/lib/libXinerama.so.1"
+        ]
+      },
+      "libxkbcommon0": {
+        "version": "1.5.0-1",
+        "source": "libxkbcommon",
+        "files": [
+          "usr/lib/libxkbcommon.so.0"
+        ]
+      },
+      "libxml2": {
+        "version": "2.9.14+dfsg-1.3~deb12u6",
+        "source": "libxml2",
+        "files": [
+          "usr/lib/libxml2.so.2"
+        ]
+      },
+      "libxrandr2": {
+        "version": "2:1.5.2-2+b1",
+        "source": "libxrandr",
+        "files": [
+          "usr/lib/libXrandr.so.2"
+        ]
+      },
+      "libxrender1": {
+        "version": "1:0.9.10-1.1",
+        "source": "libxrender",
+        "files": [
+          "usr/lib/libXrender.so.1"
+        ]
+      },
+      "libxslt1.1": {
+        "version": "1.1.35-1+deb12u4",
+        "source": "libxslt",
+        "files": [
+          "usr/lib/libxslt.so.1"
+        ]
+      },
+      "libyuv0": {
+        "version": "0.0~git20230123.b2528b0-1",
+        "source": "libyuv",
+        "files": [
+          "usr/lib/libyuv.so.0"
+        ]
+      },
+      "libzstd1": {
+        "version": "1.5.4+dfsg2-5+deb12u1",
+        "source": "libzstd",
+        "files": [
+          "usr/lib/libzstd.so.1"
+        ]
+      }
+    },
+    "sources": {
+      "abseil": {
+        "version": "20220623.1-1+deb12u2",
+        "licence": "Apache-2.0",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/a/abseil",
+        "files": {
+          "abseil_20220623.1-1+deb12u2.debian.tar.xz": "e08490fc7b6f3beca1925953b0c4fb92df2de5e2a01295e4641e2a3d4e528eeb",
+          "abseil_20220623.1-1+deb12u2.dsc": "ba731eaced569332fa4ce802a7ff2615ae57ac25beaf2d02f634ef908f2e62c2",
+          "abseil_20220623.1.orig.tar.gz": "abfe2897f3a30edaa74bc34365afe3c2a3cd012091a97dc7e008f7016adcd5fe"
+        }
+      },
+      "aom": {
+        "version": "3.6.0-1+deb12u3",
+        "licence": "BSD-2-Clause",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/a/aom",
+        "files": {
+          "aom_3.6.0-1+deb12u3.debian.tar.xz": "79ae3cf9a422308fce165b018866307e4b5592dfe7d34774e4f7ab8899f52011",
+          "aom_3.6.0-1+deb12u3.dsc": "8d11a3b529c65d55f11cf85244e2826d2e249e8dc7f4c484cb13370313a3b235",
+          "aom_3.6.0.orig.tar.gz": "2ba213822cb1528b5558d6727125654e14d1b2d7505bd1fc8afa36c2e9e9f94a"
+        }
+      },
+      "at-spi2-core": {
+        "version": "2.46.0-5",
+        "licence": "LGPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "choice",
+          "terms": "atspi/atspi-gmain.c and .h: AFL-2.1 or GPL-2+. debian/*: GPL-2.",
+          "basis": "AFL-2.1 chosen. The Debian patches change only tests and service files."
+        },
+        "note": "Debian source for AppImage files from: libatk-bridge2.0-0, libatk1.0-0, libatspi2.0-0.",
+        "archive": "debian",
+        "directory": "pool/main/a/at-spi2-core",
+        "files": {
+          "at-spi2-core_2.46.0-5.debian.tar.xz": "7a92050f01349c6dda1ff15f2141959bd618a776b6d43e956f7a51b5a7fd7cb3",
+          "at-spi2-core_2.46.0-5.dsc": "20eb07c845705c27c2ebd0075460ae165e01256a584d7bc623d519c40ee5ebb8",
+          "at-spi2-core_2.46.0.orig.tar.xz": "aa0c86c79f7a8d67bae49a5b7a5ab08430c608cffe6e33bf47a72f41ab03c3d0"
+        }
+      },
+      "avahi": {
+        "version": "0.8-10+deb12u1",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "man/xmltoman.*: GPL-2. common/acx_pthread.m4: GPL with Autoconf exception.",
+          "basis": "Documentation and build files only. Debian's debug symbols list the compiled files of the library; none has GPL-only terms."
+        },
+        "note": "Debian source for AppImage files from: libavahi-client3, libavahi-common3.",
+        "archive": "debian",
+        "directory": "pool/main/a/avahi",
+        "files": {
+          "avahi_0.8-10+deb12u1.debian.tar.xz": "16b564d442c919d9b731a3b04c4d11be8ff5e77e79db9eb692527e5acfb53966",
+          "avahi_0.8-10+deb12u1.dsc": "807cf0a281a0e90207d05cd74dc2c9b5905458f3fe236fbf1bf6d246987dd874",
+          "avahi_0.8.orig.tar.gz": "060309d7a333d38d951bc27598c677af1796934dbd98e1024e7ad8de798fedda"
+        }
+      },
+      "brotli": {
+        "version": "1.0.9-2+deb12u1",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/b/brotli",
+        "files": {
+          "brotli_1.0.9-2+deb12u1.debian.tar.xz": "110534b0960a4d013942f48c5dcdee34d39501fcb40cd24106e160ad233cc8be",
+          "brotli_1.0.9-2+deb12u1.dsc": "942ab3bccf28fa76d2c98a4e4a3a13390ee4484a2250d95a9ca46e6fbe0d6240",
+          "brotli_1.0.9.orig.tar.gz": "f9e8d81d0405ba66d181529af42a3354f838c939095ff99930da6aa9cdf6fe46"
+        }
+      },
+      "bzip2": {
+        "version": "1.0.8-5",
+        "licence": "bzip2-1.0.6",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "debian/*: GPL-2.",
+          "basis": "The Debian patches change the bzip2 programs, documentation and Makefile, not library code."
+        },
+        "archive": "debian",
+        "directory": "pool/main/b/bzip2",
+        "files": {
+          "bzip2_1.0.8-5.debian.tar.bz2": "d68c6eba11d70e14319e24ef1451880a03023b2b75364646adb117086db36039",
+          "bzip2_1.0.8-5.dsc": "ed9c40f4de3f9e064535e15eac1c61a0f606763db98f4579dbc04067b94a8944",
+          "bzip2_1.0.8.orig.tar.gz": "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269"
+        }
+      },
+      "cairo": {
+        "version": "1.16.0-7",
+        "licence": "LGPL-2.1-only OR MPL-1.1",
+        "copyleft": true,
+        "gpl": {
+          "status": "none"
+        },
+        "note": "Debian source for AppImage files from: libcairo-gobject2, libcairo2.",
+        "archive": "debian",
+        "directory": "pool/main/c/cairo",
+        "files": {
+          "cairo_1.16.0-7.debian.tar.xz": "af666a040fd54df96885907d0e9a74883396218a620ae03d173f1a3fee4980ea",
+          "cairo_1.16.0-7.dsc": "96b21b7b9c9ab4ae689b1191830b53d0b3c38e5664105c36a3c39dee6bcf29a4",
+          "cairo_1.16.0.orig.tar.xz": "5e7b29b3f113ef870d1e3ecf8adf21f923396401604bda16d44be45e66052331"
+        }
+      },
+      "colord": {
+        "version": "1.4.6-2.2",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "*: GPL-2+. lib/colord/*: LGPL-2.1+. lib/colorhug/*: GPL-2+.",
+          "basis": "libcolord.so.2 is compiled only from lib/colord, according to Debian's debug symbols."
+        },
+        "note": "Debian source for AppImage files from: libcolord2.",
+        "archive": "debian",
+        "directory": "pool/main/c/colord",
+        "files": {
+          "colord_1.4.6-2.2.debian.tar.xz": "4023d121c796835874d21cbfc3c5b19cacedb8cf8445548b999660e14491dadb",
+          "colord_1.4.6-2.2.dsc": "beb86af256badae34277162660e16bc9532a96b6d86da0ce16fd3aeb054dc04a",
+          "colord_1.4.6.orig.tar.xz": "7407631a27bfe5d1b672e7ae42777001c105d860b7b7392283c8c6300de88e6f",
+          "colord_1.4.6.orig.tar.xz.asc": "abfafd2c6c564fdbd9bda8c3f9271783afa6777ddfcdc335cbe77d48b7d5dee0"
+        }
+      },
+      "cups": {
+        "version": "2.4.2-3+deb12u11",
+        "licence": "Apache-2.0 with the CUPS GPL2/LGPL2 exception",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "*: Apache-2.0-with-GPL2-LGPL2-Exception.",
+          "basis": "The licence is Apache-2.0. Its exception adds permission to combine CUPS with GPL-2 or LGPL-2 software."
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/c/cups",
+        "files": {
+          "cups_2.4.2-3+deb12u11.debian.tar.xz": "2e8f8604ea481f46468a558a3c0d941365983ac769d36a813479740d665c012e",
+          "cups_2.4.2-3+deb12u11.dsc": "bdccc428c43afc90f7e0ae711cdd5d98aac82521b399e16985cc061a625d09fc",
+          "cups_2.4.2.orig.tar.gz": "f03ccb40b087d1e30940a40e0141dcbba263f39974c20eb9f2521066c9c6c908",
+          "cups_2.4.2.orig.tar.gz.asc": "1c116a5fb52e013f4569c3e4cb09a9934ea5e498b9e9d3b823bc2ae09066555b"
+        }
+      },
+      "dav1d": {
+        "version": "1.0.0-2+deb12u1",
+        "licence": "BSD-2-Clause",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/d/dav1d",
+        "files": {
+          "dav1d_1.0.0-2+deb12u1.debian.tar.xz": "ae53e2bda2a18275cc66570194fced9b9681df2b3b8e041586a26a59d69a727e",
+          "dav1d_1.0.0-2+deb12u1.dsc": "590dba7fc0ce89cac8bdfbd2cd54594d65dff8b0b4becad1f558e033dd506cb4",
+          "dav1d_1.0.0.orig.tar.xz": "51737db7e4897e599684f873a4725176dd3c779e639411d7c4fce134bb5ebb82",
+          "dav1d_1.0.0.orig.tar.xz.asc": "208004c32681803aaaf41908d0ec5efe4ee0c20b4ea6258a7ddbf2291925c279"
+        }
+      },
+      "dbus": {
+        "version": "1.14.10-1~deb12u2",
+        "licence": "AFL-2.1 (chosen from AFL-2.1 OR GPL-2.0-or-later)",
+        "copyleft": false,
+        "gpl": {
+          "status": "choice",
+          "terms": "*: GPL-2+ or AFL-2.1. tools/*: GPL-2+.",
+          "basis": "AFL-2.1 chosen for the library. The tools are not shipped."
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/d/dbus",
+        "files": {
+          "dbus_1.14.10-1~deb12u2.debian.tar.xz": "c340bcb10a1f34373295e2de4453fddd1edb763a58ea9b6a0f2af86eb464aefe",
+          "dbus_1.14.10-1~deb12u2.dsc": "0c3e134a6144a35f0056845cdd6d68a298010daec1db31bce36da257af3a83ee",
+          "dbus_1.14.10.orig.tar.xz": "ba1f21d2bd9d339da2d4aa8780c09df32fea87998b73da24f49ab9df1e36a50f",
+          "dbus_1.14.10.orig.tar.xz.asc": "5f292cd0603c3d736026ed3f4d1c1937847981669c1f0a389083518f013e1081"
+        }
+      },
+      "dconf": {
+        "version": "0.40.0-4",
+        "licence": "LGPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "debian/*: GPL-3.",
+          "basis": "Packaging only; there are no Debian patches."
+        },
+        "note": "Debian source for AppImage files from: dconf-gsettings-backend.",
+        "archive": "debian",
+        "directory": "pool/main/d/dconf",
+        "files": {
+          "dconf_0.40.0-4.debian.tar.xz": "1cef406f8a619f3484410207c4d2351313171dc8a958ce8659f1c1d73e3dfb53",
+          "dconf_0.40.0-4.dsc": "cc63e1089cde36814b450c8d6442eb539c77abb5e3571823f484a80326b3f1de",
+          "dconf_0.40.0.orig.tar.xz": "cf7f22a4c9200421d8d3325c5c1b8b93a36843650c9f95d6451e20f0bcb24533"
+        }
+      },
+      "elfutils": {
+        "version": "0.188-2.1",
+        "licence": "LGPL-3.0-or-later OR GPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "choice",
+          "terms": "*: GPL-3+. backends/*, lib*: LGPL-3+ or GPL-2+. libcpu/i386_parse.*: GPL-3+ with Bison exception.",
+          "basis": "LGPL-3+ chosen for the libraries. The tools under GPL-3+ are not shipped.",
+          "exceptions": [
+            "Bison-exception-2.2"
+          ]
+        },
+        "note": "Debian source for AppImage files from: libdw1, libelf1.",
+        "archive": "debian",
+        "directory": "pool/main/e/elfutils",
+        "files": {
+          "elfutils_0.188-2.1.debian.tar.xz": "dac77dc13f8f3bb2c541d631faf75216fc6640a359143a4545129ee096bc35ff",
+          "elfutils_0.188-2.1.dsc": "2e73c5bfe9d0ddbf837742d638c43b049590ae1de8f6e3d9c2740c28e2550760",
+          "elfutils_0.188.orig.tar.bz2": "fb8b0e8d0802005b9a309c60c1d8de32dd2951b56f0c3a3cb56d21ce01595dff",
+          "elfutils_0.188.orig.tar.bz2.asc": "061bb59801b8a23de4b129acb242210889be2c25b43ad2bcc2eb04966a1823e6"
+        }
+      },
+      "enchant-2": {
+        "version": "2.3.3-2",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "build-aux/snippet/*, lib/Makefile.gnulib, m4/*, tests/*: GPL-3.0+. providers/applespell_checker.mm: GPL-2.0+.",
+          "basis": "Build files, tests and the macOS provider only. Debian's debug symbols list the compiled files of the library; none has GPL-only terms."
+        },
+        "note": "Debian source for AppImage files from: libenchant-2-2.",
+        "archive": "debian",
+        "directory": "pool/main/e/enchant-2",
+        "files": {
+          "enchant-2_2.3.3-2.debian.tar.xz": "08c2815a67bd8b93292a48f12795e557e12e5b033e10a8f770ebfc091dd26df5",
+          "enchant-2_2.3.3-2.dsc": "0c3b93b834c498a67c03264b40a879b5509a5bf4439420fb4acdf3ddf091e3ba",
+          "enchant-2_2.3.3.orig.tar.gz": "3da12103f11cf49c3cf2fd2ce3017575c5321a489e5b9bfa81dd91ec413f3891"
+        }
+      },
+      "flite": {
+        "version": "2.2-5",
+        "licence": "CMU Flite licence (permissive)",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "config.sub, config.guess, missing: GPL-2. Debian packaging: GPL-3.",
+          "basis": "Build files and packaging only."
+        },
+        "archive": "debian",
+        "directory": "pool/main/f/flite",
+        "files": {
+          "flite_2.2-5.debian.tar.xz": "61ba6e0fa5118bc2ad04a1aa05aca510f29539672417dc7b9d21ca9472b8746f",
+          "flite_2.2-5.dsc": "39515cd2ab31c00e1a385c50b182a4850bdbf0363f2a6ce5c3fd9a8751817794",
+          "flite_2.2.orig.tar.gz": "ab1555fe5adc3f99f1d4a1a0eb1596d329fd6d74f1464a0097c81f53c0cf9e5c"
+        }
+      },
+      "gcc-12": {
+        "version": "12.2.0-14+deb12u1",
+        "licence": "GPL-3.0-or-later WITH GCC-exception-3.1",
+        "copyleft": true,
+        "gpl": {
+          "status": "exception",
+          "terms": "libgcc, libstdc++-v3 and libatomic: GPL-3+ with GCC Runtime Library Exception 3.1.",
+          "basis": "The exception permits distribution with programs under any licence.",
+          "exceptions": [
+            "GCC-exception-3.1"
+          ]
+        },
+        "note": "Debian source of libatomic.so.1 in the AppImage and of libgcc_s.so.1 and libstdc++.so.6 in the PostgreSQL folder.",
+        "archive": "debian-security",
+        "directory": "pool/updates/main/g/gcc-12",
+        "files": {
+          "gcc-12_12.2.0-14+deb12u1.debian.tar.xz": "59f7f7763a0c355e3f27ff9e7ac80d06382b29939361a87e7b139226bfe7402e",
+          "gcc-12_12.2.0-14+deb12u1.dsc": "3aed0b189189c744dc9f4b74798a51d3e512ea85e492568db788a927c88e20ba",
+          "gcc-12_12.2.0.orig.tar.gz": "b8298be16aeeb96a889c6afed0a8e2241b47452e89cc81fe65ea849d5c740fcb"
+        }
+      },
+      "gcr": {
+        "version": "3.41.1-1",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "none"
+        },
+        "note": "Debian source for AppImage files from: gcr.",
+        "archive": "debian",
+        "directory": "pool/main/g/gcr",
+        "files": {
+          "gcr_3.41.1-1.debian.tar.xz": "88ab645ffe78eb2739e943e1f8838ee68ae310943dc95fa4e3ad6aa9e2bdd32d",
+          "gcr_3.41.1-1.dsc": "07fa2130b0d0f926815e783fedf3b5311cf510aef88df3795f2d6e56b312d895",
+          "gcr_3.41.1.orig.tar.xz": "bb7128a3c2febbfee9c03b90d77d498d0ceb237b0789802d60185c71c4bea24f"
+        }
+      },
+      "gdk-pixbuf": {
+        "version": "2.42.10+dfsg-1+deb12u4",
+        "licence": "LGPL-2.0-or-later AND LGPL-2.1-or-later AND CC0-1.0",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "tests/*, gdk-pixbuf/test-gdk-pixbuf.c, thumbnailer/*: GPL-2+.",
+          "basis": "Tests and the thumbnailer program are not shipped."
+        },
+        "note": "Debian source for AppImage files from: libgdk-pixbuf-2.0-0, libgdk-pixbuf-2.0-dev.",
+        "archive": "debian-security",
+        "directory": "pool/updates/main/g/gdk-pixbuf",
+        "files": {
+          "gdk-pixbuf_2.42.10+dfsg-1+deb12u4.debian.tar.xz": "aa48a01389f4f22ac38a389c598f23db37b6ef82c9cfc7316f4dcc440d3aa916",
+          "gdk-pixbuf_2.42.10+dfsg-1+deb12u4.dsc": "e39334b0b64cc6544da8d07df2ea88f8d7b6e9ac8a85559584b27228ffc397d6",
+          "gdk-pixbuf_2.42.10+dfsg.orig.tar.xz": "46663e445468e92f4a0ca876b02aed4f8758595ee3acfaa6ef3ba2b29e1c1930"
+        }
+      },
+      "glib-networking": {
+        "version": "2.74.0-4",
+        "licence": "LGPL-2.0-or-later AND LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "none"
+        },
+        "note": "Debian source for AppImage files from: glib-networking.",
+        "archive": "debian",
+        "directory": "pool/main/g/glib-networking",
+        "files": {
+          "glib-networking_2.74.0-4.debian.tar.xz": "7f56a0ff7c53751375c6adc9cac0557f80e6406a667ecf9133d90d3509c91db1",
+          "glib-networking_2.74.0-4.dsc": "b04b129bb5ed2836c4cb5b98b16eccfc5f7eff3def90c62734f45c40f52cc6ee",
+          "glib-networking_2.74.0.orig.tar.xz": "1f185aaef094123f8e25d8fa55661b3fd71020163a0174adb35a37685cda613b"
+        }
+      },
+      "glib2.0": {
+        "version": "2.74.6-2+deb12u9",
+        "licence": "LGPL-2.0-or-later AND LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "glib/gen-unicode-tables.pl, test generators, po/po2tbl.sed.in, tools/glib-gettextize.in: GPL-2+. m4macros/attributes.m4: GPL-2+ with Autoconf exception.",
+          "basis": "Build tools only. Debian's debug symbols list the compiled files of the library; none has GPL-only terms."
+        },
+        "note": "Debian source for AppImage files from: libglib2.0-0, libglib2.0-dev.",
+        "archive": "debian",
+        "directory": "pool/main/g/glib2.0",
+        "files": {
+          "glib2.0_2.74.6-2+deb12u9.debian.tar.xz": "ccfe76a05463099331f31fc2fde1677ce3c5e0d054112890541b511c0b3321ff",
+          "glib2.0_2.74.6-2+deb12u9.dsc": "bd8e8cd8d251c2365a02258bf4d6c44721289ac44c3a2477c140ce253bdb4b41",
+          "glib2.0_2.74.6.orig-unicode-data.tar.xz": "dabcaff9298aa111a94e580561d2f29371f3e61b356c925ec5e0792df2b11ff2",
+          "glib2.0_2.74.6.orig.tar.xz": "069cf7e51cd261eb163aaf06c8d1754c6835f31252180aff5814e5afc7757fbc"
+        }
+      },
+      "gnutls28": {
+        "version": "3.7.9-2+deb12u7",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "choice",
+          "terms": "lib/nettle/*, lib/name_val_array.h: LGPLv3+ or GPLv2+. lib/accelerated/x86/*: BSD-3-Clause or GPL. tests/*: GPLv3+.",
+          "basis": "LGPL-3+ and BSD-3-Clause chosen. Tests are not shipped."
+        },
+        "note": "Debian source for AppImage files from: libgnutls30.",
+        "archive": "debian-security",
+        "directory": "pool/updates/main/g/gnutls28",
+        "files": {
+          "gnutls28_3.7.9-2+deb12u7.debian.tar.xz": "bcfcf396482ce7635df255abeff1c811321a84f016c95677db28f56908b25595",
+          "gnutls28_3.7.9-2+deb12u7.dsc": "027b2f60e38add78ee611d099dbf34e977a6600d446cc39673534b736a182cb6",
+          "gnutls28_3.7.9.orig.tar.xz": "aaa03416cdbd54eb155187b359e3ec3ed52ec73df4df35a0edd49429ff64d844",
+          "gnutls28_3.7.9.orig.tar.xz.asc": "da4a96b14edd3cd44971a36ba1e976af1057e57a2d6c21b0cc7025c983ee84cc"
+        }
+      },
+      "graphite2": {
+        "version": "1.3.14-1+deb12u1",
+        "licence": "LGPL-2.1-or-later OR MPL-1.1 OR GPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "choice",
+          "terms": "*: LGPL-2.1+ or MPL-1.1 or GPL-2+. contrib/perl/*: Artistic or GPL-1+.",
+          "basis": "LGPL-2.1+ chosen. The Perl code is not shipped."
+        },
+        "note": "Debian source for AppImage files from: libgraphite2-3.",
+        "archive": "debian",
+        "directory": "pool/main/g/graphite2",
+        "files": {
+          "graphite2_1.3.14-1+deb12u1.debian.tar.xz": "be4152789f52a51ee90102daadb7f4b37069c9e22f2959a17bfcfffa9c859167",
+          "graphite2_1.3.14-1+deb12u1.dsc": "b98340df8c9bc90f5de0d0a02e9fbc658bc379be5e72bb153634f4e055026d30",
+          "graphite2_1.3.14.orig.tar.gz": "7a3b342c5681921ce2e0c2496509d30b5b078399d5a7bd2358f95166d57d91df"
+        }
+      },
+      "gsettings-desktop-schemas": {
+        "version": "43.0-1",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "none"
+        },
+        "note": "Debian source for AppImage files from: gsettings-desktop-schemas.",
+        "archive": "debian",
+        "directory": "pool/main/g/gsettings-desktop-schemas",
+        "files": {
+          "gsettings-desktop-schemas_43.0-1.debian.tar.xz": "0c64eaeb09e5c70aa8beab1d098fac827abbb7f153dcbd86a7cf288e152a5ac4",
+          "gsettings-desktop-schemas_43.0-1.dsc": "b6d9acdf6d9ecdb56734ee9bd91e3391f7ff86a4baa35f28de1e9c0ed5f2b958",
+          "gsettings-desktop-schemas_43.0.orig.tar.xz": "5d5568282ab38b95759d425401f7476e56f8cbf2629885587439f43bd0b84bbe"
+        }
+      },
+      "gst-plugins-base1.0": {
+        "version": "1.22.0-3+deb12u7",
+        "licence": "LGPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "common/coverage/*, ltmain.sh: GPL-2+.",
+          "basis": "Build files only. Debian's debug symbols list the compiled files of the library; none has GPL-only terms."
+        },
+        "note": "Debian source for AppImage files from: libgstreamer-gl1.0-0, libgstreamer-plugins-base1.0-0.",
+        "archive": "debian-security",
+        "directory": "pool/updates/main/g/gst-plugins-base1.0",
+        "files": {
+          "gst-plugins-base1.0_1.22.0-3+deb12u7.debian.tar.xz": "2271d77164639887cf58b07df0aaa42e71af9448da1fbce661b13f810d1d82f7",
+          "gst-plugins-base1.0_1.22.0-3+deb12u7.dsc": "8d3f0fa3116d53937cf94ce5a0cc995e895c26d821e02e5eaa371580dba0b343",
+          "gst-plugins-base1.0_1.22.0.orig.tar.xz": "f53672294f3985d56355c8b1df8f6b49c8c8721106563e19f53be3507ff2229d"
+        }
+      },
+      "gstreamer1.0": {
+        "version": "1.22.0-2+deb12u1",
+        "licence": "LGPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "exception",
+          "terms": "gst/parse/grammar.tab.h: GPL-3+. common/coverage/*, ltmain.sh: GPL-2+.",
+          "basis": "The parser is Bison output, and Bison writes its exception into that output. The other files are build files.",
+          "exceptions": [
+            "Bison-exception-2.2"
+          ]
+        },
+        "note": "Debian source for AppImage files from: libgstreamer1.0-0.",
+        "archive": "debian-security",
+        "directory": "pool/updates/main/g/gstreamer1.0",
+        "files": {
+          "gstreamer1.0_1.22.0-2+deb12u1.debian.tar.xz": "de6d0586eaea7f3b71d47b9e777b94242a31d007a10f6814c1485a81421d0b65",
+          "gstreamer1.0_1.22.0-2+deb12u1.dsc": "8cfd36885ed70ff173a0a840937b8e2344c750bfb86a14dc03ea15e9cd8b5827",
+          "gstreamer1.0_1.22.0.orig.tar.xz": "78d21b5469ac93edafc6d8ceb63bc82f6cbbee94d2f866cca6b9252157ee0a09"
+        }
+      },
+      "gtk+3.0": {
+        "version": "3.24.38-2~deb12u3",
+        "licence": "LGPL-2.0-or-later AND LGPL-2.1-or-later AND MIT",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "debian/tests/run-with-display: GPL-3+.",
+          "basis": "A packaging test only."
+        },
+        "note": "Debian source for AppImage files from: libgtk-3-0, libgtk-3-common.",
+        "archive": "debian",
+        "directory": "pool/main/g/gtk+3.0",
+        "files": {
+          "gtk+3.0_3.24.38-2~deb12u3.debian.tar.xz": "02f7078d3ca74d9a8dfa93a9627b377a3a8ae3419ba6469ecc4293c9a0ffd48f",
+          "gtk+3.0_3.24.38-2~deb12u3.dsc": "b867824964cbe711a2ddc7dc9212bed50d8ded66da1a988a2e11cc120e064119",
+          "gtk+3.0_3.24.38.orig.tar.xz": "ce11decf018b25bdd8505544a4f87242854ec88be054d9ade5f3a20444dd8ee7"
+        }
+      },
+      "gtk4": {
+        "version": "4.8.3+ds-2+deb12u1",
+        "licence": "LGPL-2.0-or-later AND LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "GPL-3+ on packaging tests.",
+          "basis": "Only four LGPL settings schemas are shipped."
+        },
+        "note": "Debian source for AppImage files from: libgtk-4-common.",
+        "archive": "debian",
+        "directory": "pool/main/g/gtk4",
+        "files": {
+          "gtk4_4.8.3+ds-2+deb12u1.debian.tar.xz": "a7ec199a8af55fbead349cbf5c233c94b3fb93b8be73be785c0a44ab6f61782f",
+          "gtk4_4.8.3+ds-2+deb12u1.dsc": "4099f574aac5dc74121d6f4a2dc15c0f1f142bfd4e6311be43d4cefa29aac97e",
+          "gtk4_4.8.3+ds.orig.tar.xz": "21322793f734bad0551d02d46c480235788601e28ae81819596d331ba99b4860"
+        }
+      },
+      "harfbuzz": {
+        "version": "6.0.0+dfsg-3",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "Test fonts: GPL-3+ and GPL-2+ with Font exception. Build files: GPL-2+ and GPL-3+, most with Autoconf or Libtool exceptions.",
+          "basis": "Test and build files only."
+        },
+        "archive": "debian",
+        "directory": "pool/main/h/harfbuzz",
+        "files": {
+          "harfbuzz_6.0.0+dfsg-3.debian.tar.xz": "0cabb3f1910d66d84967d65e4eaef9aa5b056e4d279ba46444d3f9c3e25a96ac",
+          "harfbuzz_6.0.0+dfsg-3.dsc": "a03b89402656feb6e9b1439f69b55f3cfbd7b1c70a71e18819f0396d1a6fd607",
+          "harfbuzz_6.0.0+dfsg.orig.tar.xz": "89266cb363e49b6aa999eda04ca25b0d234a69ad9304679631371f4697652368"
+        }
+      },
+      "hyphen": {
+        "version": "2.8.8-7",
+        "licence": "GPL-2.0-or-later OR LGPL-2.1-or-later OR MPL-1.1+",
+        "copyleft": true,
+        "gpl": {
+          "status": "choice",
+          "terms": "*: GPL-2+ or LGPL-2.1+ or MPL-1.1+. debian/*: GPL-2+.",
+          "basis": "LGPL-2.1+ chosen. The Debian patch changes only Makefile.am."
+        },
+        "note": "Debian source for AppImage files from: libhyphen0.",
+        "archive": "debian",
+        "directory": "pool/main/h/hyphen",
+        "files": {
+          "hyphen_2.8.8-7.debian.tar.xz": "085a0168906304c9033154923e269ae70b64881dcbe6e52854afd4bd2be60aec",
+          "hyphen_2.8.8-7.dsc": "f77f10861124cb0a9ac701cac314d037244d1bc362bac113efdf643573120ffe",
+          "hyphen_2.8.8.orig.tar.gz": "304636d4eccd81a14b6914d07b84c79ebb815288c76fe027b9ebff6ff24d5705"
+        }
+      },
+      "icu": {
+        "version": "72.1-3+deb12u1",
+        "licence": "Unicode/ICU licence (MIT style)",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "debian/*: GPL-3.",
+          "basis": "The one patch to library code is upstream's own ICU-22198 fix, so ICU's licence applies to it."
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/i/icu",
+        "files": {
+          "icu_72.1-3+deb12u1.debian.tar.xz": "bd6b27fc0a18f6044a47cd96c7d687720b95e4f592718bf8e34c6391b7753a1d",
+          "icu_72.1-3+deb12u1.dsc": "8fd50a21664422b2dd5df4e20175dce3396c89a3a85363db26dd4529bba62a92",
+          "icu_72.1.orig.tar.gz": "a2d2d38217092a7ed56635e34467f92f976b370e20182ad325edea6681a71d68",
+          "icu_72.1.orig.tar.gz.asc": "87b6ff610d587292cec0444fa8cbbfb12994cb89bade40578f5ba6470de245c7"
+        }
+      },
+      "keyutils": {
+        "version": "1.6.3-2",
+        "licence": "LGPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "*: GPL-2+. keyutils.*: LGPL-2+.",
+          "basis": "The library is compiled only from keyutils.c."
+        },
+        "note": "Debian source of libkeyutils.so.1 in the AppImage and the PostgreSQL folder.",
+        "archive": "debian",
+        "directory": "pool/main/k/keyutils",
+        "files": {
+          "keyutils_1.6.3-2.debian.tar.xz": "9b9b40729465d4895860838e82e13d2ee4ffc44a97c9acd1d47a51bd33ade899",
+          "keyutils_1.6.3-2.dsc": "77e6f0e5018f0f6cfb5a3689d7f185a014b2437d0a097609ffda32bfd3a64f28",
+          "keyutils_1.6.3.orig.tar.gz": "a61d5706136ae4c05bd48f86186bcfdbd88dd8bd5107e3e195c924cfc1b39bb4"
+        }
+      },
+      "krb5": {
+        "version": "1.20.1-2+deb12u5",
+        "licence": "MIT Kerberos licence",
+        "copyleft": false,
+        "gpl": {
+          "status": "choice",
+          "terms": "AES code by Brian Gladman and others: BSD or GPL-2+.",
+          "basis": "The BSD terms were chosen."
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/k/krb5",
+        "files": {
+          "krb5_1.20.1-2+deb12u5.debian.tar.xz": "195842a66252dfee21b3402b5048f8dea11ea92056742aedf71b356e26f4513f",
+          "krb5_1.20.1-2+deb12u5.dsc": "643c1e56f5d2022f7685f5d5490a4fc348adc68a4bb42adbc1780e4a5b1bb05e",
+          "krb5_1.20.1.orig.tar.gz": "704aed49b19eb5a7178b34b2873620ec299db08752d6a8574f95d41879ab8851",
+          "krb5_1.20.1.orig.tar.gz.asc": "2afeec5dbc586cc40b7975645e02b4c41c4d719dd02213e828c72d8239d55666"
+        }
+      },
+      "lcms2": {
+        "version": "2.14-2+deb12u1",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "plugins/fast_float/*, plugins/threaded/*: GPL-3. debian/*: GPL-2+.",
+          "basis": "The plug-ins are not compiled into liblcms2.so.2. Patches to library code are upstream commits by the author of Little CMS."
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/l/lcms2",
+        "files": {
+          "lcms2_2.14-2+deb12u1.debian.tar.xz": "3b88006a5ccc15f3d4b2f28310875a8c4d789ac8342deaf4113ed5c2fd4a59e8",
+          "lcms2_2.14-2+deb12u1.dsc": "8328883a2b25ac3017bdacd1b1b1b60a3ae1f1e68a7e92d94b03060274cd10c5",
+          "lcms2_2.14.orig.tar.gz": "28474ea6f6591c4d4cee972123587001a4e6e353412a41b3e9e82219818d5740"
+        }
+      },
+      "libavif": {
+        "version": "0.11.1-1+deb12u1",
+        "licence": "BSD-2-Clause",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/liba/libavif",
+        "files": {
+          "libavif_0.11.1-1+deb12u1.debian.tar.xz": "1c8169da17c31882c0e008e661152bbb697ff49c97fd94a9565a5053cd72c21c",
+          "libavif_0.11.1-1+deb12u1.dsc": "87b4faee8aba6052663493f484f7b58754f727fdc33024e5bbb6e821f5de58bd",
+          "libavif_0.11.1.orig.tar.gz": "0eb49965562a0e5e5de58389650d434cff32af84c34185b6c9b7b2fccae06d4e"
+        }
+      },
+      "libbsd": {
+        "version": "0.11.7-2",
+        "licence": "BSD-3-Clause and other BSD licences",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libb/libbsd",
+        "files": {
+          "libbsd_0.11.7-2.debian.tar.xz": "e588e52a99415226767362637071764ebfaf454450bda64d53652e7a451d3e67",
+          "libbsd_0.11.7-2.dsc": "21c62d65fa3b914d765b733fb0e03d331db830df45f1a5225f95902567f05146",
+          "libbsd_0.11.7.orig.tar.xz": "9baa186059ebbf25c06308e9f991fda31f7183c0f24931826d83aa6abd8a0261",
+          "libbsd_0.11.7.orig.tar.xz.asc": "b470d3fa5ad6948de7a85891e652970828f26eb7057028d57b94fa8644af934a"
+        }
+      },
+      "libcap2": {
+        "version": "1:2.66-4+deb12u3",
+        "licence": "BSD-3-Clause (chosen from BSD-3-Clause OR GPL-2.0-only)",
+        "copyleft": false,
+        "gpl": {
+          "status": "choice",
+          "terms": "*: BSD-3-clause or GPL-2.",
+          "basis": "BSD-3-Clause chosen."
+        },
+        "archive": "debian",
+        "directory": "pool/main/libc/libcap2",
+        "files": {
+          "libcap2_2.66-4+deb12u3.debian.tar.xz": "124ec52e286e8617a7fb8e576390abbf60f6674e065504459f32af20817eaa13",
+          "libcap2_2.66-4+deb12u3.dsc": "56b6fa8db84a0e80b48522cbcafb0353282a7dbb5605c81b021e0862b120d1c9",
+          "libcap2_2.66.orig.tar.xz": "15c40ededb3003d70a283fe587a36b7d19c8b3b554e33f86129c059a4bb466b2"
+        }
+      },
+      "libdatrie": {
+        "version": "0.2.13-2",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "debian/*: GPL-2+.",
+          "basis": "Packaging only; there are no Debian patches."
+        },
+        "note": "Debian source for AppImage files from: libdatrie1.",
+        "archive": "debian",
+        "directory": "pool/main/libd/libdatrie",
+        "files": {
+          "libdatrie_0.2.13-2.debian.tar.xz": "3f341eb067c5365345e0a416a3c835a8e785c3220aca27c8fb2a01499d0214e9",
+          "libdatrie_0.2.13-2.dsc": "d359689deccfa654ab844d6e955fff5e826d9a5dc9a74408d1b6a095f78ab0e5",
+          "libdatrie_0.2.13.orig.tar.xz": "12231bb2be2581a7f0fb9904092d24b0ed2a271a16835071ed97bed65267f4be"
+        }
+      },
+      "libepoxy": {
+        "version": "1.5.10-1",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libe/libepoxy",
+        "files": {
+          "libepoxy_1.5.10-1.debian.tar.xz": "1bf5529ecd4fe6d6fa56836154b659d1d84c5f171a9b38fae1ff873271c54efe",
+          "libepoxy_1.5.10-1.dsc": "4cb85aae6a878860f181bb1e657dc1cd6f5147c2638de532bae0a3c62d2d9971",
+          "libepoxy_1.5.10.orig.tar.gz": "a7ced37f4102b745ac86d6a70a9da399cc139ff168ba6b8002b4d8d43c900c15"
+        }
+      },
+      "libevdev": {
+        "version": "1.13.0+dfsg-1",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "exception",
+          "terms": "include/linux/input.h: GPL-2 with Linux-syscall-note. include/linux/uinput.h: GPL-2+.",
+          "basis": "Kernel interface headers. The Linux kernel publishes both files with the syscall note; the uinput.h copy in libevdev predates that line.",
+          "exceptions": [
+            "Linux-syscall-note"
+          ]
+        },
+        "archive": "debian",
+        "directory": "pool/main/libe/libevdev",
+        "files": {
+          "libevdev_1.13.0+dfsg-1.debian.tar.xz": "d33c56acbbfff2dc540e45c57a38d92210b5e7fd0947ac47fbe48183468aad74",
+          "libevdev_1.13.0+dfsg-1.dsc": "9f09b3ac4aff32ba0c13149b12849295883e211d686fe07a665c5aaca6fb35b6",
+          "libevdev_1.13.0+dfsg.orig.tar.xz": "a882e13ef1dd6bd227318080cabf60fe5af3c06471259d3acfc9dbfb202351a7"
+        }
+      },
+      "libffi": {
+        "version": "3.4.4-1",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "libtool-ldflags, make_sunver.pl, testsuite/*, debian/*: GPL-2+ or GPL-3+. msvcc.sh: MPL-1.1 or GPL-2+ or LGPL-2.1+.",
+          "basis": "Build files, tests and packaging only."
+        },
+        "archive": "debian",
+        "directory": "pool/main/libf/libffi",
+        "files": {
+          "libffi_3.4.4-1.debian.tar.xz": "161b210bfd2ada0b15b0d2a2a98ffc779cd4a68661a7fdf46f61732493db0895",
+          "libffi_3.4.4-1.dsc": "21c9ef156b6766535cb014e0765142c8104ffbcd73f003ecfa80cfb314baa4f0",
+          "libffi_3.4.4.orig.tar.gz": "d66c56ad259a82cf2a9dfc408b32bf5da52371500b84745f7fb8b645712df676"
+        }
+      },
+      "libgav1": {
+        "version": "0.18.0-1",
+        "licence": "Apache-2.0",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libg/libgav1",
+        "files": {
+          "libgav1_0.18.0-1.debian.tar.xz": "f9d299162ed54975d70436f9fc7c9f799a74bfb18f4d953b9b8d1fc36090ec53",
+          "libgav1_0.18.0-1.dsc": "41ac68b014bc1b1f0c796d560c94897f3432a86dee0e75efb0e4b265d18d7236",
+          "libgav1_0.18.0.orig.tar.xz": "88fc14696b0f96d768c370961f4cdbf08c4dfd9d825e5522653609f5de077ade"
+        }
+      },
+      "libgcrypt20": {
+        "version": "1.10.1-3+deb12u1",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "choice",
+          "terms": "random/rndjent.c and other files: BSD-style terms or GPL. Manual and tools: GPL-2+.",
+          "basis": "The BSD-style terms were chosen. The manual and tools are not shipped."
+        },
+        "note": "Debian source for AppImage files from: libgcrypt20.",
+        "archive": "debian-security",
+        "directory": "pool/updates/main/libg/libgcrypt20",
+        "files": {
+          "libgcrypt20_1.10.1-3+deb12u1.debian.tar.xz": "a827828973467fe4469729c51124a2b8a8682911369840f66842816190bd7e6c",
+          "libgcrypt20_1.10.1-3+deb12u1.dsc": "1bd12e7e03f5c60177a65ba4b838466033eaeca191111c570d444104d0d6e6d3",
+          "libgcrypt20_1.10.1.orig.tar.bz2": "ef14ae546b0084cd84259f61a55e07a38c3b53afc0f546bffcef2f01baffe9de",
+          "libgcrypt20_1.10.1.orig.tar.bz2.asc": "9da6ae5e8b1c253607be7e951b568932740c143ee519f6b3392ece8211e84e33"
+        }
+      },
+      "libgudev": {
+        "version": "237-2",
+        "licence": "LGPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "The LGPL-2+ notice refers to the GPL by mistake in its last sentence.",
+          "basis": "The licence is LGPL-2+."
+        },
+        "note": "Debian source for AppImage files from: libgudev-1.0-0.",
+        "archive": "debian",
+        "directory": "pool/main/libg/libgudev",
+        "files": {
+          "libgudev_237-2.debian.tar.xz": "4e532a276a197d5c040b2d1877b729ae48427534dda8a9b4a5b0c0466af65e6f",
+          "libgudev_237-2.dsc": "952259cd0bbae391d5f58b823096a0bb5373b463033587329730c75911b9ae12",
+          "libgudev_237.orig.tar.xz": "0d06b21170d20c93e4f0534dbb9b0a8b4f1119ffb00b4031aaeb5b9148b686aa"
+        }
+      },
+      "libjpeg-turbo": {
+        "version": "1:2.1.5-2",
+        "licence": "IJG AND BSD-3-Clause AND Zlib",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libj/libjpeg-turbo",
+        "files": {
+          "libjpeg-turbo_2.1.5-2.debian.tar.xz": "cdb2433c2f7101345c1ffa14efb943787c675b86354691a32490845fe4bc9237",
+          "libjpeg-turbo_2.1.5-2.dsc": "d718ead0dfbcbc8523665c02a7f7152e31039ded641d022868722623bb3b486d",
+          "libjpeg-turbo_2.1.5.orig.tar.gz": "254f3642b04e309fee775123133c6464181addc150499561020312ec61c1bf7c"
+        }
+      },
+      "libmanette": {
+        "version": "0.2.6-3",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "none"
+        },
+        "note": "Debian source for AppImage files from: libmanette-0.2-0.",
+        "archive": "debian",
+        "directory": "pool/main/libm/libmanette",
+        "files": {
+          "libmanette_0.2.6-3.debian.tar.xz": "2654b54119283129b34cfeb91131aa3d96d45d6c72b19b15b8e2644de3c48dd7",
+          "libmanette_0.2.6-3.dsc": "01d3d7687e3f66b476179d031a8b04593094a5cae54426c812afe1216c7f8e7f",
+          "libmanette_0.2.6.orig.tar.xz": "63653259a821ec7d90d681e52e757e2219d462828c9d74b056a5f53267636bac"
+        }
+      },
+      "libmd": {
+        "version": "1.0.4-2",
+        "licence": "BSD-3-Clause and other BSD licences",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libm/libmd",
+        "files": {
+          "libmd_1.0.4-2.debian.tar.xz": "a27a2221b1a81e192455e2e93da2e313b21e489f6ac2bcf84b0b813dc3fe261b",
+          "libmd_1.0.4-2.dsc": "5e060cb277f31e67b91033e05ece00832ca8056decba873b1698a5680414a177",
+          "libmd_1.0.4.orig.tar.xz": "f51c921042e34beddeded4b75557656559cf5b1f2448033b4c1eec11c07e530f",
+          "libmd_1.0.4.orig.tar.xz.asc": "32deebe1cfab127ee69a3e8c8caf439e459b7cdcdd7535fe021cb485adc14057"
+        }
+      },
+      "libpng1.6": {
+        "version": "1.6.39-2+deb12u6",
+        "licence": "libpng-2.0",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "contrib/gregbook/*, contrib/visupng/*: GPL-2+ or BSD-like. debian/*: GPL-2+.",
+          "basis": "The contributed programs are not shipped. Patches to library code are upstream security fixes."
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/libp/libpng1.6",
+        "files": {
+          "libpng1.6_1.6.39-2+deb12u6.debian.tar.xz": "bfb66eb5c000c6ce8dc4d6a146c2a81627143b8869f1e9ac9c1e5a286af3dc36",
+          "libpng1.6_1.6.39-2+deb12u6.dsc": "efd9099f7f74c7bcd4f1540a97be3ce1cb9bc4ff97dfc2062ea66117b17ce686",
+          "libpng1.6_1.6.39.orig.tar.gz": "a00e9d2f2f664186e4202db9299397f851aea71b36a35e74910b8820e380d441"
+        }
+      },
+      "libpsl": {
+        "version": "0.21.2-1",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libp/libpsl",
+        "files": {
+          "libpsl_0.21.2-1.debian.tar.xz": "78327367c83ce2dc6a8404f479a7589eacb0266f1d4a25619d5f6f00f98ab7b6",
+          "libpsl_0.21.2-1.dsc": "1ddb578f5865a447b11078993cef2138107c82f8590ec2516af6f9970a2d4e0f",
+          "libpsl_0.21.2.orig.tar.xz": "11e34380f2c81d6e72c710464aae3b680df4ddcc1007826c630fb03c7ca6aa54"
+        }
+      },
+      "librsvg": {
+        "version": "2.54.7+dfsg-1~deb12u2",
+        "licence": "LGPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "The LGPL-2+ notice refers to the GPL by mistake in its last sentence.",
+          "basis": "The licence is LGPL-2+."
+        },
+        "note": "Debian source for AppImage files from: librsvg2-2, librsvg2-common, librsvg2-dev.",
+        "archive": "debian-security",
+        "directory": "pool/updates/main/libr/librsvg",
+        "files": {
+          "librsvg_2.54.7+dfsg-1~deb12u2.debian.tar.xz": "6468f75fe8e58e12fe34fdbc4ecabee7ae3fd3646dfda5874d8f1d54c6b75526",
+          "librsvg_2.54.7+dfsg-1~deb12u2.dsc": "1d7f01cf4f09f1bdb3b38241ff47e6c19a7ed4f5dc920f1759a9ca52f1452efe",
+          "librsvg_2.54.7+dfsg.orig.tar.xz": "799f93b73ed24c03efda1c707d8c40630fdee18c7e7532dda4ad1ce9671e98c2"
+        }
+      },
+      "libseccomp": {
+        "version": "2.5.4-1+deb12u1",
+        "licence": "LGPL-2.1-only",
+        "copyleft": true,
+        "gpl": {
+          "status": "none"
+        },
+        "note": "Debian source for AppImage files from: libseccomp2.",
+        "archive": "debian",
+        "directory": "pool/main/libs/libseccomp",
+        "files": {
+          "libseccomp_2.5.4-1+deb12u1.debian.tar.xz": "665fc6ad1b9887207b0af1a293a2d7975e2df503a2618d1808b970081f9672f6",
+          "libseccomp_2.5.4-1+deb12u1.dsc": "0ab1448c7206ee928f97a24d04300cfd3bb26babb4238c82fb71f507b5148595",
+          "libseccomp_2.5.4.orig.tar.gz": "d82902400405cf0068574ef3dc1fe5f5926207543ba1ae6f8e7a1576351dcbdb",
+          "libseccomp_2.5.4.orig.tar.gz.asc": "af37e70eb422e6f983c1f135a3abb342c3b787716520b71bd774e4906003807f"
+        }
+      },
+      "libsecret": {
+        "version": "0.20.5-3",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "libsecret/mock/hkdf.py: GPL-2+.",
+          "basis": "A test only."
+        },
+        "note": "Debian source for AppImage files from: libsecret-1-0.",
+        "archive": "debian",
+        "directory": "pool/main/libs/libsecret",
+        "files": {
+          "libsecret_0.20.5-3.debian.tar.xz": "30e92b1d2092e1d5589420659cece8d64ec3db4dfb27c5d1003b8aa1ed009f9d",
+          "libsecret_0.20.5-3.dsc": "b847c12801d0ec7751f277c89e9c30c549903adc51285d042bae8eac767ddf82",
+          "libsecret_0.20.5.orig.tar.xz": "56cfc341137da870cf9e24e297d5c0b3c3e403493581609311a88d2149d7d0c3"
+        }
+      },
+      "libselinux": {
+        "version": "3.4-1",
+        "licence": "Public domain",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "utils/avcstat.c: GPL-2. Debian changes: GPL-2.",
+          "basis": "The utility is not shipped and there are no Debian patches."
+        },
+        "archive": "debian",
+        "directory": "pool/main/libs/libselinux",
+        "files": {
+          "libselinux_3.4-1.debian.tar.xz": "046ace4ad0092104bdfb0c6e5187131910216c89b8b81a4bce3c2067615c9196",
+          "libselinux_3.4-1.dsc": "4035af53388d343f9b5c46ca2867ba32823cf4a2d218ddd590b34ae59c899157",
+          "libselinux_3.4.orig.tar.gz": "77c294a927e6795c2e98f74b5c3adde9c8839690e9255b767c5fca6acff9b779",
+          "libselinux_3.4.orig.tar.gz.asc": "5c370bdef7b756697445e6838ba1b2d934f668b244461e36e245f589ec994a24"
+        }
+      },
+      "libsoup3": {
+        "version": "3.2.3-0+deb12u2",
+        "licence": "LGPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "none"
+        },
+        "note": "Debian source for AppImage files from: libsoup-3.0-0.",
+        "archive": "debian",
+        "directory": "pool/main/libs/libsoup3",
+        "files": {
+          "libsoup3_3.2.3-0+deb12u2.debian.tar.xz": "34a04a865a644a16d635f55454ba06d52329806de943a95ed245384e6ea077b6",
+          "libsoup3_3.2.3-0+deb12u2.dsc": "b00656d3dc925048e575643f7ea701ffc3d1e2ec677372b77255284e0b810be6",
+          "libsoup3_3.2.3.orig.tar.xz": "3f50c2a883d7e984e31ecbaa35326b4e6bc6357bd3eed9bb4eb49154ebadd2fd"
+        }
+      },
+      "libtasn1-6": {
+        "version": "4.19.0-2+deb12u1",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "Build system, tests and tools: GPL-3+.",
+          "basis": "The library is LGPL-2.1+. Debian's debug symbols list the compiled files of the library; none has GPL-only terms."
+        },
+        "note": "Debian source for AppImage files from: libtasn1-6.",
+        "archive": "debian-security",
+        "directory": "pool/updates/main/libt/libtasn1-6",
+        "files": {
+          "libtasn1-6_4.19.0-2+deb12u1.debian.tar.xz": "878db2aeeb04e43a70750480a4f17498b7ed46fb5fe433acb6721b3e6d38088c",
+          "libtasn1-6_4.19.0-2+deb12u1.dsc": "54eabe8526f590a52771d99ce8c592d3edd549e98d84ea6649db473d528cc6ec",
+          "libtasn1-6_4.19.0.orig.tar.gz": "1613f0ac1cf484d6ec0ce3b8c06d56263cc7242f1c23b30d82d23de345a63f7a",
+          "libtasn1-6_4.19.0.orig.tar.gz.asc": "8410c0c004f3509c218a98b276b3308b9c46f48068e8b1a6d9ebfd61ea9f357a"
+        }
+      },
+      "libthai": {
+        "version": "0.1.29-1",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "debian/*: GPL-2+.",
+          "basis": "Packaging only; there are no Debian patches."
+        },
+        "note": "Debian source for AppImage files from: libthai0.",
+        "archive": "debian",
+        "directory": "pool/main/libt/libthai",
+        "files": {
+          "libthai_0.1.29-1.debian.tar.xz": "5c86bd1c2af7972e29cead559823c8f85b9dd9363efad0d90ab7ad86e35840ef",
+          "libthai_0.1.29-1.dsc": "470b853bcb84ce88c63720da51ee5b0001fd1ebec8f8679a986b155d0be1ff06",
+          "libthai_0.1.29.orig.tar.xz": "fc80cc7dcb50e11302b417cebd24f2d30a8b987292e77e003267b9100d0f4bcd"
+        }
+      },
+      "libunistring": {
+        "version": "1.0-2",
+        "licence": "LGPL-3.0-or-later OR GPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "choice",
+          "terms": "*: LGPL-3+ or GPL-2+. tests/*, build-aux/*, debian/*: GPL-2+ or GPL-3+.",
+          "basis": "LGPL-3+ chosen. The Debian patches change only a test and build files."
+        },
+        "note": "Debian source for AppImage files from: libunistring2.",
+        "archive": "debian",
+        "directory": "pool/main/libu/libunistring",
+        "files": {
+          "libunistring_1.0-2.debian.tar.xz": "e550d94935cd06eafb0defd7b5d7c914c7bb80a8e818a49efcf7675206572450",
+          "libunistring_1.0-2.dsc": "9b9a9d9d4cd1c2118df8cf5ca0dfb787d89afcd99400d7cd01b4c4e9b0bc1ae5",
+          "libunistring_1.0.orig.tar.xz": "5bab55b49f75d77ed26b257997e919b693f29fd4a1bc22e0e6e024c246c72741",
+          "libunistring_1.0.orig.tar.xz.asc": "c1c2ae60eb971593da92e65384a5f1b181717e7b9654854f139f350c6cbe235d"
+        }
+      },
+      "libunwind": {
+        "version": "1.6.2-3",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "debian/*: GPL-2+.",
+          "basis": "The patch to library code is an upstream commit under the MIT licence."
+        },
+        "archive": "debian",
+        "directory": "pool/main/libu/libunwind",
+        "files": {
+          "libunwind_1.6.2-3.debian.tar.xz": "4f9133ec35c56d6e964db572ddd9bc8c61e393589d1f1989e15e60390db2a97a",
+          "libunwind_1.6.2-3.dsc": "f91558f4ff8c887f22a4ebe0562735b7b2ceb24df87658fca81ce5df0f245f76",
+          "libunwind_1.6.2.orig.tar.gz": "4a6aec666991fb45d0889c44aede8ad6eb108071c3554fcdff671f9c94794976",
+          "libunwind_1.6.2.orig.tar.gz.asc": "f064387f5505fff34735a72dcaf190d2ea8a87569ef50c539cfb154986bbd4d2"
+        }
+      },
+      "libwebp": {
+        "version": "1.2.4-0.2+deb12u1",
+        "licence": "BSD-3-Clause",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/libw/libwebp",
+        "files": {
+          "libwebp_1.2.4-0.2+deb12u1.debian.tar.xz": "69cdba4dfe2e1b34d55fa80c1b29c31cacd40dd183812d6bcca7e508a2f7afcd",
+          "libwebp_1.2.4-0.2+deb12u1.dsc": "d9ed0b59e2010f255c28d0869fd15b31f9b08aed757bfc91862d43aa9ec1aa99",
+          "libwebp_1.2.4.orig.tar.gz": "7bf5a8a28cc69bcfa8cb214f2c3095703c6b73ac5fba4d5480c205331d9494df",
+          "libwebp_1.2.4.orig.tar.gz.asc": "4c546cf7f757a70d8803ab850e69d28e7ce06e66dbee003fd3ede7346543851a"
+        }
+      },
+      "libxau": {
+        "version": "1:1.0.9-1",
+        "licence": "HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxau",
+        "files": {
+          "libxau_1.0.9-1.diff.gz": "7b34899563f172e8f11d061de41b58fe1c32f8683d985e57686677ccb7299a9a",
+          "libxau_1.0.9-1.dsc": "e6e059652cda7e5a49b6c9a70667639f32d629c20320487d16c642a06c1ebf85",
+          "libxau_1.0.9.orig.tar.gz": "1f123d8304b082ad63a9e89376400a3b1d4c29e67e3ea07b3f659cccca690eea",
+          "libxau_1.0.9.orig.tar.gz.asc": "af6104aaf3c5ede529e381237dd60f49640ec96593a84502fa493b86582b2f04"
+        }
+      },
+      "libxcb": {
+        "version": "1.15-1",
+        "licence": "MIT (X11 style)",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxcb",
+        "files": {
+          "libxcb_1.15-1.diff.gz": "639c719ed06ffc397b200a209abd1a049e21e9e19431fb14c9ca870de01a6eac",
+          "libxcb_1.15-1.dsc": "f689569f33e70ca4c95c91b094d0659eb49a958d9ac43186640338f9290e298b",
+          "libxcb_1.15.orig.tar.gz": "1cb65df8543a69ec0555ac696123ee386321dfac1964a3da39976c9a05ad724d"
+        }
+      },
+      "libxcomposite": {
+        "version": "1:0.4.5-1",
+        "licence": "MIT AND HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxcomposite",
+        "files": {
+          "libxcomposite_0.4.5-1.diff.gz": "b5e99d78f5260a7c27ac4c166f981e8c2eab44cff08f9ab64da3ee7150854410",
+          "libxcomposite_0.4.5-1.dsc": "41b93952b43dfac6b0acde3ea9b6330d44fd7c96b6a38eba6d82094b88e436e8",
+          "libxcomposite_0.4.5.orig.tar.gz": "581c7fc0f41a99af38b1c36b9be64bc13ef3f60091cd3f01105bbc7c01617d6c"
+        }
+      },
+      "libxcrypt": {
+        "version": "1:4.4.33-2",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "Autoconf support files: GPL-2+ and GPL-3+ with Autoconf exception.",
+          "basis": "Build files only. The library is LGPL-2.1+."
+        },
+        "note": "Debian source of libcrypt.so.1 in the PostgreSQL folder.",
+        "archive": "debian",
+        "directory": "pool/main/libx/libxcrypt",
+        "files": {
+          "libxcrypt_4.4.33-2.dsc": "910ae411c9462f07667e46540af3dbb30f46413ddd90f1f176781666042dbb38",
+          "libxcrypt_4.4.33.orig.tar.xz": "5e2da5cb5f263e9ac4c4b3f49c75e3b8523889210f45c60bb7e97b229c75a10b",
+          "libxcrypt_4.4.33-2.debian.tar.xz": "23194c9b0642533fb27fe8c33391d3fa838a55e17e5a88a419ed31548b0721c9"
+        }
+      },
+      "libxcursor": {
+        "version": "1:1.2.1-1",
+        "licence": "HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxcursor",
+        "files": {
+          "libxcursor_1.2.1-1.debian.tar.xz": "2c907ea70a6ff935f1d143a4306b61edee48e4786299b8724b8f179bae5628cb",
+          "libxcursor_1.2.1-1.dsc": "21a56399ce0c41395446f617dd623ca98406897fff1ab45402b7045378367240",
+          "libxcursor_1.2.1.orig.tar.gz": "77f96b9ad0a3c422cfa826afabaf1e02b9bfbfc8908c5fa1a45094faad074b98"
+        }
+      },
+      "libxdamage": {
+        "version": "1:1.1.6-1",
+        "licence": "HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxdamage",
+        "files": {
+          "libxdamage_1.1.6-1.debian.tar.xz": "ab7603ba139a898e2c05b76cca06fbe5fbf10f5591fc8d3fe787e31852ce2796",
+          "libxdamage_1.1.6-1.dsc": "3e8a0869abf7ed410d23c8f59df898b1f472a420b260412b388af485e9b87f63",
+          "libxdamage_1.1.6.orig.tar.gz": "2afcc139eb6eb926ffe344494b1fc023da25def42874496e6e6d3aa8acef8595"
+        }
+      },
+      "libxdmcp": {
+        "version": "1:1.1.2-3",
+        "licence": "HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxdmcp",
+        "files": {
+          "libxdmcp_1.1.2-3.diff.gz": "5844df115c17e5ba40ac116f80373304d821c607e763ef6f40562421f5cc0cf3",
+          "libxdmcp_1.1.2-3.dsc": "f9697dca6a275aeee9a3eee9fb2d55e0f77485481e8b84efc6950fc9b1988460",
+          "libxdmcp_1.1.2.orig.tar.gz": "6f7c7e491a23035a26284d247779174dedc67e34e93cc3548b648ffdb6fc57c0"
+        }
+      },
+      "libxext": {
+        "version": "2:1.3.4-1",
+        "licence": "MIT AND HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxext",
+        "files": {
+          "libxext_1.3.4-1.diff.gz": "b975870d6a7b791ffbe2d57efdf6e20c250c5e76d12e45b04c8655f593bb8337",
+          "libxext_1.3.4-1.dsc": "25024f57d955739c6b858822bf93ec3c71400b56fc0d666826f440e3661fd7c0",
+          "libxext_1.3.4.orig.tar.gz": "8ef0789f282826661ff40a8eef22430378516ac580167da35cc948be9041aac1"
+        }
+      },
+      "libxfixes": {
+        "version": "1:6.0.0-2",
+        "licence": "MIT AND HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxfixes",
+        "files": {
+          "libxfixes_6.0.0-2.diff.gz": "24f13645909ecfd63a21568e515cfc962692c468d7dcf8cb97212d2445f60a3b",
+          "libxfixes_6.0.0-2.dsc": "d1958d4b89d749c7d05df7d6ec2215bf11527f9ae914c0f2da48672c6165c65e",
+          "libxfixes_6.0.0.orig.tar.gz": "82045da5625350838390c9440598b90d69c882c324ca92f73af9f0e992cb57c7",
+          "libxfixes_6.0.0.orig.tar.gz.asc": "e5598f42aa32140936c7772ab4d99ba35ecb859c29adc1703bb51440e7a54928"
+        }
+      },
+      "libxi": {
+        "version": "2:1.8-1",
+        "licence": "MIT AND HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxi",
+        "files": {
+          "libxi_1.8-1.diff.gz": "a17c6e5f3e62a7c82b072bfc0a63b8519a5b864c3c99c8fac54d7e69529742f2",
+          "libxi_1.8-1.dsc": "e0d7aa019b62d832c922ae240e5fc3d38b36b0f682025db3525d2b38e075f103",
+          "libxi_1.8.orig.tar.gz": "c80fd200a1190e4406bb4cc6958839d9651638cb47fa546a595d4bebcd3b9e2d"
+        }
+      },
+      "libxinerama": {
+        "version": "2:1.1.4-3",
+        "licence": "MIT AND HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxinerama",
+        "files": {
+          "libxinerama_1.1.4-3.diff.gz": "127f99cde4e62d8ed0c11acda9491926df693b31bed4f56fc1cba39c461444d9",
+          "libxinerama_1.1.4-3.dsc": "5fe68b94d4cbc4be1ba37bbf676fbece3920b2c59a33cc94c4e4c7a140958edd",
+          "libxinerama_1.1.4.orig.tar.gz": "64de45e18cc76b8e703cb09b3c9d28bd16e3d05d5cd99f2d630de2d62c3acc18"
+        }
+      },
+      "libxkbcommon": {
+        "version": "1.5.0-1",
+        "licence": "MIT AND HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxkbcommon",
+        "files": {
+          "libxkbcommon_1.5.0-1.debian.tar.xz": "60e7c01952d4586e7597bfc17c4c85dc6bf8f0bbc7e10693830fdeb7923a7026",
+          "libxkbcommon_1.5.0-1.dsc": "d5ba25cfdf6a7be882cd21830367c9cc0aee5f2b94879c86a27a2149da02682b",
+          "libxkbcommon_1.5.0.orig.tar.xz": "560f11c4bbbca10f495f3ef7d3a6aa4ca62b4f8fb0b52e7d459d18a26e46e017"
+        }
+      },
+      "libxml2": {
+        "version": "2.9.14+dfsg-1.3~deb12u6",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxml2",
+        "files": {
+          "libxml2_2.9.14+dfsg-1.3~deb12u6.debian.tar.xz": "f33a99a0018cbb94aadc3bf26661e401cb90dff856aa170faf7239151ee9b9ac",
+          "libxml2_2.9.14+dfsg-1.3~deb12u6.dsc": "d86ce3efb1b75d2781f72f5cdd187474c148a915d610295c85162681bb070a65",
+          "libxml2_2.9.14+dfsg.orig.tar.xz": "4fe913dec8b1ab89d13b489b419a8203176ea39e931eaa0d25b17eafb9c279e9"
+        }
+      },
+      "libxrandr": {
+        "version": "2:1.5.2-2",
+        "licence": "HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxrandr",
+        "files": {
+          "libxrandr_1.5.2-2.diff.gz": "43ebe140faad01d1b7eeba629b92cf2d953baecb1d875597ac0cc359cfcdd8ef",
+          "libxrandr_1.5.2-2.dsc": "419b5e89cb8021997ade4683baf8db06abe56b13ab05aad3a91705b2efaf1d8d",
+          "libxrandr_1.5.2.orig.tar.gz": "3f10813ab355e7a09f17e147d61b0ce090d898a5ea5b5519acd0ef68675dcf8e"
+        }
+      },
+      "libxrender": {
+        "version": "1:0.9.10-1.1",
+        "licence": "HPND-sell-variant",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxrender",
+        "files": {
+          "libxrender_0.9.10-1.1.diff.gz": "caf8c84085b3b0d073f738fa12d32d4eca2d8b669cb3c7f1b1cd2ce64b7b10b7",
+          "libxrender_0.9.10-1.1.dsc": "348ab15d05f1d802da485e4c6abdb9d5419691fb7c8ce44ca5b17b2b7f889ce8",
+          "libxrender_0.9.10.orig.tar.gz": "770527cce42500790433df84ec3521e8bf095dfe5079454a92236494ab296adf"
+        }
+      },
+      "libxslt": {
+        "version": "1.1.35-1+deb12u4",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/libx/libxslt",
+        "files": {
+          "libxslt_1.1.35-1+deb12u4.debian.tar.xz": "1f7a6d0724f0daccd0eb9633af3eb0437bc2c74c73e3e8364273bf79cbfd1041",
+          "libxslt_1.1.35-1+deb12u4.dsc": "9d8870c419f1c5577e6ab6daae0697ec08c5ba85c69df5dce01682e6d56ae4c4",
+          "libxslt_1.1.35.orig.tar.xz": "8247f33e9a872c6ac859aa45018bc4c4d00b97e2feac9eebc10c93ce1f34dd79"
+        }
+      },
+      "libyuv": {
+        "version": "0.0~git20230123.b2528b0-1",
+        "licence": "BSD-3-Clause",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/liby/libyuv",
+        "files": {
+          "libyuv_0.0~git20230123.b2528b0-1.debian.tar.xz": "76e01b2226288d3d4533f5c5dbdc2efd385ce2f19e52c40293492603fe7fdf16",
+          "libyuv_0.0~git20230123.b2528b0-1.dsc": "ddeb08761b38e68568bef2e2ac401e77e14242d2556cdbd8aeae3d17dde7bfbb",
+          "libyuv_0.0~git20230123.b2528b0.orig.tar.gz": "cc22ebe94004ac2e5718acdc45980c6f3b83599f19f5bd768c5ca034de659eef"
+        }
+      },
+      "libzstd": {
+        "version": "1.5.4+dfsg2-5+deb12u1",
+        "licence": "BSD-3-Clause (chosen from BSD-3-Clause OR GPL-2.0-only)",
+        "copyleft": false,
+        "gpl": {
+          "status": "choice",
+          "terms": "*: BSD-3-clause or GPL-2.",
+          "basis": "BSD-3-Clause chosen."
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/libz/libzstd",
+        "files": {
+          "libzstd_1.5.4+dfsg2-5+deb12u1.debian.tar.xz": "3fc65ef89cc6f2e0e31846122fa93b0ec2ad6e0c3a18480d82fc4ecfbf7fb5d4",
+          "libzstd_1.5.4+dfsg2-5+deb12u1.dsc": "712e003018d933a86d128747157e41fbf8901487791931239998c83cb0926a2b",
+          "libzstd_1.5.4+dfsg2.orig.tar.xz": "8cf4bbb65e77ec348d052c8d6230eba66d435bddf64c8b5be2fcb16880c19953",
+          "libzstd_1.5.4+dfsg2.orig.tar.xz.asc": "be007507630aabfc7d88d5d3c467115935ca22025253491d525e0119bbb23d40"
+        }
+      },
+      "lz4": {
+        "version": "1.9.4-1",
+        "licence": "BSD-2-Clause",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "programs/*, tests/*, debian/*: GPL-2+.",
+          "basis": "The library is BSD-2-Clause. The Debian patches change only Makefiles."
+        },
+        "archive": "debian",
+        "directory": "pool/main/l/lz4",
+        "files": {
+          "lz4_1.9.4-1.debian.tar.xz": "47ceec5b95f42598f7b9280b03df9659f2ee6852720ec181488e83bd643f0e5f",
+          "lz4_1.9.4-1.dsc": "e16302bca544d08d106efc216541f4a0403c8f8a5fad5eaac7588223a55af263",
+          "lz4_1.9.4.orig.tar.gz": "0b0e3aa07c8c063ddf40b082bdf7e37a1562bda40a0ff5272957f3e987e0e54b"
+        }
+      },
+      "nettle": {
+        "version": "3.8.1-2",
+        "licence": "LGPL-3.0-or-later OR GPL-2.0-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "choice",
+          "terms": "*: LGPL-3+ or GPL-2+. getopt*, texinfo.tex: GPL-2+ or GPL-3+.",
+          "basis": "LGPL-3+ chosen. getopt is used only by the tools."
+        },
+        "note": "Debian source for AppImage files from: libhogweed6, libnettle8.",
+        "archive": "debian",
+        "directory": "pool/main/n/nettle",
+        "files": {
+          "nettle_3.8.1-2.debian.tar.xz": "8f1eae9c6afffe545de294140f33d53352261478268dafee5ef72d840e1b3d7b",
+          "nettle_3.8.1-2.dsc": "a437e204da67612efb656cab354835f358b44c077c5c0a46d6e8c30b5c0bddff",
+          "nettle_3.8.1.orig.tar.gz": "364f3e2b77cd7dcde83fd7c45219c834e54b0c75e428b6f894a23d12dd41cbfe",
+          "nettle_3.8.1.orig.tar.gz.asc": "71fe31c44728fdc144cbf12f30ca5d483992c17fd23afabe58f89d4201f66ddb"
+        }
+      },
+      "nghttp2": {
+        "version": "1.52.0-1+deb12u3",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "m4/ax_python_devel.m4: GPL-3+ with Autoconf exception.",
+          "basis": "A build file only."
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/n/nghttp2",
+        "files": {
+          "nghttp2_1.52.0-1+deb12u3.debian.tar.xz": "57aee32be437d31753cb36e6a518a48693f129cb884c17b0dcf323426331001d",
+          "nghttp2_1.52.0-1+deb12u3.dsc": "d4fcb364e461616ef63cb0653a71f08a9ae23703d497745e90160ed7d1eda393",
+          "nghttp2_1.52.0.orig.tar.gz": "6b71561a9950b4a90fa36aa3160763f1437f3730d7a12434e416aa3f4ab145e0"
+        }
+      },
+      "orc": {
+        "version": "1:0.4.33-2",
+        "licence": "BSD-2-Clause AND BSD-3-Clause",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/o/orc",
+        "files": {
+          "orc_0.4.33-2.debian.tar.xz": "fa0dbdfa6708664d2ef7dca8c9d8d663e0bf52c9987c0f895acccbe6e9e1677e",
+          "orc_0.4.33-2.dsc": "19f579ff435f32118ef06dbf022189678146cc86c2341e12aae70232327622ef",
+          "orc_0.4.33.orig.tar.xz": "844e6d7db8086f793f57618d3d4b68d29d99b16034e71430df3c21cfd3c3542a"
+        }
+      },
+      "p11-kit": {
+        "version": "0.24.1-2",
+        "licence": "BSD-3-Clause",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/p/p11-kit",
+        "files": {
+          "p11-kit_0.24.1-2.debian.tar.xz": "9a14085b12cfd90e76008c2809e6557224243e1daeae4fbd7fad97e4396f730f",
+          "p11-kit_0.24.1-2.dsc": "b88a483cb9afd5556ea4ac64d5df4543123a53bf0e50d1c01454887220259a89",
+          "p11-kit_0.24.1.orig.tar.xz": "d8be783efd5cd4ae534cee4132338e3f40f182c3205d23b200094ec85faaaef8",
+          "p11-kit_0.24.1.orig.tar.xz.asc": "48041a234bac05f70519b0d4727e78a129ea80a51baf92c7d419f80b7cbdf0ab"
+        }
+      },
+      "pango1.0": {
+        "version": "1.50.12+ds-1",
+        "licence": "LGPL-2.0-or-later AND LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "separate",
+          "terms": "A licence text for GPL-2+ is quoted without files in the library.",
+          "basis": "The library is LGPL-2+. Debian's debug symbols list the compiled files of the library; none has GPL-only terms."
+        },
+        "note": "Debian source for AppImage files from: libpango-1.0-0, libpango1.0-dev, libpangocairo-1.0-0, libpangoft2-1.0-0.",
+        "archive": "debian",
+        "directory": "pool/main/p/pango1.0",
+        "files": {
+          "pango1.0_1.50.12+ds-1.debian.tar.xz": "40e68995280ba7ea475ef9049bd9beb224e4552987d124507abdc813d5e903d9",
+          "pango1.0_1.50.12+ds-1.dsc": "596e06d288dbdcafcf08fb43201055d6f86a9a66911c7aa28112da781353489b",
+          "pango1.0_1.50.12+ds.orig.tar.xz": "ec19df0570cf87583ebff514968a958c25031a6f47eb39e8eb06530166ffb239"
+        }
+      },
+      "pcre2": {
+        "version": "10.42-1+deb12u2",
+        "licence": "BSD-3-Clause with the PCRE2 exception",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/p/pcre2",
+        "files": {
+          "pcre2_10.42-1+deb12u2.diff.gz": "b28d4aeaa3198fcf2f41dffddec3d673c8ef53286ced930599f009522da11372",
+          "pcre2_10.42-1+deb12u2.dsc": "63be58a94a6d2c7f03324cc0fe1ffb32d1f366d82d0fabef581ba3cc8a8ba5a6",
+          "pcre2_10.42.orig.tar.gz": "c33b418e3b936ee3153de2c61cc638e7e4fe3156022a5c77d0711bcbb9d64f1f"
+        }
+      },
+      "pixman": {
+        "version": "0.42.2-1",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/p/pixman",
+        "files": {
+          "pixman_0.42.2-1.diff.gz": "dd6472676c68260a298e52f45c485d3cc85c4bf25df8af0f68e37acff7bfed8a",
+          "pixman_0.42.2-1.dsc": "393302f5ba22d1206c456902baa02cdd577cb74fe35ec6659f587cce67b91b3d",
+          "pixman_0.42.2.orig.tar.gz": "ea1480efada2fd948bc75366f7c349e1c96d3297d09a3fe62626e38e234a625e"
+        }
+      },
+      "rust-rav1e": {
+        "version": "0.5.1-6",
+        "licence": "BSD-2-Clause",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/r/rust-rav1e",
+        "files": {
+          "rust-rav1e_0.5.1-6.debian.tar.xz": "4454f8ed8b74c6426b5193324cec7bbf41f6c49d8a09fd900a8361c319fd2192",
+          "rust-rav1e_0.5.1-6.dsc": "c9e8d1899a0392a4b97cb074b8856f18b8cd0aa8ea6ebb91a96d87a9a128f189",
+          "rust-rav1e_0.5.1.orig.tar.gz": "56639427b5c9ad5734686eac009758593e2ba80eab08f6d083173c2e2b73cb00"
+        }
+      },
+      "sqlite3": {
+        "version": "3.40.1-2+deb12u2",
+        "licence": "Public domain",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "debian/*: GPL-2+. debian/patches/*: public domain.",
+          "basis": "Packaging only."
+        },
+        "archive": "debian",
+        "directory": "pool/main/s/sqlite3",
+        "files": {
+          "sqlite3_3.40.1-2+deb12u2.debian.tar.xz": "0843bc12e4364076477935ce313a6d0796fd899a989ff18ebb6545540e10e4ca",
+          "sqlite3_3.40.1-2+deb12u2.dsc": "ee3459ae9d00939741c7708fc1b8ce1bde12d8c3fb1dfa005bbbc8651d884e23",
+          "sqlite3_3.40.1.orig-www.tar.xz": "a5e95a18d1b59729278860559ded78751b9163ffb5bb906c5cd24c015f71d5fd",
+          "sqlite3_3.40.1.orig.tar.xz": "aaa776260ab4dc976db34aa7891819484c8676b5b2783123ebc6301e2ca5d655"
+        }
+      },
+      "svt-av1": {
+        "version": "1.4.1+dfsg-1",
+        "licence": "BSD-3-Clause-Clear",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/s/svt-av1",
+        "files": {
+          "svt-av1_1.4.1+dfsg-1.debian.tar.xz": "dd46e5614f04f793b01b90869cfa8e8561a4c71ac7af50deee2e5586e7028c82",
+          "svt-av1_1.4.1+dfsg-1.dsc": "afe9e9630222938fc1eca4f065be9e2630a759ab3bc49b480f80b53a8f2af787",
+          "svt-av1_1.4.1+dfsg.orig.tar.xz": "4ce800449365b6a4ead77b8ce4965ef20b4e54c2950fda52273ed1914ebfae78"
+        }
+      },
+      "systemd": {
+        "version": "252.39-1~deb12u2",
+        "licence": "LGPL-2.1-or-later",
+        "copyleft": true,
+        "gpl": {
+          "status": "exception",
+          "terms": "src/basic/linux/*, src/shared/linux/*: GPL-2 with Linux-syscall-note. src/udev/*: GPL-2+.",
+          "basis": "Kernel interface headers with the exception. The udev programs are not shipped.",
+          "exceptions": [
+            "Linux-syscall-note"
+          ]
+        },
+        "note": "Debian source for AppImage files from: libsystemd0, libudev1.",
+        "archive": "debian",
+        "directory": "pool/main/s/systemd",
+        "files": {
+          "systemd_252.39-1~deb12u2.debian.tar.xz": "27c548c678593cbe82e1701fc480bfe56e99b8f8750cbc09e720b6aa4fcbffaf",
+          "systemd_252.39-1~deb12u2.dsc": "f2f952ae61fd40f1ef3ee48c8721e23eaaec5396ef5f1b0c2e138d78fade9c6e",
+          "systemd_252.39.orig.tar.gz": "08a54a6c4d4cf969fc025eaa8922a55d6bc458100c242510b56c96e7d72af1c5"
+        }
+      },
+      "wayland": {
+        "version": "1.21.0-1",
+        "licence": "MIT (X11 style)",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/w/wayland",
+        "files": {
+          "wayland_1.21.0-1.diff.gz": "a7facbdf5c3f2e1ba5c8332bdf6927eb5af848713f7accec11e01985986f8cfa",
+          "wayland_1.21.0-1.dsc": "484b142ddafd984c954cfeb47b2575b51f568f3eb949afc3ba8e08b3a2ddcc7f",
+          "wayland_1.21.0.orig.tar.gz": "181b8885f152adef3afb361bb5f23cf466d455de86db123492fb507754b9ef36"
+        }
+      },
+      "webkit2gtk": {
+        "version": "2.50.6-1~deb12u2",
+        "licence": "BSD-2-Clause AND LGPL-2.0-or-later AND LGPL-2.1-or-later AND MPL-2.0",
+        "copyleft": true,
+        "gpl": {
+          "status": "choice",
+          "terms": "JSDateMath.h, DateMath.h, GIFImageReader.*: GPL-2+ or LGPL-2.1+ or MPL-1.1. XPathGrammar.*: GPL-2+ with Bison exception. ANGLE parsers: GPL-3+ with Bison exception.",
+          "basis": "LGPL-2.1+ chosen. The GPL-3+ files in ANGLE's tools folder are not compiled. Based on Debian's copyright file; the debug symbols were not checked.",
+          "exceptions": [
+            "Bison-exception-2.2"
+          ]
+        },
+        "note": "Debian source for AppImage files from: libjavascriptcoregtk-4.1-0, libwebkit2gtk-4.1-0.",
+        "archive": "debian",
+        "directory": "pool/main/w/webkit2gtk",
+        "files": {
+          "webkit2gtk_2.50.6-1~deb12u2.debian.tar.xz": "1cea0ac140a9937af413695119ca9cd38f03a407ac5cf7277abbe307bd2022e3",
+          "webkit2gtk_2.50.6-1~deb12u2.dsc": "e58c242577fda565d7a4e040f91499c3ac190e0d49f792558cfe971860d53bea",
+          "webkit2gtk_2.50.6.orig.tar.xz": "2b281abf8894ffc6172152e5660b75eeeedbe1cc43d6783d09dc79f7c865bb42",
+          "webkit2gtk_2.50.6.orig.tar.xz.asc": "449135189f133aa16236f4e4c58c89b7c97b3fa2ca7e4f8066f2290d2caabd66"
+        }
+      },
+      "woff2": {
+        "version": "1.0.2-2",
+        "licence": "MIT",
+        "copyleft": false,
+        "gpl": {
+          "status": "none"
+        },
+        "archive": "debian",
+        "directory": "pool/main/w/woff2",
+        "files": {
+          "woff2_1.0.2-2.debian.tar.xz": "93314b9bc7db8fc421de3b93588fdc01c87fc8491e5895b5494658092eee1c6f",
+          "woff2_1.0.2-2.dsc": "19a495ecd8a1f67cd08aca45c8adf2a56fd1da559fe59f303ca13f5c5f641f62",
+          "woff2_1.0.2.orig.tar.gz": "add272bb09e6384a4833ffca4896350fdb16e0ca22df68c0384773c67a175594"
+        }
+      },
+      "xz-utils": {
+        "version": "5.4.1-1+deb12u2",
+        "licence": "Public domain",
+        "copyleft": false,
+        "gpl": {
+          "status": "separate",
+          "terms": "src/scripts/*, lib/*, extra/scanlzma/scanlzma.c: GPL-2+. Doxyfile.in: GPL-2.",
+          "basis": "liblzma is public domain. The scripts and programs are not shipped."
+        },
+        "archive": "debian-security",
+        "directory": "pool/updates/main/x/xz-utils",
+        "files": {
+          "xz-utils_5.4.1-1+deb12u2.debian.tar.xz": "7e0b1d1448520ea4f88ec05136a88f07564cc4a1abd6dfcf53c1f822a3e4f64f",
+          "xz-utils_5.4.1-1+deb12u2.dsc": "bffc9917562b5787661379621bb1f7510bf7271b03d8ce4181cebc84b90d3c35",
+          "xz-utils_5.4.1.orig.tar.xz": "5d9827aa1875b21c288f78864bb26d2650b436ea8d2cad364e4921eb6266a5a5"
+        }
+      }
+    },
+    "payload": [
+      {
+        "part": "Parts that must stay removed",
+        "files": [
+          "pg/bin/psql",
+          "pg/lib/libreadline.so*",
+          "pg/lib/libdb-*.so",
+          "pg/lib/libpython3.11.so*",
+          "pg/lib/python3.11/*",
+          "pg/lib/*plpython3.so",
+          "pg/lib/libnsl.so*",
+          "pg/lib/libtirpc.so*",
+          "python/lib/python3.12/lib-dynload/_dbm.*",
+          "python/lib/python3.12/lib-dynload/_gdbm.*"
+        ],
+        "gpl": {
+          "status": "refused",
+          "terms": "GNU Readline and GDBM: GPL-3+. Berkeley DB: Sleepycat. libtirpc: Debian patches under GPL-2.",
+          "basis": "Removed from the payload together with the programs and Python modules that use them."
+        }
+      },
+      {
+        "part": "Prisma schema engine",
+        "files": [
+          "engine/schema-engine"
+        ],
+        "gpl": {
+          "status": "none"
+        }
+      },
+      {
+        "part": "PostgreSQL",
+        "files": [
+          "pg/bin/*",
+          "pg/lib/pgxs/*",
+          "pg/lib/libpq.so*",
+          "pg/lib/libpqwalreceiver.so",
+          "pg/lib/libecpg.so*",
+          "pg/lib/libecpg_compat.so*",
+          "pg/lib/libpgtypes.so*",
+          "pg/lib/[!l]*.so",
+          "pg/lib/latin*.so",
+          "pg/lib/lo.so",
+          "pg/lib/ltree.so"
+        ],
+        "gpl": {
+          "status": "none"
+        }
+      },
+      {
+        "part": "GCC runtime libraries",
+        "files": [
+          "pg/lib/libgcc_s.so.1",
+          "pg/lib/libstdc++.so.6"
+        ],
+        "gpl": {
+          "status": "exception",
+          "terms": "libgcc, libstdc++-v3 and libatomic: GPL-3+ with GCC Runtime Library Exception 3.1.",
+          "basis": "The exception permits distribution with programs under any licence.",
+          "exceptions": [
+            "GCC-exception-3.1"
+          ]
+        }
+      },
+      {
+        "part": "bzip2",
+        "files": [
+          "pg/lib/libbz2.so.1.0"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "debian/*: GPL-2.",
+          "basis": "The Debian patches change the bzip2 programs, documentation and Makefile, not library code."
+        }
+      },
+      {
+        "part": "libcom_err",
+        "files": [
+          "pg/lib/libcom_err.so.2"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "e2fsprogs *: GPL-2. lib/et: MIT-style, per the NOTICE file and source headers.",
+          "basis": "The library is compiled only from lib/et and has MIT terms."
+        }
+      },
+      {
+        "part": "libxcrypt",
+        "files": [
+          "pg/lib/libcrypt.so.1"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "Autoconf support files: GPL-2+ and GPL-3+ with Autoconf exception.",
+          "basis": "Build files only. The library is LGPL-2.1+."
+        }
+      },
+      {
+        "part": "OpenSSL",
+        "files": [
+          "pg/lib/libcrypto.so.3",
+          "pg/lib/libssl.so.3"
+        ],
+        "gpl": {
+          "status": "choice",
+          "terms": "Some Perl scripts: Artistic or GPL-1+. Library: Apache-2.0.",
+          "basis": "The scripts are not shipped; the library is Apache-2.0."
+        }
+      },
+      {
+        "part": "Expat, ncurses, OSSP uuid, libxml2, libxslt, zlib",
+        "files": [
+          "pg/lib/libexpat.so.1",
+          "pg/lib/libncursesw.so.6",
+          "pg/lib/libpanelw.so.6",
+          "pg/lib/libtinfo.so.6",
+          "pg/lib/libossp-uuid.so.16",
+          "pg/lib/libxml2.so.2",
+          "pg/lib/libxslt.so.1",
+          "pg/lib/libz.so.1"
+        ],
+        "gpl": {
+          "status": "none"
+        }
+      },
+      {
+        "part": "libffi",
+        "files": [
+          "pg/lib/libffi.so.8"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "libtool-ldflags, make_sunver.pl, testsuite/*, debian/*: GPL-2+ or GPL-3+. msvcc.sh: MPL-1.1 or GPL-2+ or LGPL-2.1+.",
+          "basis": "Build files, tests and packaging only."
+        }
+      },
+      {
+        "part": "MIT Kerberos",
+        "files": [
+          "pg/lib/libgssapi_krb5.so.2",
+          "pg/lib/libk5crypto.so.3",
+          "pg/lib/libkrb5.so.3",
+          "pg/lib/libkrb5support.so.0"
+        ],
+        "gpl": {
+          "status": "choice",
+          "terms": "AES code by Brian Gladman and others: BSD or GPL-2+.",
+          "basis": "The BSD terms were chosen."
+        }
+      },
+      {
+        "part": "ICU",
+        "files": [
+          "pg/lib/libicu*.so.72"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "debian/*: GPL-3.",
+          "basis": "The one patch to library code is upstream's own ICU-22198 fix, so ICU's licence applies to it."
+        }
+      },
+      {
+        "part": "keyutils",
+        "files": [
+          "pg/lib/libkeyutils.so.1"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "*: GPL-2+. keyutils.*: LGPL-2+.",
+          "basis": "The library is compiled only from keyutils.c."
+        }
+      },
+      {
+        "part": "LZ4",
+        "files": [
+          "pg/lib/liblz4.so.1"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "programs/*, tests/*, debian/*: GPL-2+.",
+          "basis": "The library is BSD-2-Clause. The Debian patches change only Makefiles."
+        }
+      },
+      {
+        "part": "XZ Utils",
+        "files": [
+          "pg/lib/liblzma.so.5"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "src/scripts/*, lib/*, extra/scanlzma/scanlzma.c: GPL-2+. Doxyfile.in: GPL-2.",
+          "basis": "liblzma is public domain. The scripts and programs are not shipped."
+        }
+      },
+      {
+        "part": "SQLite",
+        "files": [
+          "pg/lib/libsqlite3.so.0"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "debian/*: GPL-2+. debian/patches/*: public domain.",
+          "basis": "Packaging only."
+        }
+      },
+      {
+        "part": "libuuid",
+        "files": [
+          "pg/lib/libuuid.so.1"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "util-linux *: GPL-2+. libuuid/*: BSD-3-Clause.",
+          "basis": "The library is compiled from libuuid and from lib/randutils.c, md5.c and sha1.c, which are BSD or public domain, according to Debian's debug symbols."
+        }
+      },
+      {
+        "part": "Zstandard",
+        "files": [
+          "pg/lib/libzstd.so.1",
+          "python/lib/python3.12/site-packages/zstandard/*"
+        ],
+        "gpl": {
+          "status": "choice",
+          "terms": "*: BSD-3-clause or GPL-2.",
+          "basis": "BSD-3-Clause chosen."
+        }
+      },
+      {
+        "part": "CPython and its bundled libraries",
+        "files": [
+          "python/bin/*",
+          "python/lib/libpython3*.so*",
+          "python/lib/libncursesw.so.6",
+          "python/lib/libtcl9*.so",
+          "python/lib/itcl*/*",
+          "python/lib/thread*/*",
+          "python/lib/python3.12/lib-dynload/*"
+        ],
+        "gpl": {
+          "status": "none"
+        }
+      },
+      {
+        "part": "FreeType",
+        "files": [
+          "python/lib/python3.12/lib-dynload/_tkinter*.so",
+          "python/lib/python3.12/site-packages/pillow.libs/libfreetype-*"
+        ],
+        "gpl": {
+          "status": "choice",
+          "terms": "FreeType Licence or GPL-2+.",
+          "basis": "The FreeType Licence was chosen."
+        }
+      },
+      {
+        "part": "Compiled Python packages",
+        "files": [
+          "python/lib/python3.12/site-packages/PIL/*",
+          "python/lib/python3.12/site-packages/_cffi_backend.*.so",
+          "python/lib/python3.12/site-packages/aiohttp/*",
+          "python/lib/python3.12/site-packages/bcrypt/*",
+          "python/lib/python3.12/site-packages/charset_normalizer/*",
+          "python/lib/python3.12/site-packages/cryptography/*",
+          "python/lib/python3.12/site-packages/frozenlist/*",
+          "python/lib/python3.12/site-packages/google/*",
+          "python/lib/python3.12/site-packages/jiter/*",
+          "python/lib/python3.12/site-packages/lxml/*",
+          "python/lib/python3.12/site-packages/meteorjson/*",
+          "python/lib/python3.12/site-packages/multidict/*",
+          "python/lib/python3.12/site-packages/nacl/*",
+          "python/lib/python3.12/site-packages/numpy/*",
+          "python/lib/python3.12/site-packages/onnxruntime/*",
+          "python/lib/python3.12/site-packages/propcache/*",
+          "python/lib/python3.12/site-packages/psutil/*",
+          "python/lib/python3.12/site-packages/psycopg2/*",
+          "python/lib/python3.12/site-packages/psycopg_binary/*",
+          "python/lib/python3.12/site-packages/pydantic_core/*",
+          "python/lib/python3.12/site-packages/pymssql/*",
+          "python/lib/python3.12/site-packages/regex/*",
+          "python/lib/python3.12/site-packages/sqlalchemy/*",
+          "python/lib/python3.12/site-packages/tiktoken/*",
+          "python/lib/python3.12/site-packages/tokenizers/*",
+          "python/lib/python3.12/site-packages/uuid_utils/*",
+          "python/lib/python3.12/site-packages/websockets/*",
+          "python/lib/python3.12/site-packages/wrapt/*",
+          "python/lib/python3.12/site-packages/xxhash/*",
+          "python/lib/python3.12/site-packages/yaml/*",
+          "python/lib/python3.12/site-packages/yarl/*",
+          "python/lib/python3.12/site-packages/zstandard/*"
+        ],
+        "gpl": {
+          "status": "exception",
+          "terms": "GCC start files, libgcc and static parts of libstdc++: GPL-3+ with GCC Runtime Library Exception 3.1.",
+          "basis": "The exception permits distribution with programs under any licence.",
+          "exceptions": [
+            "GCC-exception-3.1"
+          ]
+        }
+      },
+      {
+        "part": "self_cell in cryptography",
+        "files": [
+          "python/lib/python3.12/site-packages/cryptography/*"
+        ],
+        "gpl": {
+          "status": "choice",
+          "terms": "Apache-2.0 OR GPL-2.0-only.",
+          "basis": "Apache-2.0 chosen."
+        }
+      },
+      {
+        "part": "OpenBLAS and libgfortran in NumPy",
+        "files": [
+          "python/lib/python3.12/site-packages/numpy.libs/libscipy_openblas*"
+        ],
+        "gpl": {
+          "status": "exception",
+          "terms": "libgfortran and libgcc: GPL-3+ with GCC Runtime Library Exception 3.1. OpenBLAS: BSD-3-Clause.",
+          "basis": "The exception permits distribution with programs under any licence. No libquadmath code was found.",
+          "exceptions": [
+            "GCC-exception-3.1"
+          ]
+        }
+      },
+      {
+        "part": "Pillow libraries",
+        "files": [
+          "python/lib/python3.12/site-packages/pillow.libs/libXau-*",
+          "python/lib/python3.12/site-packages/pillow.libs/libbrotli*",
+          "python/lib/python3.12/site-packages/pillow.libs/libharfbuzz-*",
+          "python/lib/python3.12/site-packages/pillow.libs/libjpeg-*",
+          "python/lib/python3.12/site-packages/pillow.libs/liblcms2-*",
+          "python/lib/python3.12/site-packages/pillow.libs/liblzma-*",
+          "python/lib/python3.12/site-packages/pillow.libs/libopenjp2-*",
+          "python/lib/python3.12/site-packages/pillow.libs/libpng16-*",
+          "python/lib/python3.12/site-packages/pillow.libs/libsharpyuv-*",
+          "python/lib/python3.12/site-packages/pillow.libs/libtiff-*",
+          "python/lib/python3.12/site-packages/pillow.libs/libwebp*",
+          "python/lib/python3.12/site-packages/pillow.libs/libxcb-*"
+        ],
+        "gpl": {
+          "status": "none"
+        }
+      },
+      {
+        "part": "Kerberos in the database drivers",
+        "files": [
+          "python/lib/python3.12/site-packages/psycopg2_binary.libs/libgssapi_krb5-*",
+          "python/lib/python3.12/site-packages/psycopg2_binary.libs/libk*crypto-*",
+          "python/lib/python3.12/site-packages/psycopg2_binary.libs/libkrb5*",
+          "python/lib/python3.12/site-packages/psycopg_binary.libs/libgssapi_krb5-*",
+          "python/lib/python3.12/site-packages/psycopg_binary.libs/libk5crypto-*",
+          "python/lib/python3.12/site-packages/psycopg_binary.libs/libkrb5*",
+          "python/lib/python3.12/site-packages/pymssql.libs/libgssapi_krb5-*",
+          "python/lib/python3.12/site-packages/pymssql.libs/libk5crypto-*",
+          "python/lib/python3.12/site-packages/pymssql.libs/libkrb5*"
+        ],
+        "gpl": {
+          "status": "choice",
+          "terms": "AES code by Brian Gladman and others: BSD or GPL-2+.",
+          "basis": "The BSD terms were chosen."
+        }
+      },
+      {
+        "part": "keyutils in the database drivers",
+        "files": [
+          "python/lib/python3.12/site-packages/*.libs/libkeyutils-*"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "Package: GPLv2+ and LGPLv2+. keyutils.c: LGPL-2+.",
+          "basis": "The library is compiled only from keyutils.c. The GPL covers the keyctl and request-key programs."
+        }
+      },
+      {
+        "part": "libcom_err in the database drivers",
+        "files": [
+          "python/lib/python3.12/site-packages/*.libs/libcom_err-*"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "e2fsprogs: GPLv2. libcom_err package: MIT.",
+          "basis": "The spec file licenses the libcom_err package under MIT."
+        }
+      },
+      {
+        "part": "libselinux in the database drivers",
+        "files": [
+          "python/lib/python3.12/site-packages/*.libs/libselinux-*"
+        ],
+        "gpl": {
+          "status": "none"
+        }
+      },
+      {
+        "part": "PCRE2 in pymssql",
+        "files": [
+          "python/lib/python3.12/site-packages/pymssql.libs/libpcre2-8-*"
+        ],
+        "gpl": {
+          "status": "separate",
+          "terms": "pcre2-tools package: BSD and GPLv3+.",
+          "basis": "The library package is BSD. The tools are not shipped."
+        }
+      },
+      {
+        "part": "Other libraries in the database drivers",
+        "files": [
+          "python/lib/python3.12/site-packages/*.libs/libcrypt-*",
+          "python/lib/python3.12/site-packages/*.libs/libcrypto-*",
+          "python/lib/python3.12/site-packages/*.libs/libssl-*",
+          "python/lib/python3.12/site-packages/psycopg*.libs/liblber-*",
+          "python/lib/python3.12/site-packages/psycopg*.libs/libldap-*",
+          "python/lib/python3.12/site-packages/psycopg*.libs/libpq-*",
+          "python/lib/python3.12/site-packages/psycopg*.libs/libsasl2-*",
+          "python/lib/python3.12/site-packages/psycopg2_binary.libs/libpcre-*"
+        ],
+        "gpl": {
+          "status": "none"
+        }
+      }
+    ],
+    "exceptions": {
+      "GCC-exception-3.1": "GCC RUNTIME LIBRARY EXCEPTION\n\nVersion 3.1, 31 March 2009\n\nCopyright (C) 2009 Free Software Foundation, Inc. <http://fsf.org/>\n\nEveryone is permitted to copy and distribute verbatim copies of this\nlicense document, but changing it is not allowed.\n\nThis GCC Runtime Library Exception (\"Exception\") is an additional\npermission under section 7 of the GNU General Public License, version\n3 (\"GPLv3\"). It applies to a given file (the \"Runtime Library\") that\nbears a notice placed by the copyright holder of the file stating that\nthe file is governed by GPLv3 along with this Exception.\n\nWhen you use GCC to compile a program, GCC may combine portions of\ncertain GCC header files and runtime libraries with the compiled\nprogram. The purpose of this Exception is to allow compilation of\nnon-GPL (including proprietary) programs to use, in this way, the\nheader files and runtime libraries covered by this Exception.\n\n0. Definitions.\n\nA file is an \"Independent Module\" if it either requires the Runtime\nLibrary for execution after a Compilation Process, or makes use of an\ninterface provided by the Runtime Library, but is not otherwise based\non the Runtime Library.\n\n\"GCC\" means a version of the GNU Compiler Collection, with or without\nmodifications, governed by version 3 (or a specified later version) of\nthe GNU General Public License (GPL) with the option of using any\nsubsequent versions published by the FSF.\n\n\"GPL-compatible Software\" is software whose conditions of propagation,\nmodification and use would permit combination with GCC in accord with\nthe license of GCC.\n\n\"Target Code\" refers to output from any compiler for a real or virtual\ntarget processor architecture, in executable form or suitable for\ninput to an assembler, loader, linker and/or execution\nphase. Notwithstanding that, Target Code does not include data in any\nformat that is used as a compiler intermediate representation, or used\nfor producing a compiler intermediate representation.\n\nThe \"Compilation Process\" transforms code entirely represented in\nnon-intermediate languages designed for human-written code, and/or in\nJava Virtual Machine byte code, into Target Code. Thus, for example,\nuse of source code generators and preprocessors need not be considered\npart of the Compilation Process, since the Compilation Process can be\nunderstood as starting with the output of the generators or\npreprocessors.\n\nA Compilation Process is \"Eligible\" if it is done using GCC, alone or\nwith other GPL-compatible software, or if it is done without using any\nwork based on GCC. For example, using non-GPL-compatible Software to\noptimize any GCC intermediate representations would not qualify as an\nEligible Compilation Process.\n\n1. Grant of Additional Permission.\n\nYou have permission to propagate a work of Target Code formed by\ncombining the Runtime Library with Independent Modules, even if such\npropagation would otherwise violate the terms of GPLv3, provided that\nall Target Code was generated by Eligible Compilation Processes. You\nmay then convey such a combination under terms of your choice,\nconsistent with the licensing of the Independent Modules.\n\n2. No Weakening of GCC Copyleft.\n\nThe availability of this Exception does not imply any general\npresumption that third-party software is unaffected by the copyleft\nrequirements of the license of GCC.",
+      "Bison-exception-2.2": "As a special exception, you may create a larger work that contains\npart or all of the Bison parser skeleton and distribute that work\nunder terms of your choice, so long as that work isn't itself a\nparser generator using the skeleton or a modified version thereof\nas a parser skeleton.  Alternatively, if you modify or redistribute\nthe parser skeleton itself, you may (at your option) remove this\nspecial exception, which will cause the skeleton and the resulting\nBison output files to be licensed under the GNU General Public\nLicense without this special exception.\n\nThis special exception was added by the Free Software Foundation in\nversion 2.2 of Bison.",
+      "Linux-syscall-note": "NOTE! This copyright does *not* cover user programs that use kernel\nservices by normal system calls - this is merely considered normal use\nof the kernel, and does *not* fall under the heading of \"derived work\".\nAlso note that the GPL below is copyrighted by the Free Software\nFoundation, but the instance of code that it refers to (the Linux\nkernel) is copyrighted by me and others who actually wrote it.\n\nAlso note that the only valid version of the GPL as far as the kernel\nis concerned is _this_ particular version of the license (ie v2, not\nv2.2 or v3.x or whatever), unless explicitly otherwise stated.\n\nLinus Torvalds"
+    }
+  }
+}

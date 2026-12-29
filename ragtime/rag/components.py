@@ -4,6 +4,7 @@ RAG Components - FAISS Vector Store and LangChain Agent setup.
 
 import asyncio
 import base64
+import copy
 import fnmatch
 import hashlib
 import io
@@ -12,10 +13,10 @@ import math
 import os
 import posixpath
 import re
-import resource
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from contextvars import ContextVar
@@ -29,6 +30,7 @@ from urllib.parse import quote
 import anyio
 import httpx
 import openai
+import psutil
 from fastapi import HTTPException
 from langchain.agents import AgentExecutor, create_tool_calling_agent
 from langchain.agents.format_scratchpad.tools import format_to_tool_messages
@@ -53,9 +55,9 @@ from langchain_openai.chat_models.base import (
     _get_last_messages,
 )
 from PIL import Image, ImageOps, UnidentifiedImageError
-from prisma import Json
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, create_model, field_validator
 
+from ragtime import desktop_models
 from ragtime.chat_runtime import chat_runtime_service
 from ragtime.chat_runtime.payloads import (
     build_chat_diagnostic_command_payload,
@@ -174,6 +176,7 @@ from ragtime.core.openai_compatible import CompatibleProviderError
 from ragtime.core.openai_compatible import get_model as get_compatible_model
 from ragtime.core.openai_compatible_client import CompatibleChatOpenAI, compatible_chat_options
 from ragtime.core.openrouter_credits import note_openrouter_payment_required
+from ragtime.core.profiles import desktop_launch
 from ragtime.core.provider_errors import classify_provider_error, provider_error_message
 from ragtime.core.security import (
     _SSH_ENV_VAR_RE,
@@ -184,6 +187,7 @@ from ragtime.core.security import (
     validate_sql_query,
     validate_ssh_command,
 )
+from ragtime.core.server_services import userspace_runtime_service, userspace_service, workspace_code_index_service
 from ragtime.core.sql_utils import (
     DB_TYPE_MYSQL,
     TABLE_METADATA_END,
@@ -214,6 +218,7 @@ from ragtime.core.userspace_limits import (
     resolve_userspace_exec_timeout_bounds,
 )
 from ragtime.core.visualization_tools import HTML_COMPONENT_TOOL_NAME, VISUALIZATION_TOOL_NAMES
+from ragtime.desktop_db_types import Json
 from ragtime.http_api.guidance import build_http_api_headers_description, build_http_api_request_guidance
 from ragtime.http_api.models import (
     HttpApiConnectionConfig,
@@ -335,8 +340,6 @@ from ragtime.userspace.models import (
     UserSpaceLiveDataCheck,
     UserSpaceLiveDataConnection,
 )
-from ragtime.userspace.runtime_service import userspace_runtime_service
-from ragtime.userspace.service import userspace_service
 from ragtime.userspace.subagent_service import (
     SUBAGENT_HANDOFF_TOOL_NAME,
     SUBAGENT_MAX_DEPTH,
@@ -344,7 +347,6 @@ from ragtime.userspace.subagent_service import (
     SUBAGENT_TOOL_NAME,
     subagent_service,
 )
-from ragtime.userspace.workspace_code_index_service import workspace_code_index_service
 
 logger = get_logger(__name__)
 
@@ -1308,6 +1310,11 @@ def wrap_tool_with_truncation(
 
 def get_process_memory_bytes() -> int:
     """Get current process RSS memory in bytes."""
+    if sys.platform == "win32":
+        try:
+            return psutil.Process().memory_info().rss
+        except psutil.Error:
+            return 0
     try:
         # Try reading from /proc for more accurate Linux stats
         with open("/proc/self/status", "r") as f:
@@ -1320,9 +1327,11 @@ def get_process_memory_bytes() -> int:
 
     # Fallback to resource module (less accurate on some systems)
     try:
+        import resource
+
         rusage = resource.getrusage(resource.RUSAGE_SELF)
         # ru_maxrss is in KB on Linux, bytes on macOS
-        if os.uname().sysname == "Darwin":
+        if sys.platform == "darwin":
             return rusage.ru_maxrss
         return rusage.ru_maxrss * 1024
     except Exception:
@@ -2103,6 +2112,8 @@ class _CopilotChatOpenAI(ChatOpenAI):
         result = super()._convert_chunk_to_generation_chunk(chunk, default_chunk_class, base_generation_info)
         if result is None or result.message is None:
             return result
+        if desktop_launch() is not None:
+            desktop_models.refuse_other_choices(chunk, result)
 
         choices = chunk.get("choices") or []
         if choices:
@@ -2633,6 +2644,16 @@ class _CopilotChatOpenAI(ChatOpenAI):
             raise
 
     async def _astream_attempt(self, *args, **kwargs):
+        if desktop_launch() is not None:
+            with desktop_models.provider_call():
+                stream = (
+                    desktop_models.stream_responses(self, *args, **kwargs)
+                    if self._request_targets_responses_api(**kwargs)
+                    else desktop_models.guarded_stream(super()._astream(*args, **kwargs))
+                )
+                async for chunk in stream:
+                    yield chunk
+            return
         async for chunk in super()._astream(*args, **kwargs):
             yield chunk
 
@@ -2756,6 +2777,8 @@ class RAGComponents:
         self.agent_executor_ui: Optional[AgentExecutor] = None  # UI-only agent with chart tool
         self._runtime_tools: list[Any] = []
         self._runtime_tools_ui: list[Any] = []
+        self.desktop_tools: Any = None
+        self.desktop_context: tuple[str, int | None] | None = None
         self.llm: Optional[Any] = None  # ChatOpenAI, ChatAnthropic, or ChatOllama
         self._core_ready: bool = False  # LLM/settings ready
         self._indexes_ready: bool = False  # All FAISS indexes loaded
@@ -3605,7 +3628,8 @@ class RAGComponents:
                 logger.debug("Skipping RAG tool refresh because core is not initialized yet")
                 return
 
-            self._app_settings = await get_app_settings()
+            if desktop_launch() is None:
+                self._app_settings = await get_app_settings()
             self._tool_configs = await get_tool_configs()
             self._request_prompt_cache.clear()
             self._refresh_system_prompts()
@@ -3620,7 +3644,7 @@ class RAGComponents:
         starting a duplicate initialization.
         """
         # Fast path: if init is already in progress, just wait for it
-        if self._init_in_progress:
+        if self._init_in_progress and desktop_launch() is None:
             logger.debug("RAG initialization already in progress, waiting...")
             async with self._init_lock:
                 # Lock acquired means the other init finished
@@ -3652,17 +3676,26 @@ class RAGComponents:
         logger.info("Initializing RAG components (core)...")
 
         # Load settings from database
-        self._app_settings = await get_app_settings()
+        desktop = desktop_launch() is not None
+        if desktop:
+            staged = copy.copy(self)
+            staged._app_settings = await get_app_settings()
+            staged.desktop_context = None
+            await staged._init_llm()
+            self._app_settings, self.llm, self.desktop_context = staged._app_settings, staged.llm, staged.desktop_context
+        else:
+            self._app_settings = await get_app_settings()
         self._tool_configs = await get_tool_configs()
-        self._index_metadata = await self._load_index_metadata()
+        self._index_metadata = [] if desktop else await self._load_index_metadata()
         self._request_prompt_cache.clear()
         self._refresh_system_prompts()
 
         # Initialize LLM based on provider from database settings
-        await self._init_llm()
+        if not desktop:
+            await self._init_llm()
 
         # Load embedding model (needed for FAISS loading)
-        self._embedding_model = await self._get_embedding_model()
+        self._embedding_model = None if desktop else await self._get_embedding_model()
 
         # Create the agent with tools (without FAISS retrievers for now)
         # This allows non-indexed queries to work immediately
@@ -3670,6 +3703,9 @@ class RAGComponents:
 
         # Mark core as ready - API can now serve requests
         self._core_ready = True
+        if desktop:
+            self._indexes_ready = True
+            return
         core_time = time.time() - start_time
         logger.info(f"RAG core initialized in {core_time:.1f}s - API ready (indexes loading in background)")
 
@@ -3827,6 +3863,9 @@ class RAGComponents:
         assert self._app_settings is not None  # Set by initialize()
         provider = normalize_provider_name(self._app_settings.get("llm_provider", "openai"))
         model = self._app_settings.get("llm_model", "gpt-4-turbo")
+        if desktop_launch() is not None and not self._app_settings.get("default_chat_model"):
+            self.llm = None
+            return
         try:
             max_tokens = await self._resolve_llm_max_tokens(provider, model)
             self.llm = await self._build_llm(provider, model, max_tokens)
@@ -3834,6 +3873,8 @@ class RAGComponents:
             self.llm = None
             logger.warning("OpenAI-compatible LLM initialization deferred (%s)", type(exc).__name__)
 
+        if desktop_launch() is not None:
+            return
         if self.llm is None:
             logger.warning("No usable LLM configured - chat features will be disabled until provider credentials and model settings are valid")
             return
@@ -3859,6 +3900,8 @@ class RAGComponents:
         normalized_provider = normalize_provider_name(provider)
         base_url = self._resolve_provider_base_url(normalized_provider, "llm")
         if normalized_provider == "ollama":
+            if desktop_launch() is not None:
+                return await desktop_models.ollama_context(base_url, model)
             return await get_model_context_length(model, base_url)
         if normalized_provider == "llama_cpp":
             return await llama_cpp.get_model_context_length(model, base_url)
@@ -3875,10 +3918,23 @@ class RAGComponents:
         max_tokens = self._app_settings.get("llm_max_tokens", DEFAULT_LLM_MAX_TOKENS)
 
         normalized_provider = normalize_provider_name(provider)
+        if desktop_launch() is not None and normalized_provider in desktop_models.HOSTED:
+            limits = await desktop_models.hosted_limits(self._app_settings, normalized_provider, model)
+            self.desktop_context = (f"{normalized_provider}::{model}", limits.context_limit)
+            max_tokens = desktop_models.HOSTED_OUTPUT_TOKENS
+            return min(max_tokens, limits.max_output_tokens or max_tokens, limits.context_limit or max_tokens)
         if normalized_provider == "openai_compatible":
-            metadata = await get_compatible_model(self._app_settings, model)
+            if desktop_launch() is not None and desktop_models.openai_address(self._app_settings.get("openai_compatible_base_url", "")):
+                raise CompatibleProviderError("authentication", "Enter your OpenAI key in Settings > AI provider.")
+            metadata = (
+                await desktop_models.compatible_model(self._app_settings, model)
+                if desktop_launch() is not None
+                else await get_compatible_model(self._app_settings, model)
+            )
             # llm_max_tokens is our request policy, not a claimed upstream
             # maximum.  Only cap it when this endpoint supplied a limit.
+            if desktop_launch() is not None:
+                self.desktop_context = (f"openai_compatible::{model}", metadata.context_limit)
             if metadata.max_output_tokens:
                 max_tokens = min(max_tokens, metadata.max_output_tokens)
             if metadata.context_limit:
@@ -3915,6 +3971,29 @@ class RAGComponents:
         assert self._app_settings is not None
         raw_provider = str(provider or "").lower().strip()
         provider_normalized = "github_models" if raw_provider == "github_models" else normalize_provider_name(provider)
+        if desktop_launch() is not None:
+            if provider_normalized not in {"ollama", "openai_compatible", *desktop_models.HOSTED}:
+                return None
+            if self._app_settings.get("default_chat_model") != f"{provider_normalized}::{model}":
+                return None
+            if provider_normalized in desktop_models.HOSTED:
+                key = self._app_settings.get(f"{provider_normalized}_api_key")
+                if not key:
+                    return None
+                if provider_normalized == "anthropic":
+                    limits = await desktop_models.hosted_limits(self._app_settings, provider_normalized, model)
+                    return cast(Any, desktop_models.DesktopChatAnthropic)(
+                        model=model,
+                        api_key=key,
+                        base_url=desktop_models.ANTHROPIC_API_ROOT,
+                        max_tokens=min(max_tokens, limits.max_output_tokens or max_tokens, desktop_models.HOSTED_OUTPUT_TOKENS),
+                        default_request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    )
+                options = await desktop_models.openai_options(self._app_settings, model, max_tokens)
+                options.update(desktop_models.chat_options(desktop_models.OPENAI_API_ROOT, key))
+                return _CopilotChatOpenAI(model=model, streaming=True, timeout=LLM_REQUEST_TIMEOUT_SECONDS, **options)
+            if provider_normalized == "openai_compatible" and desktop_models.openai_address(self._app_settings.get("openai_compatible_base_url", "")):
+                return None
 
         async def _hydrate_openai_compatible_capabilities(
             *,
@@ -4015,13 +4094,17 @@ class RAGComponents:
                 # tokens to the UI instead of silently dropping them.
                 reasoning = None
                 try:
-                    details = await get_model_details(model, base_url)
+                    details = await desktop_models.ollama_details(base_url, model) if desktop_launch() is not None else await get_model_details(model, base_url)
+                    if desktop_launch() is not None:
+                        self.desktop_context = (f"ollama::{model}", await desktop_models.ollama_context(base_url, model))
                     if has_capability(details, "thinking"):
                         reasoning = True
-                        logger.info(f"Ollama model '{model}' supports thinking; enabling reasoning mode")
+                        if desktop_launch() is None:
+                            logger.info(f"Ollama model '{model}' supports thinking; enabling reasoning mode")
                 except Exception:
                     pass  # Non-critical; default (None) lets model decide
-                return ChatOllama(
+                ollama_type = desktop_models.DesktopOllama if desktop_launch() is not None else ChatOllama
+                return ollama_type(
                     model=model,
                     base_url=base_url,
                     temperature=0,
@@ -4288,7 +4371,11 @@ class RAGComponents:
             )
 
         if provider_normalized == "openai_compatible":
-            metadata = await get_compatible_model(self._app_settings, model)
+            metadata = (
+                await desktop_models.compatible_model(self._app_settings, model)
+                if desktop_launch() is not None
+                else await get_compatible_model(self._app_settings, model)
+            )
             base_url = str(self._app_settings.get("openai_compatible_base_url", "") or "").strip()
             if not base_url:
                 logger.warning("OpenAI-compatible provider selected but no base URL configured")
@@ -4303,6 +4390,9 @@ class RAGComponents:
                 "timeout": LLM_REQUEST_TIMEOUT_SECONDS,
                 "use_responses_api": False,
             }
+            if desktop_launch() is not None:
+                compatible_kwargs.update(desktop_models.chat_options(base_url, api_key))
+                return desktop_models.DesktopCompatible(**compatible_kwargs)
             compatible_kwargs.update(compatible_chat_options(api_key))
             return CompatibleChatOpenAI(**compatible_kwargs)
 
@@ -4896,7 +4986,7 @@ class RAGComponents:
                 logger.info(f"Added {len(file_access_tools)} file access tools")
 
         # Add git history search tool(s) if we have git repos
-        git_history_tools = await self._create_git_history_tools()
+        git_history_tools = [] if desktop_launch() is not None else await self._create_git_history_tools()
         if git_history_tools:
             tools.extend(git_history_tools)
 
@@ -4944,7 +5034,9 @@ class RAGComponents:
             logger.info(f"Wrapped {len(tools)} tools with output truncation (max {max_tool_output_chars:,} chars)")
 
         self._runtime_tools = list(tools)
-        self._runtime_tools_ui = [*self._runtime_tools, create_chart_tool, create_datatable_tool, create_html_component_tool]
+        self._runtime_tools_ui = (
+            [] if desktop_launch() is not None else [*self._runtime_tools, create_chart_tool, create_datatable_tool, create_html_component_tool]
+        )
 
         # Skip agent creation if LLM is not configured
         if self.llm is None:
@@ -8005,14 +8097,15 @@ class RAGComponents:
             # Generic endpoint capability metadata is endpoint-scoped; never
             # consult the legacy bare-model capability cache.
             return await self._ocr_images_in_content(content)
-        if await supports_image_input(model_id):
+        if await self._request_supports_reference_images(model_id, provider):
             return content
 
-        logger.info(
-            "Model '%s' does not support image input; OCR-ing images before sending (%s)",
-            model_id,
-            context,
-        )
+        if desktop_launch() is None:
+            logger.info(
+                "Model '%s' does not support image input; OCR-ing images before sending (%s)",
+                model_id,
+                context,
+            )
         return await self._ocr_images_in_content(content)
 
     async def _request_supports_reference_images(self, model_id: Optional[str], provider: Optional[str]) -> bool:
@@ -8020,6 +8113,8 @@ class RAGComponents:
             return True
         if normalize_provider_name(provider or "") == "openai_compatible":
             return False
+        if desktop_launch() is not None:
+            return provider == "openai" and await desktop_models.supports_images(model_id)
         return await supports_image_input(model_id)
 
     async def _ocr_images_after_no_image_support_error(
@@ -8030,11 +8125,12 @@ class RAGComponents:
         if not self._has_image_content(content):
             return None
 
-        logger.warning(
-            "Provider rejected image input for model '%s'; OCR-ing images and retrying (%s)",
-            model_id or "unknown",
-            context,
-        )
+        if desktop_launch() is None:
+            logger.warning(
+                "Provider rejected image input for model '%s'; OCR-ing images and retrying (%s)",
+                model_id or "unknown",
+                context,
+            )
         return await self._ocr_images_in_content(content)
 
     def _build_local_image_data_url(self, file_path: str, *, content_type: str | None = None, validate_png: bool = False) -> str | None:
@@ -15669,6 +15765,8 @@ class RAGComponents:
         request_tool_state_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build request-scoped runtime tools, mode, and prompt additions once."""
+        if desktop_launch() is not None and workspace_context is not None:
+            raise ValueError("Workspace tools are unavailable on desktop")
         t0 = time.monotonic()
         if runtime_tool_source_override is not None:
             runtime_tools = list(runtime_tool_source_override)
@@ -16015,7 +16113,7 @@ class RAGComponents:
                 )
             allowed_tool_config_ids = self._map_blocked_tool_names_to_allowed_tool_config_ids(blocked_tool_names)
 
-            if CHAT_DIAGNOSTICS_ENABLED:
+            if CHAT_DIAGNOSTICS_ENABLED and desktop_launch() is None:
                 enabled_builtin_tool_ids = set(CHAT_DIAGNOSTIC_BUILTIN_TOOL_IDS)
                 if disabled_builtin_tool_ids:
                     enabled_builtin_tool_ids.difference_update(disabled_builtin_tool_ids)
@@ -16093,6 +16191,11 @@ class RAGComponents:
             hidden_names = {name for config in candidates if str(config.get("id")) in linked_hidden_ids for name in self._derive_config_tool_names(config)}
             runtime_tools = [tool for tool in runtime_tools if getattr(tool, "name", "") not in hidden_names]
 
+        if desktop_launch() is not None:
+            stamp = (current_user_context or {}).get("desktop_grant")
+            runtime_tools = await self.desktop_tools.for_chat(request_user_id, conversation_id or "", stamp) if self.desktop_tools and stamp else []
+            runtime_tool_source = list(runtime_tools)
+            allowed_tool_config_ids = []
         tool_skill_resolution = await self._resolve_request_tool_skill_bindings(
             runtime_tools=runtime_tools,
             mode=mode,
@@ -16492,8 +16595,12 @@ class RAGComponents:
         parse them and promote to real ``tool_calls`` so the agent executor
         can dispatch them.
         """
+        if desktop_launch() is not None and message.additional_kwargs.get("desktop_incomplete"):
+            return message.model_copy(update={"tool_calls": [], "invalid_tool_calls": []})
         if message.tool_calls:
             return message  # Model already emitted structured calls
+        if desktop_launch() is not None and not desktop_models.confirmed_complete(message):
+            return message
 
         # Gather thinking text from all known locations
         thinking = (
@@ -16518,6 +16625,8 @@ class RAGComponents:
 
         parsed = RAGComponents._parse_tool_calls_from_thinking(thinking)
         if not parsed:
+            return message
+        if desktop_launch() is not None and not all(desktop_models.sendable_call(call["name"], call["args"]) for call in parsed):
             return message
 
         logger.debug(
@@ -16831,6 +16940,8 @@ class RAGComponents:
                     yield chunk
                 return
             except Exception as exc:
+                if desktop_launch() is not None and desktop_models.chat_failure(exc):
+                    raise
                 if emitted_chunk or attempt >= LLM_TRANSIENT_STREAM_RETRY_ATTEMPTS or not self._is_transient_provider_runtime_error(exc):
                     raise
                 logger.warning(
@@ -16873,6 +16984,12 @@ class RAGComponents:
         resolution: object,
     ) -> str:
         """Shape chat runtime failures without conflating platform and provider errors."""
+        if desktop_launch() is not None:
+            failure = desktop_models.chat_failure(exc)
+            desktop_models.log_failure(exc, failure[0] if failure else "provider_error")
+            if isinstance(exc, ChatContextWindowExceededError):
+                return "Check the context size in Settings > AI provider or shorten the conversation."
+            return desktop_models.safe_failure(exc)[1]
         if _is_userspace_workspace_not_found(exc):
             return (
                 "A workspace this chat tried to access is no longer available "
@@ -16903,6 +17020,12 @@ class RAGComponents:
     ) -> dict[str, str] | None:
         """Return the terminal, safe event consumed by background task execution."""
         provider = resolution.provider if isinstance(resolution, RequestLLMResolution) else None
+        if desktop_launch() is not None:
+            failure = desktop_models.chat_failure(exc)
+            if not failure:
+                return None
+            desktop_models.log_failure(exc, failure[0])
+            return {"type": "error", "code": failure[0], "content": failure[1], "provider": provider or ""}
         code = classify_provider_error(exc, provider)
         generic_error = self._openai_compatible_error(exc, provider)
         if not code and not generic_error:
@@ -16952,8 +17075,10 @@ class RAGComponents:
         resolved = await self._resolve_llm_max_tokens(provider, model)
 
         normalized_provider = normalize_provider_name(provider)
+        if desktop_launch() is not None and normalized_provider in desktop_models.HOSTED:
+            return resolved
         if normalized_provider == "openai_compatible":
-            metadata = await get_compatible_model(settings, model)
+            metadata = await desktop_models.compatible_model(settings, model) if desktop_launch() is not None else await get_compatible_model(settings, model)
             if metadata.max_output_tokens:
                 return min(resolved, metadata.max_output_tokens)
             if metadata.context_limit:
@@ -17005,7 +17130,9 @@ class RAGComponents:
 
     async def _get_request_scoped_llm(self, conversation_model: Optional[str]) -> RequestLLMResolution:
         """Resolve a request-scoped LLM for the requested model and host."""
-        if self.llm is None and self._core_ready:
+        if desktop_launch() is not None:
+            self = await desktop_models.snapshot(self)
+        elif self.llm is None and self._core_ready:
             try:
                 fresh_settings = await get_app_settings()
                 if fresh_settings and fresh_settings != self._app_settings:
@@ -17026,6 +17153,11 @@ class RAGComponents:
 
         configured_model = str(self._app_settings.get("llm_model", "")).strip()
         configured_provider = normalize_provider_name(self._app_settings.get("llm_provider", "openai"))
+
+        if desktop_launch() is not None and ((provider_override and provider_override != configured_provider) or (model_id and model_id != configured_model)):
+            return RequestLLMResolution(
+                llm=None, provider=configured_provider, model=model_id or configured_model, error_message="Select the saved model in Settings > AI provider."
+            )
 
         if not model_id:
             model_id = configured_model
@@ -17076,11 +17208,15 @@ class RAGComponents:
         attempted: list[str] = []
         unavailable_reasons: list[str] = []
         for candidate_provider in candidate_providers:
+            if desktop_launch() is not None and self._app_settings.get("default_chat_model") != f"{candidate_provider}::{model_id}":
+                continue
             attempted.append(candidate_provider)
             try:
                 max_tokens = await self._resolve_chat_request_max_tokens(candidate_provider, model_id)
                 request_llm = await self._build_llm(candidate_provider, model_id, max_tokens)
             except CompatibleProviderError as exc:
+                if desktop_launch() is not None and desktop_models.chat_failure(exc):
+                    raise
                 unavailable_reasons.append(f"{self._provider_label(candidate_provider)}: {exc.code}")
                 continue
             if request_llm is None:
@@ -17205,7 +17341,10 @@ class RAGComponents:
                 detail = getattr(exc, "detail", None)
                 if isinstance(detail, dict) and detail.get("code") in {"chat_generation_disabled", "userspace_generation_disabled"}:
                     raise
-                logger.info("Could not analyze image attachment for compaction; trying OCR fallback: %s", exc)
+                if desktop_launch() is not None:
+                    desktop_models.log_failure(exc, desktop_models.safe_failure(exc)[0])
+                else:
+                    logger.info("Could not analyze image attachment for compaction; trying OCR fallback: %s", exc)
 
         ocr_text = await self._extract_image_text_for_compaction(part)
         if ocr_text:
@@ -17292,6 +17431,8 @@ class RAGComponents:
 
     async def summarize_for_compaction(self, messages: list[Any], conversation_model: Optional[str]) -> str:
         """Summarize older conversation history for transparent context compaction."""
+        if desktop_launch() is not None:
+            self = await desktop_models.snapshot(self)
         await require_generation()
         if not messages:
             raise ValueError("No messages were provided for compaction")
@@ -17445,11 +17586,24 @@ class RAGComponents:
         return total
 
     async def _resolve_chat_context_limit(self, provider: Optional[str], model: str) -> int:
+        if desktop_launch() is not None and not provider:
+            provider = (self._app_settings or {}).get("llm_provider")
         normalized_provider = normalize_provider_name(provider)
+        if desktop_launch() is not None and normalized_provider in desktop_models.HOSTED:
+            limits = await desktop_models.hosted_limits(self._app_settings or {}, normalized_provider, model)
+            if not limits.context_limit:
+                raise ChatContextWindowExceededError("Context size unknown. Check the model in Settings > AI provider.")
+            return limits.context_limit
         if normalized_provider == "openai_compatible":
-            metadata = await get_compatible_model(self._app_settings, model)
+            metadata = (
+                await desktop_models.compatible_model(self._app_settings or {}, model)
+                if desktop_launch() is not None
+                else await get_compatible_model(self._app_settings, model)
+            )
             if metadata.context_limit:
                 return metadata.context_limit
+            if desktop_launch() is not None:
+                raise ChatContextWindowExceededError("Enter the model's documented context size in Settings > AI provider.")
             raise ChatContextWindowExceededError(
                 f"OpenAI-compatible model '{model}' has no known context limit. "
                 "Ask an administrator to fetch model metadata or configure its documented context limit before chatting."
@@ -17458,6 +17612,10 @@ class RAGComponents:
             detected = await self._resolve_local_context_limit(normalized_provider, model)
             if detected:
                 return max(1, detected)
+            if desktop_launch() is not None:
+                raise ChatContextWindowExceededError("Context size unknown. Check the local model in Settings > AI provider.")
+        if desktop_launch() is not None:
+            raise ChatContextWindowExceededError("Select a model in Settings > AI provider.")
         try:
             return max(1, int(await get_context_limit(model)))
         except Exception:
@@ -17638,7 +17796,11 @@ class RAGComponents:
             else:
                 requested_max_tokens = await self._resolve_chat_request_max_tokens(llm_resolution.provider, llm_resolution.model)
         if normalize_provider_name(llm_resolution.provider) == "openai_compatible":
-            metadata = await get_compatible_model(self._app_settings, llm_resolution.model)
+            metadata = (
+                await desktop_models.compatible_model(self._app_settings or {}, llm_resolution.model)
+                if desktop_launch() is not None
+                else await get_compatible_model(self._app_settings, llm_resolution.model)
+            )
             if metadata.max_output_tokens:
                 requested_max_tokens = min(requested_max_tokens, metadata.max_output_tokens)
         fit = await self._fit_chat_request_context_window(
@@ -17654,18 +17816,19 @@ class RAGComponents:
         )
         adjusted_resolution = llm_resolution
         if fit.max_tokens < requested_max_tokens:
-            logger.info(
-                "Capping chat output tokens for %s model %s from %d to %d (counted input=%d, context=%d)",
-                self._provider_label(llm_resolution.provider),
-                llm_resolution.model,
-                requested_max_tokens,
-                fit.max_tokens,
-                fit.counted_input_tokens,
-                fit.context_limit,
-            )
+            if desktop_launch() is None:
+                logger.info(
+                    "Capping chat output tokens for %s model %s from %d to %d (counted input=%d, context=%d)",
+                    self._provider_label(llm_resolution.provider),
+                    llm_resolution.model,
+                    requested_max_tokens,
+                    fit.max_tokens,
+                    fit.counted_input_tokens,
+                    fit.context_limit,
+                )
             adjusted_resolution = await self._cap_request_llm_output_tokens(llm_resolution, fit.max_tokens)
 
-        if fit.omitted_history_messages:
+        if fit.omitted_history_messages and desktop_launch() is None:
             logger.info(
                 "Omitted %d oldest chat history message(s) for %s model %s context budget",
                 fit.omitted_history_messages,
@@ -17716,12 +17879,23 @@ class RAGComponents:
         try:
             effective_provider = normalize_provider_name(provider or (self._app_settings or {}).get("llm_provider", "openai"))
             if effective_provider == "openai_compatible":
-                metadata = await get_compatible_model(self._app_settings, effective_model_id)
+                metadata = (
+                    await desktop_models.compatible_model(self._app_settings or {}, effective_model_id)
+                    if desktop_launch() is not None
+                    else await get_compatible_model(self._app_settings, effective_model_id)
+                )
                 if not metadata.context_limit:
                     return ""
                 context_limit = metadata.context_limit
-            if effective_provider in LOCAL_LLM_PROVIDER_NAMES:
+            if desktop_launch() is not None and effective_provider in desktop_models.HOSTED:
+                limits = await desktop_models.hosted_limits(self._app_settings or {}, effective_provider, effective_model_id)
+                if not limits.context_limit:
+                    return ""
+                context_limit = limits.context_limit
+            elif effective_provider in LOCAL_LLM_PROVIDER_NAMES:
                 detected = await self._resolve_local_context_limit(effective_provider, effective_model_id)
+                if desktop_launch() is not None and not detected:
+                    return ""
                 context_limit = max(1, detected or 8192)
             elif effective_provider != "openai_compatible":
                 # OpenAI/Anthropic: use LiteLLM dataset
@@ -17729,6 +17903,8 @@ class RAGComponents:
         except CompatibleProviderError:
             # Generic metadata errors must not masquerade as the legacy 8192
             # context window in the advisory snapshot.
+            if desktop_launch() is not None:
+                return ""
             if normalize_provider_name(provider or (self._app_settings or {}).get("llm_provider", "openai")) == "openai_compatible":
                 return ""
             context_limit = 8192
@@ -17934,6 +18110,8 @@ class RAGComponents:
         Returns:
             The assistant's response.
         """
+        if desktop_launch() is not None:
+            self = await desktop_models.snapshot(self)
         hosted_principals = (user_id, owner_user_id)
         await require_generation(*hosted_principals)
         if chat_history is None:
@@ -18304,7 +18482,8 @@ class RAGComponents:
             detail = getattr(e, "detail", None)
             if isinstance(detail, dict) and detail.get("code") in {"chat_generation_disabled", "userspace_generation_disabled"}:
                 raise
-            logger.exception("Error processing query")
+            if desktop_launch() is None:
+                logger.exception("Error processing query")
             return self._chat_runtime_error_message(
                 e,
                 locals().get("llm_resolution"),
@@ -18426,6 +18605,8 @@ class RAGComponents:
             - Content: str (individual tokens/chunks)
             - Max iterations: {"type": "max_iterations_reached"}
         """
+        if desktop_launch() is not None:
+            self = await desktop_models.snapshot(self)
         hosted_principals = (user_id, owner_user_id)
         await require_generation(*hosted_principals)
         if chat_history is None:
@@ -18470,7 +18651,8 @@ class RAGComponents:
                 ui_theme_context=ui_theme_context,
             )
         except Exception as e:
-            logger.exception("Error preparing streaming query")
+            if desktop_launch() is None:
+                logger.exception("Error preparing streaming query")
             provider_error_event = self._provider_error_stream_event(e, llm_resolution)
             if provider_error_event:
                 yield provider_error_event
@@ -18541,7 +18723,8 @@ class RAGComponents:
                 )
             )
         except Exception as e:
-            logger.exception("Error fitting streaming query to context window")
+            if desktop_launch() is None:
+                logger.exception("Error fitting streaming query to context window")
             provider_error_event = self._provider_error_stream_event(e, llm_resolution)
             if provider_error_event:
                 yield provider_error_event
@@ -18889,7 +19072,9 @@ class RAGComponents:
                                 await _close_agent_stream_iter()
                                 break
                             except Exception as stream_err:
-                                if classify_provider_error(stream_err, llm_resolution.provider) == "payment_required":
+                                if (desktop_launch() is not None and desktop_models.chat_failure(stream_err)) or classify_provider_error(
+                                    stream_err, llm_resolution.provider
+                                ) == "payment_required":
                                     await _close_agent_stream_iter()
                                     raise
                                 if active_tool_runs:
@@ -19722,7 +19907,8 @@ class RAGComponents:
                     )
 
         except Exception as e:
-            logger.exception("Error in streaming query")
+            if desktop_launch() is None:
+                logger.exception("Error in streaming query")
             resolution = locals().get("llm_resolution")
             provider_error_event = self._provider_error_stream_event(e, resolution)
             if provider_error_event:

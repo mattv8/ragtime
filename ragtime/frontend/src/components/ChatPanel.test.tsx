@@ -19,8 +19,11 @@ import type {
   User,
   WorkspaceChatStateResponse,
 } from '@/types';
-import { ApiError } from '@/api/client';
+import { api as client, ApiError } from '@/api/client';
+import { invoke } from '@tauri-apps/api/core';
+import { desktopEventSource, desktopFetch, isDesktop } from '@/api/desktopTransport';
 import { AvailableModelsProvider } from '@/contexts/AvailableModelsContext';
+import { DesktopModelSetup } from './DesktopModelSetup';
 import {
   ChatPanel,
   ReasoningDisplay,
@@ -32,12 +35,31 @@ import {
   type ActiveToolCall,
 } from './ChatPanel';
 import type { ChatMessageNavigationEntry } from './ChatMessageNavigator';
-import { closeModelArtifactModal, useModelArtifactModal } from './modelArtifactModalStore';
+import {
+  closeModelArtifactModal,
+  openModelArtifactModal,
+  useModelArtifactModal,
+} from './modelArtifactModalStore';
 import { clearArtifactAccessCache } from '@/hooks/useArtifactAccess';
 import { invalidateDenialNoticeSeen } from '@/utils/denialNotices';
 import * as FileAttachmentModule from './FileAttachment';
 
 const receivedConversationSharesMock = vi.hoisted(() => vi.fn());
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(),
+  isTauri: () => true,
+  Channel: class {
+    onmessage?: (event: unknown) => void;
+  },
+}));
+
+vi.mock('@/api/desktopTransport', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/api/desktopTransport')>()),
+  isDesktop: vi.fn(() => false),
+  desktopEventSource: vi.fn(),
+  desktopFetch: vi.fn(),
+}));
 
 vi.mock('@/hooks/useReceivedConversationShares', () => ({
   useReceivedConversationShares: receivedConversationSharesMock,
@@ -1990,6 +2012,943 @@ afterEach(() => {
 });
 
 describe('ChatPanel standalone first-paint loading', () => {
+  it('names the paste shortcut of the host, and Ctrl+V when none is given', async () => {
+    const chat = makeConversation('paste', 'Prior answer');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+    const panel = (shortcut?: string) => (
+      <AvailableModelsProvider>
+        <ChatPanel
+          currentUser={currentUser}
+          initialConversationId={chat.id}
+          pasteShortcut={shortcut}
+        />
+      </AvailableModelsProvider>
+    );
+    const view = render(panel('⌘V'));
+    await screen.findByLabelText('Message');
+    expect(view.container.innerHTML).toContain('paste files/images (⌘V)...');
+    view.rerender(panel());
+    expect(view.container.innerHTML).toContain('paste files/images (Ctrl+V)...');
+  });
+
+  it('dismisses desktop floating artifact state when the profile unmounts', async () => {
+    const chat = makeConversation('artifact', 'Prior answer');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+    const view = render(
+      <AvailableModelsProvider>
+        <ChatPanel
+          currentUser={currentUser}
+          personalOnly
+          initialConversationId={chat.id}
+          desktopLaunchId="first"
+        />
+      </AvailableModelsProvider>,
+    );
+    await screen.findByLabelText('Message');
+    try {
+      act(() =>
+        openModelArtifactModal({
+          id: 'a'.repeat(32),
+          kind: 'preview',
+          format: 'png',
+          file_name: 'part.png',
+          size_bytes: 1,
+          expires_at: '2099-01-01T00:00:00Z',
+          content_url: '/image',
+          page_url: '/page',
+        }),
+      );
+      expect(screen.getByRole('dialog')).toBeDefined();
+      view.unmount();
+      render(<ModelArtifactModalProbe />);
+      expect(screen.getByTestId('model-artifact-modal-probe').textContent).toBe('');
+    } finally {
+      act(() => closeModelArtifactModal());
+    }
+  });
+
+  it.each(['attachment', 'screenshot'])(
+    'dismisses desktop floating %s on suspension and missed-close launch replacement',
+    async (preview) => {
+      const chat = makeConversation('preview', 'Prior answer');
+      chat.messages[0].content = JSON.stringify([
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } },
+      ]);
+      chat.messages[1].events = [
+        {
+          type: 'tool',
+          channel: 'commentary',
+          tool: 'capture_userspace_screenshot',
+          mcp: {
+            ok: true,
+            server_id: 'runtime-playwright',
+            server_name: 'Runtime Playwright',
+            tool_name: 'playwright_capture_screenshot',
+            response: { ok: true, preview_image_url: '/indexes/userspace/screenshots/test.png' },
+          },
+        },
+      ];
+      apiMock.listConversationSummaries.mockResolvedValue([]);
+      apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+      const panel = (launch: string, reconnecting = false) => (
+        <AvailableModelsProvider>
+          <ChatPanel
+            currentUser={currentUser}
+            personalOnly
+            initialConversationId={chat.id}
+            desktopLaunchId={launch}
+            desktopReconnecting={reconnecting}
+          />
+        </AvailableModelsProvider>
+      );
+      const view = render(panel('first'));
+      const input = await screen.findByLabelText('Message');
+      await userEvent.setup().type(input, 'Keep editing');
+      const openPreview = () => {
+        if (preview === 'screenshot' && !screen.queryByAltText('Captured User Space screenshot')) {
+          fireEvent.click(view.container.querySelector('.tool-call-header')!);
+        }
+        fireEvent.click(
+          screen.getByAltText(
+            preview === 'attachment' ? 'Attached image' : 'Captured User Space screenshot',
+          ),
+        );
+        expect(screen.getByRole('dialog').parentElement).toBe(document.body);
+      };
+      openPreview();
+      view.rerender(panel('first', true));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      view.rerender(panel('first'));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      openPreview();
+      view.rerender(panel('second'));
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(screen.getByLabelText('Message')).toBe(input);
+      expect(input.textContent).toBe('Keep editing');
+    },
+  );
+
+  it('keeps the desktop composer editable but blocks keyboard, replay and queue sends until reconnect', async () => {
+    const chat = makeConversation('offline', 'Prior answer');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+    apiMock.getConversationMessageQueue.mockResolvedValue({
+      items: [{ id: 'waiting', message: 'Queued', segments: [], status: 'pending' }],
+      held: true,
+      active_task_id: null,
+    });
+    const panel = (reconnecting: boolean) => (
+      <AvailableModelsProvider>
+        <ChatPanel
+          currentUser={currentUser}
+          personalOnly
+          initialConversationId={chat.id}
+          desktopReconnecting={reconnecting}
+        />
+      </AvailableModelsProvider>
+    );
+    const view = render(panel(true));
+    const input = await screen.findByLabelText('Message');
+    await userEvent.setup().type(input, 'Keep editing');
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    fireEvent.keyDown(input, { key: 'Enter', metaKey: true });
+    expect(apiMock.enqueueConversationMessage).not.toHaveBeenCalled();
+    expect(apiMock.sendMessageBackground).not.toHaveBeenCalled();
+    const send = screen.getByRole('button', { name: /reconnecting/i });
+    expect(send.hasAttribute('disabled')).toBe(true);
+    expect(document.getElementById(send.getAttribute('aria-describedby')!)?.textContent).toMatch(
+      /reconnecting/i,
+    );
+    expect(
+      screen
+        .getAllByTitle('Replay from this message')
+        .every((button) => button.hasAttribute('disabled')),
+    ).toBe(true);
+    expect(input.textContent).toBe('Keep editing');
+    view.rerender(panel(false));
+    expect(screen.getByLabelText('Message').textContent).toBe('Keep editing');
+    expect(apiMock.enqueueConversationMessage).not.toHaveBeenCalled();
+    expect(apiMock.dispatchConversationMessageQueue).not.toHaveBeenCalled();
+  });
+
+  it('uses a typed desktop termination reason rather than the completion prose', async () => {
+    const chat = makeConversation('desktop-task-code', 'Prior answer');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+    apiMock.streamChatTask.mockImplementationOnce(async function* () {
+      yield {
+        completed: true,
+        status: 'failed',
+        termination_reason: 'payment_required',
+        error: 'Request failed',
+      };
+    });
+    const status = vi.fn();
+    renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        personalOnly
+        initialConversationId={chat.id}
+        onDesktopProviderError={status}
+      />,
+    );
+    await userEvent.setup().type(await screen.findByLabelText('Message'), 'Test request');
+    fireEvent.click(screen.getByTitle('Send message'));
+    await waitFor(() => expect(status).toHaveBeenCalledWith('quota'));
+    expect(status).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['payment_required', 'quota'],
+    ['rate_limited', 'rate_limited'],
+    ['rate_limit_exceeded', 'rate_limited'],
+    [429, 'rate_limited'],
+    ['quota', 'quota'],
+    ['credentials', 'credentials'],
+    ['offline', 'offline'],
+    ['authentication', 'credentials'],
+    ['invalid_api_key', 'credentials'],
+    ['network_error', 'offline'],
+    ['unknown', 'other'],
+    [null, null],
+  ])(
+    'reports desktop generation completion %s without inferring status from prose',
+    async (code, expected) => {
+      const chat = makeConversation('desktop-status', 'Prior answer');
+      apiMock.listConversationSummaries.mockResolvedValue([]);
+      apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+      apiMock.getConversation.mockResolvedValue(chat);
+      apiMock.streamChatTask.mockImplementationOnce(async function* () {
+        yield code
+          ? { type: 'completion', status: 'failed', error: { code, message: 'Failure' } }
+          : { type: 'completion', status: 'completed' };
+      });
+      const status = vi.fn();
+      renderChatPanel(
+        <ChatPanel
+          currentUser={currentUser}
+          personalOnly
+          initialConversationId={chat.id}
+          onDesktopProviderError={status}
+        />,
+      );
+      const input = await screen.findByLabelText('Message');
+      expect(status).not.toHaveBeenCalled();
+      await userEvent.setup().type(input, 'Try a request');
+      fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+      await waitFor(() => expect(status).toHaveBeenCalledWith(expected));
+      expect(status).toHaveBeenCalledOnce();
+      // The desktop notice explains known causes; the error bar only adds detail for others.
+      expect(Boolean(document.querySelector('.chat-error'))).toBe(expected === 'other');
+    },
+  );
+
+  it('restores the desktop reading anchor on remount and resize, honors scrolling to bottom and deletion', async () => {
+    const chat = makeConversation('scroll:chat', 'Read here');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+    const key = `desktop-chat-scroll:${currentUser.id}:scroll%3Achat`;
+    const panel = (reconnecting = false) => (
+      <AvailableModelsProvider>
+        <ChatPanel
+          currentUser={currentUser}
+          personalOnly
+          initialConversationId={chat.id}
+          desktopReconnecting={reconnecting}
+        />
+      </AvailableModelsProvider>
+    );
+    let position = 260;
+    const viewport = async () => {
+      await screen.findByText('Read here');
+      const root = document.querySelector('.chat-messages') as HTMLElement;
+      Object.defineProperties(root, {
+        clientHeight: { configurable: true, value: 200 },
+        scrollHeight: { configurable: true, value: 1000 },
+      });
+      root.getBoundingClientRect = () => ({ top: 0, bottom: 200 }) as DOMRect;
+      const row = root.querySelector<HTMLElement>('[data-chat-message-index="1"]')!;
+      row.getBoundingClientRect = () =>
+        ({ top: position - root.scrollTop, bottom: position + 300 - root.scrollTop }) as DOMRect;
+      act(() => ResizeObserverMock.notify(root));
+      return root;
+    };
+    const first = render(panel());
+    const root = await viewport();
+    expect(document.querySelector('#chat-workbench-composer [role="textbox"]')).toBe(
+      screen.getByLabelText('Message'),
+    );
+    root.scrollTop = 280;
+    fireEvent.scroll(root);
+    expect(localStorageValues.has(key)).toBe(true);
+    first.unmount();
+    position = 310;
+    const restored = render(panel());
+    const next = await viewport();
+    expect(next.scrollTop).toBe(330);
+    restored.rerender(panel(true));
+    next.scrollTop = 390;
+    fireEvent.scroll(next);
+    position += 40;
+    restored.rerender(panel());
+    act(() => ResizeObserverMock.notify(next));
+    expect(next.scrollTop).toBe(430);
+    next.hidden = true;
+    next.scrollTop = 800;
+    fireEvent.scroll(next);
+    act(() => ResizeObserverMock.notify(next));
+    expect(localStorageValues.has(key)).toBe(true);
+    next.hidden = false;
+    act(() => ResizeObserverMock.notify(next));
+    expect(next.scrollTop).toBe(430);
+    next.scrollTop = 800;
+    fireEvent.scroll(next);
+    expect(localStorageValues.has(key)).toBe(false);
+    act(() => ResizeObserverMock.notify(next));
+    expect(next.scrollTop).toBe(800);
+    next.scrollTop = 380;
+    fireEvent.scroll(next);
+    expect(localStorageValues.has(key)).toBe(true);
+    fireEvent.click(await screen.findByTitle('Delete'));
+    fireEvent.click(screen.getByTitle('Confirm delete'));
+    await waitFor(() => expect(localStorageValues.has(key)).toBe(false));
+    restored.unmount();
+    localStorageValues.set(key, JSON.stringify({ key: 'removed-message', index: 1, offset: -20 }));
+    render(panel());
+    const changed = await viewport();
+    await waitFor(() => expect(localStorageValues.has(key)).toBe(false));
+    expect(changed.scrollTop).toBeGreaterThanOrEqual(800);
+  });
+
+  it.each([
+    { personalOnly: true, desktop: true, enabled: true },
+    { personalOnly: false, desktop: true, enabled: false },
+    { personalOnly: true, desktop: false, enabled: false },
+  ])(
+    'limits CAD actions to assistant tool events (personalOnly=$personalOnly, desktop=$desktop)',
+    async ({ personalOnly, desktop, enabled }) => {
+      const event = {
+        type: 'tool' as const,
+        channel: 'commentary' as const,
+        tool: 'desktop_cad_47813253bde96d34',
+        input: { operation: 'model.export', arguments: { format: 'step' } },
+        output: JSON.stringify({
+          ok: true,
+          result: {
+            format: 'step',
+            file_name: 'model.step',
+            artifact_id: 'a'.repeat(32),
+            size_bytes: 42,
+            sha256: 'b'.repeat(64),
+          },
+        }),
+      };
+      const timestamp = new Date().toISOString();
+      const chat = makeConversation('desktop-cad', '', {
+        messages: [
+          { role: 'user', timestamp, content: event.output, events: [event] },
+          { role: 'assistant', timestamp, content: `\`\`\`json\n${JSON.stringify(event)}\n\`\`\`` },
+          {
+            role: 'assistant',
+            timestamp,
+            content: '',
+            events: [event, { type: 'content', content: 'Export ready' }],
+          },
+        ],
+      });
+      apiMock.listConversationSummaries.mockResolvedValue([]);
+      apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+      vi.mocked(isDesktop).mockReturnValue(desktop);
+      vi.mocked(desktopFetch).mockResolvedValue(Response.json({ models: [] }));
+      try {
+        renderChatPanel(
+          <ChatPanel
+            currentUser={currentUser}
+            personalOnly={personalOnly}
+            initialConversationId={chat.id}
+          />,
+        );
+        await screen.findByText('Export ready');
+        const action = { name: 'Save model.step' };
+        if (enabled) expect(await screen.findAllByRole('button', action)).toHaveLength(1);
+        else expect(screen.queryByRole('button', action)).toBeNull();
+      } finally {
+        vi.mocked(isDesktop).mockReturnValue(false);
+      }
+    },
+  );
+
+  it('keeps the first draft editable until the model connects, then waits for Ctrl+Enter', async () => {
+    const created = makeConversation('first-chat', '', { messages: [] });
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.createConversation.mockResolvedValueOnce(created);
+    apiMock.getConversation.mockResolvedValue(created);
+    const panel = (setup: boolean) => (
+      <AvailableModelsProvider>
+        <ChatPanel
+          currentUser={currentUser}
+          personalOnly
+          activeProviderModel={setup ? null : 'fixture-fastener'}
+          modelSetup={setup ? <DesktopModelSetup onConnected={vi.fn()} /> : undefined}
+        />
+      </AvailableModelsProvider>
+    );
+    const { rerender } = render(panel(true));
+    const input = await screen.findByLabelText('Message');
+    expect(document.activeElement).toBe(screen.getByRole('radio', { name: 'OpenAI' }));
+    const user = userEvent.setup();
+    await user.type(input, 'First draft');
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    const send = screen.getByRole('button', { name: 'Connect a model first' });
+    expect(document.querySelector('[data-chat-composer-model]')?.textContent).toContain('No model');
+    expect(send.hasAttribute('disabled')).toBe(true);
+    expect(send.getAttribute('aria-describedby')).toBe('desktop-connect-model');
+    expect(input.textContent).toBe('First draft');
+    expect(apiMock.sendMessageBackground).not.toHaveBeenCalled();
+    input.blur();
+    rerender(panel(false));
+    expect(document.querySelector('[data-chat-composer-model]')?.textContent).toContain(
+      'fixture-fastener',
+    );
+    expect(document.activeElement).toBe(input);
+    expect(input.textContent).toBe('First draft');
+    expect(apiMock.sendMessageBackground).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    await waitFor(() => expect(apiMock.sendMessageBackground).toHaveBeenCalledOnce());
+  });
+
+  it('restores personal drafts after switching and remounting and forgets a submitted draft', async () => {
+    const first = makeConversation('desktop-a', 'First reply', { title: 'Chat A' });
+    const second = makeConversation('desktop-b', 'Second reply', { title: 'Chat B' });
+    const chats = [first, second];
+    apiMock.listConversationSummaries.mockResolvedValue(
+      chats.map((chat) => makeSummary(chat.id, chat.title, { updated_at: chat.updated_at })),
+    );
+    apiMock.getConversationLatestExchange.mockImplementation(async (id: string) =>
+      makeWindow(id === first.id ? first : second),
+    );
+    apiMock.getConversation.mockResolvedValue(first);
+    const mount = (id: string, owner = currentUser) =>
+      renderChatPanel(<ChatPanel currentUser={owner} personalOnly initialConversationId={id} />);
+    const user = userEvent.setup();
+    const view = mount(first.id);
+    await user.type(await screen.findByLabelText('Message'), 'Draft A');
+    await user.click(await screen.findByText(second.title));
+    await screen.findByText('Second reply');
+    expect(screen.getByLabelText('Message').textContent).toBe('');
+    await user.type(screen.getByLabelText('Message'), 'Draft B');
+    await user.click(await screen.findByText(first.title));
+    await screen.findByText('First reply');
+    expect(screen.getByLabelText('Message').textContent).toBe('Draft A');
+    view.unmount();
+
+    const other = mount(first.id, { ...currentUser, id: 'other-owner' });
+    expect((await screen.findByLabelText('Message')).textContent).toBe('');
+    other.unmount();
+    const restored = mount(first.id);
+    expect((await screen.findByLabelText('Message')).textContent).toBe('Draft A');
+    expect(apiMock.sendMessageBackground).not.toHaveBeenCalled();
+    await user.click(screen.getByTitle('Send message'));
+    await waitFor(() => expect(apiMock.sendMessageBackground).toHaveBeenCalledOnce());
+    restored.unmount();
+    const sent = mount(first.id);
+    expect((await screen.findByLabelText('Message')).textContent).toBe('');
+    sent.unmount();
+    mount(second.id);
+    expect((await screen.findByLabelText('Message')).textContent).toBe('Draft B');
+  });
+
+  it.each([true, false])(
+    'reconciles ambiguous sends but not retired launch refusals (retired: %s)',
+    async (retired) => {
+      const transport =
+        await vi.importActual<typeof import('@/api/desktopTransport')>('@/api/desktopTransport');
+      transport.bindDesktopLaunch('old');
+      const chat = makeConversation('held-send', 'Prior reply');
+      apiMock.listConversationSummaries.mockResolvedValue([]);
+      apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+      apiMock.getConversation.mockResolvedValue(chat);
+      let rejectSend!: (error: Error) => void;
+      apiMock.sendMessageBackground.mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectSend = reject;
+          }),
+      );
+      renderChatPanel(
+        <ChatPanel
+          currentUser={currentUser}
+          desktopLaunchId="old"
+          personalOnly
+          initialConversationId={chat.id}
+        />,
+      );
+      const user = userEvent.setup();
+      await user.type(await screen.findByLabelText('Message'), 'Keep this held draft');
+      const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        await user.click(screen.getByTitle('Send message'));
+        await waitFor(() => expect(rejectSend).toBeTypeOf('function'));
+        const before = apiMock.getConversation.mock.calls.length;
+        await act(async () => {
+          rejectSend(
+            retired
+              ? Object.assign(new DOMException('Session changed', 'AbortError'), {
+                  retiredLaunch: true,
+                })
+              : new Error('Lost acknowledgement'),
+          );
+        });
+        expect(apiMock.getConversation).toHaveBeenCalledTimes(before + (retired ? 0 : 1));
+        expect(apiMock.sendMessageBackground).toHaveBeenCalledOnce();
+        expect(screen.getByLabelText('Message').textContent).toBe('Keep this held draft');
+        expect(screen.queryByText(/delivery unconfirmed/i)).toBeNull();
+      } finally {
+        transport.bindDesktopLaunch(undefined);
+        log.mockRestore();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'keeps a scoped unconfirmed draft on a real transport rebind (headers: %s)',
+    async (headed) => {
+      const transport =
+        await vi.importActual<typeof import('@/api/desktopTransport')>('@/api/desktopTransport');
+      transport.bindDesktopLaunch('original');
+      const chat = makeConversation('uncertain-send', 'Earlier answer');
+      apiMock.listConversationSummaries.mockResolvedValue([]);
+      apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+      const user = userEvent.setup();
+      const renderFor = (owner: User, launchId: string) =>
+        renderChatPanel(
+          <ChatPanel
+            currentUser={owner}
+            desktopLaunchId={launchId}
+            personalOnly
+            initialConversationId={chat.id}
+          />,
+        );
+      const view = renderFor(currentUser, 'original');
+      await user.type(await screen.findByLabelText('Message'), 'Did this arrive?');
+      const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const before = apiMock.getConversation.mock.calls.length;
+      let events!: { onmessage: (event: unknown) => void };
+      vi.mocked(invoke).mockImplementation(async (name, args) => {
+        if (name === 'desktop_request') {
+          events = (args as { events: typeof events }).events;
+          return new Promise(() => {});
+        }
+      });
+      apiMock.sendMessageBackground.mockImplementationOnce(client.sendMessageBackground);
+      vi.mocked(isDesktop).mockReturnValue(true);
+      vi.mocked(desktopFetch).mockImplementationOnce(transport.desktopFetch);
+      try {
+        await user.click(screen.getByTitle('Send message'));
+        await waitFor(() => expect(events).toBeDefined());
+        await act(async () => {
+          if (headed) {
+            events.onmessage({ kind: 'head', status: 200 });
+            await Promise.resolve();
+          }
+          transport.bindDesktopLaunch('replacement');
+        });
+        vi.mocked(isDesktop).mockReturnValue(false);
+        const warning = await screen.findByRole('alert');
+        expect(warning.textContent).toMatch(/delivery unconfirmed/i);
+        expect(screen.getByLabelText('Message').textContent).toBe('Did this arrive?');
+        expect(screen.queryByTitle('Re-send')).toBeNull();
+        expect(apiMock.getConversation).toHaveBeenCalledTimes(before);
+        expect(apiMock.sendMessageBackground).toHaveBeenCalledOnce();
+        expect(apiMock.enqueueConversationMessage).not.toHaveBeenCalled();
+        expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual([
+          'desktop_request',
+          'desktop_cancel',
+        ]);
+        view.unmount();
+        const other = renderFor({ ...currentUser, id: 'other-owner' }, 'replacement');
+        expect((await screen.findByLabelText('Message')).textContent).toBe('');
+        expect(screen.queryByRole('alert')).toBeNull();
+        other.unmount();
+        renderFor(currentUser, 'reopened');
+        expect((await screen.findByRole('alert')).textContent).toMatch(/delivery unconfirmed/i);
+        await user.click(screen.getByRole('button', { name: 'Dismiss delivery warning' }));
+        expect(screen.getByLabelText('Message').textContent).toBe('Did this arrive?');
+        expect(apiMock.sendMessageBackground).toHaveBeenCalledOnce();
+      } finally {
+        vi.mocked(isDesktop).mockReturnValue(false);
+        vi.mocked(invoke).mockReset();
+        transport.bindDesktopLaunch(undefined);
+        log.mockRestore();
+      }
+    },
+  );
+
+  it.each(['before read', 'held read', 'partial read', 'same ID rebound', 'confirmed', 'denied'])(
+    'keeps a lost acknowledgement tied to the sending launch: %s',
+    async (phase) => {
+      const transport =
+        await vi.importActual<typeof import('@/api/desktopTransport')>('@/api/desktopTransport');
+      transport.bindDesktopLaunch('first');
+      const chat = makeConversation('held-ack', 'Earlier answer');
+      const persisted = [...chat.messages];
+      apiMock.listConversationSummaries.mockResolvedValue([]);
+      apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+      const mount = (owner: User) =>
+        renderChatPanel(
+          <ChatPanel
+            currentUser={owner}
+            desktopLaunchId="first"
+            personalOnly
+            initialConversationId={chat.id}
+          />,
+        );
+      const view = mount(currentUser);
+      const user = userEvent.setup();
+      const text = 'One explicit delivery';
+      await user.type(await screen.findByLabelText('Message'), text);
+      const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const sent: string[] = [];
+      let read!: { onmessage: (event: unknown) => void };
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd !== 'desktop_request') return;
+        const { request, events } = args as {
+          request: { method: string; launchId: string; body: string };
+          events: typeof read;
+        };
+        sent.push(`${request.method}:${request.launchId}`);
+        if (request.method === 'POST') {
+          if (phase === 'denied') {
+            events.onmessage({ kind: 'head', status: 403 });
+            events.onmessage({ kind: 'chunk', data: btoa('{"detail":"Permission denied"}') });
+            events.onmessage({ kind: 'end' });
+            return;
+          }
+          persisted.push({
+            role: 'user',
+            content: JSON.parse(atob(request.body)).message,
+            timestamp: new Date().toISOString(),
+          });
+          throw new Error('Network failure after commit');
+        }
+        read = events;
+        return new Promise(() => {});
+      });
+      apiMock.sendMessageBackground.mockImplementationOnce(async (id: string, message: string) => {
+        try {
+          return await client.sendMessageBackground(id, message);
+        } catch (error) {
+          if (phase === 'before read') transport.bindDesktopLaunch('second');
+          throw error;
+        }
+      });
+      apiMock.getConversation.mockImplementationOnce(client.getConversation);
+      vi.mocked(isDesktop).mockReturnValue(true);
+      vi.mocked(desktopFetch)
+        .mockImplementationOnce(transport.desktopFetch)
+        .mockImplementationOnce(transport.desktopFetch);
+      try {
+        await user.click(screen.getByTitle('Send message'));
+        await waitFor(() => expect(sent.length).toBeGreaterThan(0));
+        if (phase !== 'before read') await waitFor(() => expect(read).toBeDefined());
+        await act(async () => {
+          if (phase === 'confirmed' || phase === 'partial read') {
+            read.onmessage({ kind: 'head', status: 200 });
+            read.onmessage({
+              kind: 'chunk',
+              data: btoa(
+                phase === 'confirmed'
+                  ? JSON.stringify({ ...chat, messages: persisted })
+                  : '{"messages":',
+              ),
+            });
+            if (phase === 'confirmed') read.onmessage({ kind: 'end' });
+            await Promise.resolve();
+          }
+          if (phase !== 'confirmed' && phase !== 'before read')
+            transport.bindDesktopLaunch(phase === 'same ID rebound' ? 'first' : 'second');
+        });
+        vi.mocked(isDesktop).mockReturnValue(false);
+        expect(sent).toEqual(
+          phase === 'before read' ? ['POST:first'] : ['POST:first', 'GET:first'],
+        );
+        expect(persisted.filter((m) => m.content === text)).toHaveLength(
+          phase === 'denied' ? 0 : 1,
+        );
+        expect(apiMock.sendMessageBackground).toHaveBeenCalledOnce();
+        expect(apiMock.enqueueConversationMessage).not.toHaveBeenCalled();
+        expect(screen.getByLabelText('Message').textContent).toBe(
+          phase === 'confirmed' ? '' : text,
+        );
+        if (phase === 'confirmed' || phase === 'denied') {
+          expect(screen.queryByText(/delivery unconfirmed/i)).toBeNull();
+          return;
+        }
+        expect(screen.getByRole('alert').textContent).toMatch(/delivery unconfirmed/i);
+        expect(screen.queryByTitle('Re-send')).toBeNull();
+        view.unmount();
+        const other = mount({ ...currentUser, id: 'another-owner' });
+        expect((await screen.findByLabelText('Message')).textContent).toBe('');
+        expect(screen.queryByRole('alert')).toBeNull();
+        other.unmount();
+        transport.bindDesktopLaunch('first');
+        mount(currentUser);
+        await user.click(await screen.findByRole('button', { name: 'Dismiss delivery warning' }));
+        expect(screen.getByLabelText('Message').textContent).toBe(text);
+        expect(apiMock.sendMessageBackground).toHaveBeenCalledOnce();
+      } finally {
+        vi.mocked(isDesktop).mockReturnValue(false);
+        vi.mocked(desktopFetch).mockReset();
+        vi.mocked(invoke).mockReset();
+        transport.bindDesktopLaunch(undefined);
+        log.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    'exact',
+    'root to named',
+    'named to root',
+    'same root',
+    'empty root',
+    'older',
+    'unrelated',
+    'different chat',
+    'different owner',
+    'different branch',
+    'denied',
+    'retired',
+  ])(
+    'uses matching new history rather than a native rejection value to settle a send: %s',
+    async (phase) => {
+      const transport =
+        await vi.importActual<typeof import('@/api/desktopTransport')>('@/api/desktopTransport');
+      transport.bindDesktopLaunch('original');
+      const text = 'Only this prompt';
+      const chat = makeConversation('raw-ack', 'Earlier answer', { active_branch_id: 'current' });
+      chat.messages[0].content = text;
+      if (phase === 'root to named' || phase === 'same root') chat.active_branch_id = null;
+      if (phase === 'empty root') {
+        delete chat.active_branch_id;
+        chat.messages = [];
+      }
+      const recovered = { ...chat, messages: [...chat.messages] };
+      if (phase === 'root to named') recovered.active_branch_id = 'new-branch';
+      if (phase === 'named to root' || phase === 'empty root') recovered.active_branch_id = null;
+      if (phase === 'same root') delete recovered.active_branch_id;
+      const accepted = ['exact', 'same root', 'empty root'].includes(phase);
+      if (phase === 'different chat') recovered.id = 'other';
+      if (phase === 'different owner') recovered.user_id = 'other-owner';
+      if (phase === 'different branch') recovered.active_branch_id = 'other-branch';
+      if (phase !== 'older')
+        recovered.messages.push({
+          role: 'user',
+          content: phase === 'unrelated' ? 'Another prompt' : text,
+          message_id: 'new-turn',
+          timestamp: new Date().toISOString(),
+        });
+      apiMock.listConversationSummaries.mockResolvedValue([]);
+      apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+      const mount = () =>
+        renderChatPanel(
+          <ChatPanel
+            currentUser={currentUser}
+            desktopLaunchId="original"
+            personalOnly
+            initialConversationId={chat.id}
+          />,
+        );
+      const view = mount();
+      const user = userEvent.setup();
+      await user.type(await screen.findByLabelText('Message'), text);
+      const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      const requests: string[] = [];
+      vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd !== 'desktop_request') return;
+        const { request, events } = args as {
+          request: { method: string; launchId: string };
+          events: { onmessage: (event: unknown) => void };
+        };
+        requests.push(`${request.method}:${request.launchId}`);
+        if (request.method === 'POST' && phase !== 'denied') {
+          if (phase === 'retired') return Promise.reject('DESKTOP_LAUNCH_RETIRED');
+          if (accepted) return Promise.reject('The local service is unavailable');
+          throw new Error('Network acknowledgement lost');
+        }
+        const denial = request.method === 'POST';
+        events.onmessage({ kind: 'head', status: denial ? 403 : 200 });
+        events.onmessage({
+          kind: 'chunk',
+          data: btoa(JSON.stringify(denial ? { detail: 'Permission denied' } : recovered)),
+        });
+        events.onmessage({ kind: 'end' });
+      });
+      apiMock.sendMessageBackground.mockImplementationOnce(client.sendMessageBackground);
+      apiMock.getConversation.mockImplementationOnce(client.getConversation);
+      vi.mocked(isDesktop).mockReturnValue(true);
+      vi.mocked(desktopFetch)
+        .mockImplementationOnce(transport.desktopFetch)
+        .mockImplementationOnce(transport.desktopFetch);
+      try {
+        await user.click(screen.getByTitle('Send message'));
+        await waitFor(() =>
+          expect(requests).toEqual(
+            phase === 'retired' ? ['POST:original'] : ['POST:original', 'GET:original'],
+          ),
+        );
+        vi.mocked(isDesktop).mockReturnValue(false);
+        expect(screen.getByLabelText('Message').textContent).toBe(accepted ? '' : text);
+        if (accepted || ['retired', 'denied'].includes(phase))
+          expect(screen.queryByText(/delivery unconfirmed/i)).toBeNull();
+        if (['different branch', 'root to named', 'named to root'].includes(phase))
+          expect(screen.getByRole('alert').textContent).toMatch(/delivery unconfirmed/i);
+        if (accepted) {
+          expect(screen.queryByText(/failed to send message/i)).toBeNull();
+          expect(
+            vi
+              .mocked(localStorage.removeItem)
+              .mock.calls.filter(([key]) => key === 'desktop-chat-draft:user-1:raw-ack'),
+          ).toHaveLength(1);
+        }
+        view.unmount();
+        mount();
+        expect((await screen.findByLabelText('Message')).textContent).toBe(accepted ? '' : text);
+        expect(apiMock.sendMessageBackground).toHaveBeenCalledOnce();
+        expect(apiMock.enqueueConversationMessage).not.toHaveBeenCalled();
+      } finally {
+        vi.mocked(isDesktop).mockReturnValue(false);
+        vi.mocked(desktopFetch).mockReset();
+        vi.mocked(invoke).mockReset();
+        transport.bindDesktopLaunch(undefined);
+        log.mockRestore();
+      }
+    },
+  );
+
+  it('retains a rejected personal draft until its chat is deleted', async () => {
+    const chat = makeConversation('draft-error', 'Prior reply');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+    apiMock.getConversation.mockResolvedValue(chat);
+    apiMock.sendMessageBackground.mockRejectedValueOnce(new Error('Offline'));
+    const mount = () =>
+      renderChatPanel(
+        <ChatPanel currentUser={currentUser} personalOnly initialConversationId={chat.id} />,
+      );
+    const user = userEvent.setup();
+    const view = mount();
+    await user.type(await screen.findByLabelText('Message'), 'Keep this draft');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await user.click(screen.getByTitle('Send message'));
+      await screen.findByText('Offline');
+      expect(screen.getByLabelText('Message').textContent).toBe('Keep this draft');
+    } finally {
+      log.mockRestore();
+    }
+    view.unmount();
+    const restored = mount();
+    expect((await screen.findByLabelText('Message')).textContent).toBe('Keep this draft');
+    await user.click(screen.getByTitle('Open chat sidebar'));
+    await user.click(await screen.findByTitle('Delete'));
+    await user.click(screen.getByTitle('Confirm delete'));
+    await waitFor(() => expect(apiMock.deleteConversation).toHaveBeenCalled());
+    restored.unmount();
+    mount();
+    expect((await screen.findByLabelText('Message')).textContent).toBe('');
+  });
+
+  it('clears a failed personal draft when its explicit retry succeeds', async () => {
+    const chat = makeConversation('retry-draft', 'Prior reply');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+    apiMock.getConversation.mockResolvedValue(chat);
+    apiMock.sendMessageBackground.mockRejectedValueOnce(new Error('Network error'));
+    const mount = () =>
+      renderChatPanel(
+        <ChatPanel currentUser={currentUser} personalOnly initialConversationId={chat.id} />,
+      );
+    const user = userEvent.setup();
+    const view = mount();
+    await user.type(await screen.findByLabelText('Message'), 'Retry this');
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await user.click(screen.getByTitle('Send message'));
+      await user.click(await screen.findByTitle('Re-send'));
+    } finally {
+      log.mockRestore();
+    }
+    await waitFor(() => expect(apiMock.sendMessageBackground).toHaveBeenCalledTimes(2));
+    view.unmount();
+    mount();
+    expect((await screen.findByLabelText('Message')).textContent).toBe('');
+  });
+
+  it('does not write a server chat draft to local storage', async () => {
+    const chat = makeConversation('server-only', 'Server reply');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+    renderChatPanel(<ChatPanel currentUser={currentUser} initialConversationId={chat.id} />);
+    const input = await screen.findByLabelText('Message');
+    vi.mocked(localStorage.setItem).mockClear();
+    await userEvent.setup().type(input, 'Browser draft');
+    const transcript = document.querySelector('.chat-messages') as HTMLElement;
+    Object.defineProperties(transcript, {
+      clientHeight: { configurable: true, value: 200 },
+      scrollHeight: { configurable: true, value: 1000 },
+    });
+    transcript.scrollTop = 250;
+    fireEvent.scroll(transcript);
+    expect(localStorage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('uses private model and event transports without loading collaborative or server tools', async () => {
+    const chat = makeConversation('private-chat', 'Private reply');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.createConversation.mockResolvedValueOnce(chat);
+    vi.mocked(isDesktop).mockReturnValue(true);
+    vi.mocked(desktopFetch).mockResolvedValue(Response.json({ models: [] }));
+    const close = vi.fn();
+    vi.mocked(desktopEventSource).mockReturnValue({ close } as unknown as EventSource);
+    try {
+      const { unmount } = renderChatPanel(
+        <ChatPanel currentUser={currentUser} personalOnly canShareConversation debugMode />,
+      );
+      await userEvent
+        .setup()
+        .click(await screen.findByRole('button', { name: 'New Conversation' }));
+      await screen.findByText('Private reply');
+      await waitFor(() => expect(desktopEventSource).toHaveBeenCalledWith('/events'));
+      expect(desktopFetch).toHaveBeenCalledWith(
+        '/indexes/chat/available-models',
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+      expect(receivedConversationSharesMock).not.toHaveBeenCalled();
+      expect(
+        apiMock.listConversationSummaries.mock.calls.some(
+          ([, options]) => options.owner_scope === 'others',
+        ),
+      ).toBe(false);
+      expect(apiMock.getConversationMembers).not.toHaveBeenCalled();
+      expect(apiMock.getConversationTools).not.toHaveBeenCalled();
+      expect(apiMock.listUserSpaceAvailableTools).not.toHaveBeenCalled();
+      expect(apiMock.subscribeToolHealthEvents).not.toHaveBeenCalled();
+      expect(
+        screen.queryAllByTitle(
+          /Conversation Tools|Manage conversation members|Share conversation/i,
+        ),
+      ).toHaveLength(0);
+      unmount();
+      expect(close).toHaveBeenCalled();
+    } finally {
+      vi.mocked(isDesktop).mockReturnValue(false);
+    }
+  });
+
   it('opens share conversation for a metadata-backed chat without loading its full transcript', async () => {
     const selected = makeConversation('metadata-share', 'Deferred share preview');
     const onOpenShareModal = vi.fn();
@@ -2662,36 +3621,51 @@ describe('ChatPanel standalone first-paint loading', () => {
     expect(apiMock.createConversation).toHaveBeenCalledWith(undefined, undefined);
   });
 
-  it('shows unknown context instead of the 8192 gauge fallback for a generic model', async () => {
-    const current = makeConversation('generic-unknown-context', 'Compatible reply', {
-      model: 'openai_compatible::CaseSensitive/Model',
-      total_tokens: 4_000,
-    });
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
-      ok: true,
-      json: async () => ({
-        models: [
-          {
-            id: 'CaseSensitive/Model',
-            name: 'CaseSensitive/Model',
-            provider: 'openai_compatible',
-            context_limit: null,
-          },
-        ],
-        default_model: 'CaseSensitive/Model',
-        current_model: 'CaseSensitive/Model',
-        allowed_models: ['CaseSensitive/Model'],
-        allowed_openapi_models: [],
-      }),
-    } as Response);
-    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(current));
+  it.each([true, false])(
+    'blocks unknown context rather than guessing 8192 and directs only desktop to local settings (%s)',
+    async (personalOnly) => {
+      const current = makeConversation('generic-unknown-context', 'Compatible reply', {
+        model: 'openai_compatible::CaseSensitive/Model',
+        total_tokens: 4_000,
+      });
+      vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          models: [
+            {
+              id: 'CaseSensitive/Model',
+              name: 'CaseSensitive/Model',
+              provider: 'openai_compatible',
+              context_limit: null,
+            },
+          ],
+          default_model: 'CaseSensitive/Model',
+          current_model: 'CaseSensitive/Model',
+          allowed_models: ['CaseSensitive/Model'],
+          allowed_openapi_models: [],
+        }),
+      } as Response);
+      apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(current));
 
-    renderChatPanel(<ChatPanel currentUser={currentUser} initialConversationId={current.id} />);
+      renderChatPanel(
+        <ChatPanel
+          personalOnly={personalOnly}
+          currentUser={currentUser}
+          initialConversationId={current.id}
+        />,
+      );
 
-    expect(await screen.findByText('Compatible reply')).toBeDefined();
-    expect(await screen.findByText('Context unknown')).toBeDefined();
-    expect(screen.queryByText(/4,000 \/ 8,192 tokens/)).toBeNull();
-  });
+      expect(await screen.findByText('Compatible reply')).toBeDefined();
+      expect(await screen.findByText('Context unknown')).toBeDefined();
+      expect(screen.queryByText(/4,000 \/ 8,192 tokens/)).toBeNull();
+      await userEvent.setup().type(await screen.findByLabelText('Message'), 'Try');
+      fireEvent.click(screen.getByTitle('Send message'));
+      expect(
+        await screen.findByText(personalOnly ? /Settings > AI provider/ : /Ask an administrator/),
+      ).toBeDefined();
+      expect(apiMock.enqueueConversationMessage).not.toHaveBeenCalled();
+    },
+  );
 
   it('shows unknown context when an explicit compatible-provider model is absent from discovery', async () => {
     const current = makeConversation('generic-absent-context', 'Compatible reply', {
@@ -2717,6 +3691,83 @@ describe('ChatPanel standalone first-paint loading', () => {
     expect(await screen.findByText('Compatible reply')).toBeDefined();
     expect(await screen.findByText('Context unknown')).toBeDefined();
     expect(screen.queryByText(/4,000 \/ 128,000 tokens/)).toBeNull();
+  });
+
+  it('never guesses a desktop context size when the model list fails to load', async () => {
+    const current = makeConversation('unlisted', 'Earlier reply', {
+      model: 'openai::saved',
+      total_tokens: 9_000,
+    });
+    vi.mocked(globalThis.fetch).mockRejectedValue(new TypeError('offline'));
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(current));
+
+    renderChatPanel(
+      <ChatPanel personalOnly currentUser={currentUser} initialConversationId={current.id} />,
+    );
+
+    expect(await screen.findByText('Earlier reply')).toBeDefined();
+    expect(await screen.findByText('Context unknown')).toBeDefined();
+  });
+
+  it.each(['openai', 'anthropic', 'ollama'])(
+    'never guesses an unknown desktop context size and lets the service explain it (%s)',
+    async (provider) => {
+      const current = makeConversation('unsized', 'Earlier reply', {
+        model: `${provider}::saved`,
+        total_tokens: 9_000,
+      });
+      vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          models: [{ id: 'saved', name: 'Saved model', provider, context_limit: null }],
+          default_model: 'saved',
+          current_model: 'saved',
+          allowed_models: [`${provider}::saved`],
+          allowed_openapi_models: [],
+        }),
+      } as Response);
+      apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(current));
+
+      renderChatPanel(
+        <ChatPanel personalOnly currentUser={currentUser} initialConversationId={current.id} />,
+      );
+
+      expect(await screen.findByText('Earlier reply')).toBeDefined();
+      expect(await screen.findByText('Context unknown')).toBeDefined();
+      await userEvent.setup().type(await screen.findByLabelText('Message'), 'Go on');
+      fireEvent.click(screen.getByTitle('Send message'));
+      await waitFor(() => expect(apiMock.sendMessageBackground).toHaveBeenCalled());
+    },
+  );
+
+  it('continues an older desktop chat with the saved model and its context size', async () => {
+    const current = makeConversation('older-provider', 'Earlier reply', {
+      model: 'openai_compatible::gone',
+      total_tokens: 4_000,
+    });
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        models: [
+          { id: 'saved', name: 'Saved model', provider: 'anthropic', context_limit: 128_000 },
+        ],
+        default_model: 'saved',
+        current_model: 'saved',
+        allowed_models: ['anthropic::saved'],
+        allowed_openapi_models: [],
+      }),
+    } as Response);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(current));
+
+    renderChatPanel(
+      <ChatPanel personalOnly currentUser={currentUser} initialConversationId={current.id} />,
+    );
+
+    expect(await screen.findByText('Earlier reply')).toBeDefined();
+    await waitFor(() => expect(screen.queryByText('Context unknown')).toBeNull());
+    await userEvent.setup().type(await screen.findByLabelText('Message'), 'Go on');
+    fireEvent.click(screen.getByTitle('Send message'));
+    await waitFor(() => expect(apiMock.sendMessageBackground).toHaveBeenCalled());
   });
 
   it('updates the standalone window selector after a successful model change without full hydration', async () => {
@@ -6399,6 +7450,40 @@ function pastePlainText(editor: HTMLElement, text: string) {
 }
 
 describe('ChatPanel resize and mobile sidebar integration', () => {
+  it('retains a measurable desktop composer when a suspended draft changes between observer frames', async () => {
+    const chat = makeConversation('measurement-rebind', 'Prior answer');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+    const app = (hidden: boolean) => (
+      <AvailableModelsProvider>
+        <div style={hidden ? { display: 'none' } : undefined}>
+          <ChatPanel
+            currentUser={currentUser}
+            initialConversationId={chat.id}
+            personalOnly
+            desktopLaunchId={hidden ? 'first' : 'second'}
+            desktopReconnecting={hidden}
+          />
+        </div>
+      </AvailableModelsProvider>
+    );
+    const view = render(app(false));
+    await screen.findByLabelText('Message');
+    const { area, geometry, editor } = configureComposerGeometry();
+    const main = document.getElementById('chat-main')!;
+    notifyComposerResize();
+    expect(area.style.height).toBe('115px');
+    Object.defineProperty(main, 'clientHeight', { configurable: true, value: 0 });
+    view.rerender(app(true));
+    notifyComposerResize();
+    expect(area.style.height).toBe('115px');
+    geometry.editorHeight = 48;
+    Object.defineProperty(main, 'clientHeight', { configurable: true, value: 800 });
+    view.rerender(app(false));
+    expect(screen.getByLabelText('Message')).toBe(editor);
+    expect(area.style.height).toBe('139px');
+  });
+
   function renderEmbeddedComposer(id: string) {
     const conversation = makeConversation(id, 'Transcript remains', {
       workspace_id: 'ws-compose',

@@ -20,16 +20,6 @@ from pathlib import Path
 from typing import Any, Iterable, List, Mapping, Optional, cast
 
 from fastapi import HTTPException
-from prisma import Json, Prisma
-from prisma.enums import ChatTaskStatus as PrismaChatTaskStatus
-from prisma.enums import IndexJobPhase as PrismaIndexJobPhase
-from prisma.enums import IndexStatus as PrismaIndexStatus
-from prisma.enums import McpAuthMethod
-from prisma.enums import ToolType as PrismaToolType
-from prisma.enums import VectorStoreType as PrismaVectorStoreType
-from prisma.models import IndexJob as PrismaIndexJob
-from prisma.models import IndexMetadata as PrismaIndexMetadata
-from prisma.types import AppSettingsUpdateInput
 
 from ragtime.chat_runtime.presets import CHAT_LEGACY_BUILTIN_TOOL_ID_ALIASES
 from ragtime.content_protection.hosted import authorize_persistence
@@ -114,6 +104,7 @@ from ragtime.core.encryption import (
 )
 from ragtime.core.logging import get_logger
 from ragtime.core.performance import timed_operation
+from ragtime.core.profiles import desktop_launch
 from ragtime.core.sql import sql_quote_literal as _sql_quote_literal
 from ragtime.core.sql_utils import strip_table_metadata
 from ragtime.core.theme import canonicalize_theme_pack_id
@@ -131,6 +122,14 @@ from ragtime.core.userspace_preview_sandbox import (
     USERSPACE_PREVIEW_SANDBOX_DEFAULT_FLAGS,
     normalize_userspace_preview_sandbox_flags,
 )
+from ragtime.desktop_db_types import AppSettingsUpdateInput, Json, McpAuthMethod, Prisma
+from ragtime.desktop_db_types import ChatTaskStatus as PrismaChatTaskStatus
+from ragtime.desktop_db_types import IndexJob as PrismaIndexJob
+from ragtime.desktop_db_types import IndexJobPhase as PrismaIndexJobPhase
+from ragtime.desktop_db_types import IndexMetadata as PrismaIndexMetadata
+from ragtime.desktop_db_types import IndexStatus as PrismaIndexStatus
+from ragtime.desktop_db_types import ToolType as PrismaToolType
+from ragtime.desktop_db_types import VectorStoreType as PrismaVectorStoreType
 from ragtime.http_api.models import (
     HTTP_API_SECRET_FIELDS,
     merge_http_api_secret_updates,
@@ -3517,6 +3516,7 @@ class IndexerRepository:
         limit: Optional[int] = None,
         cursor_updated_at: Optional[datetime] = None,
         cursor_id: Optional[str] = None,
+        excluded_ids: Optional[list[str]] = None,
     ) -> list[Conversation]:
         """
         List conversations, newest first.
@@ -3578,15 +3578,20 @@ class IndexerRepository:
             cursor_id_sql = _sql_quote_literal(cursor_id or "")
             where_parts.append(f"(c.updated_at < {cursor_updated_at_sql} OR (c.updated_at = {cursor_updated_at_sql} AND c.id < {cursor_id_sql}))")
 
+        if excluded_ids:
+            where_parts.append("c.id <> ALL($1::text[])")
         where_clause = " AND ".join(where_parts) if where_parts else "TRUE"
         limit_clause = f"LIMIT {int(limit)}" if limit is not None else ""
-        id_rows = await db.query_raw(f"""
+        id_rows = await db.query_raw(
+            f"""
             SELECT c.id
             FROM conversations c
             WHERE {where_clause}
             ORDER BY c.updated_at DESC, c.id DESC
             {limit_clause}
-            """)
+            """,
+            *([excluded_ids] if excluded_ids else []),
+        )
 
         conversation_ids = [str(row.get("id") or "") for row in id_rows if row.get("id")]
         if not conversation_ids:
@@ -3625,6 +3630,7 @@ class IndexerRepository:
         cursor_updated_at: Optional[datetime] = None,
         cursor_id: Optional[str] = None,
         owner_scope: str = "all",
+        excluded_ids: Optional[list[str]] = None,
     ) -> list[ConversationSummaryResponse]:
         """List conversations without materializing message payloads."""
         db = await self._get_db()
@@ -3668,9 +3674,12 @@ class IndexerRepository:
             cursor_id_sql = _sql_quote_literal(cursor_id or "")
             where_parts.append(f"(c.updated_at < {cursor_updated_at_sql} OR (c.updated_at = {cursor_updated_at_sql} AND c.id < {cursor_id_sql}))")
 
+        if excluded_ids:
+            where_parts.append("c.id <> ALL($1::text[])")
         where_clause = " AND ".join(where_parts)
         limit_clause = f"LIMIT {int(limit)}" if limit is not None else ""
-        rows = await db.query_raw(f"""
+        rows = await db.query_raw(
+            f"""
             SELECT
                 c.id,
                 c.title,
@@ -3708,7 +3717,9 @@ class IndexerRepository:
             WHERE {where_clause}
             ORDER BY c.updated_at DESC, c.id DESC
             {limit_clause}
-            """)
+            """,
+            *([excluded_ids] if excluded_ids else []),
+        )
 
         summaries = [
             ConversationSummaryResponse(
@@ -3913,6 +3924,7 @@ class IndexerRepository:
         workspace_id: Optional[str] = None,
         since: Optional[datetime] = None,
         until: Optional[datetime] = None,
+        excluded_ids: Optional[list[str]] = None,
     ) -> int:
         """Count conversations without materializing any conversation payloads."""
         db = await self._get_db()
@@ -3941,12 +3953,17 @@ class IndexerRepository:
         if until is not None:
             where_parts.append(f"c.updated_at < {_sql_quote_literal(until.isoformat())}::timestamp")
 
+        if excluded_ids:
+            where_parts.append("c.id <> ALL($1::text[])")
         where_clause = " AND ".join(where_parts)
-        rows = await db.query_raw(f"""
+        rows = await db.query_raw(
+            f"""
             SELECT COUNT(*) AS conversation_count
             FROM conversations c
             WHERE {where_clause}
-            """)
+            """,
+            *([excluded_ids] if excluded_ids else []),
+        )
         if not rows:
             return 0
         return int(rows[0].get("conversation_count") or 0)
@@ -6136,20 +6153,26 @@ class IndexerRepository:
         task = await tx.chattask.create(
             data={"id": task_id, "conversationId": conversation_id, "status": _to_prisma_task_status(ChatTaskStatus.pending), "userMessage": message}
         )
-        claim_guard = (
-            "active_task_id IS NULL"
-            if stale_active_task_id is None
-            else f"(active_task_id IS NULL OR active_task_id = {_sql_quote_literal(stale_active_task_id)})"
-        )
         claimed_rows = await tx.execute_raw(
-            f"UPDATE conversations SET active_task_id = {_sql_quote_literal(task_id)}, updated_at = NOW() WHERE id = {_sql_quote_literal(conversation_id)} AND {claim_guard}"
+            """UPDATE conversations SET active_task_id = $1, updated_at = NOW()
+               WHERE id = $2 AND (active_task_id IS NULL OR active_task_id = $3::text)""",
+            task_id,
+            conversation_id,
+            stale_active_task_id,
         )
         if claimed_rows != 1:
             raise RuntimeError("Conversation task claim lost")
         new_message = {"role": "user", "content": message, "timestamp": utc_now().isoformat(), "message_id": str(uuid.uuid4())}
         token_delta = _estimate_message_tokens(new_message)
         appended_rows = await tx.execute_raw(
-            f"UPDATE conversations SET messages = COALESCE(messages, '[]'::jsonb) || {_sql_jsonb_literal(new_message)}, total_tokens = total_tokens + {int(token_delta)}, updated_at = NOW() WHERE id = {_sql_quote_literal(conversation_id)} AND active_task_id = {_sql_quote_literal(task_id)}"
+            """UPDATE conversations
+               SET messages = COALESCE(messages, '[]'::jsonb) || $1::jsonb,
+                   total_tokens = total_tokens + $2::integer, updated_at = NOW()
+               WHERE id = $3 AND active_task_id = $4""",
+            json.dumps(_sanitize_json_for_postgres(new_message), ensure_ascii=False),
+            token_delta,
+            conversation_id,
+            task_id,
         )
         if appended_rows != 1:
             raise RuntimeError("Failed to append claimed queue message")
@@ -6287,20 +6310,26 @@ class IndexerRepository:
                 }
                 token_delta = _estimate_message_tokens(new_message)
                 computed_total = _estimate_effective_conversation_tokens(messages[:branch_point_index]) + token_delta
-                updated_rows = await tx.execute_raw(f"""
+                updated_rows = await tx.execute_raw(
+                    """
                     UPDATE conversations
                     SET
                         messages = (
                             SELECT COALESCE(jsonb_agg(elem ORDER BY ord), '[]'::jsonb)
                             FROM jsonb_array_elements(messages) WITH ORDINALITY AS t(elem, ord)
-                            WHERE ord <= {int(branch_point_index)}
-                        ) || {_sql_jsonb_literal(new_message)},
-                        total_tokens = {int(computed_total)},
+                            WHERE ord <= $1::integer
+                        ) || $2::jsonb,
+                        total_tokens = $3::integer,
                         active_branch_id = NULL,
                         updated_at = NOW()
-                    WHERE id = {_sql_quote_literal(conversation_id)}
-                    AND active_task_id = {_sql_quote_literal(task_id)}
-                    """)
+                    WHERE id = $4 AND active_task_id = $5
+                    """,
+                    branch_point_index,
+                    json.dumps(_sanitize_json_for_postgres(new_message), ensure_ascii=False),
+                    computed_total,
+                    conversation_id,
+                    task_id,
+                )
                 if updated_rows != 1:
                     raise ClaimFailed
 
@@ -6469,6 +6498,25 @@ class IndexerRepository:
 
         if status == ChatTaskStatus.running:
             update_data["startedAt"] = utc_now()
+            if desktop_launch() is not None:
+                # Lock the conversation slot before the guarded task transition,
+                # in the same order as FIFO claims and branch replacement.
+                async with db.tx() as tx:
+                    active = await tx.query_raw(
+                        """SELECT c.id FROM conversations c JOIN chat_tasks t ON t.conversation_id = c.id
+                           WHERE c.active_task_id = t.id AND t.id = $1 AND t.status = 'pending' FOR UPDATE OF c""",
+                        task_id,
+                    )
+                    if not active:
+                        return None
+                    updated = await tx.chattask.update_many(
+                        where={"id": task_id, "status": PrismaChatTaskStatus.pending},
+                        data={"status": PrismaChatTaskStatus.running, "startedAt": utc_now(), "lastUpdateAt": utc_now()},
+                    )
+                    if not updated:
+                        return None
+                    running = await tx.chattask.find_unique(where={"id": task_id})
+                    return self._prisma_task_to_model(running) if running else None
         elif status in (
             ChatTaskStatus.completed,
             ChatTaskStatus.failed,

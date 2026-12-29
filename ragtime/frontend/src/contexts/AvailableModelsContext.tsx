@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { AvailableModel, AvailableModelsResponse } from '@/types';
+import { desktopFetch, isDesktop } from '@/api/desktopTransport';
 
 /** How long to wait before aborting a model-fetch request. */
 const MODEL_FETCH_TIMEOUT_MS = 20_000;
@@ -137,11 +138,11 @@ export function AvailableModelsProvider({ children }: { children: ReactNode }) {
       const timeoutId = setTimeout(() => controller.abort(), MODEL_FETCH_TIMEOUT_MS);
 
       try {
-        const response = await fetch('/indexes/chat/available-models', {
-          credentials: 'include',
-          signal: controller.signal,
-          cache: 'no-store',
-        });
+        const path = '/indexes/chat/available-models';
+        const { signal } = controller;
+        const response = isDesktop()
+          ? await desktopFetch(path, { signal })
+          : await fetch(path, { credentials: 'include', signal, cache: 'no-store' });
         if (!response.ok) {
           throw new Error(`Model fetch failed: ${response.status}`);
         }

@@ -29,9 +29,6 @@ from pathlib import Path
 from typing import Any, AsyncContextManager, AsyncIterator, Callable, Dict, List, Optional, Sequence
 
 from langchain_core.documents import Document
-from prisma import Json
-from prisma.enums import FilesystemIndexStatus as PrismaFilesystemIndexStatus
-from prisma.errors import TableNotFoundError
 
 from ragtime.core.app_settings import get_app_settings
 from ragtime.core.claude_code import claude_code_config_dir, claude_code_credentials_dir
@@ -45,6 +42,8 @@ from ragtime.core.file_constants import (
 from ragtime.core.logging import get_logger
 from ragtime.core.ocr_contract import OCR_PIPELINE_VERSION, ocr_pipeline_fingerprint
 from ragtime.core.ocr_target import OcrTarget, OcrTargetError, resolve_ocr_target
+from ragtime.desktop_db_types import FilesystemIndexStatus as PrismaFilesystemIndexStatus
+from ragtime.desktop_db_types import Json, TableNotFoundError
 from ragtime.indexer.chunking import (
     _chunk_document_batch_sync,
     chunk_semantic_segments,

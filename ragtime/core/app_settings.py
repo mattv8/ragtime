@@ -8,8 +8,6 @@ replacing environment-based configuration for tool settings.
 import os
 from typing import List, Optional
 
-from prisma.enums import McpAuthMethod
-
 from ragtime.core.app_setting_defaults import (
     DEFAULT_AGGREGATE_SEARCH,
     DEFAULT_AUTHENTICATED_WEBGL_BACKGROUND_ENABLED,
@@ -88,6 +86,7 @@ from ragtime.core.model_providers import (
     ProviderConnection,
 )
 from ragtime.core.openai_codex_auth import OPENAI_CODEX_DEFAULT_BASE_URL
+from ragtime.core.profiles import desktop_launch
 from ragtime.core.theme import canonicalize_theme_pack_id
 from ragtime.core.userspace_limits import (
     ARCHIVE_MAX_FILE_COUNT_DEFAULT,
@@ -100,6 +99,7 @@ from ragtime.core.userspace_preview_sandbox import (
     USERSPACE_PREVIEW_SANDBOX_DEFAULT_FLAGS,
     normalize_userspace_preview_sandbox_flags,
 )
+from ragtime.desktop_db_types import McpAuthMethod
 from ragtime.http_api.secrets import decrypt_http_api_nested_secrets
 
 logger = get_logger(__name__)
@@ -268,6 +268,9 @@ class SettingsCache:
 
     async def get_enabled_tool_configs(self) -> List[dict]:
         """Get enabled tool configurations from database without health filtering."""
+        if desktop_launch() is not None:
+            # Local grants belong to the selected chat, never to the server catalog.
+            return []
         if self._enabled_tool_configs is not None:
             return self._enabled_tool_configs
 

@@ -73,6 +73,12 @@ runtime = [
     "firecrawl-anydoc==0.2.4",
 ]
 test = [
+    "psycopg[binary,pool]>=3.3,<3.4",
+    "python-tds==1.17.1",
+    "pypdf>=6.1,<8",
+    "lxml-stubs>=0.5.1,<1",
+    "pyopenssl>=26,<27",
+    "tokenizers>=0.22,<0.23",
     "mypy>=1.15.0,<2.0.0",
     "pyright>=1.1.390,<2.0.0",
     "pytest>=8.3.0,<9.0.0",

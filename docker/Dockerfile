@@ -171,6 +171,8 @@ COPY typings/ /ragtime/typings/
 COPY ragtime/ /ragtime/ragtime/
 COPY runtime/ /ragtime/runtime/
 COPY tests/ /ragtime/tests/
+# The desktop startup contract checks the shell and service stop budgets together.
+COPY desktop/src-tauri/src/supervisor.rs /ragtime/desktop/src-tauri/src/
 # tests/test_solidworks_protocol.py checks the host's request limit against Ragtime's.
 COPY dotnet/src/Ragtime.SolidWorks.Core/Wire/CallRequestArgument.cs /ragtime/dotnet/src/Ragtime.SolidWorks.Core/Wire/
 # tests/test_solidworks_guidance.py checks guidance operation names and script members against the agent.

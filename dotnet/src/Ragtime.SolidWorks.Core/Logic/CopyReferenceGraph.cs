@@ -75,7 +75,7 @@ namespace Ragtime.SolidWorks.Core
             return true;
         }
 
-        internal static bool IsPlainPath(string path)
+        public static bool IsPlainPath(string path)
         {
             if (string.IsNullOrEmpty(path) || path.Length < 4 || path.Length > 259
                 || !((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'))

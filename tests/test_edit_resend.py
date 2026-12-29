@@ -1,5 +1,6 @@
 import importlib
 import inspect
+import json
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -286,17 +287,21 @@ class EditResendRepositoryTests(unittest.IsolatedAsyncioTestCase):
                 associated_snapshot_id=None,
             )
 
-        update_statements = [call.args[0] for call in tx.execute_raw.await_args_list if "jsonb_array_elements(messages)" in call.args[0]]
+        updates = [call.args for call in tx.execute_raw.await_args_list if "jsonb_array_elements(messages)" in call.args[0]]
 
         self.assertEqual((branch.id, conversation.id, task.id, outcome), ("branch-1", "conversation-1", "task-1", "created"))
-        self.assertEqual(len(update_statements), 1)
+        self.assertEqual(len(updates), 1)
         self.assertIn("FOR UPDATE", tx.query_raw.await_args_list[0].args[0])
-        self.assertIn("WITH ORDINALITY", update_statements[0])
-        self.assertIn("WHERE ord <= 1", update_statements[0])
-        self.assertIn("||", update_statements[0])
-        self.assertIn(f"total_tokens = {expected_total}", update_statements[0])
-        self.assertIn("active_branch_id = NULL", update_statements[0])
-        self.assertIn("active_task_id", update_statements[0])
+        statement, point, message_json, total, conversation_id, task_id = updates[0]
+        self.assertIn("WITH ORDINALITY", statement)
+        self.assertIn("WHERE ord <= $1", statement)
+        self.assertIn("|| $2::jsonb", statement)
+        self.assertIn("total_tokens = $3", statement)
+        self.assertIn("active_branch_id = NULL", statement)
+        self.assertIn("WHERE id = $4 AND active_task_id = $5", statement)
+        self.assertNotIn(new_message["content"], statement)
+        self.assertEqual((point, json.loads(message_json), total), (1, new_message, expected_total))
+        self.assertEqual((conversation_id, task_id), ("conversation-1", "task-1"))
         db.tx.assert_called_once_with(max_wait=timedelta(seconds=10), timeout=timedelta(seconds=30))
 
     async def test_create_branch_and_edit_resend_accepts_terminal_task_pointer(self) -> None:

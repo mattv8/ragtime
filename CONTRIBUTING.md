@@ -21,6 +21,27 @@ To get started with contributing, follow these bare-minimum steps:
 5. **Make your changes** on a new branch.
 6. **Open a Pull Request** against the **`beta`** branch. All PRs must target `beta` (not `main`).
 
+## Build Ragtime Desktop
+
+Build on the target OS with Git, Python 3.12, Node.js 22 and npm, Rust, the Tauri 2 CLI and `uv`. The builder downloads pinned inputs, so allow network access during the build. See the [native build workflow](.github/workflows/desktop-ci.yml) for tool versions and platform packages.
+
+- **Windows x64:** Use an x64 Visual Studio developer prompt with MSVC, `nmake`, the .NET 8 SDK and .NET Framework 4.8 targeting pack.
+- **Apple silicon (macOS 15+):** Install Xcode Command Line Tools.
+- **Linux x64:** Use the Debian 12 build dependencies in the workflow, including WebKitGTK 4.1. Run `export NO_STRIP=1 APPIMAGE_EXTRACT_AND_RUN=1` before packaging to match CI.
+
+From the repository root, choose a new output directory (the builder detects the native target):
+
+```sh
+cd ragtime/frontend
+npm ci --no-audit --no-fund
+npm run build
+cd ../..
+cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+python desktop/packaging/build.py --output ../ragtime-desktop-build
+```
+
+Test the unsigned build in `../ragtime-desktop-build/packages/` with a disposable, non-admin account. On each OS, check offline folder search, chat cancellation, history after restart, backup restore and clean shutdown. Test CAD and PDM separately on a licensed Windows workstation with a test vault.
+
 ## UX Style Guide
 
 When contributing to the frontend and user experience, follow these design principles:

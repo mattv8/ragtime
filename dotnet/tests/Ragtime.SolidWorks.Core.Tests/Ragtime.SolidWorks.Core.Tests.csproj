@@ -5,6 +5,9 @@
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../src/Ragtime.SolidWorks.Runtime/Internal/InteropBindings.cs" Link="InteropBindings.cs" />
+    <Compile Include="../../src/Ragtime.SolidWorks.Runtime/Internal/InteropLoadException.cs" Link="InteropLoadException.cs" />
+    <Compile Include="../../src/Ragtime.SolidWorks.Runtime/Internal/InstalledSolidWorks.cs" Link="InstalledSolidWorks.cs" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />

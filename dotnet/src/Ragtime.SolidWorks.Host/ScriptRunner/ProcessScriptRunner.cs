@@ -107,7 +107,6 @@ namespace Ragtime.SolidWorks.Host
                 ["process_start_utc"] = request.ProcessStartUtc.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture),
                 ["attached"] = request.Attached,
                 ["work_folder"] = request.WorkFolder,
-                ["host_folder"] = Path.GetDirectoryName(_hostExePath),
                 ["deadline_utc"] = deadline.ToString("o", CultureInfo.InvariantCulture),
                 ["arguments"] = (JObject)request.Arguments.DeepClone(),
             });

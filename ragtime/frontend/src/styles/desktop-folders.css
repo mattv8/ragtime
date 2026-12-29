@@ -1,0 +1,119 @@
+#desktop-folders {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--space-md);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+#desktop-folders section {
+  max-width: 64rem;
+  margin: 0 auto var(--space-md);
+  padding: var(--space-md);
+  background: var(--color-panel);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+#desktop-folders h2 {
+  font-size: var(--text-lg);
+  margin: 0;
+}
+
+#desktop-folders p {
+  margin: var(--space-xs) 0;
+}
+
+#desktop-folder-action-status:empty {
+  margin: 0;
+}
+
+#desktop-folder-toolbar,
+#desktop-folder-query,
+[data-folder-grant],
+[data-folder-confirm] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+#desktop-folder-toolbar {
+  justify-content: space-between;
+}
+[data-folder-grant] > div:first-child,
+#desktop-folder-query input {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+[data-folder-confirm],
+[data-folder-confirm] p {
+  flex-basis: 100%;
+}
+
+#desktop-folder-query,
+#desktop-folders ul {
+  margin: var(--space-sm) 0 0;
+  list-style: none;
+  padding: 0;
+}
+
+#desktop-folders :is(input, select) {
+  box-sizing: border-box;
+  min-height: 28px;
+  max-width: 100%;
+  padding: var(--space-xs) var(--space-sm);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background: var(--color-widget);
+  color: inherit;
+  font: inherit;
+}
+
+#desktop-folders li {
+  background: var(--color-widget);
+  padding: var(--space-sm);
+  border-top: 1px solid var(--color-border);
+}
+
+[data-folder-result] button {
+  cursor: pointer;
+  background: none;
+  border: none;
+  color: inherit;
+  text-decoration: underline;
+  text-align: left;
+  font: inherit;
+  padding: 0;
+  min-height: 28px;
+  overflow-wrap: anywhere;
+}
+
+#desktop-folder-preview {
+  white-space: pre-wrap;
+  max-height: 40vh;
+  overflow: auto;
+  padding: var(--space-sm);
+  background: var(--color-panel);
+}
+
+#desktop-folders [role='alert'] {
+  border-left: 3px solid var(--color-error);
+  padding: var(--space-sm);
+  background: var(--color-error-light);
+}
+
+#desktop-folders .folder-reason {
+  border-left: 3px solid var(--color-warning);
+  padding: var(--space-sm);
+  background: var(--color-warning-light);
+}
+
+#desktop-folders :focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}

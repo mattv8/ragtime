@@ -17,6 +17,7 @@ from langchain_core.tools import StructuredTool
 
 import ragtime.tools as tools_package
 from ragtime.core.logging import get_logger
+from ragtime.core.profiles import desktop_launch
 
 logger = get_logger(__name__)
 
@@ -96,5 +97,5 @@ def discover_tools() -> None:
     logger.info(f"Discovered {len(_tools)} tools: {list(_tools.keys())}")
 
 
-# Auto-discover on import
-discover_tools()
+if desktop_launch() is None:
+    discover_tools()

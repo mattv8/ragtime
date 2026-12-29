@@ -33,6 +33,7 @@ https://github.com/user-attachments/assets/be21f93e-edec-402e-a861-d6ea7d8f8a4d
 ## Table of Contents
 
 - [Overview](#overview)
+- [Ragtime Desktop](#ragtime-desktop)
 - [Quick Start](#quick-start)
 - [Post-Install Setup](#post-install-setup)
 - [Concepts](#concepts)
@@ -118,6 +119,19 @@ flowchart LR
 
   style Ragtime fill:#1a365d,stroke:#3182ce,stroke-width:3px,color:#fff
 ```
+
+## Ragtime Desktop
+
+Open a [development build](CONTRIBUTING.md#build-ragtime-desktop) of **Ragtime** as your regular OS user. Unlock your system key store (Secret Service on Linux) because Ragtime needs it to open the local database and protect saved credentials. The app opens in **Chat**. You can skip the Docker setup below.
+
+- **Search offline:** In **Indexer**, choose **Add a folder**. When the scan finishes, use **Search files**. The search model is bundled, so you don't need a chat provider or API key.
+- **Chat:** Under **Connect a model**, choose a running local Ollama instance or enter an OpenAI-compatible API URL (ending in `/v1`) and a key if required. Select **Show models**, choose a model and **Save**. Ragtime saves history locally, but your model provider receives messages, included file content and tool results.
+- **Tools:** Select tools under **Tools for this chat**. PostgreSQL, MySQL, SQL Server, HTTPS, SSH and Odoo over SSH can contact remote hosts. For company tools, use **Settings → Connect to Ragtime** and a separate chat. Your company server receives the tool arguments.
+- **Windows only:** CAD needs licensed SolidWorks and a standalone `.sldprt` outside the vault cache with no external references. For PDM, sign in to the vault in the PDM client first.
+
+Under **Settings → Encrypted backup**, enter a password and select **Export backup**. Keep the password so you can restore provider settings, saved connections, local chats, branches and available attachments into a new, empty profile. Restart Ragtime after restoring. Backups exclude company and vault chats, pending tasks, access grants and folder indexes.
+
+On Windows, Microsoft's WebView2 component sends diagnostic data to Microsoft. If it crashes, its report may contain parts of what was on screen, such as chat text. You can limit optional diagnostic data in Windows Settings under **Diagnostics & feedback**.
 
 ## Quick Start
 

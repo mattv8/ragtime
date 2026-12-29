@@ -1,0 +1,279 @@
+"""Nothing shipped may start or name a directory that exists only on the build machine."""
+
+import base64
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+from desktop.packaging import build, host_paths
+
+
+class ShippedFileTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.payload = self.root / "payload"
+        self.payload.mkdir()
+        self.home = "/Users/sample"
+        self.enterContext(patch.object(host_paths, "_homes", return_value=[self.home]))
+
+    def ship(self, name: str, data: bytes) -> Path:
+        path = self.payload / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def check(self, archives: tuple[Path, ...] = ()) -> None:
+        host_paths.check_shipped(self.payload, self.payload.rglob("*"), archives)
+
+    def test_a_system_library_may_keep_only_the_paths_of_its_original(self) -> None:
+        # systemd names /root itself, and that is also the build account's home in GitHub's container.
+        self.enterContext(patch.object(host_paths, "_homes", return_value=["/root"]))
+        system = self.root / "system"
+        system.mkdir()
+        (system / "libsystemd.so.0").write_bytes(b"\x7fELF\0HOME\0/root\0old search path\0")
+        library = self.ship("usr/lib/libsystemd.so.0", b"\x7fELF\0HOME\0/root\0$ORIGIN\0")
+        with self.assertRaisesRegex(ValueError, "libsystemd"):
+            self.check()
+        host_paths.check_shipped(self.payload, [library], system_libraries=system)
+        for data in (b"\x7fELF\0/root\0/root/build/secret.c\0", b"\x7fELF\0/root/build\0"):
+            library.write_bytes(data)
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "libsystemd"):
+                host_paths.check_shipped(self.payload, [library], system_libraries=system)
+        wide = "/root/original".encode("utf-16-le") + b"\0\0"
+        (system / "libsystemd.so.0").write_bytes(b"\x7fELF\0/root\0" + wide)
+        library.write_bytes(b"\x7fELF\0" + "/root/.cargo/secret".encode("utf-16-le") + b"\0\0")
+        with self.assertRaisesRegex(ValueError, "libsystemd"):
+            host_paths.check_shipped(self.payload, [library], system_libraries=system)
+        for name in ("usr/lib/unknown.so", "usr/bin/libsystemd.so.0"):
+            other = self.ship(name, b"\x7fELF\0/root\0")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                host_paths.check_shipped(self.payload, [other], system_libraries=system)
+
+    def test_reports_the_file_but_not_the_home_directory(self) -> None:
+        self.ship("pg/lib/vector.dylib", b"\xcf\xfa\0/Users/sample/build/include/simplehash.h\0")
+        with self.assertRaisesRegex(ValueError, "pg/lib/vector.dylib") as caught:
+            self.check()
+        self.assertNotIn("sample", str(caught.exception))
+
+    def test_windows_publish_rejects_host_debug_paths_before_collection(self) -> None:
+        def publish(command, **_kwargs):
+            if command[1] == "publish":
+                directory = Path(command[command.index("-o") + 1])
+                directory.mkdir()
+                (directory / "agent.exe").write_bytes(b"MZ\0RSDS\0/Users/sample/native/host.pdb")
+
+        with (
+            patch.object(subprocess, "run", side_effect=publish),
+            patch.object(build, "stage_host"),
+            self.assertRaisesRegex(ValueError, "agent.exe"),
+        ):
+            build._prepare_windows_host(self.payload)
+
+    def test_finds_windows_spellings(self) -> None:
+        self.enterContext(patch.object(host_paths, "_homes", return_value=["C:\\Users\\sample"]))
+        for text in (
+            b"C:\\Users\\sample\\obj\\host.pdb",
+            b"c:/users/sample/include/x.h",
+            b'"C:\\\\Users\\\\sample\\\\x"',
+            "C:\\Users\\sample\\x".encode("utf-16-le"),
+        ):
+            with self.subTest(text=text):
+                self.ship("solidworks/host.exe", b"MZ\0" + text)
+                with self.assertRaisesRegex(ValueError, "solidworks/host.exe"):
+                    self.check()
+
+    def test_accepts_neutral_and_similarly_named_directories(self) -> None:
+        self.ship("a", b"/build/home/.cargo/registry/src/lib.rs /Users/sample2/x /Users/sampled")
+        self.check()
+
+    def test_rejects_launchers_for_an_unshipped_interpreter(self) -> None:
+        for script in (
+            b"#!/opt/build/python/bin/python3\nimport sys\n",
+            b"#!/bin/sh\n'''exec' /opt/build/python/bin/python3 \"$0\" \"$@\"\n' '''\n",
+            b"#!/bin/sh\n'''exec' '/opt/a b/python/bin/python3' \"$0\" \"$@\"\n' '''\n",
+            b"#!C:\\build\\python\\python.exe\r\n",
+            b"#!/usr/local/bin/python3\n",
+            b"#!/usr/bin/env /build/python3\n",
+            b"#!/usr/bin/env -S /opt/stage/python -I\n",
+            b"MZ\0\0launcher\0#!C:\\temp\\python.exe\r\nPK\x03\x04",
+            b'#!/bin/sh\nexec /opt/build/python3 "$@"\n',
+            b'#!/bin/sh\n\n# generated launcher\n   exec "/tmp/not shipped/python3" "$@"\n',
+            b"#!/bin/sh\n# generated\n\n'''exec' /tmp/build/bin/python3 \"$@\"\n",
+        ):
+            with self.subTest(script=script):
+                self.ship("python/tool", script)
+                with self.assertRaisesRegex(ValueError, "python/tool"):
+                    self.check()
+
+    def test_root_runner_and_checkout_are_not_exempt(self) -> None:
+        with patch.dict(os.environ, {"HOME": "/root"}), patch.object(host_paths, "_homes", return_value=["/root"]):
+            for data in (b"\0/root/include/local.h\0", b"HOME=/root\0", "HOME=/root".encode("utf-16-le")):
+                self.ship("linux", data)
+                with self.subTest(data=data), self.assertRaisesRegex(ValueError, "linux"):
+                    self.check()
+            self.ship("linux", b'url = f"{prefix}/root/children"')
+            self.check()
+
+    def test_verifier_retains_distinct_builder_roots_after_account_and_checkout_switch(self) -> None:
+        roots = ["/home/producer", "/checkout/ragtime", "/custom/rustup"]
+        (self.root / "verification-roots.json").write_text(json.dumps(roots))
+        for root in roots:
+            self.ship("outer-shell", f"\0{root}/file.rs\0".encode())
+            with self.subTest(root=root), self.assertRaisesRegex(ValueError, "outer-shell"):
+                host_paths.check_application(self.payload, self.root, "linux-x64")
+
+    def test_wheel_provenance_uses_the_build_python_because_the_payload_has_no_pip(self) -> None:
+        self.ship("python/lib/python3.12/site-packages/sample.so", b"\0/Users/sample/registry")
+        with patch.dict(os.environ, {}, clear=True), patch.object(subprocess, "run") as acquisition:
+            with self.assertRaisesRegex(ValueError, "sample.so"):
+                host_paths.check_payload(self.payload, self.root, "linux-x64")
+            command = acquisition.call_args.args[0]
+            self.assertEqual(command[0], sys.executable)
+            self.assertEqual(command[command.index("--python-version") + 1], "3.12")
+            self.assertIn("--require-hashes", command)
+            # The locks leave out dependencies on purpose; see overrides.in.
+            self.assertIn("--no-deps", command)
+
+    def test_link_escaping_the_bundle_is_not_a_shipped_file(self) -> None:
+        folder = self.root / "outside"
+        folder.mkdir()
+        (self.payload / "loose").symlink_to(folder)
+        with self.assertRaisesRegex(ValueError, "loose"):
+            self.check()
+
+    def test_rejects_scripts_for_the_interpreter_name_we_no_longer_ship(self) -> None:
+        self.ship("pip", b'#!/bin/sh\n\'\'\'exec\' "$(dirname -- "$(realpath -- "$0")")/python3.12" "$0" "$@"\n\' \'\'\'\n')
+        with self.assertRaisesRegex(ValueError, "pip"):
+            self.check()
+
+    def test_standard_library_scripts_must_match_the_pinned_python(self) -> None:
+        # cgi.py names the python3.12 program that we remove; nothing starts it as a program.
+        script = b'#!/bin/sh\n\'\'\'exec\' "$(dirname -- "$(realpath -- "$0")")/python3.12" "$0" "$@"\n\' \'\'\'\n'
+        archive = self.root / "python.tar.gz"
+        with tarfile.open(archive, "w:gz") as stream:
+            entry = tarfile.TarInfo("python/lib/python3.12/cgi.py")
+            entry.size = len(script)
+            stream.addfile(entry, io.BytesIO(script))
+        module = self.ship("python/lib/python3.12/cgi.py", script)
+        self.check((archive,))
+        with self.assertRaisesRegex(ValueError, "cgi.py: starts an interpreter"):
+            self.check()
+        module.write_bytes(script + b"changed")
+        with self.assertRaisesRegex(ValueError, "cgi.py: starts an interpreter"):
+            self.check((archive,))
+        module.unlink()
+        for name in ("python/lib/python3.12/site-packages/tool.py", "python/lib/python3.12/tool"):
+            other = self.ship(name, script)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "tool"):
+                self.check((archive,))
+            other.unlink()
+
+    def test_accepts_system_scripts(self) -> None:
+        self.ship("trace.py", b"#!/usr/bin/env python3\n")
+        self.ship("missing", b"#! /bin/sh\n# comment\n")
+        self.check()
+
+    def test_unmodified_upstream_file_may_name_its_own_build_machine(self) -> None:
+        """Hosted runners share a home directory with the machines that built public wheels."""
+        native = b"\x7fELF/Users/sample/.cargo/registry/src/lib.rs"
+        archive = self.root / "postgres.tar.gz"
+        with tarfile.open(archive, "w:gz") as stream:
+            entry = tarfile.TarInfo("postgres/lib/a.so")
+            entry.size = len(native)
+            stream.addfile(entry, io.BytesIO(native))
+        self.ship("pg/lib/a.so", native)
+        self.check((archive,))
+        site = "python/lib/python3.12/site-packages"
+        digest = base64.urlsafe_b64encode(hashlib.sha256(native + b"2").digest()).rstrip(b"=").decode()
+        wheel = self.ship(f"{site}/pkg/b.so", native + b"2")
+        self.ship(f"{site}/pkg-1.dist-info/RECORD", f"pkg/b.so,sha256={digest},9\n".encode())
+        with self.assertRaisesRegex(ValueError, "pkg/b.so"):
+            self.check((archive,))
+        original = self.root / "pkg-1-py3-none-any.whl"
+        with zipfile.ZipFile(original, "w") as package:
+            package.writestr("pkg/b.so", native + b"2")
+        checksum = hashlib.sha256(original.read_bytes()).hexdigest()
+        lock = self.root / "requirements.txt"
+        lock.write_text(f"pkg==1 --hash=sha256:{checksum}\n")
+        host_paths.check_shipped(self.payload, [wheel], (original,), lock=lock)
+        with zipfile.ZipFile(original, "a") as package:
+            package.writestr("added", b"post-install")
+        with self.assertRaisesRegex(ValueError, "pkg/b.so"):
+            host_paths.check_shipped(self.payload, [wheel], (original,), lock=lock)
+        wheel.write_bytes(native + b"changed")
+        with self.assertRaisesRegex(ValueError, "pkg/b.so"):
+            self.check((archive,))
+
+    def test_installer_metadata_is_never_trusted_as_upstream(self) -> None:
+        data = b'{"url":"file:///Users/sample/x.whl"}'
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        self.ship("site/pkg-1.dist-info/direct_url.json", data)
+        self.ship("site/pkg-1.dist-info/RECORD", f"pkg-1.dist-info/direct_url.json,sha256={digest},9\n".encode())
+        with self.assertRaisesRegex(ValueError, "direct_url.json"):
+            self.check()
+
+    def test_explicit_checkout_and_toolchain_paths_are_detected_outside_home(self) -> None:
+        self.ship("shell", b"/opt/toolchain/sdk/a.h\0")
+        with self.assertRaisesRegex(ValueError, "shell"):
+            host_paths.check_shipped(self.payload, self.payload.rglob("*"), roots=["/opt/toolchain"])
+
+
+class CompilerFlagTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # The real home directory of this machine is the value that must disappear.
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.output = self.root / "source/with space"
+        self.output.mkdir(parents=True)
+
+    def test_specific_directories_win_and_existing_flags_survive(self) -> None:
+        with patch.dict("os.environ", {"RUSTFLAGS": "-C opt-level=2"}):
+            flags = host_paths.rust_environment(self.root / "source", self.output)["CARGO_ENCODED_RUSTFLAGS"].split("\x1f")
+        self.assertEqual(flags[:2], ["-C", "opt-level=2"])
+        source = flags.index(f"--remap-path-prefix={self.root / 'source'}=/build/source")
+        output = flags.index(f"--remap-path-prefix={self.output}=/build/output")
+        self.assertLess(source, output)
+        with patch.dict("os.environ", {"CARGO_ENCODED_RUSTFLAGS": "--cfg\x1fa b", "RUSTFLAGS": "ignored"}):
+            encoded = host_paths.rust_environment(self.root, self.output)["CARGO_ENCODED_RUSTFLAGS"]
+        self.assertTrue(encoded.startswith("--cfg\x1fa b\x1f"))
+        with patch.dict("os.environ", {"CARGO_ENCODED_RUSTFLAGS": "", "RUSTFLAGS": "ignored"}):
+            self.assertNotIn("ignored", host_paths.rust_environment(self.root, self.output)["CARGO_ENCODED_RUSTFLAGS"])
+        with patch.dict("os.environ", {"COPT": "-DRETAINED"}):
+            self.assertIn("-DRETAINED", host_paths.make_flags(self.root, self.output))
+
+    def test_configured_cargo_flags_survive_before_remapping(self) -> None:
+        cargo = self.root / "cargo"
+        cargo.mkdir()
+        (cargo / "config.toml").write_text('[build]\nrustflags = ["--cfg", "vendor"]\n')
+        with patch.dict("os.environ", {"CARGO_HOME": str(cargo), "HOME": str(self.root)}, clear=True):
+            flags = host_paths.rust_environment(self.root, self.output)["CARGO_ENCODED_RUSTFLAGS"]
+        self.assertEqual(flags.split("\x1f")[:2], ["--cfg", "vendor"])
+
+    def test_root_runner_home_is_retained(self) -> None:
+        with patch.object(Path, "home", return_value=Path("/root")):
+            self.assertIn(str(Path("/root")), host_paths._homes())
+
+    def test_make_passes_a_path_with_spaces_to_the_c_compiler(self) -> None:
+        compiler = shutil.which("cc")
+        if not compiler or not shutil.which("make"):
+            self.skipTest("Needs a Unix C toolchain")
+        (self.output / "probe.c").write_text("const char *where = __FILE__;\n")
+        makefile = self.root / "Makefile"
+        makefile.write_text(f"all:\n\t{compiler} $(COPT) -c '{self.output / 'probe.c'}' -o '{self.root / 'probe.o'}'\n")
+        subprocess.run(["make", "-f", makefile, f"COPT={host_paths.make_flags(self.root, self.output)}"], check=True, capture_output=True)
+        built = (self.root / "probe.o").read_bytes()
+        self.assertIn(b"/build/output/probe.c", built)
+        self.assertNotIn(str(self.root).encode(), built)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -54,8 +54,6 @@ from fastapi import (
 )
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
-from prisma import Json, Prisma
-from prisma.enums import WorkspaceRole
 from psycopg2 import extensions as pg_extensions  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -101,6 +99,7 @@ from ragtime.core.copilot_auth import (
     exchange_github_token_for_copilot_token,
     is_copilot_token_refresh_in_progress,
 )
+from ragtime.core.database import InstrumentedPrisma as Prisma
 from ragtime.core.database import get_db
 from ragtime.core.datetimes import utc_now
 from ragtime.core.docker_ssh import docker_ssh_config_from_dict, execute_docker_command_on_remote_host
@@ -199,6 +198,7 @@ from ragtime.core.openai_compatible import (
 )
 from ragtime.core.openrouter_credits import get_openrouter_credit_status
 from ragtime.core.performance import timed_operation, track_operation
+from ragtime.core.profiles import desktop_launch
 from ragtime.core.scheduling import normalize_timezone_name
 from ragtime.core.security import (
     get_current_user,
@@ -242,9 +242,10 @@ from ragtime.core.userspace_preview_sandbox import (
 from ragtime.core.validation import require_valid_embedding_provider
 from ragtime.core.vision_models import list_provider_vision_models, list_vision_models
 from ragtime.core.visualization_tools import HTML_COMPONENT_TOOL_NAME, VisualizationToolType, visualization_tool_name_for_type
+from ragtime.desktop_db_types import Json, WorkspaceRole
+from ragtime.desktop_db_types import Prisma as DatabaseClient
 from ragtime.git_webhooks.models import GitWebhookConfigResponse, GitWebhookDeliveryResponse, GitWebhookEnableResponse, GitWebhookTargetType
 from ragtime.git_webhooks.repository import git_webhook_repository
-from ragtime.git_webhooks.service import git_webhook_service
 from ragtime.http_api.models import (
     HttpApiAuthMode,
     HttpApiConnectionConfig,
@@ -285,7 +286,6 @@ from ragtime.indexer.export_service import (
 from ragtime.indexer.faiss_refresh import FolderBusyError, reserve_folder_names
 from ragtime.indexer.faiss_serialization import FaissSerializationError, safe_load_faiss
 from ragtime.indexer.file_utils import get_directory_size_bytes
-from ragtime.indexer.filesystem_service import filesystem_indexer
 from ragtime.indexer.live_visualizations import (
     LiveVisualizationRefreshError,
     build_component_request_from_visualization,
@@ -410,7 +410,6 @@ from ragtime.indexer.repository import (
 )
 from ragtime.indexer.resource_governor import resource_governor
 from ragtime.indexer.schema_service import SCHEMA_INDEXER_CAPABLE_TYPES, schema_indexer
-from ragtime.indexer.service import UPLOAD_TMP_DIR, indexer
 from ragtime.indexer.title_generation import schedule_title_generation
 from ragtime.indexer.tool_health import tool_health_monitor
 from ragtime.indexer.tool_runtime_fields import with_runtime_fields
@@ -423,7 +422,6 @@ from ragtime.indexer.visualization_retry import (
     retry_visualization_with_repair,
 )
 from ragtime.indexer.workspace_state import build_workspace_chat_state, summary_to_conversation_response
-from ragtime.mcp.server import notify_tools_changed
 from ragtime.rag import rag
 from ragtime.remote_client.removal import execute_windows_cleanup, is_windows_pairing_tool, validate_cleanup_request
 from ragtime.remote_client.repository import remote_pairing_repository
@@ -436,14 +434,30 @@ from ragtime.tools.mssql import test_mssql_connection
 from ragtime.tools.mysql import test_mysql_connection
 from ragtime.userspace.live_data import normalize_live_data_connection
 from ragtime.userspace.models import ExecuteComponentRequest
-from ragtime.userspace.runtime_service import userspace_runtime_service
-from ragtime.userspace.service import userspace_service
 from ragtime.userspace.share_auth import share_auth_token_from_request
+
+# Resolve the workspace singletons after the RAG package has loaded its prompts.
+from ragtime.core.server_services import userspace_runtime_service, userspace_service  # isort: skip
 
 if TYPE_CHECKING:
     from prisma.models import User
 
+if TYPE_CHECKING or desktop_launch() is None:
+    from ragtime.git_webhooks.service import git_webhook_service
+    from ragtime.indexer.filesystem_service import filesystem_indexer
+    from ragtime.indexer.service import UPLOAD_TMP_DIR, indexer
+
 logger = get_logger(__name__)
+
+
+def notify_tools_changed() -> None:
+    if desktop_launch() is not None:
+        invalidate_settings_cache()
+        return
+    from ragtime.mcp.server import notify_tools_changed as notify_server_tools_changed  # inline-import: keep
+
+    notify_server_tools_changed()
+
 
 TOOL_CONFIG_INT_FIELDS = [
     "port",
@@ -9842,6 +9856,14 @@ async def _validate_conversation_model_selection(
 
     normalized_provider = normalize_provider_name(provider)
     normalized_model = model_id.strip().lstrip("/")
+    if desktop_launch() is not None:
+        # Desktop setup verified this model; the chat request reports key, quota and connection failures.
+        if (
+            normalized_provider not in ("openai", "anthropic", "ollama", "openai_compatible")
+            or settings.default_chat_model != f"{normalized_provider}::{normalized_model}"
+        ):
+            raise HTTPException(status_code=400, detail={"code": "model_unavailable", "message": "Choose this model in Settings > AI provider first."})
+        return
     result = await _fetch_llm_models_for_provider(
         normalized_provider,
         settings=settings,
@@ -9890,6 +9912,11 @@ async def _validate_conversation_model_before_send(
         provider = str(getattr(settings, "llm_provider", "openai") or "openai").strip().lower()
 
     normalized_provider = normalize_provider_name(provider)
+    if desktop_launch() is not None:
+        # An older chat continues with the saved model, never the provider it started with.
+        if not settings.default_chat_model:
+            raise HTTPException(status_code=400, detail={"code": "model_unavailable", "message": "Choose this model in Settings > AI provider first."})
+        return settings.default_chat_model
     allowed_models = [str(value).strip() for value in (getattr(settings, "allowed_chat_models", None) or []) if str(value).strip()]
     if allowed_models and not _identifier_in_allowed_models(f"{normalized_provider}::{model_id}", allowed_models):
         fallback_model = await _resolve_owner_fallback_model(
@@ -9950,6 +9977,10 @@ async def _validate_conversation_model_before_send(
 def _generation_failure_message(error: Exception) -> str:
     """Return user-facing text for a generation failure event."""
     detail = getattr(error, "detail", None)
+    if desktop_launch() is not None:
+        if isinstance(error, HTTPException) and isinstance(detail, dict) and detail.get("code") == "model_unavailable":
+            return "Choose this model in Settings > AI provider first."
+        return "The request could not be completed. Please try again."
     if detail:
         return str(detail)
     text = str(error).strip()
@@ -10024,10 +10055,15 @@ async def _create_background_chat_task_after_user_message(
     existing_task_id: Optional[str] = None,
     execution_policy: Optional[dict[str, Any]] = None,
     protection_surface: str = "chat",
+    desktop_grant: str | None = None,
 ) -> Any:
     """Create a background chat task, persisting failed-generation state on errors."""
     try:
         current_user_context = _build_current_user_prompt_context(user)
+        if desktop_launch() is not None:
+            if not rag.desktop_tools.can_dispatch(conversation_id, desktop_grant):
+                raise HTTPException(409, "Desktop access changed before this task could start.")
+            current_user_context["desktop_grant"] = desktop_grant
         input_est = _estimate_input_tokens(user_message)
         attempt_id = await create_usage_attempt(
             user_id=user.id,
@@ -10038,11 +10074,17 @@ async def _create_background_chat_task_after_user_message(
             input_tokens=input_est,
         )
 
+        dispatch_ready = asyncio.Event() if existing_task_id and desktop_launch() is not None else None
         if existing_task_id:
+            if desktop_launch() is not None and background_task_service._shutdown:
+                raise asyncio.CancelledError
+            if desktop_launch() is not None and not rag.desktop_tools.can_dispatch(conversation_id, desktop_grant):
+                raise HTTPException(409, "Desktop access changed before this task could start.")
             task_id = background_task_service.start_task(
                 conversation_id,
                 user_message,
                 existing_task_id=existing_task_id,
+                dispatch_ready=dispatch_ready,
                 blocked_tool_names=blocked_tool_names,
                 workspace_context=workspace_context,
                 current_time_context=current_time_context,
@@ -10070,6 +10112,12 @@ async def _create_background_chat_task_after_user_message(
         task = await repository.get_chat_task(task_id)
         if not task:
             raise HTTPException(status_code=500, detail="Failed to create background task")
+        if dispatch_ready is not None:
+            if background_task_service._shutdown:
+                raise asyncio.CancelledError
+            if not rag.desktop_tools.can_dispatch(conversation_id, desktop_grant):
+                raise HTTPException(409, "Desktop access changed before this task could start.")
+            dispatch_ready.set()
         return task
     except Exception as exc:
         await _persist_generation_failure_message(conversation_id, exc)
@@ -12408,6 +12456,11 @@ async def get_available_chat_models() -> AvailableModelsResponse:
     Returns models from configured providers (OpenAI, Anthropic, OpenRouter, Ollama, GitHub Copilot).
     Provider fetches run in parallel to avoid blocking the event loop when one provider is slow.
     """
+    if desktop_launch() is not None:
+        from ragtime.desktop_providers import desktop_available_models
+
+        return await desktop_available_models()
+
     # Kick off Copilot refresh in the background to avoid blocking model
     # discovery when another request is already refreshing.
     with track_operation("available_models.copilot_preflight"):
@@ -13143,9 +13196,25 @@ async def _find_compaction_split_index_for_context(
     preferred_keep_recent_pairs: int,
     *,
     model: str,
+    desktop_view: Any = None,
 ) -> tuple[int, list[ChatMessage]]:
     provider, model_id = _parse_model_identifier(model)
-    context_limit = await rag._resolve_chat_context_limit(provider, model_id or model)
+    if desktop_launch() is not None:
+        from ragtime import desktop_models  # inline-import: keep
+
+        view = desktop_view or await desktop_models.snapshot(rag)
+        settings = view._app_settings or {}
+        provider = provider or settings.get("llm_provider")
+        if not provider or settings.get("default_chat_model") != f"{provider}::{model_id}":
+            raise HTTPException(400, {"code": "model_unavailable", "message": "Select a model in Settings > AI provider."})
+        try:
+            context_limit = await view._resolve_chat_context_limit(provider, model_id)
+        except Exception as exc:
+            code, message = desktop_models.safe_failure(exc)
+            desktop_models.log_failure(exc, code)
+            raise HTTPException(503, {"code": code, "message": message}) from None
+    else:
+        context_limit = await rag._resolve_chat_context_limit(provider, model_id or model)
     target_tokens = max(1, int(context_limit * (COMPACTION_POST_COMPACT_TARGET_PERCENT / 100)))
     summary_token_reserve = min(4096, max(1200, int(context_limit * 0.02)))
     max_keep_recent_pairs = max(0, int(preferred_keep_recent_pairs))
@@ -13504,7 +13573,7 @@ def _conversation_member_role(value: object) -> Literal["owner", "editor", "view
 
 
 async def _add_or_update_conversation_member(
-    db: Prisma,
+    db: DatabaseClient,
     conversation_id: str,
     user_id: str,
     role: str,
@@ -14056,6 +14125,8 @@ def _to_chat_task_response(task: Any) -> ChatTaskResponse:
 async def _assert_workspace_access(workspace_id: Optional[str], user: User, required_role: str) -> None:
     if not workspace_id:
         return
+    if desktop_launch() is not None:
+        raise HTTPException(status_code=400, detail="Workspace requests are unavailable on desktop")
     await userspace_service.enforce_workspace_role(workspace_id, user.id, required_role, is_admin=user.role == "admin")
 
 
@@ -14085,15 +14156,11 @@ async def _resolve_selected_tool_ids_for_request(
 
     effective_workspace_id = requested_workspace_id or conversation_workspace_id
 
-    db = Prisma()
-    await db.connect()
-    try:
-        conversation_tool_selections = await db.conversationtoolselection.find_many(where={"conversationId": conversation.id})
-        conversation_group_selections = await db.conversationtoolgroupselection.find_many(where={"conversationId": conversation.id})
-        conversation_selected_tool_ids = [s.toolConfigId for s in conversation_tool_selections]
-        conversation_selected_group_ids = [s.toolGroupId for s in conversation_group_selections]
-    finally:
-        await db.disconnect()
+    db = await get_db()
+    conversation_tool_selections = await db.conversationtoolselection.find_many(where={"conversationId": conversation.id})
+    conversation_group_selections = await db.conversationtoolgroupselection.find_many(where={"conversationId": conversation.id})
+    conversation_selected_tool_ids = [s.toolConfigId for s in conversation_tool_selections]
+    conversation_selected_group_ids = [s.toolGroupId for s in conversation_group_selections]
 
     conversation_tool_selection_mode = require_valid_tool_selection_mode(
         getattr(conversation, "tool_selection_mode", "") or getattr(conversation, "toolSelectionMode", "") or ""
@@ -14334,7 +14401,10 @@ async def list_conversations(
         limit=limit,
         cursor_updated_at=cursor_updated_at_dt,
         cursor_id=cursor_id,
+        **({"excluded_ids": rag.desktop_tools.locked_chats()} if desktop_launch() is not None else {}),
     )
+    if desktop_launch() is not None:
+        convs = [row for row in convs if rag.desktop_tools.can_open(row.id)]
     for conversation in convs:
         await _authorize_conversation_release(conversation, user=user, owner_user_id=conversation.user_id)
     return [_to_conversation_response(c) for c in convs]
@@ -14365,7 +14435,10 @@ async def list_conversation_summaries(
         cursor_updated_at=cursor_updated_at_dt,
         cursor_id=cursor_id,
         owner_scope=owner_scope,
+        **({"excluded_ids": rag.desktop_tools.locked_chats()} if desktop_launch() is not None else {}),
     )
+    if desktop_launch() is not None:
+        summaries = [row for row in summaries if rag.desktop_tools.can_open(row.id)]
     await _authorize_conversation_release(summaries, user=user, owner_user_id=None)
     return summaries
 
@@ -14386,6 +14459,7 @@ async def count_conversations(
             workspace_id=workspace_id,
             since=_parse_conversation_time_filter(since, "since"),
             until=_parse_conversation_time_filter(until, "until"),
+            **({"excluded_ids": rag.desktop_tools.locked_chats()} if desktop_launch() is not None else {}),
         )
     )
 
@@ -14528,6 +14602,8 @@ async def search_conversation_branches(
         return ConversationBranchSearchResponse(matches=[])
 
     deduped_conversation_ids = list(dict.fromkeys(conversation_ids))[:500]
+    if desktop_launch() is not None:
+        deduped_conversation_ids = [cid for cid in deduped_conversation_ids if rag.desktop_tools.can_open(cid)]
     rows = await repository.search_conversation_branch_rows(
         conversation_ids=deduped_conversation_ids,
         query=query,
@@ -15575,6 +15651,16 @@ async def compact_conversation(
 
     snapshot_message_count = len(conv.messages)
     snapshot_tail_message_id = conv.messages[-1].message_id if conv.messages else None
+    desktop_options: dict[str, Any] = {}
+    if desktop_launch() is not None:
+        from ragtime import desktop_models  # inline-import: keep
+
+        view = desktop_options["desktop_view"] = await desktop_models.snapshot(rag)
+        # Like sending, compaction of an older chat uses the saved model.
+        if saved_model := (view._app_settings or {}).get("default_chat_model"):
+            conv = conv.model_copy(update={"model": saved_model})
+        if request.replace_message_id or request.replace_message_index is not None:
+            await _find_compaction_split_index_for_context([], 0, model=conv.model, **desktop_options)
 
     replace_marker_index: Optional[int] = None
     if request.replace_message_id:
@@ -15617,6 +15703,7 @@ async def compact_conversation(
             conv.messages,
             request.keep_recent_pairs,
             model=conv.model,
+            **desktop_options,
         )
 
     if len(messages_to_summarize) < 2:
@@ -15638,10 +15725,15 @@ async def compact_conversation(
             caller_user_id=user.id,
             replace_message_id=request.replace_message_id,
             replace_message_index=replace_marker_index,
+            **desktop_options,
         )
-    except RuntimeError as exc:
-        if str(exc) == "Conversation is busy":
+    except Exception as exc:
+        if isinstance(exc, RuntimeError) and str(exc) == "Conversation is busy":
             raise HTTPException(status_code=409, detail="Conversation is busy") from exc
+        if desktop_options:
+            code, message = desktop_models.safe_failure(exc)
+            desktop_models.log_failure(exc, code)
+            raise HTTPException(503, {"code": code, "message": message}) from None
         raise
     task = await repository.get_chat_task(task_id)
     if not task:
@@ -16060,6 +16152,7 @@ async def edit_resend_conversation_branch(
     user: User = Depends(get_current_user),
 ):
     """Atomically replace a branch tail with an edited message and start generation."""
+    desktop_grant = rag.desktop_tools.queue_stamp(conversation_id) if desktop_launch() is not None else None
     await _assert_workspace_access(workspace_id, user, _workspace_chat_required_role(workspace_id))
     has_access = await repository.check_conversation_access(
         conversation_id,
@@ -16135,7 +16228,7 @@ async def edit_resend_conversation_branch(
         )
         conv = await _apply_validated_conversation_model(conversation_id, conv, resolved_model)
     except BaseException:
-        await repository.cancel_chat_task(claimed_task.id)
+        await _cancel_returned_claim(claimed_task.id)
         raise
 
     try:
@@ -16150,9 +16243,10 @@ async def edit_resend_conversation_branch(
             ui_theme_context=ui_theme_context,
             disabled_builtin_tool_ids=set(conv.disabled_builtin_tool_ids),
             existing_task_id=claimed_task.id,
+            desktop_grant=desktop_grant,
         )
     except BaseException:
-        await repository.cancel_chat_task(claimed_task.id)
+        await _cancel_returned_claim(claimed_task.id)
         raise
 
     schedule_title_generation(conversation_id, user_message, user_id=user.id)
@@ -17465,10 +17559,20 @@ class _QueueDispatchAdmission:
     workspace_context: Optional[dict[str, Any]]
     request: QueueMessageRequest
     resolved_model: str
+    desktop_grant: str | None = None
 
 
 async def _prepare_queued_message_dispatch(conversation_id: str, item: Any) -> _QueueDispatchAdmission:
     request_context = getattr(getattr(item, "requestContext", None), "data", getattr(item, "requestContext", {})) or {}
+    stamp = request_context.get("desktop_grant") if desktop_launch() is not None else None
+    if desktop_launch() is not None:
+        if (
+            rag.desktop_tools is None
+            or item.userId != rag.desktop_tools.owner
+            or not rag.desktop_tools.can_dispatch(conversation_id, request_context.get("desktop_grant"))
+        ):
+            raise HTTPException(status_code=409, detail="Desktop access changed. Review this message before sending it again.")
+        request_context = {key: value for key, value in request_context.items() if key in {"client_clock", "ui_theme"}}
     segments = getattr(getattr(item, "segments", None), "data", getattr(item, "segments", [])) or []
     workspace_id = getattr(item, "workspaceId", None)
     db = await get_db()
@@ -17485,16 +17589,41 @@ async def _prepare_queued_message_dispatch(conversation_id: str, item: Any) -> _
     resolved_model = await _validate_generation_ready_after_user_message(
         conversation_id, conversation.model, user_id=conversation.user_id, caller_user_id=user.id, workspace_id=conversation.workspace_id, persist_failure=False
     )
-    return _QueueDispatchAdmission(user, conversation, blocked_tool_names, workspace_context, request, resolved_model)
+    return _QueueDispatchAdmission(user, conversation, blocked_tool_names, workspace_context, request, resolved_model, stamp)
+
+
+async def _cancel_returned_claim(task_id: str) -> None:
+    if desktop_launch() is None:
+        await repository.cancel_chat_task(task_id)
+        return
+    # The transaction already returned a committed ID. Only this cleanup must
+    # outlive cancellation, not the claim, preflight, or generation itself.
+    cleanup = asyncio.create_task(background_task_service.settle_desktop_dispatch(task_id))
+    interrupted = False
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            interrupted = True
+    cleanup.result()
+    if interrupted:
+        raise asyncio.CancelledError
 
 
 async def _start_claimed_queue_task(
     conversation_id: str, item: Any, task_id: str, admission: _QueueDispatchAdmission, claimed_conversation: Conversation
 ) -> ChatTaskResponse:
+    if desktop_launch() is not None and background_task_service._shutdown:
+        raise asyncio.CancelledError
+    if desktop_launch() is not None and not rag.desktop_tools.can_dispatch(conversation_id, admission.desktop_grant):
+        raise HTTPException(409, "Desktop access changed while claiming this message.")
     if claimed_conversation.model != admission.conversation.model:
         admission = await _prepare_queued_message_dispatch(conversation_id, item)
     conversation = await _apply_validated_conversation_model(conversation_id, claimed_conversation, admission.resolved_model)
-    schedule_title_generation(conversation_id, str(item.message), user_id=admission.user.id)
+    if desktop_launch() is not None and background_task_service._shutdown:
+        raise asyncio.CancelledError
+    if desktop_launch() is None:
+        schedule_title_generation(conversation_id, str(item.message), user_id=admission.user.id)
     task = await _create_background_chat_task_after_user_message(
         conversation_id=conversation_id,
         user_message=str(item.message),
@@ -17506,7 +17635,10 @@ async def _start_claimed_queue_task(
         ui_theme_context=_build_ui_theme_prompt_context(admission.request),
         disabled_builtin_tool_ids=set(conversation.disabled_builtin_tool_ids),
         existing_task_id=task_id,
+        desktop_grant=admission.desktop_grant,
     )
+    if desktop_launch() is not None:
+        schedule_title_generation(conversation_id, str(item.message), user_id=admission.user.id)
     return _to_chat_task_response(task)
 
 
@@ -17521,11 +17653,14 @@ async def get_conversation_queue(conversation_id: str, workspace_id: Optional[st
 async def enqueue_conversation_message(
     conversation_id: str, request: QueueMessageRequest, workspace_id: Optional[str] = None, user: User = Depends(get_current_user)
 ):
+    desktop_grant = rag.desktop_tools.queue_stamp(conversation_id) if desktop_launch() is not None else None
     conversation = await _assert_queue_access(conversation_id, workspace_id, user)
     content = _queue_message_content(request)
     if not content:
         raise HTTPException(status_code=400, detail="Message is required")
     request_context = request.model_dump(include={"client_clock", "ui_theme"}, exclude_none=True)
+    if desktop_launch() is not None:
+        request_context["desktop_grant"] = desktop_grant
     queue_item = SimpleNamespace(message=content, segments=request.segments, requestContext=request_context, workspaceId=workspace_id, userId=user.id)
     try:
         admission = await _prepare_queued_message_dispatch(conversation_id, queue_item)
@@ -17544,7 +17679,7 @@ async def enqueue_conversation_message(
     try:
         task = await _start_claimed_queue_task(conversation_id, queue_item, claimed_task.id, admission, updated_conversation)
     except BaseException:
-        await repository.cancel_chat_task(claimed_task.id)
+        await _cancel_returned_claim(claimed_task.id)
         raise
     return {"status": "started", "task": task}
 
@@ -17588,7 +17723,7 @@ async def dispatch_conversation_queue(conversation_id: str, workspace_id: Option
     try:
         task = await _start_claimed_queue_task(conversation_id, claimed_item, claimed_task.id, admission, updated_conversation)
     except BaseException:
-        await repository.cancel_chat_task(claimed_task.id)
+        await _cancel_returned_claim(claimed_task.id)
         raise
     await task_event_bus.publish(f"conversation:{conversation_id}", {"event": "queue_changed", "conversation_id": conversation_id})
     return {"status": "started", "task": task}
@@ -17621,7 +17756,7 @@ async def _dispatch_queue_after_normal_completion(conversation_id: str) -> None:
     try:
         await _start_claimed_queue_task(conversation_id, item, task.id, admission, claimed_conversation)
     except BaseException:
-        await repository.cancel_chat_task(task.id)
+        await _cancel_returned_claim(task.id)
         raise
     await task_event_bus.publish(f"conversation:{conversation_id}", {"event": "queue_changed", "conversation_id": conversation_id})
 
@@ -17685,6 +17820,7 @@ async def send_message_background(
     Send a message to a conversation and process it in the background.
     Returns a task object that can be polled for status and results.
     """
+    desktop_grant = rag.desktop_tools.queue_stamp(conversation_id) if desktop_launch() is not None else None
     await _assert_workspace_access(workspace_id, user, _workspace_chat_required_role(workspace_id))
 
     # Check access
@@ -17756,9 +17892,11 @@ async def send_message_background(
             workspace_id=conv.workspace_id,
         )
         conv = await _apply_validated_conversation_model(conversation_id, conv, resolved_model)
-        schedule_title_generation(conversation_id, user_message, user_id=user.id)
-    except Exception:
-        await repository.cancel_chat_task(claimed_task.id)
+        if desktop_launch() is None:
+            schedule_title_generation(conversation_id, user_message, user_id=user.id)
+    except (Exception, asyncio.CancelledError) as error:
+        if desktop_launch() is not None or isinstance(error, Exception):
+            await _cancel_returned_claim(claimed_task.id)
         raise
 
     try:
@@ -17773,11 +17911,15 @@ async def send_message_background(
             ui_theme_context=ui_theme_context,
             disabled_builtin_tool_ids=set(conv.disabled_builtin_tool_ids),
             existing_task_id=claimed_task.id,
+            desktop_grant=desktop_grant,
         )
-    except Exception:
-        await repository.cancel_chat_task(claimed_task.id)
+    except (Exception, asyncio.CancelledError) as error:
+        if desktop_launch() is not None or isinstance(error, Exception):
+            await _cancel_returned_claim(claimed_task.id)
         raise
 
+    if desktop_launch() is not None:
+        schedule_title_generation(conversation_id, user_message, user_id=user.id)
     return _to_chat_task_response(task)
 
 
@@ -17946,6 +18088,15 @@ async def get_chat_task(
     )
 
 
+def _completion_frame(task: Any) -> str:
+    data = {"type": "completion", "status": task.status.value}
+    if desktop_launch() is not None and task.status == ChatTaskStatus.failed:
+        reason = getattr(task, "termination_reason", None)
+        if reason in {"authentication", "payment_required", "rate_limited", "timeout", "unavailable", "model_not_found", "invalid_base_url", "provider_error"}:
+            data["termination_reason"] = reason
+    return f"data: {json.dumps(data)}\n\n"
+
+
 @router.get("/tasks/{task_id}/stream")
 async def stream_chat_task(
     task_id: str,
@@ -17985,7 +18136,7 @@ async def stream_chat_task(
             ChatTaskStatus.cancelled,
             ChatTaskStatus.interrupted,
         ]:
-            yield f"data: {json.dumps({'type': 'completion', 'status': task.status.value})}\n\n"
+            yield _completion_frame(task)
             return
 
         queue = await task_event_bus.subscribe(task_id)
@@ -18008,7 +18159,7 @@ async def stream_chat_task(
                         ChatTaskStatus.pending,
                         ChatTaskStatus.running,
                     ):
-                        yield f"data: {json.dumps({'type': 'completion', 'status': t.status.value})}\n\n"
+                        yield _completion_frame(t)
                         break
 
                     # Detect orphaned tasks: DB says running but the

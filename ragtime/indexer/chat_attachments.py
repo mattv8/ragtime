@@ -10,7 +10,7 @@ import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from fastapi import HTTPException, UploadFile
 from langchain_core.documents import Document
@@ -25,9 +25,13 @@ from ragtime.core.file_constants import (
 )
 from ragtime.core.logging import get_logger
 from ragtime.core.ocr_target import OcrTargetError, resolve_ocr_target
+from ragtime.core.profiles import desktop_launch
 from ragtime.core.tokenization import count_tokens, truncate_to_token_budget
-from ragtime.indexer.chunking import chunk_documents_parallel, chunk_semantic_segments
+from ragtime.desktop_documents import DESKTOP_SUFFIXES, document_text
 from ragtime.indexer.document_parser import VisionOcrError, extract_image_structured_async, extract_text_from_file_async
+
+if TYPE_CHECKING or desktop_launch() is None:
+    from ragtime.indexer.chunking import chunk_documents_parallel, chunk_semantic_segments
 
 logger = get_logger(__name__)
 
@@ -75,6 +79,8 @@ def _normalize_suffix(filename: str) -> str:
 
 def is_supported_chat_attachment(filename: str, mime_type: Optional[str] = None) -> bool:
     suffix = _normalize_suffix(filename)
+    if desktop_launch() is not None:
+        return suffix in DESKTOP_SUFFIXES
     normalized_mime = (mime_type or "").strip().lower()
 
     if normalized_mime.startswith("image/") or suffix in OCR_EXTENSIONS:
@@ -104,7 +110,7 @@ async def store_chat_attachment_upload(
     if not is_supported_chat_attachment(filename, mime_type):
         raise HTTPException(status_code=400, detail="File type is not supported in chat attachments")
 
-    payload = await file.read()
+    payload = await file.read(CHAT_ATTACHMENT_MAX_FILE_SIZE + 1) if desktop_launch() is not None else await file.read()
     size_bytes = len(payload)
     if size_bytes == 0:
         raise HTTPException(status_code=400, detail="Attachment is empty")
@@ -253,12 +259,30 @@ async def _write_cached_chunks(attachment_id: str, chunks: list[str]) -> None:
         logger.warning("Failed to cache chat attachment chunks %s: %s", attachment_id, exc)
 
 
+def _desktop_attachment_text(path: Path) -> str:
+    with path.open("rb") as source:
+        data = source.read(CHAT_ATTACHMENT_MAX_FILE_SIZE + 1)
+    if len(data) > CHAT_ATTACHMENT_MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="Attachment exceeds the 20MB limit")
+    try:
+        return document_text(path.name, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Unreadable desktop attachment") from exc
+
+
 async def _extract_attachment_chunks(metadata: dict[str, Any], payload_path: Path) -> list[str]:
     attachment_id = str(metadata.get("attachment_id") or "")
     cached = await _load_cached_chunks(attachment_id)
     if cached is not None:
         return cached
 
+    if desktop_launch() is not None:
+        if not is_supported_chat_attachment(payload_path.name):
+            raise HTTPException(status_code=422, detail="Unsupported desktop attachment")
+        extracted = await asyncio.to_thread(_desktop_attachment_text, payload_path)
+        result = [extracted[offset : offset + 3200] for offset in range(0, len(extracted), 3200)]
+        await _write_cached_chunks(attachment_id, result)
+        return result
     extracted = await extract_text_from_file_async(payload_path)
     if not extracted.strip():
         return []
@@ -346,6 +370,8 @@ async def extract_chat_image_context_from_part(
     app_settings: dict[str, Any],
     filename: str = "chat-image",
 ) -> str:
+    if desktop_launch() is not None:
+        return ""  # Desktop has no server OCR or chunking workers.
     decoded = _decode_inline_image_part(part)
     if decoded is None:
         return ""

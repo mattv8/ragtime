@@ -1,0 +1,106 @@
+{
+  "common": {
+    "pgvector": {
+      "version": "v0.8.1",
+      "url": "https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v0.8.1",
+      "sha256": "a9094dfb85ccdde3cbb295f1086d4c71a20db1d26bf1d6c39f07a7d164033eb4",
+      "license": "https://raw.githubusercontent.com/pgvector/pgvector/v0.8.1/LICENSE",
+      "filename": "pgvector-0.8.1.tar.gz"
+    },
+    "model": {
+      "version": "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
+      "url": "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/onnx/model.onnx",
+      "sha256": "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35",
+      "license": "https://raw.githubusercontent.com/FlagOpen/FlagEmbedding/897baa67c0ffddbfccf4e6776ff55310d67809d4/LICENSE",
+      "notice": "https://huggingface.co/BAAI/bge-small-en-v1.5/blob/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/README.md#license"
+    },
+    "tokenizer": {
+      "version": "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
+      "url": "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/tokenizer.json",
+      "sha256": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+      "license": "https://raw.githubusercontent.com/FlagOpen/FlagEmbedding/897baa67c0ffddbfccf4e6776ff55310d67809d4/LICENSE",
+      "notice": "https://huggingface.co/BAAI/bge-small-en-v1.5/blob/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/README.md#license"
+    },
+    "model_license": {
+      "version": "897baa67c0ffddbfccf4e6776ff55310d67809d4",
+      "url": "https://raw.githubusercontent.com/FlagOpen/FlagEmbedding/897baa67c0ffddbfccf4e6776ff55310d67809d4/LICENSE",
+      "sha256": "587a673933425dbc36ec61268d3b954051b2d3ef3c9b322ede357976055ffdd5",
+      "license": "https://raw.githubusercontent.com/FlagOpen/FlagEmbedding/897baa67c0ffddbfccf4e6776ff55310d67809d4/LICENSE",
+      "notice": "https://huggingface.co/BAAI/bge-small-en-v1.5/blob/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/README.md#license",
+      "filename": "FlagEmbedding-LICENSE"
+    },
+    "cl100k_base": {
+      "version": "tiktoken-0.9.0",
+      "url": "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",
+      "sha256": "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7",
+      "license": "https://raw.githubusercontent.com/openai/tiktoken/0.9.0/LICENSE",
+      "notice": "https://raw.githubusercontent.com/openai/tiktoken/0.9.0/tiktoken_ext/openai_public.py"
+    }
+  },
+  "macos-arm64": {
+    "python": {
+      "version": "3.12.16+20261215",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16+20261215-aarch64-apple-darwin-install_only.tar.gz",
+      "sha256": "8f49cf65aeaf5f9e412ba809c8fd298bdd062e51995dcbe68fc566d70495ead4",
+      "license": "https://raw.githubusercontent.com/python/cpython/v3.12.16/LICENSE",
+      "notice": "https://gregoryszorc.com/docs/python-build-standalone/main/running.html#licensing"
+    },
+    "postgres": {
+      "version": "18.7.0",
+      "url": "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "86456c0ed99d2466524eaa074db6580cf7d748b91042e252c83eaca9a9d216e7",
+      "license": "https://www.postgresql.org/about/licence/",
+      "notice": "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-aarch64-apple-darwin.tar.gz.spdx.json"
+    },
+    "schema_engine": {
+      "version": "393aa359c9ad4a4bb28630fb5613f9c281cde053",
+      "url": "https://binaries.prisma.sh/all_commits/393aa359c9ad4a4bb28630fb5613f9c281cde053/darwin-arm64/schema-engine.gz",
+      "sha256": "c73500759b2f707c5e05d48f029b081b6a65c85b8188d064229a21abb4106dbc",
+      "license": "https://raw.githubusercontent.com/prisma/prisma-engines/393aa359c9ad4a4bb28630fb5613f9c281cde053/LICENSE"
+    }
+  },
+  "windows-x64": {
+    "python": {
+      "version": "3.12.16+20261215",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16+20261215-x86_64-pc-windows-msvc-install_only.tar.gz",
+      "sha256": "b5bd28026facbca690b9bd546d98e638a1fa9351298de0896f0d31073c4e7a81",
+      "license": "https://raw.githubusercontent.com/python/cpython/v3.12.16/LICENSE",
+      "notice": "https://gregoryszorc.com/docs/python-build-standalone/main/running.html#licensing"
+    },
+    "postgres": {
+      "version": "18.7.0",
+      "url": "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-pc-windows-msvc.tar.gz",
+      "sha256": "6e054adb854dbed1f78f9933a1c65737d85a47d2446ce0e9b5f055fb3794fe5c",
+      "license": "https://www.postgresql.org/about/licence/",
+      "notice": "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-pc-windows-msvc.tar.gz.spdx.json"
+    },
+    "schema_engine": {
+      "version": "393aa359c9ad4a4bb28630fb5613f9c281cde053",
+      "url": "https://binaries.prisma.sh/all_commits/393aa359c9ad4a4bb28630fb5613f9c281cde053/windows/schema-engine.exe.gz",
+      "sha256": "36038ca528033a8349b681a3286a4ff883b2604b5522bc5567fb6f4876eff9a9",
+      "license": "https://raw.githubusercontent.com/prisma/prisma-engines/393aa359c9ad4a4bb28630fb5613f9c281cde053/LICENSE"
+    }
+  },
+  "linux-x64": {
+    "python": {
+      "version": "3.12.16+20261215",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz",
+      "sha256": "bcf13b51a5db1de95ae4e72498c0d46f14dd79a7fee55b58cb7f4166687b9093",
+      "license": "https://raw.githubusercontent.com/python/cpython/v3.12.16/LICENSE",
+      "notice": "https://gregoryszorc.com/docs/python-build-standalone/main/running.html#licensing"
+    },
+    "postgres": {
+      "version": "18.7.0",
+      "url": "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-unknown-linux-gnu.tar.gz",
+      "sha256": "53ca01952cb581145e4fb16b6b3b675da345a82879f350707b9f65863a0642f4",
+      "license": "https://www.postgresql.org/about/licence/",
+      "notice": "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-unknown-linux-gnu.tar.gz.spdx.json"
+    },
+    "schema_engine": {
+      "version": "393aa359c9ad4a4bb28630fb5613f9c281cde053",
+      "url": "https://binaries.prisma.sh/all_commits/393aa359c9ad4a4bb28630fb5613f9c281cde053/debian-openssl-3.0.x/schema-engine.gz",
+      "sha256": "98ad433fd64da2ea1eb6d565553a9a4339ecf30f1c211b28b69690f591269a41",
+      "license": "https://raw.githubusercontent.com/prisma/prisma-engines/393aa359c9ad4a4bb28630fb5613f9c281cde053/LICENSE"
+    }
+  }
+}

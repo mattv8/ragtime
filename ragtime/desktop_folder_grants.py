@@ -1,0 +1,478 @@
+"""Native folder grants for guarded local document reads.
+
+The native picker is the only caller of `FolderGrants.grant`. The renderer receives opaque grant ids and
+relative paths, never filesystem paths. Reads and traversal stay pinned to directory handles opened without
+following links. Windows pins the entire path from the local drive anchor through the requested entry.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import secrets
+import stat
+import tempfile
+import threading
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import NamedTuple
+
+from ragtime import desktop_windows_files as windows
+from ragtime.desktop_documents import DESKTOP_SUFFIXES, document_text
+
+STORE_FILE_NAME = "folder-grants.json"
+STORE_VERSION = 1
+MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_TRAVERSAL_ENTRIES = 10_000
+MAX_DEPTH = 32
+READ_CHUNK_BYTES = 64 * 1024
+TEXT_ENCODING = "utf-8"
+GRANT_ID_BYTES = 24
+_WINDOWS_REPARSE_POINT = 0x400
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_FILE_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+_CORRUPT_STORE = "folder grant store is corrupt"
+_INVALID_PATH = "relative path is not allowed"
+
+
+class GrantError(RuntimeError):
+    """Raised when a folder grant is refused or a granted read fails closed."""
+
+
+class GrantIdentityError(GrantError):
+    """The folder opened but its saved identity is not proven."""
+
+
+class _Identity(NamedTuple):
+    dev: int
+    ino: int
+
+
+@dataclass(frozen=True)
+class _Grant:
+    id: str
+    root: Path
+    identity: _Identity
+    on_root_failure: Callable[[], None] | None = None
+
+
+class _Selection(NamedTuple):
+    """The first look at a folder the user selected; the save must find the same one."""
+
+    root: Path
+    identity: _Identity
+    renew_id: str | None
+
+
+class _EntryBudget:
+    def __init__(self, limit: int) -> None:
+        self._remaining = limit
+
+    def take(self) -> None:
+        if self._remaining <= 0:
+            raise GrantError("folder traversal exceeds the entry limit")
+        self._remaining -= 1
+
+
+class FolderGrants:
+    """Owner-profile store of native folder grants."""
+
+    def __init__(
+        self, profile_root: Path, *, protected_roots: tuple[Path, ...] = (), original_root: Path | None = None, saved_device: int | None = None
+    ) -> None:
+        self._profile_root = Path(profile_root).resolve()
+        self._protected_roots = {self._profile_root, *(path.resolve() for path in protected_roots)}
+        self._store_path = self._profile_root / STORE_FILE_NAME
+        self._lock = threading.Lock()
+        self._original_root = original_root
+        self._saved_device = saved_device
+        self._selected: dict[str, _Identity] = {}
+
+    def grant(self, path: Path, *, renew_id: str | None = None, expected: _Selection | None = None) -> str:
+        try:
+            root, identity = _pin_root(Path(path))
+        except OSError as exc:
+            raise GrantError("folder is unavailable") from exc
+        if expected is not None and (root, identity) != (expected.root, expected.identity):
+            raise GrantError("selected folder changed before it was saved")
+        if any(_overlaps(root, path) for path in self._protected_roots):
+            raise GrantError("folder overlaps application data")
+        grant_id = renew_id or secrets.token_urlsafe(GRANT_ID_BYTES)
+        with self._lock:
+            grants = self._load()
+            if renew_id and not any(grant.id == renew_id and grant.root == root for grant in grants):
+                raise GrantError("folder changed before renewal")
+            stored = identity
+            if os.name != "nt":
+                device = self._profile_device()
+                stored = _Identity(self._saved_device if self._saved_device and identity.dev == device else 0, identity.ino)
+            entry = _Grant(grant_id, root, stored)
+            if renew_id:
+                grants = [entry if grant.id == renew_id else grant for grant in grants]
+            else:
+                grants.append(entry)
+            self._save(grants)
+            self._selected[grant_id] = identity
+        return grant_id
+
+    def revoke(self, grant_id: str) -> bool:
+        with self._lock:
+            grants = self._load()
+            kept = [grant for grant in grants if grant.id != grant_id]
+            if len(kept) == len(grants):
+                return False
+            self._save(kept)
+            self._selected.pop(grant_id, None)
+            return True
+
+    def list_grants(self) -> list[dict[str, str]]:
+        with self._lock:
+            return [{"id": grant.id, "label": grant.root.name} for grant in self._load()]
+
+    def list_snapshot(self) -> list[tuple[dict[str, str], _Grant]]:
+        with self._lock:
+            return [({"id": grant.id, "label": grant.root.name}, self._effective_grant(grant)) for grant in self._load()]
+
+    def read_text(self, grant_id: str, relative_path: str) -> str:
+        parts = _relative_parts(relative_path)
+        grant = self._active_grant(grant_id)
+        data = _read_relative(grant, parts)
+        try:
+            return document_text(parts[-1], data)
+        except ValueError as exc:
+            raise GrantError("file is not a readable desktop document") from exc
+
+    def paths(self, grant_id: str) -> Iterator[str]:
+        return _walk_grant(self._active_grant(grant_id))
+
+    def _profile_device(self) -> int | None:
+        try:
+            return os.lstat(self._original_root).st_dev if self._original_root is not None else None
+        except OSError:
+            return None
+
+    def _effective_grant(self, grant: _Grant) -> _Grant:
+        if os.name == "nt":
+            return grant
+        selected = self._selected.get(grant.id)
+        if selected is not None:
+            return _Grant(grant.id, grant.root, selected, lambda: self._forget_selection(grant.id, selected))
+        device = self._profile_device()
+        if self._saved_device and grant.identity.dev == self._saved_device and device is not None:
+            return _Grant(grant.id, grant.root, _Identity(device, grant.identity.ino))
+        return _Grant(grant.id, grant.root, _Identity(-1, -1))
+
+    def _forget_selection(self, grant_id: str, identity: _Identity) -> None:
+        with self._lock:
+            if self._selected.get(grant_id) == identity:
+                self._selected.pop(grant_id)
+
+    def require_current(self, grant_id: str) -> None:
+        self.check_grant(self._active_grant(grant_id))
+
+    def check_grant(self, grant: _Grant) -> None:
+        if os.name == "nt":
+            try:
+                with windows.pinned_root(grant.root) as node:
+                    if node.identity != grant.identity:
+                        raise GrantIdentityError("granted folder changed; renew the grant")
+                    return
+            except OSError as exc:
+                raise GrantError("granted folder is not accessible") from exc
+        os.close(_open_root(grant))
+
+    def select(self, path: Path) -> _Selection:
+        root, identity = _pin_root(path)
+        with self._lock:
+            matches = [grant for grant in self._load() if grant.root == root]
+        for grant in matches:
+            try:
+                self.require_current(grant.id)
+            except GrantError:
+                return _Selection(root, identity, grant.id)
+        return _Selection(root, identity, None)
+
+    def _active_grant(self, grant_id: str) -> _Grant:
+        with self._lock:
+            for grant in self._load():
+                if grant.id == grant_id:
+                    return self._effective_grant(grant)
+        raise GrantError("unknown or revoked folder grant")
+
+    def _load(self) -> list[_Grant]:
+        try:
+            raw = self._store_path.read_bytes()
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise GrantError("folder grant store is unreadable") from exc
+        try:
+            payload = json.loads(raw.decode(TEXT_ENCODING))
+        except ValueError as exc:
+            raise GrantError(_CORRUPT_STORE) from exc
+        if not isinstance(payload, dict) or payload.get("version") != STORE_VERSION:
+            raise GrantError(_CORRUPT_STORE)
+        entries = payload.get("grants")
+        if not isinstance(entries, list):
+            raise GrantError(_CORRUPT_STORE)
+        grants = [_grant_from_entry(entry) for entry in entries]
+        return [grant for grant in grants if not any(_overlaps(grant.root, path) for path in self._protected_roots)]
+
+    def _save(self, grants: list[_Grant]) -> None:
+        payload = {"version": STORE_VERSION, "grants": [_grant_entry(grant) for grant in grants]}
+        self._profile_root.mkdir(parents=True, exist_ok=True)
+        _write_private_file(self._store_path, json.dumps(payload, sort_keys=True).encode(TEXT_ENCODING))
+
+
+def _grant_entry(grant: _Grant) -> dict[str, object]:
+    return {"id": grant.id, "root": str(grant.root), "dev": grant.identity.dev, "ino": grant.identity.ino}
+
+
+def _grant_from_entry(entry: object) -> _Grant:
+    if not isinstance(entry, dict):
+        raise GrantError(_CORRUPT_STORE)
+    grant_id, root, dev, ino = entry.get("id"), entry.get("root"), entry.get("dev"), entry.get("ino")
+    if not (isinstance(grant_id, str) and isinstance(root, str) and isinstance(dev, int) and isinstance(ino, int)):
+        raise GrantError(_CORRUPT_STORE)
+    return _Grant(grant_id, Path(root), _Identity(dev, ino))
+
+
+def _write_private_file(target: Path, data: bytes) -> None:
+    fd, temp_name = tempfile.mkstemp(dir=target.parent, prefix=".folder-grants-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_name, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_name)
+        raise
+    _fsync_directory(target.parent)
+
+
+def _fsync_directory(directory: Path) -> None:
+    if os.name == "nt":
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _identity(st: os.stat_result) -> _Identity:
+    return _Identity(st.st_dev, st.st_ino)
+
+
+def _is_link_like(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & _WINDOWS_REPARSE_POINT)
+
+
+def _pin_root(path: Path) -> tuple[Path, _Identity]:
+    if os.name == "nt":
+        with windows.pinned_root(path) as node:
+            return path, _Identity(*node.identity)
+    if not path.is_absolute():
+        raise GrantError("folder path must be absolute")
+    first = os.lstat(path)
+    _require_plain_directory(first)
+    root = path.resolve(strict=True)
+    st = os.lstat(root)
+    _require_plain_directory(st)
+    _require_identity(st, _identity(first))
+    if root.parent == root or root.name.startswith("."):
+        raise GrantError("folder cannot be a filesystem root or hidden folder")
+    return root, _identity(st)
+
+
+def _require_plain_directory(st: os.stat_result) -> None:
+    if _is_link_like(st) or not stat.S_ISDIR(st.st_mode):
+        raise GrantError("folder must be a plain directory")
+
+
+def _overlaps(first: Path, second: Path) -> bool:
+    return first == second or first in second.parents or second in first.parents
+
+
+def _valid_component(name: str) -> bool:
+    return bool(name) and not name.startswith(".") and not any(char in name for char in ":\\\x00")
+
+
+def _allowed_suffix(name: str) -> bool:
+    return PurePosixPath(name).suffix.lower() in DESKTOP_SUFFIXES
+
+
+def _relative_parts(relative_path: object) -> tuple[str, ...]:
+    if not isinstance(relative_path, str) or not relative_path:
+        raise GrantError(_INVALID_PATH)
+    parts = tuple(relative_path.split("/"))
+    if len(parts) > MAX_DEPTH + 1 or not all(_valid_component(part) for part in parts):
+        raise GrantError(_INVALID_PATH)
+    if not _allowed_suffix(parts[-1]):
+        raise GrantError("file type is not allowed")
+    return parts
+
+
+def _require_identity(st: os.stat_result, expected: _Identity) -> None:
+    if _identity(st) != expected:
+        raise GrantIdentityError("granted folder changed; renew the grant")
+
+
+def _open_at(dir_fd: int | None, name: str | Path, flags: int) -> int:
+    try:
+        return os.open(name, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        raise GrantError("granted path is not accessible") from exc
+
+
+def _entry_stat(dir_fd: int, name: str) -> os.stat_result:
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except OSError as exc:
+        raise GrantError("granted entry is not accessible") from exc
+
+
+def _require_entry(dir_fd: int, name: str, opened: os.stat_result) -> None:
+    current = _entry_stat(dir_fd, name)
+    if _is_link_like(current) or _identity(current) != _identity(opened):
+        raise GrantError("granted entry changed while opening")
+
+
+def _open_root(grant: _Grant) -> int:
+    try:
+        fd = _open_at(None, grant.root, _DIR_OPEN_FLAGS)
+        try:
+            _require_identity(os.fstat(fd), grant.identity)
+        except BaseException:
+            os.close(fd)
+            raise
+    except (GrantError, OSError) as exc:
+        if grant.on_root_failure and (
+            isinstance(exc, GrantIdentityError)
+            or isinstance(exc, (FileNotFoundError, NotADirectoryError))
+            or isinstance(exc.__cause__, (FileNotFoundError, NotADirectoryError))
+        ):
+            grant.on_root_failure()
+        raise
+    return fd
+
+
+def _open_dir_at(dir_fd: int, name: str) -> int:
+    fd = _open_at(dir_fd, name, _DIR_OPEN_FLAGS)
+    try:
+        _require_entry(dir_fd, name, os.fstat(fd))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_bounded(fd: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while total <= MAX_FILE_BYTES:
+        chunk = os.read(fd, READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    if total > MAX_FILE_BYTES:
+        raise GrantError("file exceeds the 2 MiB limit")
+    return b"".join(chunks)
+
+
+def _read_file_at(dir_fd: int, name: str) -> bytes:
+    fd = _open_at(dir_fd, name, _FILE_OPEN_FLAGS)
+    try:
+        opened = os.fstat(fd)
+        _require_entry(dir_fd, name, opened)
+        if not stat.S_ISREG(opened.st_mode):
+            raise GrantError("granted path is not a regular file")
+        if opened.st_size > MAX_FILE_BYTES:
+            raise GrantError("file exceeds the 2 MiB limit")
+        return _read_bounded(fd)
+    finally:
+        os.close(fd)
+
+
+def _read_in_dir(dir_fd: int, parts: tuple[str, ...]) -> bytes:
+    if len(parts) == 1:
+        return _read_file_at(dir_fd, parts[0])
+    child = _open_dir_at(dir_fd, parts[0])
+    try:
+        return _read_in_dir(child, parts[1:])
+    finally:
+        os.close(child)
+
+
+def _read_relative(grant: _Grant, parts: tuple[str, ...]) -> bytes:
+    if os.name == "nt":
+        try:
+            with windows.pinned_root(grant.root, grant.identity):
+                return windows.read_relative(grant.root, parts, MAX_FILE_BYTES)
+        except OSError as exc:
+            raise GrantError("granted file is not accessible") from exc
+    root_fd = _open_root(grant)
+    try:
+        return _read_in_dir(root_fd, parts)
+    finally:
+        os.close(root_fd)
+
+
+def _walk_subdir(dir_fd: int, name: str, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[str]:
+    child = _open_dir_at(dir_fd, name)
+    try:
+        yield from _walk_dir(child, (*prefix, name), budget)
+    finally:
+        os.close(child)
+
+
+def _walk_dir(dir_fd: int, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[str]:
+    with os.scandir(dir_fd) as entries:
+        names = [entry.name for entry in entries]
+    for name in names:
+        budget.take()
+        if not _valid_component(name):
+            continue
+        st = _entry_stat(dir_fd, name)
+        if stat.S_ISDIR(st.st_mode):
+            if len(prefix) < MAX_DEPTH:
+                yield from _walk_subdir(dir_fd, name, prefix, budget)
+        elif stat.S_ISREG(st.st_mode) and _allowed_suffix(name):
+            yield "/".join((*prefix, name))
+
+
+def _walk_windows(directory: Path, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[str]:
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            budget.take()
+            name = entry.name
+            with contextlib.ExitStack() as stack:
+                try:
+                    node = stack.enter_context(windows.pinned_child(directory, name))
+                except OSError:
+                    continue
+                if node.directory:
+                    if len(prefix) < MAX_DEPTH:
+                        yield from _walk_windows(directory / name, (*prefix, name), budget)
+                elif _allowed_suffix(name):
+                    yield "/".join((*prefix, name))
+
+
+def _walk_grant(grant: _Grant) -> Iterator[str]:
+    if os.name == "nt":
+        try:
+            with windows.pinned_root(grant.root, grant.identity):
+                yield from _walk_windows(grant.root, (), _EntryBudget(MAX_TRAVERSAL_ENTRIES))
+        except OSError as exc:
+            raise GrantError("granted folder is not accessible") from exc
+        return
+    root_fd = _open_root(grant)
+    try:
+        yield from _walk_dir(root_fd, (), _EntryBudget(MAX_TRAVERSAL_ENTRIES))
+    finally:
+        os.close(root_fd)

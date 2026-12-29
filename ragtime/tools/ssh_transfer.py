@@ -14,11 +14,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ragtime.content_protection import service as content_protection_service
 from ragtime.content_protection.models import ContentProtectionError
+from ragtime.core.server_services import userspace_service
 from ragtime.core.ssh import SSHConfig
 from ragtime.core.tool_timeouts import resolve_effective_command_timeout
 from ragtime.indexer.utils import safe_tool_name
 from ragtime.userspace.models import UpsertWorkspaceFileRequest
-from ragtime.userspace.service import userspace_service
 
 MAX_INLINE_BYTES = 1024 * 1024
 MAX_ENDPOINTS = 50

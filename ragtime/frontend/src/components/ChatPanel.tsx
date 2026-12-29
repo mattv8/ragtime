@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   useState,
   useEffect,
   useLayoutEffect,
@@ -63,10 +65,18 @@ import {
   ArrowLeft,
 } from 'lucide-react';
 import { api, type ChatTaskStreamEvent } from '@/api';
+import {
+  deliveryUnconfirmed,
+  desktopEventSource,
+  desktopLaunchSignal,
+  isDesktop,
+  isDesktopDeliveryUnconfirmed,
+} from '@/api/desktopTransport';
 import { formatPublicErrorDetail, getPublicErrorDetail } from '@/api/publicErrorDetail';
 import { parseModelArtifact } from '@/utils/modelArtifact';
 import { ModelArtifactCard } from './ModelArtifactCard';
 import { ModelArtifactModalHost } from './ModelArtifactModalHost';
+import { closeModelArtifactModal } from './modelArtifactModalStore';
 import { SolidWorksToolResult } from './SolidWorksToolResult';
 import {
   solidWorksToolPillName,
@@ -113,6 +123,11 @@ import type {
   ConversationWindowMetadata,
 } from '@/types';
 import { useConversationWindow } from '@/hooks/useConversationWindow';
+import {
+  clearDesktopScroll,
+  desktopScrollKey,
+  useDesktopChatScroll,
+} from '@/hooks/useDesktopChatScroll';
 import { useConversationSummaryScopes } from '@/hooks/useConversationSummaryScopes';
 import { ChatLoadingState } from './ChatLoadingState';
 import { ReceivedConversationShares } from './ReceivedConversationShares';
@@ -203,10 +218,13 @@ import {
   RichChatInput,
   plainTextToSegments,
   segmentsAreEmpty,
+  segmentsToPlainText,
   serializeRichChatSegments,
   type RichChatInputHandle,
   type RichChatSegment,
 } from './RichChatInput';
+
+const DesktopChatArtifact = lazy(() => import('./DesktopChatArtifact'));
 
 const CHAT_DIAGNOSTIC_COMMAND_TOOL_ID = 'run_chat_diagnostic_command';
 
@@ -10149,6 +10167,31 @@ function getArchiveAgeStorageKey(userId: string): string {
   return `${CHAT_ARCHIVE_AGE_DAYS_KEY_PREFIX}${userId}`;
 }
 
+function personalDraftKey(userId: string, conversationId: string): string {
+  return `desktop-chat-draft:${encodeURIComponent(userId)}:${encodeURIComponent(conversationId)}`;
+}
+
+function composerPayload(text: string, attachments: AttachmentFile[]): string {
+  return attachments.length ? JSON.stringify(attachmentsToContentParts(text, attachments)) : text;
+}
+
+function readPersonalDraft(key: string): string {
+  try {
+    return localStorage.getItem(key) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function writePersonalDraft(key: string, text: string) {
+  try {
+    if (text) localStorage.setItem(key, text);
+    else localStorage.removeItem(key);
+  } catch {
+    // The live composer still works if storage is unavailable or full.
+  }
+}
+
 function readStoredArchiveAgeDays(userId: string): number {
   try {
     const raw = localStorage.getItem(getArchiveAgeStorageKey(userId));
@@ -10417,8 +10460,58 @@ export interface WorkspaceBuiltInToolControls {
   readOnly: boolean;
 }
 
+export type DesktopProviderError = 'offline' | 'credentials' | 'quota' | 'rate_limited' | 'other';
+
+function desktopProviderError(error: unknown): DesktopProviderError {
+  if (
+    error instanceof TypeError ||
+    (error instanceof DOMException && error.name === 'NetworkError')
+  )
+    return 'offline';
+  if (!isRecord(error)) return 'other';
+  const detail = isRecord(error.error)
+    ? error.error
+    : isRecord(error.structuredDetail)
+      ? error.structuredDetail
+      : error;
+  const code = detail.reason_code ?? detail.code ?? error.termination_reason ?? error.code;
+  switch (code ?? error.status) {
+    case 401:
+    case 'credentials':
+    case 'authentication':
+    case 'invalid_api_key':
+    case 'authentication_error':
+    case 'unauthorized':
+      return 'credentials';
+    case 429:
+    case 'rate_limited':
+    case 'rate_limit_exceeded':
+      return 'rate_limited';
+    case 402:
+    case 'payment_required':
+    case 'quota':
+    case 'insufficient_quota':
+      return 'quota';
+    case 'offline':
+    case 'timeout':
+    case 'network_error':
+    case 'unavailable':
+    case 'connection_error':
+      return 'offline';
+    default:
+      return 'other';
+  }
+}
+
 interface ChatPanelProps {
   currentUser: User;
+  desktopLaunchId?: string;
+  desktopReconnecting?: boolean;
+  pasteShortcut?: string;
+  onDesktopProviderError?: (kind: DesktopProviderError | null) => void;
+  modelSetup?: ReactNode;
+  activeProviderModel?: string | null;
+  personalOnly?: boolean;
   debugMode?: boolean;
   initialConversationId?: string | null;
   chatCompactionThresholdPercent?: number;
@@ -10480,12 +10573,19 @@ interface ChatPanelProps {
 
 export function ChatPanel({
   currentUser,
+  desktopLaunchId,
+  desktopReconnecting = false,
+  pasteShortcut = 'Ctrl+V',
+  onDesktopProviderError,
+  modelSetup,
+  activeProviderModel,
+  personalOnly = false,
   debugMode = false,
   initialConversationId,
   chatCompactionThresholdPercent = 80,
   chatAutoCompactionThresholdPercent = 99,
-  workspaceId,
-  workspaceChatState,
+  workspaceId: requestedWorkspaceId,
+  workspaceChatState: requestedWorkspaceChatState,
   workspaceAvailableTools,
   workspaceToolSelectionMode,
   workspaceSelectedToolIds,
@@ -10512,9 +10612,40 @@ export function ChatPanel({
   readOnlyMessage,
   allowAdminReadOnlyBypass = false,
   onOpenShareModal,
-  canShareConversation = false,
+  canShareConversation: sharingAllowed = false,
   onShareConversationAtMessage,
 }: ChatPanelProps) {
+  const workspaceId = personalOnly ? undefined : requestedWorkspaceId;
+  const workspaceChatState = personalOnly ? undefined : requestedWorkspaceChatState;
+  const canShareConversation = !personalOnly && sharingAllowed;
+  const needsModel = modelSetup != null;
+  // Reset child-owned menus and portals without replacing the editor or scroll viewport.
+  const floatingSession = useMemo(
+    () => ({ key: JSON.stringify([desktopLaunchId, desktopReconnecting]) }),
+    [desktopLaunchId, desktopReconnecting],
+  );
+  const currentFloatingSession = useRef(floatingSession);
+  const canOpenFloatingUi = useCallback(
+    () => !desktopReconnecting && currentFloatingSession.current === floatingSession,
+    [desktopReconnecting, floatingSession],
+  );
+  const sendBlockReason = desktopReconnecting
+    ? 'Reconnecting…'
+    : needsModel
+      ? 'Connect a model first'
+      : null;
+  const sendBlocked = sendBlockReason !== null;
+  const sendDescription = desktopReconnecting
+    ? 'desktop-chat-reconnecting'
+    : needsModel
+      ? 'desktop-connect-model'
+      : undefined;
+  const sendBlockRef = useRef(sendBlockReason);
+  const providerCallback = useRef(onDesktopProviderError);
+  useLayoutEffect(() => {
+    sendBlockRef.current = sendBlockReason;
+    providerCallback.current = onDesktopProviderError;
+  }, [sendBlockReason, onDesktopProviderError]);
   const MIN_INPUT_AREA_HEIGHT = 96;
   const INPUT_AREA_COLLAPSE_THRESHOLD = 80;
   const AUTO_COMPACTION_KEEP_RECENT_PAIRS = 4;
@@ -10723,6 +10854,48 @@ export function ChatPanel({
   const activeConversationId = workspaceId
     ? (activeConversation?.id ?? null)
     : standaloneSelectedId;
+  const draftKey =
+    personalOnly && activeConversationId
+      ? personalDraftKey(currentUser.id, activeConversationId)
+      : null;
+  const activeDraftKey = useRef<string | null>(null);
+  const [unconfirmedDraft, setUnconfirmedDraft] = useState<string | null>(null);
+  const deliveryWarning =
+    draftKey && unconfirmedDraft === draftKey ? 'desktop-chat-delivery-warning' : undefined;
+  const markDeliveryUnconfirmed = useCallback((key: string) => {
+    writePersonalDraft(`unconfirmed:${key}`, '1');
+    if (activeDraftKey.current === key) setUnconfirmedDraft(key);
+  }, []);
+  const clearDeliveryWarning = useCallback((key: string) => {
+    writePersonalDraft(`unconfirmed:${key}`, '');
+    setUnconfirmedDraft((current) => (current === key ? null : current));
+  }, []);
+  useLayoutEffect(() => {
+    if (activeDraftKey.current === draftKey) return;
+    activeDraftKey.current = draftKey;
+    setUnconfirmedDraft(draftKey && readPersonalDraft(`unconfirmed:${draftKey}`) ? draftKey : null);
+    setMessageSegments(
+      draftKey ? plainTextToSegments(readPersonalDraft(draftKey)) : EMPTY_RICH_SEGMENTS,
+    );
+    setAttachments([]);
+  }, [draftKey]);
+
+  const clearSubmittedDraft = useCallback(
+    (key: string, segments: RichChatSegment[]) => {
+      const submitted = segmentsToPlainText(segments);
+      if (readPersonalDraft(key) !== submitted) return;
+      writePersonalDraft(key, '');
+      clearDeliveryWarning(key);
+      if (
+        activeDraftKey.current === key &&
+        segmentsToPlainText(messageSegmentsRef.current) === submitted
+      ) {
+        setMessageSegments(EMPTY_RICH_SEGMENTS);
+      }
+    },
+    [clearDeliveryWarning],
+  );
+
   useEffect(() => {
     standaloneSelectedIdRef.current = standaloneSelectedId;
   }, [standaloneSelectedId]);
@@ -11495,6 +11668,7 @@ export function ChatPanel({
   }, [inChatSearchOpen]);
 
   const openInChatSearch = useCallback(async () => {
+    if (!canOpenFloatingUi()) return;
     if (!activeConversation && activeConversationMetadata) {
       setInChatSearchRunning(true);
       try {
@@ -11505,6 +11679,7 @@ export function ChatPanel({
         return;
       }
     }
+    if (!canOpenFloatingUi()) return;
     setInChatSearchOpen(true);
     // Focus the input after the DOM has had a chance to render it.
     requestAnimationFrame(() => {
@@ -11513,7 +11688,12 @@ export function ChatPanel({
       input.focus();
       input.select();
     });
-  }, [activeConversation, activeConversationMetadata, ensureFullActiveConversation]);
+  }, [
+    activeConversation,
+    activeConversationMetadata,
+    canOpenFloatingUi,
+    ensureFullActiveConversation,
+  ]);
 
   const closeInChatSearch = useCallback(() => {
     restoreBranchSearchPreview();
@@ -11579,7 +11759,7 @@ export function ChatPanel({
   const [workspaceArchiveLoading, setWorkspaceArchiveLoading] = useState(false);
   const [showArchiveModal, setShowArchiveModal] = useState(false);
   const [archiveSearchQuery, setArchiveSearchQuery] = useState('');
-  const isAdmin = currentUser.role === 'admin';
+  const isAdmin = !personalOnly && currentUser.role === 'admin';
   const isReadOnly =
     (readOnly && !(allowAdminReadOnlyBypass && isAdmin)) ||
     Boolean(
@@ -11800,7 +11980,7 @@ export function ChatPanel({
   const standaloneSidebarScopeKey = `${currentUser.id}:${workspaceId ?? 'standalone'}:${archiveAgeDays}`;
   const standaloneSidebarScopeKeyRef = useRef<string | null>(null);
   const [isSidebarSummaryLoading, setIsSidebarSummaryLoading] = useState(false);
-  const [, setSidebarSummaryError] = useState<string | null>(null);
+  const [sidebarSummaryError, setSidebarSummaryError] = useState<string | null>(null);
   const standaloneSummaryScopesLoadedRef = useRef(new Set<'self' | 'others'>());
   const [initialConversationLoadError, setInitialConversationLoadError] = useState<string | null>(
     null,
@@ -11813,6 +11993,7 @@ export function ChatPanel({
   }, []);
   const standaloneSummaryScopes = useConversationSummaryScopes({
     enabled:
+      !personalOnly &&
       !workspaceId &&
       !standaloneBootstrapPending &&
       (standaloneSidebarReady || !standaloneSelectedId),
@@ -12020,7 +12201,7 @@ export function ChatPanel({
     selectedToolIds: resolvedConversationToolIdSet,
     setAvailableTools,
     toast: toastActions,
-    enabled: Boolean(activeConversation) && !useWorkspaceToolSource,
+    enabled: !personalOnly && Boolean(activeConversation) && !useWorkspaceToolSource,
   });
 
   // Computed conversation ownership and permissions
@@ -12221,8 +12402,11 @@ export function ChatPanel({
 
   const hasWorkspaceChatCollaboration = Boolean(workspaceId);
   const canManageConversationMembers =
-    Boolean(activeConversation) && (hasWorkspaceChatCollaboration || isConversationOwner);
+    !personalOnly &&
+    Boolean(activeConversation) &&
+    (hasWorkspaceChatCollaboration || isConversationOwner);
   const canUseConversationTools =
+    !personalOnly &&
     Boolean(conversationForTools) &&
     !isReadOnly &&
     (hasWorkspaceChatCollaboration || !isConversationViewer);
@@ -12359,6 +12543,29 @@ export function ChatPanel({
 
   // Image modal state
   const [modalImageUrl, setModalImageUrl] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (currentFloatingSession.current !== floatingSession) {
+      currentFloatingSession.current = floatingSession;
+      setModalImageUrl(null);
+      setShowArchiveModal(false);
+      setDeleteConfirmId(null);
+      setPendingDeleteIdx(null);
+      setDeleteMessageError(null);
+      setCompactionReviewMarker(null);
+      closePromptDebugModal();
+      closeInChatSearch();
+    }
+    if (desktopLaunchId !== undefined || desktopReconnecting) {
+      closeModelArtifactModal();
+      return closeModelArtifactModal;
+    }
+  }, [
+    closeInChatSearch,
+    closePromptDebugModal,
+    desktopLaunchId,
+    desktopReconnecting,
+    floatingSession,
+  ]);
 
   // Keep latest conversation available to long-lived async callbacks.
   const activeConversationRef = useRef<Conversation | null>(null);
@@ -12451,6 +12658,12 @@ export function ChatPanel({
     scrollTop: number;
   } | null>(null);
   const inputRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (needsModel) {
+      setIsInputAreaCollapsed(false);
+      setIsMessagesCollapsed(false);
+    }
+  }, [needsModel, isInputAreaCollapsed, isMessagesCollapsed]);
   const richInputRef = useRef<RichChatInputHandle>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const compactionAbortControllerRef = useRef<AbortController | null>(null);
@@ -13060,6 +13273,9 @@ export function ChatPanel({
     (el?: HTMLDivElement | null) => {
       const editor = el ?? inputRef.current;
       if (!editor) return;
+      // A suspended desktop workbench has no layout. Preserve its last usable
+      // height while the draft is restored, even if no resize frame is delivered.
+      if (desktopLaunchId && !chatMainRef.current?.clientHeight) return;
 
       if (isComposeMode) {
         const target = getComposeTargetHeight(editor);
@@ -13118,6 +13334,7 @@ export function ChatPanel({
     },
     [
       MIN_INPUT_AREA_HEIGHT,
+      desktopLaunchId,
       getComposeTargetHeight,
       getMaxInputAreaHeight,
       isComposeMode,
@@ -13129,9 +13346,10 @@ export function ChatPanel({
   useLayoutEffect(() => {
     const panel = chatMainRef.current;
     const editor = inputRef.current;
-    if (!panel || !editor) return;
+    if (!panel || !editor || desktopReconnecting) return;
 
     const syncHeight = () => {
+      if (desktopLaunchId && !panel.clientHeight) return;
       const available = getMaxInputAreaHeight();
       if (isComposeMode) {
         const target = getComposeTargetHeight(editor);
@@ -13167,6 +13385,8 @@ export function ChatPanel({
   }, [
     activeConversationId,
     autoResizeInput,
+    desktopLaunchId,
+    desktopReconnecting,
     getComposeTargetHeight,
     getMaxInputAreaHeight,
     getStructuralMinimumInputHeight,
@@ -13219,9 +13439,10 @@ export function ChatPanel({
     (next: RichChatSegment[]) => {
       messageSegmentsRef.current = next;
       setMessageSegments(next);
+      if (draftKey) writePersonalDraft(draftKey, segmentsToPlainText(next));
       autoResizeInput();
     },
-    [autoResizeInput],
+    [autoResizeInput, draftKey],
   );
 
   const handleRemoveComposerReference = useCallback((referenceId: string) => {
@@ -13670,13 +13891,13 @@ export function ChatPanel({
   }, [workspaceId, archiveAgeDays, standaloneNavigationTick, standaloneSidebarScopeKey]);
 
   useEffect(() => {
-    shouldAutoScrollRef.current = true;
+    if (!personalOnly) shouldAutoScrollRef.current = true;
     historyPrependAnchorRef.current = null;
     autoHydratedDeferredEntriesRef.current.clear();
     autoHydratingDeferredRequestRef.current += 1;
     autoHydratingDeferredIndexRef.current = null;
     setAutoHydratingDeferredIndex(null);
-  }, [standaloneSelectedId]);
+  }, [standaloneSelectedId, personalOnly]);
 
   const hydrateDeferredEntry = useCallback(
     (index: number) => {
@@ -13789,10 +14010,41 @@ export function ChatPanel({
     scheduleUserMessageNavigationActiveKeyUpdate,
   ]);
 
+  const scrollKey =
+    personalOnly && activeConversationId
+      ? desktopScrollKey(currentUser.id, activeConversationId)
+      : null;
+  const desktopViewportReady =
+    !!scrollKey &&
+    renderedConversation?.id === activeConversationId &&
+    !standaloneWindow.initialLoading &&
+    !isConversationSwitchLoading &&
+    !isCreatingFreshConversation &&
+    (!isMessagesCollapsed || needsModel);
+  const rememberDesktopScroll = useDesktopChatScroll({
+    storageKey: scrollKey,
+    rootRef: chatMessagesRef,
+    followBottom: shouldAutoScrollRef,
+    entries: visibleMessageEntries,
+    ready: desktopViewportReady,
+    history:
+      desktopReconnecting ||
+      !standaloneWindow.firstPageSettled ||
+      standaloneWindow.olderLoading ||
+      standaloneWindow.olderError
+        ? 'waiting'
+        : standaloneWindow.olderCursor
+          ? 'available'
+          : 'complete',
+    loadOlder: standaloneWindow.loadOlder,
+  });
+
   // Auto-scroll to bottom when messages change. Pin synchronously before paint
   // so ordinary DOM growth never waits for a queued animation frame.
   useLayoutEffect(() => {
     if (!shouldAutoScrollRef.current || !chatMessagesRef.current) return;
+    if (personalOnly && (!desktopViewportReady || chatMessagesRef.current.closest('[hidden]')))
+      return;
     if (historyPrependAnchorRef.current) return;
     const messagesRoot = chatMessagesRef.current;
     messagesRoot.scrollTop = messagesRoot.scrollHeight;
@@ -13800,6 +14052,8 @@ export function ChatPanel({
   }, [
     activeConversation?.messages,
     consolidatedSegments,
+    desktopViewportReady,
+    personalOnly,
     isStreaming,
     scheduleUserMessageNavigationActiveKeyUpdate,
     standaloneSelectedId,
@@ -13870,6 +14124,13 @@ export function ChatPanel({
 
   const handleScroll = useCallback(() => {
     if (!chatMessagesRef.current) return;
+    if (
+      personalOnly &&
+      (!desktopViewportReady ||
+        !chatMessagesRef.current.clientHeight ||
+        chatMessagesRef.current.closest('[hidden]'))
+    )
+      return;
     if (historyAnchorRestoreInProgressRef.current) {
       scheduleUserMessageNavigationActiveKeyUpdate();
       return;
@@ -13880,6 +14141,7 @@ export function ChatPanel({
     }
     if (
       !workspaceId &&
+      !desktopReconnecting &&
       scrollTop <= 1 &&
       standaloneWindow.olderCursor &&
       !standaloneWindow.olderLoading
@@ -13889,20 +14151,25 @@ export function ChatPanel({
     // Use a small threshold to account for fractional pixels
     const isAtBottom = scrollHeight - scrollTop - clientHeight < 50;
     shouldAutoScrollRef.current = isAtBottom;
+    rememberDesktopScroll(chatMessagesRef.current, isAtBottom);
     scheduleUserMessageNavigationActiveKeyUpdate();
   }, [
     captureHistoryPrependAnchor,
+    desktopReconnecting,
+    desktopViewportReady,
     loadOlderWithAnchor,
+    personalOnly,
+    rememberDesktopScroll,
     scheduleUserMessageNavigationActiveKeyUpdate,
     standaloneWindow.olderCursor,
     standaloneWindow.olderLoading,
     workspaceId,
   ]);
 
-  // Focus input when conversation changes
+  // Leave setup's autofocus alone until the model connects.
   useEffect(() => {
-    inputRef.current?.focus();
-  }, [activeConversation?.id]);
+    if (!needsModel) inputRef.current?.focus();
+  }, [activeConversation?.id, needsModel]);
 
   const applyWorkspaceChatState = useCallback(
     (nextWorkspaceState: WorkspaceChatStateResponse) => {
@@ -14047,6 +14314,7 @@ export function ChatPanel({
             {
               since: cutoffIso,
               limit: ARCHIVE_PAGE_SIZE,
+              owner_scope: 'self',
               cursorUpdatedAt: cursor?.cursorUpdatedAt ?? null,
               cursorId: cursor?.cursorId ?? null,
             },
@@ -14117,6 +14385,7 @@ export function ChatPanel({
           standaloneSelectedIdRef.current = summary.id;
           setStandaloneSelectedId(summary.id);
         } else if (!bootstrapController.signal.aborted) {
+          if (needsModel) await createNewConversation();
           setStandaloneBootstrapPending(false);
         }
       } catch (err) {
@@ -14244,8 +14513,27 @@ export function ChatPanel({
     setSidebarSummaryError(null);
     await hydrateSidebarSummaries(controller, isCurrent, cutoffIso);
   }, [archiveAgeDays, hydrateSidebarSummaries, isSidebarSummaryLoading, workspaceId]);
-  void retrySidebarSummaries;
-  void isSidebarSummaryLoading;
+  useEffect(() => {
+    if (!personalOnly || isConversationListLoading || standaloneBootstrapPending) return;
+    const controller = new AbortController();
+    void hydrateSidebarSummaries(
+      controller,
+      () => !controller.signal.aborted,
+      standaloneSummaryCutoff,
+    );
+    return () => controller.abort();
+  }, [
+    personalOnly,
+    isConversationListLoading,
+    standaloneBootstrapPending,
+    hydrateSidebarSummaries,
+    standaloneSummaryCutoff,
+  ]);
+  const summaryLoading = personalOnly ? isSidebarSummaryLoading : standaloneSummaryScopes.loading;
+  const summaryError = personalOnly
+    ? sidebarSummaryError
+    : standaloneSummaryScopes.scopeStates.self.error?.message ||
+      standaloneSummaryScopes.scopeStates.others.error?.message;
 
   // Lazy-load global conversations older than the active cutoff.
   const loadArchivedConversationCount = useCallback(async () => {
@@ -14692,8 +14980,10 @@ export function ChatPanel({
   // Load conversation members, tools, and branches when conversation changes
   useEffect(() => {
     if (activeConversationId) {
-      void fetchConversationTools(activeConversationId);
-      void fetchConversationMembers(activeConversationId);
+      if (!personalOnly) {
+        void fetchConversationTools(activeConversationId);
+        void fetchConversationMembers(activeConversationId);
+      }
       void refreshBranchPoints(activeConversationId);
     } else {
       setConversationMembers([]);
@@ -14705,16 +14995,17 @@ export function ChatPanel({
     activeConversationId,
     fetchConversationMembers,
     fetchConversationTools,
+    personalOnly,
     useWorkspaceToolSource,
     refreshBranchPoints,
   ]);
 
   // Load available tools on mount
   useEffect(() => {
-    if ((!embedded || Boolean(workspaceId)) && !useWorkspaceToolSource) {
+    if (!personalOnly && (!embedded || Boolean(workspaceId)) && !useWorkspaceToolSource) {
       fetchAvailableTools();
     }
-  }, [embedded, fetchAvailableTools, useWorkspaceToolSource, workspaceId]);
+  }, [embedded, fetchAvailableTools, personalOnly, useWorkspaceToolSource, workspaceId]);
 
   const handleOpenMembersModal = useCallback(async () => {
     if (!activeConversation || !canManageConversationMembers) return;
@@ -15090,19 +15381,22 @@ export function ChatPanel({
   const getContextLimit = useCallback(
     (storedModel: string): number | null => {
       const selection = resolveConversationModelSelection(storedModel, availableModels);
-      if (!selection.modelId) {
+      if (!selection.modelId && !personalOnly) {
         return defaultContextLimit;
       }
 
-      if (selection.matchedModel) {
+      // Desktop offers only the saved model, and older chats continue with it.
+      const model = selection.matchedModel ?? (personalOnly ? availableModels[0] : undefined);
+      if (model) {
         if (
-          selection.matchedModel.provider === 'openai_compatible' &&
-          (!selection.matchedModel.context_limit || selection.matchedModel.context_limit <= 0)
+          (personalOnly || model.provider === 'openai_compatible') &&
+          (!model.context_limit || model.context_limit <= 0)
         ) {
           return null;
         }
-        return selection.matchedModel.context_limit || defaultContextLimit;
+        return model.context_limit || defaultContextLimit;
       }
+      if (personalOnly) return null;
 
       if (selection.explicitProvider === 'openai_compatible') {
         return null;
@@ -15110,7 +15404,7 @@ export function ChatPanel({
 
       return defaultContextLimit;
     },
-    [availableModels, defaultContextLimit],
+    [availableModels, defaultContextLimit, personalOnly],
   );
 
   const applyCreatedConversation = useCallback(
@@ -15174,7 +15468,9 @@ export function ChatPanel({
 
       try {
         const url = api.getConversationEventsUrl(conversationId, workspaceId);
-        const es = new EventSource(url, { withCredentials: true });
+        const es = isDesktop()
+          ? desktopEventSource(url)
+          : new EventSource(url, { withCredentials: true });
 
         es.onmessage = (event) => {
           try {
@@ -15530,6 +15826,8 @@ export function ChatPanel({
           if (data.type === 'completion' || data.completed) {
             const status = data.status || (data.completed ? 'completed' : 'unknown');
             terminalStatus = status;
+            if (abortController.signal.aborted) break;
+            if (status === 'completed') providerCallback.current?.(null);
             if (status === 'failed' && data.error) {
               const errorMessage = formatPublicErrorDetail(
                 { ...data, ...(typeof data.error === 'object' ? data.error : {}) },
@@ -15539,7 +15837,12 @@ export function ChatPanel({
               terminalDenial = ownerConversationId
                 ? trackPendingDenial(ownerConversationId, denialDetail, errorMessage, true)
                 : null;
-              if (!terminalDenial) setError(errorMessage);
+              const explainedByNotice =
+                providerCallback.current && !data.refusal && desktopProviderError(data) !== 'other';
+              if (!terminalDenial && !explainedByNotice) setError(errorMessage);
+            }
+            if (status === 'failed' && !terminalDenial && !data.refusal) {
+              providerCallback.current?.(desktopProviderError(data));
             }
             break; // Exit loop, cleanup below
           }
@@ -15604,6 +15907,8 @@ export function ChatPanel({
       } catch (err) {
         if (!(err instanceof Error) || err.name !== 'AbortError') {
           console.error('Task stream error:', err);
+          if (!abortController.signal.aborted)
+            providerCallback.current?.(desktopProviderError(err));
         }
       } finally {
         if (processingTaskRef.current === taskId) {
@@ -15842,7 +16147,13 @@ export function ChatPanel({
   );
 
   const startTaskAndStream = useCallback(
-    async (conversationId: string, message: string, conversationOverride?: Conversation | null) => {
+    async (
+      conversationId: string,
+      message: string,
+      conversationOverride?: Conversation | null,
+      onAccepted?: () => void,
+      origin?: AbortSignal,
+    ) => {
       const baseConversation =
         conversationOverride ??
         (activeConversation?.id === conversationId ? activeConversation : null);
@@ -15904,38 +16215,80 @@ export function ChatPanel({
         // 2. Start background task
         const task = await api.sendMessageBackground(conversationId, message, workspaceId);
         startedTaskId = task.id;
+        onAccepted?.();
+        if (origin?.aborted) {
+          clearActiveStreamingUi();
+          return true;
+        }
         setActiveTask(task);
         setInterruptedTask(null);
         syncConversationActiveTaskId(conversationId, task.id);
 
         // 3. Connect to stream
         await connectTaskStream(task.id, conversationId);
+        return true;
       } catch (err) {
         console.error(err);
         let messagePersisted = false;
         let denialPersisted = false;
+        let failure = err;
         const publicDetail =
           err && typeof err === 'object' && 'publicDetail' in err
             ? getPublicErrorDetail((err as { publicDetail?: unknown }).publicDetail)
             : null;
         const denialRequestId = publicDetail?.request_id || null;
         const denialMessageId = publicDetail?.denial_message_id || null;
+        const denied =
+          denialMessageId ||
+          publicDetail?.code === 'content_denied' ||
+          (isRecord(err) && (err.status === 401 || err.status === 403));
         setPartialOptimisticEntries((previous) =>
           previous.filter((entry) => entry.conversationId !== conversationId),
         );
-        if (!startedTaskId) {
+        // A retired launch must not reconcile a send against a different service.
+        const retired =
+          desktopLaunchId &&
+          err instanceof DOMException &&
+          'retiredLaunch' in err &&
+          err.retiredLaunch === true;
+        if (!startedTaskId && !retired && !isDesktopDeliveryUnconfirmed(err)) {
           try {
-            const refreshed = await api.getConversation(conversationId, workspaceId);
+            // The acknowledgement read belongs to the original send, never to
+            // whichever profile happens to be active when the POST rejects.
+            origin?.throwIfAborted();
+            const refreshed = origin
+              ? await api.getConversation(conversationId, workspaceId, origin)
+              : await api.getConversation(conversationId, workspaceId);
+            origin?.throwIfAborted();
+            const branch = previousConversation
+              ? previousConversation.active_branch_id
+              : activeConversationMetadata?.active_branch_id;
+            if (
+              origin &&
+              (refreshed.id !== conversationId ||
+                (refreshed.user_id && refreshed.user_id !== currentUser.id) ||
+                (refreshed.active_branch_id ?? null) !== (branch ?? null))
+            ) {
+              throw new Error('Conversation changed');
+            }
             denialPersisted = Boolean(
               (denialRequestId && hasDenialRequestId(refreshed.messages, denialRequestId)) ||
               (denialMessageId &&
                 refreshed.messages.some((message) => message.message_id === denialMessageId)),
             );
+            const appended = refreshed.messages.slice(previousPersistedMessageCount);
+            const next = appended[0];
             messagePersisted =
               !denialPersisted &&
-              refreshed.messages
-                .slice(previousPersistedMessageCount)
-                .some((item) => item.role === 'user');
+              (origin
+                ? !denied &&
+                  next?.role === 'user' &&
+                  (next.content === message ||
+                    (Array.isArray(next.content) && JSON.stringify(next.content) === message))
+                : appended.some((item) => item.role === 'user'));
+            if (origin && !denied && !denialPersisted && !messagePersisted && appended.length) {
+              failure = deliveryUnconfirmed();
+            }
             const stillSelected = workspaceId
               ? activeConversationRef.current?.id === conversationId
               : standaloneSelectedIdRef.current === conversationId;
@@ -15945,9 +16298,9 @@ export function ChatPanel({
             if (denialPersisted) {
               pendingDenialsRef.current.delete(conversationId);
               setPendingDenials(new Map(pendingDenialsRef.current));
-              (err as { denialPersisted?: boolean }).denialPersisted = true;
             }
           } catch (refreshErr) {
+            if (origin && !denied) failure = deliveryUnconfirmed();
             console.error('Failed to refresh conversation after task start error:', refreshErr);
           }
         }
@@ -15962,17 +16315,22 @@ export function ChatPanel({
           syncConversationActiveTaskId(conversationId, previousConversation.active_task_id ?? null);
         }
         clearActiveStreamingUi();
-        if (messagePersisted && err && typeof err === 'object') {
-          (err as { messagePersisted?: boolean }).messagePersisted = true;
+        if (messagePersisted) {
+          onAccepted?.();
+          return true;
         }
-        throw err;
+        if (denialPersisted) return false;
+        throw failure;
       }
     },
     [
       activeConversation,
+      activeConversationMetadata?.active_branch_id,
       activeConversationMetadata?.id,
       clearActiveStreamingUi,
       connectTaskStream,
+      currentUser.id,
+      desktopLaunchId,
       syncConversationActiveTaskId,
       partialOptimisticEntries,
       standaloneWindow.totalMessageCount,
@@ -16070,7 +16428,7 @@ export function ChatPanel({
 
   // Check for active/interrupted background task when conversation changes
   useEffect(() => {
-    if (workspaceChatState || workspaceId) {
+    if (desktopReconnecting || workspaceChatState || workspaceId) {
       return;
     }
 
@@ -16155,6 +16513,7 @@ export function ChatPanel({
     };
   }, [
     activeConversationId,
+    desktopReconnecting,
     stopTaskStreaming,
     syncConversationActiveTaskId,
     workspaceChatState,
@@ -16265,6 +16624,12 @@ export function ChatPanel({
 
     try {
       await api.deleteConversation(conversationId, workspaceId);
+      if (personalOnly) {
+        clearDesktopScroll(desktopScrollKey(currentUser.id, conversationId));
+        const key = personalDraftKey(currentUser.id, conversationId);
+        writePersonalDraft(key, '');
+        clearDeliveryWarning(key);
+      }
       setConversations((prev) => prev.filter((c) => c.id !== conversationId));
       setConversationSummaries((prev) => prev.filter((c) => c.id !== conversationId));
       setArchivedConversations((prev) => prev.filter((c) => c.id !== conversationId));
@@ -16469,6 +16834,14 @@ export function ChatPanel({
     if (lastSentMessage && !isStreaming && !isReplayPendingRef.current) {
       setError(null);
       setIsConnectionError(false);
+      if (
+        draftKey &&
+        composerPayload(serializeRichChatSegments(messageSegments), attachments).trim() ===
+          lastSentMessage
+      ) {
+        void sendMessage();
+        return;
+      }
       // Directly send the message without setting inputValue
       sendMessageDirect(lastSentMessage);
     }
@@ -16495,10 +16868,12 @@ export function ChatPanel({
       if (!branchStartsGeneration(branchKind) || !conversation) {
         return null;
       }
+      if (sendBlockRef.current) return sendBlockRef.current;
 
       const modelState = isModelsLoading
         ? await awaitModelsReady()
         : { models: availableModels, meta: modelsMeta };
+      if (sendBlockRef.current) return sendBlockRef.current;
       const allowedModels = modelState.meta?.allowed_models ?? [];
       if (!allowedModels.length) {
         return null;
@@ -16526,11 +16901,18 @@ export function ChatPanel({
   // Direct message send - bypasses inputValue state for programmatic sending
   const sendMessageDirect = async (
     message: string,
-    options?: { allowDuringCompaction?: boolean; conversationOverride?: Conversation | null },
+    options?: {
+      allowDuringCompaction?: boolean;
+      conversationOverride?: Conversation | null;
+      submittedSegments?: RichChatSegment[];
+    },
   ) => {
     let conversation =
       options?.conversationOverride ?? activeConversation ?? activeConversationMetadata;
+    const origin = desktopLaunchId ? desktopLaunchSignal(desktopLaunchId) : undefined;
     if (
+      (desktopLaunchId && !origin) ||
+      sendBlockRef.current ||
       !message.trim() ||
       !conversation ||
       isStreaming ||
@@ -16551,7 +16933,13 @@ export function ChatPanel({
       visibleMessageEntries.length > 0 &&
       conversation.total_tokens <= 0
     ) {
-      completeConversation = await ensureFullActiveConversation();
+      try {
+        completeConversation = await ensureFullActiveConversation();
+      } catch (error) {
+        if (origin?.aborted) return;
+        throw error;
+      }
+      if (origin?.aborted) return;
       conversation = completeConversation;
     }
 
@@ -16562,25 +16950,31 @@ export function ChatPanel({
     setLastSentMessage(userMessage);
 
     const contextLimit = getContextLimit(conversation.model);
-    if (contextLimit === null) {
+    // Desktop setup can only ask compatible servers for a size; for the others the service reports why.
+    const serviceChecksSize = personalOnly && availableModels[0]?.provider !== 'openai_compatible';
+    if (contextLimit === null && !serviceChecksSize) {
       setError(
-        'This OpenAI-compatible model has no known context limit. Ask an administrator to fetch or configure its documented context limit before chatting.',
+        personalOnly
+          ? "This model's context size is unknown. Enter it in Settings > AI provider, then send again."
+          : 'This OpenAI-compatible model has no known context limit. Ask an administrator to fetch or configure its documented context limit before chatting.',
       );
       return;
     }
 
-    const contextUsage = calculateConversationContextUsage({
-      messages: completeConversation?.messages ?? [],
-      persistedConversationTokens: conversation.total_tokens,
-      contextLimit,
-      inputText: userMessage,
-    });
+    if (contextLimit !== null) {
+      const contextUsage = calculateConversationContextUsage({
+        messages: completeConversation?.messages ?? [],
+        persistedConversationTokens: conversation.total_tokens,
+        contextLimit,
+        inputText: userMessage,
+      });
 
-    if (!contextUsage.hasHeadroom) {
-      setError(
-        `Context limit nearly reached (${contextUsage.projectedInputPercent}%). Consider starting a new conversation.`,
-      );
-      return;
+      if (!contextUsage.hasHeadroom) {
+        setError(
+          `Context limit nearly reached (${contextUsage.projectedInputPercent}%). Consider starting a new conversation.`,
+        );
+        return;
+      }
     }
 
     if (onUserMessageSubmitted) {
@@ -16591,6 +16985,7 @@ export function ChatPanel({
       }
     }
 
+    if (sendBlockRef.current || origin?.aborted) return;
     setIsStreaming(true);
     setStreamingConversationId(conversation.id);
     setStreamingContent('');
@@ -16599,8 +16994,20 @@ export function ChatPanel({
 
     try {
       // Use background task streaming
-      await startTaskAndStream(conversation.id, userMessage, completeConversation);
-      return true;
+      const submittedSegments = options?.submittedSegments;
+      const submittedKey =
+        personalOnly && submittedSegments
+          ? personalDraftKey(currentUser.id, conversation.id)
+          : null;
+      return await startTaskAndStream(
+        conversation.id,
+        userMessage,
+        completeConversation,
+        submittedKey && submittedSegments
+          ? () => clearSubmittedDraft(submittedKey, submittedSegments)
+          : undefined,
+        origin,
+      );
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Failed to send message';
 
@@ -16611,31 +17018,21 @@ export function ChatPanel({
         errorMessage.toLowerCase().includes('connection') ||
         errorMessage.toLowerCase().includes('network') ||
         errorMessage.toLowerCase().includes('fetch');
-      const messagePersisted = Boolean(
-        err &&
-        typeof err === 'object' &&
-        'messagePersisted' in err &&
-        (err as { messagePersisted?: boolean }).messagePersisted,
-      );
-      const denialPersisted = Boolean(
-        err &&
-        typeof err === 'object' &&
-        'denialPersisted' in err &&
-        (err as { denialPersisted?: boolean }).denialPersisted,
-      );
-
       const stillSelected = workspaceId
         ? activeConversationRef.current?.id === conversation.id
         : standaloneSelectedIdRef.current === conversation.id;
-      if (stillSelected) {
-        setIsConnectionError(!messagePersisted && isConnError);
-        setError(messagePersisted || denialPersisted ? null : errorMessage);
+      if (personalOnly && isDesktopDeliveryUnconfirmed(err)) {
+        markDeliveryUnconfirmed(personalDraftKey(currentUser.id, conversation.id));
+      } else if (stillSelected) {
+        providerCallback.current?.(desktopProviderError(err));
+        setIsConnectionError(isConnError);
+        setError(errorMessage);
       }
 
       setIsStreaming(false);
       setStreamingContent('');
       setStreamingEvents([]);
-      return messagePersisted && !denialPersisted;
+      return false;
     }
   };
 
@@ -16648,8 +17045,14 @@ export function ChatPanel({
       void sendMessageDirect(queued.serializedMessage, {
         allowDuringCompaction: true,
         conversationOverride: conversation,
+        submittedSegments: queued.inputSegments,
       }).then((sent) => {
-        if (!sent) {
+        if (
+          !sent &&
+          (!personalOnly ||
+            (standaloneSelectedIdRef.current === conversation.id &&
+              segmentsAreEmpty(messageSegmentsRef.current)))
+        ) {
           setMessageSegments(queued.inputSegments ?? plainTextToSegments(queued.inputText));
           setAttachments(queued.attachments);
         }
@@ -16677,10 +17080,7 @@ export function ChatPanel({
     const messageAttachments = [...attachments];
 
     if (isActiveConversationCompacting) {
-      const serializedMessage =
-        messageAttachments.length > 0
-          ? JSON.stringify(attachmentsToContentParts(serializedUserMessage, messageAttachments))
-          : serializedUserMessage;
+      const serializedMessage = composerPayload(serializedUserMessage, messageAttachments);
       const displayContent =
         messageAttachments.length > 0
           ? attachmentsToContentParts(serializedUserMessage, messageAttachments)
@@ -16710,19 +17110,17 @@ export function ChatPanel({
     // Auto-collapse sidebar when user starts chatting
     setShowSidebar(false);
 
-    // Convert attachments to content parts if present
-    if (messageAttachments.length > 0) {
-      const contentParts = attachmentsToContentParts(serializedUserMessage, messageAttachments);
-      const sent = await sendMessageDirect(JSON.stringify(contentParts));
-      if (!sent) {
-        setMessageSegments(restoreSegments);
-        setAttachments(messageAttachments);
-      }
-    } else {
-      const sent = await sendMessageDirect(serializedUserMessage);
-      if (!sent) {
-        setMessageSegments(restoreSegments);
-      }
+    const message = composerPayload(serializedUserMessage, messageAttachments);
+    const sent = await sendMessageDirect(message, { submittedSegments: restoreSegments });
+    if (
+      !sent &&
+      (!draftKey ||
+        (activeDraftKey.current === draftKey &&
+          (messageSegmentsRef.current === restoreSegments ||
+            segmentsAreEmpty(messageSegmentsRef.current))))
+    ) {
+      setMessageSegments(restoreSegments);
+      if (messageAttachments.length > 0) setAttachments(messageAttachments);
     }
   };
 
@@ -16786,6 +17184,7 @@ export function ChatPanel({
 
   const queueMessage = async () => {
     if (
+      sendBlockRef.current ||
       isQueueingRef.current ||
       !activeConversationMetadata ||
       isReadOnly ||
@@ -16797,13 +17196,12 @@ export function ChatPanel({
     const queuedSegments = messageSegments;
     const queuedAttachments = attachments;
     const serializedMessage = serializeRichChatSegments(queuedSegments);
-    const message = queuedAttachments.length
-      ? JSON.stringify(attachmentsToContentParts(serializedMessage, queuedAttachments))
-      : serializedMessage;
+    const message = composerPayload(serializedMessage, queuedAttachments);
     isQueueingRef.current = true;
     setIsQueueing(true);
     try {
       const response = await conversationQueue.enqueue({ message, segments: queuedSegments });
+      if (draftKey) clearSubmittedDraft(draftKey, queuedSegments);
       if (
         messageSegmentsRef.current === queuedSegments &&
         attachmentsRef.current === queuedAttachments
@@ -16827,7 +17225,8 @@ export function ChatPanel({
         }
       }
     } catch (queueError) {
-      setError(queueError instanceof Error ? queueError.message : 'Failed to queue message');
+      if (draftKey && isDesktopDeliveryUnconfirmed(queueError)) markDeliveryUnconfirmed(draftKey);
+      else setError(queueError instanceof Error ? queueError.message : 'Failed to queue message');
     } finally {
       isQueueingRef.current = false;
       setIsQueueing(false);
@@ -16843,6 +17242,10 @@ export function ChatPanel({
         ? (item.segments as RichChatSegment[])
         : plainTextToSegments(parsedMessage.text);
       const restoredAttachments = await contentPartsToAttachments(parsedMessage.attachments);
+      if (draftKey && activeDraftKey.current !== draftKey) {
+        writePersonalDraft(draftKey, segmentsToPlainText(restoredSegments));
+        return;
+      }
       const currentSegments = messageSegmentsRef.current;
       const currentAttachments = attachmentsRef.current;
       const restoredDraftSeparator: RichChatSegment = { type: 'text', text: '\n' };
@@ -16853,6 +17256,7 @@ export function ChatPanel({
       messageSegmentsRef.current = mergedSegments;
       attachmentsRef.current = mergedAttachments;
       setMessageSegments(mergedSegments);
+      if (draftKey) writePersonalDraft(draftKey, segmentsToPlainText(mergedSegments));
       setAttachments(mergedAttachments);
     } catch (queueError) {
       if (!(queueError instanceof QueueRaceError)) {
@@ -16864,6 +17268,7 @@ export function ChatPanel({
   };
 
   const submitComposerMessage = () => {
+    if (sendBlockRef.current) return;
     if (isStreaming || conversationQueue.state.items.length > 0) {
       void queueMessage();
       return;
@@ -16872,6 +17277,7 @@ export function ChatPanel({
   };
 
   const dispatchQueuedMessages = () => {
+    if (sendBlockRef.current) return;
     void conversationQueue.dispatch().catch((dispatchError) => {
       setError(dispatchError instanceof Error ? dispatchError.message : 'Failed to resume queue');
     });
@@ -17340,6 +17746,7 @@ export function ChatPanel({
   const compactActiveConversation = useCallback(
     async (replaceMarker?: CompactionReviewMarker | null) => {
       if (
+        sendBlockRef.current ||
         (!activeConversation && !activeConversationMetadata) ||
         isActiveConversationCompacting ||
         isStreaming ||
@@ -17358,6 +17765,7 @@ export function ChatPanel({
           return;
         }
       }
+      if (sendBlockRef.current) return;
       setIsCompacting(true);
       setCompactingConversationId(conversation.id);
       setError(null);
@@ -17427,6 +17835,7 @@ export function ChatPanel({
         setError(err instanceof Error ? err.message : 'Failed to load compaction details');
         return;
       }
+      if (!canOpenFloatingUi()) return;
       const message = conversation.messages[marker.messageIndex];
       if (
         message?.role !== 'compaction' ||
@@ -17441,7 +17850,7 @@ export function ChatPanel({
       setCompactionReviewError(null);
       setIsEditingCompactionReview(false);
     },
-    [activeConversation, ensureFullActiveConversation],
+    [activeConversation, canOpenFloatingUi, ensureFullActiveConversation],
   );
 
   const closeCompactionReview = useCallback(() => {
@@ -17521,6 +17930,7 @@ export function ChatPanel({
       setActiveConversation(updated);
       setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
       void refreshBranchPoints(updated.id);
+      if (!canOpenFloatingUi()) return;
       setCompactionReviewMarker({
         ...compactionReviewMarker,
         summary,
@@ -17538,6 +17948,7 @@ export function ChatPanel({
   }, [
     activeConversation,
     activeConversationMetadata,
+    canOpenFloatingUi,
     compactionReviewDraft,
     compactionReviewMarker,
     compactionReviewOriginalSummary,
@@ -18019,7 +18430,7 @@ export function ChatPanel({
       } catch (err) {
         console.error('Failed to delete from message:', err);
         const message = err instanceof Error ? err.message : 'Failed to delete message';
-        setDeleteMessageError(message);
+        if (canOpenFloatingUi()) setDeleteMessageError(message);
       }
     },
     [
@@ -18028,6 +18439,7 @@ export function ChatPanel({
       ensureFullActiveConversation,
       isStreaming,
       isReadOnly,
+      canOpenFloatingUi,
       createBranchForMessageMutation,
       getDeleteBranchPointIndex,
       onMessageSnapshotRestored,
@@ -18040,6 +18452,7 @@ export function ChatPanel({
   const submitEditMessage = async () => {
     const editHasContent = !segmentsAreEmpty(editMessageSegments);
     if (
+      sendBlockRef.current ||
       isReadOnly ||
       (!activeConversation && !activeConversationMetadata) ||
       editingMessageIdx === null ||
@@ -19163,7 +19576,7 @@ export function ChatPanel({
       className={`chat-panel ${embedded ? 'chat-panel-embedded' : ''}${showWorkspaceConversationSelect ? ' chat-panel-workspace' : ''}${isFullscreen ? ' chat-panel-fullscreen' : ''}`}
       style={panelStyle}
     >
-      <ModelArtifactModalHost />
+      {!desktopReconnecting && <ModelArtifactModalHost />}
       {/* Conversations Sidebar */}
       {!embedded && showSidebar && (
         <div id="chat-workbench-sidebar" className="chat-sidebar open">
@@ -19192,17 +19605,17 @@ export function ChatPanel({
                 enabled={sidebarBranchSearchEnabled}
                 onToggle={() => setSidebarBranchSearchEnabled((enabled) => !enabled)}
               />
-              {standaloneSummaryScopes.loading ||
+              {summaryLoading ||
               searchHydrationLoading ||
               (archiveLoading && conversationSearchQuery) ||
               conversations.some((c) => c.active_task_id) ? (
                 <span
-                  data-chat-sidebar-summary-loading={standaloneSummaryScopes.loading || undefined}
+                  data-chat-sidebar-summary-loading={summaryLoading || undefined}
                   className="chat-conversation-search-spinner"
                   title={
                     searchHydrationLoading
                       ? 'Searching remaining chat history'
-                      : standaloneSummaryScopes.loading
+                      : summaryLoading
                         ? 'Loading chats'
                         : archiveLoading && conversationSearchQuery
                           ? 'Loading older chats'
@@ -19220,17 +19633,15 @@ export function ChatPanel({
                   {searchHydrationError ? 'Search incomplete' : 'Searching'}
                 </span>
               )}
-              {(standaloneSummaryScopes.scopeStates.self.error ||
-                standaloneSummaryScopes.scopeStates.others.error) && (
+              {summaryError && (
                 <button
                   type="button"
                   data-chat-sidebar-summary-retry
                   className="chat-conversation-search-clear"
-                  onClick={() => void standaloneSummaryScopes.retryFailed()}
-                  title={
-                    standaloneSummaryScopes.scopeStates.self.error?.message ||
-                    standaloneSummaryScopes.scopeStates.others.error?.message
+                  onClick={
+                    personalOnly ? retrySidebarSummaries : standaloneSummaryScopes.retryFailed
                   }
+                  title={summaryError}
                 >
                   Retry chats
                 </button>
@@ -19429,7 +19840,7 @@ export function ChatPanel({
                 return filteredConversations.map(renderItem);
               })()
             )}
-            {!embedded && showSidebar && !workspaceId ? (
+            {!personalOnly && !embedded && showSidebar && !workspaceId ? (
               <ReceivedConversationShares
                 currentUserId={currentUser.id}
                 searchQuery={deferredConversationSearchQuery}
@@ -19515,6 +19926,7 @@ export function ChatPanel({
           <>
             {/* Chat Header */}
             <div
+              key={floatingSession.key}
               id="chat-workbench-header"
               className={`chat-header ${embedded ? 'chat-header-embedded' : ''}`}
             >
@@ -19807,6 +20219,7 @@ export function ChatPanel({
                     loading={isModelsLoading}
                     onCompact={
                       contextUsage.contextUsagePercent >= compactThresholdPercent &&
+                      !sendBlocked &&
                       !isStreaming &&
                       !isReplayPending &&
                       !isReadOnly &&
@@ -19921,7 +20334,7 @@ export function ChatPanel({
             {inChatSearchOpen && inChatSearchFloating && renderInChatSearchBar('floating')}
 
             {/* Messages */}
-            {!isMessagesCollapsed && (
+            {(!isMessagesCollapsed || needsModel) && (
               <div id="chat-workbench-main" className="chat-message-region">
                 <div
                   className="chat-messages"
@@ -19973,13 +20386,15 @@ export function ChatPanel({
                   ) : !workspaceId && standaloneWindow.initialLoading ? (
                     <ChatLoadingState id="chat-window-main-loading" kind="main" />
                   ) : visibleMessageEntries.length === 0 && !isStreaming ? (
-                    <div className="chat-welcome">
-                      <h3>Start a conversation</h3>
-                      <p>
-                        Ask questions about your indexed code, query databases, or get help with
-                        your systems.
-                      </p>
-                    </div>
+                    !needsModel && (
+                      <div className="chat-welcome">
+                        <h3>Start a conversation</h3>
+                        <p>
+                          Ask questions about your indexed code, query databases, or get help with
+                          your systems.
+                        </p>
+                      </div>
+                    )
                   ) : (
                     <>
                       {!workspaceId && standaloneWindow.olderCursor && (
@@ -20133,7 +20548,10 @@ export function ChatPanel({
                                 : undefined
                             }
                           >
-                            <ModelArtifactActionsHost.Provider value={msg.role === 'assistant'}>
+                            <ModelArtifactActionsHost.Provider
+                              key={floatingSession.key}
+                              value={msg.role === 'assistant'}
+                            >
                               <div className={`chat-message chat-message-${msg.role}`}>
                                 <div
                                   className="chat-message-content"
@@ -20212,6 +20630,23 @@ export function ChatPanel({
                                               evIdx++
                                             ) {
                                               const ev = msg.events[evIdx];
+                                              if (
+                                                personalOnly &&
+                                                ev.type === 'tool' &&
+                                                typeof ev.tool === 'string' &&
+                                                ev.tool.startsWith('desktop_cad_') &&
+                                                isDesktop()
+                                              ) {
+                                                flushReasoning();
+                                                result.push(
+                                                  <Suspense key={`cad-${evIdx}`} fallback={null}>
+                                                    <DesktopChatArtifact
+                                                      event={ev}
+                                                      timestamp={msg.timestamp}
+                                                    />
+                                                  </Suspense>,
+                                                );
+                                              }
                                               const channel = getChatEventChannel(ev);
                                               const reasoningContent = getReasoningEventContent(ev);
                                               if (channel === 'analysis' && reasoningContent) {
@@ -20553,7 +20988,10 @@ export function ChatPanel({
                                           <button
                                             className="chat-action-text-btn primary"
                                             onClick={submitEditMessage}
-                                            disabled={isSubmittingEdit || isReplayPending}
+                                            disabled={
+                                              sendBlocked || isSubmittingEdit || isReplayPending
+                                            }
+                                            aria-describedby={sendDescription}
                                           >
                                             Send
                                           </button>
@@ -20593,7 +21031,10 @@ export function ChatPanel({
                                                 );
                                               }}
                                               title="Edit and resend"
-                                              disabled={isReplayPending || branchSwitching}
+                                              disabled={
+                                                sendBlocked || isReplayPending || branchSwitching
+                                              }
+                                              aria-describedby={sendDescription}
                                             >
                                               <Pencil size={12} />
                                             </button>
@@ -20613,7 +21054,10 @@ export function ChatPanel({
                                                   : 'Replay from this message'
                                               }
                                               aria-busy={replayingMessageIdx === idx}
-                                              disabled={isReplayPending || branchSwitching}
+                                              disabled={
+                                                sendBlocked || isReplayPending || branchSwitching
+                                              }
+                                              aria-describedby={sendDescription}
                                             >
                                               {replayingMessageIdx === idx ? (
                                                 <MiniLoadingSpinner variant="icon" size={12} />
@@ -20694,6 +21138,7 @@ export function ChatPanel({
                                   <>
                                     <div className="chat-message-actions chat-message-actions-left">
                                       <ModelArtifactActions
+                                        key={floatingSession.key}
                                         artifacts={
                                           showToolCalls ? messageModelArtifacts(msg.events) : []
                                         }
@@ -20728,7 +21173,10 @@ export function ChatPanel({
                                                   : 'Replay from this message'
                                               }
                                               aria-busy={replayingMessageIdx === idx}
-                                              disabled={isReplayPending || branchSwitching}
+                                              disabled={
+                                                sendBlocked || isReplayPending || branchSwitching
+                                              }
+                                              aria-describedby={sendDescription}
                                             >
                                               {replayingMessageIdx === idx ? (
                                                 <MiniLoadingSpinner variant="icon" size={12} />
@@ -20876,7 +21324,10 @@ export function ChatPanel({
 
                       {/* Streaming assistant message - uses consolidated segments for performance */}
                       {isStreamingForActiveConversation && consolidatedSegments.length > 0 && (
-                        <div className="chat-branch-wrapper chat-branch-wrapper-assistant chat-branch-wrapper-streaming">
+                        <div
+                          key={floatingSession.key}
+                          className="chat-branch-wrapper chat-branch-wrapper-assistant chat-branch-wrapper-streaming"
+                        >
                           <div className="chat-message chat-message-assistant chat-message-streaming-active">
                             <div className="chat-message-content">
                               {consolidatedSegments.map((segment, idx) => {
@@ -20997,7 +21448,8 @@ export function ChatPanel({
                           <button
                             className="chat-continue-link"
                             onClick={continueConversation}
-                            disabled={isReplayPending || branchSwitching}
+                            disabled={sendBlocked || isReplayPending || branchSwitching}
+                            aria-describedby={sendDescription}
                           >
                             continue?
                           </button>
@@ -21005,12 +21457,14 @@ export function ChatPanel({
                       </div>
                     )}
 
+                  {modelSetup}
                   <div ref={messagesEndRef} />
                 </div>
                 {!isConversationSwitchLoading &&
                   !isCreatingFreshConversation &&
                   persistedUserMessageEntries.length >= 2 && (
                     <ChatMessageNavigator
+                      key={floatingSession.key}
                       entries={persistedUserMessageEntries}
                       activeKey={activeUserMessageNavigationKey}
                       onNavigate={handleNavigateToUserMessage}
@@ -21019,12 +21473,27 @@ export function ChatPanel({
               </div>
             )}
 
+            {draftKey && deliveryWarning && (
+              <div id={deliveryWarning} role="alert" className="chat-error">
+                <span style={{ color: 'var(--color-text-primary)' }}>
+                  Delivery unconfirmed. Check this chat and its queue before sending again.
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Dismiss delivery warning"
+                  onClick={() => clearDeliveryWarning(draftKey)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
             {/* Error Display */}
             {error && (
               <div className="chat-error">
                 {error}
                 <div className="chat-error-actions">
-                  {isConnectionError && lastSentMessage && (
+                  {!sendBlocked && isConnectionError && lastSentMessage && (
                     <button className="btn-resend" onClick={resendMessage} title="Re-send">
                       Re-send
                     </button>
@@ -21063,7 +21532,7 @@ export function ChatPanel({
             />
 
             {/* Input Area */}
-            {!isInputAreaCollapsed && (
+            {(!isInputAreaCollapsed || needsModel) && (
               <div
                 id="chat-workbench-composer"
                 className={`chat-input-area ${isManualResize ? 'manual-resize' : ''} ${autoResizeState ? 'auto-resizing' : ''} ${autoResizeState === 'shrinking' ? 'shrinking' : ''}`
@@ -21075,7 +21544,13 @@ export function ChatPanel({
                     : { height: `${inputAreaHeight}px`, minHeight: `${inputAreaHeight}px` }
                 }
               >
-                {activeConversationMetadata && (
+                {desktopReconnecting && (
+                  <span id="desktop-chat-reconnecting" role="status" className="rc-visually-hidden">
+                    Reconnecting. You can keep editing your draft. Sending is unavailable until
+                    Ragtime reconnects.
+                  </span>
+                )}
+                {!sendBlocked && activeConversationMetadata && (
                   <QueuedMessagesStrip
                     conversationId={activeConversationMetadata.id}
                     state={conversationQueue.state}
@@ -21120,7 +21595,7 @@ export function ChatPanel({
                       placeholder={
                         isReadOnly
                           ? effectiveReadOnlyMessage
-                          : 'Ask a question or paste files/images (Ctrl+V)...'
+                          : `Ask a question or paste files/images (${pasteShortcut})...`
                       }
                       disabled={isReadOnly}
                       ariaLabel="Message"
@@ -21128,7 +21603,7 @@ export function ChatPanel({
                     />
                   </div>
                   <div className="chat-composer-footer" data-chat-composer-footer>
-                    <div className="chat-composer-footer-left">
+                    <div key={`left:${floatingSession.key}`} className="chat-composer-footer-left">
                       {isReplayPending && (
                         <span
                           className="chat-replay-pending-status"
@@ -21194,36 +21669,48 @@ export function ChatPanel({
                         )}
                       </button>
                     </div>
-                    <div className="chat-composer-footer-right">
+                    <div
+                      key={`right:${floatingSession.key}`}
+                      className="chat-composer-footer-right"
+                    >
                       <ChatSendModeControl
                         mode={sendMode}
                         onChange={setSendMode}
                         disabled={isReadOnly || hasQueuedCompactionMessageForActiveConversation}
                       />
                       <div data-chat-composer-model>
-                        <ModelSelector
-                          models={availableModels}
-                          selectedModelId={(() => {
-                            const selection = resolveConversationModelSelection(
-                              renderedConversation.model || '',
-                              availableModels,
-                            );
-                            return selection.matchedModel
-                              ? toProviderScopedModelKey(
-                                  selection.matchedModel.provider,
-                                  selection.matchedModel.id,
-                                )
-                              : selection.modelId;
-                          })()}
-                          onModelChange={changeModel}
-                          getModelSelectionKey={(model) =>
-                            toProviderScopedModelKey(model.provider, model.id)
-                          }
-                          disabled={isStreaming || isModelsLoading}
-                          loading={isModelsLoading}
-                          placement="top-end"
-                          triggerClassName="chat-composer-model-trigger"
-                        />
+                        {personalOnly && activeProviderModel !== undefined ? (
+                          <span
+                            className="chat-composer-model-trigger"
+                            title={activeProviderModel || undefined}
+                          >
+                            {activeProviderModel || 'No model'}
+                          </span>
+                        ) : (
+                          <ModelSelector
+                            models={availableModels}
+                            selectedModelId={(() => {
+                              const selection = resolveConversationModelSelection(
+                                renderedConversation.model || '',
+                                availableModels,
+                              );
+                              return selection.matchedModel
+                                ? toProviderScopedModelKey(
+                                    selection.matchedModel.provider,
+                                    selection.matchedModel.id,
+                                  )
+                                : selection.modelId;
+                            })()}
+                            onModelChange={changeModel}
+                            getModelSelectionKey={(model) =>
+                              toProviderScopedModelKey(model.provider, model.id)
+                            }
+                            disabled={isStreaming || isModelsLoading}
+                            loading={isModelsLoading}
+                            placement="top-end"
+                            triggerClassName="chat-composer-model-trigger"
+                          />
+                        )}
                       </div>
                       {isStreaming ? (
                         <>
@@ -21251,7 +21738,8 @@ export function ChatPanel({
                                 type="button"
                                 className="btn btn-primary chat-queue-btn-inline"
                                 onClick={queueMessage}
-                                disabled={isQueueing}
+                                disabled={sendBlocked || isQueueing}
+                                aria-describedby={sendDescription ?? deliveryWarning}
                                 aria-label="Queue message"
                                 title="Queue message"
                               >
@@ -21260,12 +21748,15 @@ export function ChatPanel({
                             )}
                         </>
                       ) : !isReadOnly &&
-                        (!segmentsAreEmpty(messageSegments) || attachments.length > 0) ? (
+                        (sendBlocked ||
+                          !segmentsAreEmpty(messageSegments) ||
+                          attachments.length > 0) ? (
                         <button
                           type="button"
                           className="btn chat-send-btn-inline"
                           onClick={submitComposerMessage}
                           disabled={
+                            sendBlocked ||
                             !renderedConversation ||
                             !contextUsage.hasHeadroom ||
                             hasQueuedCompactionMessageForActiveConversation ||
@@ -21273,13 +21764,16 @@ export function ChatPanel({
                             isQueueing
                           }
                           title={
-                            isReplayPending
+                            sendBlockReason ??
+                            (isReplayPending
                               ? 'Starting replay…'
                               : contextUsage.hasHeadroom
                                 ? 'Send message'
-                                : `Context headroom too low (${contextUsage.projectedInputPercent}%)`
+                                : `Context headroom too low (${contextUsage.projectedInputPercent}%)`)
                           }
-                          aria-label="Send message"
+                          aria-label={sendBlockReason ?? 'Send message'}
+                          aria-disabled={sendBlocked || undefined}
+                          aria-describedby={sendDescription ?? deliveryWarning}
                         >
                           <svg
                             width="20"
@@ -21307,8 +21801,12 @@ export function ChatPanel({
           renderFullChatSkeleton()
         ) : (
           <div className="chat-no-conversation">
-            <h2>Welcome to Chat</h2>
-            <p>Select a conversation or start a new one to begin.</p>
+            {modelSetup ?? (
+              <>
+                <h2>Welcome to Chat</h2>
+                <p>Select a conversation or start a new one to begin.</p>
+              </>
+            )}
             <button
               className="btn"
               onClick={createNewConversation}
@@ -21327,7 +21825,7 @@ export function ChatPanel({
         )}
       </div>
 
-      {showMembersModal && activeConversation && conversationOwnerId && (
+      {!personalOnly && showMembersModal && activeConversation && conversationOwnerId && (
         <MemberManagementModal
           isOpen={showMembersModal}
           onClose={() => setShowMembersModal(false)}
@@ -21888,7 +22386,7 @@ export function ChatPanel({
       )}
 
       {/* Image Modal */}
-      {modalImageUrl && (
+      {!desktopReconnecting && modalImageUrl && (
         <ChatImageModal
           imageUrl={modalImageUrl}
           alt="Enlarged view"

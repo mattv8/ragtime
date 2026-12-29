@@ -12,6 +12,7 @@ from typing import Optional
 
 from ragtime.config import settings
 from ragtime.core.performance import get_request_id
+from ragtime.core.profiles import desktop_launch
 
 # Custom Log Level
 NOTICE = 25
@@ -239,7 +240,7 @@ def setup_logging(name: Optional[str] = None) -> logging.Logger:
     log_level = logging.DEBUG if settings.debug_mode else logging.INFO
 
     # Create handler with colored formatter
-    handler = logging.StreamHandler(sys.stdout)
+    handler = logging.StreamHandler(sys.stderr if desktop_launch() is not None else sys.stdout)
     handler.addFilter(RequestCorrelationFilter())
     handler.setFormatter(ColoredFormatter())
 

@@ -82,7 +82,7 @@ class ResolveSelectedToolIdsAclTests(unittest.IsolatedAsyncioTestCase):
         user = cast(User, SimpleNamespace(id="user-1", role="user"))
 
         with (
-            mock.patch("ragtime.indexer.routes.Prisma", return_value=fake_db),
+            mock.patch("ragtime.indexer.routes.get_db", mock.AsyncMock(return_value=fake_db)),
             mock.patch(
                 "ragtime.indexer.routes.repository.list_healthy_enabled_tool_ids",
                 mock.AsyncMock(return_value=["tool-1", "tool-2"]),
@@ -139,7 +139,7 @@ class ResolveSelectedToolIdsAclTests(unittest.IsolatedAsyncioTestCase):
         user = cast(User, SimpleNamespace(id="admin-1", role="admin"))
 
         with (
-            mock.patch("ragtime.indexer.routes.Prisma", return_value=fake_db),
+            mock.patch("ragtime.indexer.routes.get_db", mock.AsyncMock(return_value=fake_db)),
             mock.patch(
                 "ragtime.indexer.routes.repository.list_healthy_enabled_tool_ids",
                 mock.AsyncMock(return_value=["tool-1", "tool-2", "tool-3"]),
@@ -211,7 +211,7 @@ class ResolveSelectedToolIdsAclTests(unittest.IsolatedAsyncioTestCase):
         user = cast(User, SimpleNamespace(id="admin-1", role="admin"))
 
         with (
-            mock.patch("ragtime.indexer.routes.Prisma", return_value=fake_db),
+            mock.patch("ragtime.indexer.routes.get_db", mock.AsyncMock(return_value=fake_db)),
             mock.patch(
                 "ragtime.indexer.routes.repository.list_healthy_enabled_tool_ids",
                 mock.AsyncMock(return_value=["tool-1", "tool-2"]),

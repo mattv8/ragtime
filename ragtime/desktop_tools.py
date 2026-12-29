@@ -1,0 +1,298 @@
+"""Construct tools from explicit per-conversation grants, with live checks at invocation."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import secrets
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+from langchain_core.tools import StructuredTool
+from pydantic import BaseModel, ConfigDict, Field
+
+from ragtime.desktop_connections import Connections
+from ragtime.desktop_folder_grants import GrantIdentityError
+from ragtime.desktop_folders import DesktopFolders
+
+_DESCRIPTIONS = {
+    "postgres": "Read a PostgreSQL table. Arguments: fields (column names), limit (1-100), optional match (column) and value.",
+    "mysql": "Read a MySQL table. Arguments: fields (column names), limit (1-100), optional match (column) and value.",
+    "mssql": "Read a SQL Server table. Arguments: fields (column names), limit (1-100), optional match (column) and value.",
+    "http": "Read the configured HTTPS resource. Pass empty arguments.",
+    "ssh": "Read remote machine information. Argument command: hostname, uptime, or df -h.",
+    "odoo": "Read Odoo records. Arguments: model, fields (column names), query (display name substring), limit (1-25).",
+}
+
+
+class _Closed(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class FolderQuery(_Closed):
+    query: str = Field(min_length=1, max_length=512, description="Plain-text search of the granted local folder")
+
+
+class ReadArguments(_Closed):
+    arguments: dict = Field(default_factory=dict, description="Read parameters for this selected connection only")
+
+
+class EngineeringRead(ReadArguments):
+    operation: str = Field(description="Read operation on the selected part or signed-in vault")
+
+
+class ToolChoice(_Closed):
+    ids: list[str] = Field(max_length=20)
+
+
+class DesktopTools:
+    def __init__(self, owner: str, folders: DesktopFolders, connections: Connections, profile_root: Path | None = None) -> None:
+        self.owner = owner
+        self.folders = folders
+        self.connections = connections
+        self.engineering: Any = None
+        self.company: Any = None
+        self.document: str | None = None
+        self.vault: tuple[str, str] | None = None
+        self.vault_user: str | None = None
+        self._selected: dict[str, frozenset[str]] = {}
+        self._revision = 0
+        self._chat_revisions: dict[str, int] = {}
+        self._session = secrets.token_hex(16)
+        self._scope_file = profile_root / "chat-scopes.json" if profile_root else None
+        self._scopes: dict[str, str] = json.loads(self._scope_file.read_bytes()) if self._scope_file and self._scope_file.is_file() else {}
+
+    def _scope(self, kind: str) -> str | None:
+        identity = self.vault if kind == "pdm" else getattr(self.company, "identity", None)
+        if not identity:
+            return None
+        return kind + ":" + hashlib.sha256(json.dumps([self.owner, identity]).encode()).hexdigest()
+
+    def can_open(self, conversation_id: str) -> bool:
+        expected = self._scopes.get(conversation_id)
+        if expected is None:
+            return True
+        return expected in {self._scope("pdm"), self._scope("company")}
+
+    def locked_chats(self) -> list[str]:
+        allowed = {self._scope("pdm"), self._scope("company")}
+        return [chat for chat, scope in self._scopes.items() if scope not in allowed]
+
+    async def verify_history(self, conversation_id: str) -> bool:
+        if not self.can_open(conversation_id):
+            return False
+        if self._scopes.get(conversation_id, "").startswith("pdm:") and self.engineering:
+            result = await self.engineering_read("pdm.status", {})
+            return bool(result.get("ok")) and self.can_open(conversation_id)
+        return True
+
+    def remove_choice(self, item: str) -> None:
+        for chat, choices in self._selected.items():
+            if item in choices:
+                self._selected[chat] = choices - {item}
+                self._chat_revisions[chat] += 1
+
+    def _bind_scope(self, conversation_id: str, family: str) -> None:
+        scope = self._scope(family)
+        if scope is None or self._scopes.get(conversation_id, scope) != scope:
+            raise ValueError("Use a separate chat for this account")
+        updated = self._scopes | {conversation_id: scope}
+        if self._scope_file:
+            with tempfile.NamedTemporaryFile(dir=self._scope_file.parent, delete=False) as temporary:
+                temporary.write(json.dumps(updated).encode())
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary.name, self._scope_file)
+        self._scopes = updated
+
+    def queue_stamp(self, conversation_id: str) -> str:
+        snapshot = [
+            self._session,
+            self._revision,
+            conversation_id,
+            self._chat_revisions.get(conversation_id, 0),
+            sorted(self._selected.get(conversation_id, ())),
+            self.vault,
+            self.document,
+            self._scope("company"),
+        ]
+        return hashlib.sha256(json.dumps(snapshot).encode()).hexdigest()
+
+    def can_dispatch(self, conversation_id: str, stamp: object) -> bool:
+        return self.can_open(conversation_id) and isinstance(stamp, str) and secrets.compare_digest(stamp, self.queue_stamp(conversation_id))
+
+    def clear(self) -> None:
+        self._revision += 1
+        self._chat_revisions.clear()
+        self._selected.clear()
+
+    async def choices(self) -> dict[str, str]:
+        options = {f"folder:{folder['id']}": f"Folder: {folder['label']}" for folder in await self.folders.list_folders()}
+        options.update({f"connection:{row['id']}": row["name"] for row in self.connections.list()})
+        if self.document:
+            options["cad:part"] = f"SolidWorks: {self.document}"
+        if self.vault:
+            options["pdm:vault"] = f"PDM: {self.vault[0]}"
+        if self.company:
+            options.update(self.company.choices())
+        return options
+
+    async def select(self, conversation_id: str, ids: list[str]) -> None:
+        stamp = self.queue_stamp(conversation_id)
+        if not conversation_id or not set(ids).issubset(await self.choices()) or not self.can_dispatch(conversation_id, stamp):
+            raise ValueError("Unavailable desktop tool")
+        if any(item.startswith("company:") for item in ids) and any(not item.startswith("company:") for item in ids):
+            raise ValueError("Use company and local tools separately")
+        if "pdm:vault" in ids:
+            self._bind_scope(conversation_id, "pdm")
+        if any(item.startswith("company:") for item in ids):
+            self._bind_scope(conversation_id, "company")
+        elif ids and self._scopes.get(conversation_id, "").startswith("company:"):
+            raise ValueError("Use a separate chat for local tools")
+        self._selected[conversation_id] = frozenset(ids)
+        self._chat_revisions[conversation_id] = self._chat_revisions.get(conversation_id, 0) + 1
+
+    def revoke_vault(self) -> None:
+        self.clear()
+        self.vault = None
+        self.vault_user = None
+        self.engineering.revoke_vault()
+
+    def revoke_document(self) -> None:
+        self.clear()
+        self.document = None
+        self.engineering.revoke_document()
+
+    async def engineering_read(self, operation: str, arguments: dict) -> dict:
+        revision = self._revision
+        try:
+            result = await self.engineering.execute(operation, arguments)
+        except asyncio.CancelledError:
+            if operation.startswith("pdm.") and revision == self._revision:
+                self.revoke_vault()
+            raise
+        if revision != self._revision:
+            return {"ok": False, "error": {"code": "selection_changed", "message": "The active selection changed."}}
+        code = result.get("error", {}).get("code")
+        if operation.startswith("pdm.") and self.vault:
+            if result.get("ok") and operation == "pdm.status":
+                views = result["result"]["vaults"]
+                if not any((view["vault"], view["identity"]) == self.vault for view in views):
+                    self.revoke_vault()
+            elif code and code not in {"host_busy", "invalid_arguments", "result_too_large"}:
+                self.revoke_vault()
+        elif code in {"selection_changed", "selection_required", "host_unavailable", "protocol_error"}:
+            self.revoke_document()
+        return result
+
+    async def for_chat(self, owner: str, conversation_id: str, expected: str | None = None) -> list[StructuredTool]:
+        if owner != self.owner or not conversation_id:
+            return []
+        stamp = expected if expected is not None else self.queue_stamp(conversation_id)
+        if not self.can_dispatch(conversation_id, stamp):
+            return []
+        selected = self._selected.get(conversation_id)
+        if not selected:
+            return []
+        options = await self.choices()
+        if not self.can_dispatch(conversation_id, stamp):
+            return []
+        return [self._tool(conversation_id, item, options[item]) for item in sorted(selected) if item in options]
+
+    def _tool(self, conversation_id: str, item: str, label: str) -> StructuredTool:
+        family, identifier = item.split(":", 1)
+        grant = self.queue_stamp(conversation_id)
+        schema: type[BaseModel] = ReadArguments
+        description = label
+        if family == "folder":
+            schema = FolderQuery
+            description += ". Search local documents. Cite the relative path with relevant excerpts."
+        elif family == "connection":
+            row = next(row for row in self.connections.list() if row["id"] == identifier)
+            description += ". " + _DESCRIPTIONS[row["kind"]]
+        elif family in {"cad", "pdm"}:
+            schema = EngineeringRead
+            description += (
+                ". Use documents.list, model.summary, model.preview, or model.export (arguments.format: step, stl, 3mf, glb)."
+                if family == "cad"
+                else ". Use pdm.search (query) or pdm.lookup and pdm.references (document_id and folder_id)."
+            )
+        elif family == "company":
+            description += ". " + self.company.description(identifier)
+
+        async def read(**kwargs: Any) -> str:
+            try:
+                if item not in await self.choices() or not self.can_dispatch(conversation_id, grant) or item not in self._selected.get(conversation_id, ()):
+                    return "Access was revoked."
+                arguments = kwargs.get("arguments", {})
+                result: list[dict] | dict
+                folder_revision = None
+                if family == "folder":
+                    folder_revision = self.folders.revision(identifier)
+                    try:
+                        await asyncio.to_thread(self.folders.grants.require_current, identifier)
+                    except GrantIdentityError:
+                        return "Select this folder again in Ragtime to keep using its index."
+                    result = await self.folders.search(kwargs["query"], identifier, 5)
+                elif family == "connection":
+                    result = await self.connections.read(identifier, arguments)
+                elif family == "company":
+                    result = await self.company.read(identifier, arguments)
+                elif family in {"cad", "pdm"}:
+                    operation = kwargs.get("operation", "")
+                    allowed = (
+                        {"documents.list", "model.summary", "model.preview", "model.export"}
+                        if family == "cad"
+                        else {"pdm.search", "pdm.lookup", "pdm.references"}
+                    )
+                    if operation not in allowed:
+                        return "This operation is unavailable."
+                    result = await self.engineering_read(operation, arguments)
+                else:
+                    return "Unknown desktop tool."
+                if item not in await self.choices() or not self.can_dispatch(conversation_id, grant) or item not in self._selected.get(conversation_id, ()):
+                    return "Access was revoked."
+                if family == "folder" and self.folders.revision(identifier) != folder_revision:
+                    return "This folder changed while Ragtime was reading it. Try again."
+                return json.dumps(result, default=str, ensure_ascii=False)[:32_768]
+            except Exception:
+                return "This read failed. Check access in Tools."
+
+        suffix = hashlib.sha256(item.encode()).hexdigest()[:16]
+        return StructuredTool.from_function(name=f"desktop_{family}_{suffix}", description=description, coroutine=read, args_schema=schema)
+
+
+router = APIRouter(prefix="/desktop/tools")
+
+
+async def _session(request: Request, conversation_id: str) -> DesktopTools:
+    from ragtime.indexer.repository import repository  # inline-import: keep
+
+    tools: DesktopTools = request.app.state.desktop_tools
+    if not tools.can_open(conversation_id):
+        raise HTTPException(403, "This chat requires its original account")
+    conversation = await repository.get_conversation(conversation_id)
+    if not conversation or conversation.user_id != tools.owner or conversation.workspace_id or conversation.parent_conversation_id:
+        raise HTTPException(404, "Unknown local chat")
+    return tools
+
+
+@router.get("/{conversation_id}")
+async def chat_tools(request: Request, conversation_id: str) -> dict:
+    tools = await _session(request, conversation_id)
+    options = await tools.choices()
+    return {"options": options, "selected": sorted(tools._selected.get(conversation_id, frozenset()).intersection(options))}
+
+
+@router.put("/{conversation_id}")
+async def select_chat_tools(request: Request, conversation_id: str, choice: ToolChoice) -> dict:
+    tools = await _session(request, conversation_id)
+    try:
+        await tools.select(conversation_id, choice.ids)
+    except ValueError as exc:
+        raise HTTPException(422, "Choose active local or company tools, separately.") from exc
+    return await chat_tools(request, conversation_id)

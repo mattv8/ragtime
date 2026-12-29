@@ -16,7 +16,6 @@ from typing import Any, Iterator
 from uuid import UUID, uuid4
 
 from langchain_core.messages import BaseMessage
-from prisma import Json
 
 from ragtime.content_protection.models import ContentProtectionConfig, ContentProtectionError, ProtectionContext
 from ragtime.content_protection.policy import resolve_required
@@ -26,6 +25,7 @@ from ragtime.core import app_settings, database
 from ragtime.core.logging import get_logger
 from ragtime.core.model_providers import normalize_provider_name, resolve_provider_api_key, resolve_provider_base_url
 from ragtime.core.performance import timed_operation
+from ragtime.desktop_db_types import Json
 
 _MAX_BYTES = 1024 * 1024
 _TURN_BUDGET = 30.0

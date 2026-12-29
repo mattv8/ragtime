@@ -1,0 +1,317 @@
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock, patch
+
+
+class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
+    async def _folder_result_after_change(self, *, remove: bool) -> str:
+        from ragtime.desktop_folders import DesktopFolders
+        from ragtime.desktop_tools import DesktopTools
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "notes"
+            source.mkdir()
+            with patch("ragtime.desktop_folders.FolderStore"):
+                folders = DesktopFolders(root / "profile", root, "unused")
+            grant_id = folders.grants.grant(source)
+            tools = DesktopTools("owner", folders, cast(Any, SimpleNamespace(list=lambda: [])))
+            await tools.select("chat", [f"folder:{grant_id}"])
+            tool = (await tools.for_chat("owner", "chat"))[0]
+            entered, release = asyncio.Event(), asyncio.Event()
+            real_choices = tools.choices
+            count = 0
+
+            async def choices() -> dict[str, str]:
+                nonlocal count
+                count += 1
+                result = await real_choices()
+                if count == 2:
+                    entered.set()
+                    await release.wait()
+                return result
+
+            with patch.object(tools, "choices", choices), patch.object(folders, "search", new_callable=AsyncMock, return_value=[{"content": "old text"}]):
+                read = asyncio.create_task(tool.ainvoke({"query": "old"}))
+                await asyncio.wait_for(entered.wait(), 5)
+                if remove:
+                    await folders.remove(grant_id)
+                else:
+                    folders.grants._selected.clear()
+                    await folders.grant(source)
+                release.set()
+                return await read
+
+    async def test_folder_tool_discards_search_after_renewal(self) -> None:
+        self.assertEqual(await self._folder_result_after_change(remove=False), "This folder changed while Ragtime was reading it. Try again.")
+
+    async def test_folder_tool_discards_search_after_removal(self) -> None:
+        self.assertEqual(await self._folder_result_after_change(remove=True), "This folder changed while Ragtime was reading it. Try again.")
+
+    async def test_folder_tool_drops_result_after_renewal_or_removal(self) -> None:
+        from ragtime.desktop_folders import DesktopFolders
+        from ragtime.desktop_tools import DesktopTools
+
+        for action in ("renewal", "removal"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                folder = root / "notes"
+                folder.mkdir()
+                folders = DesktopFolders(root / "profile", root, "unused")
+                grant_id = folders.grants.grant(folder)
+                tools = DesktopTools("owner", folders, cast(Any, SimpleNamespace(list=lambda: [])))
+                await tools.select("chat", [f"folder:{grant_id}"])
+                selected = await tools.for_chat("owner", "chat")
+                choices = tools.choices
+                entered, resume = asyncio.Event(), asyncio.Event()
+                calls = 0
+
+                async def paused_choices() -> dict[str, str]:
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        entered.set()
+                        await resume.wait()
+                    return await choices()
+
+                with (
+                    patch.object(tools, "choices", paused_choices),
+                    patch.object(folders, "search", new_callable=AsyncMock, return_value=[{"content": "old secret"}]),
+                    patch.object(folders.store, "remove"),
+                ):
+                    read = asyncio.create_task(selected[0].ainvoke({"query": "old"}))
+                    await asyncio.wait_for(entered.wait(), 5)
+                    if action == "renewal":
+                        folders.grants._selected.clear()
+                        await folders.grant(folder)
+                    else:
+                        await folders.remove(grant_id)
+                    resume.set()
+                    self.assertNotIn("old secret", await read)
+
+    async def test_folder_tool_asks_to_reselect_unproven_folder(self) -> None:
+        from ragtime.desktop_folder_grants import GrantIdentityError
+        from ragtime.desktop_tools import DesktopTools
+
+        def refuse(_id: str) -> None:
+            raise GrantIdentityError("changed")
+
+        folders = SimpleNamespace(
+            list_folders=AsyncMock(return_value=[{"id": "folder-A", "label": "Parts"}]),
+            revision=lambda _id: 0,
+            grants=SimpleNamespace(require_current=refuse),
+            search=AsyncMock(),
+        )
+        tools = DesktopTools("owner", cast(Any, folders), cast(Any, SimpleNamespace(list=lambda: [])))
+        await tools.select("chat", ["folder:folder-A"])
+        selected = await tools.for_chat("owner", "chat")
+        self.assertEqual(await selected[0].ainvoke({"query": "part"}), "Select this folder again in Ragtime to keep using its index.")
+        folders.search.assert_not_awaited()
+
+    async def test_locked_chats_are_excluded_before_page_limit_and_count(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+        from ragtime.indexer import routes
+
+        tools = DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))), cast(Any, SimpleNamespace(list=lambda: [])))
+        tools.vault = ("Design", "id")
+        await tools.select("locked", ["pdm:vault"])
+        tools.vault = None
+        user = SimpleNamespace(id="owner", role="user")
+        rows = [SimpleNamespace(id="locked"), SimpleNamespace(id="visible")]
+
+        async def visible(**options: Any) -> list:
+            return [row for row in rows if row.id not in options.get("excluded_ids", [])][: options.get("limit")]
+
+        async def count(**options: Any) -> int:
+            return len(await visible(**options))
+
+        with (
+            patch.object(routes, "desktop_launch", return_value=object()),
+            patch.object(routes.rag, "desktop_tools", tools, create=True),
+            patch.object(routes, "_authorize_conversation_release", new=AsyncMock()),
+            patch.object(routes.repository, "list_conversation_summaries", side_effect=visible),
+            patch.object(routes.repository, "count_conversations", side_effect=count),
+        ):
+            page = await routes.list_conversation_summaries(user=cast(Any, user), limit=1)
+            self.assertEqual([row.id for row in page], ["visible"])
+            self.assertEqual((await routes.count_conversations(user=cast(Any, user))).count, 1)
+
+    async def test_another_chat_cannot_invalidate_an_unrelated_running_read(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        folders = SimpleNamespace(list_folders=AsyncMock(return_value=[{"id": "a", "label": "one"}]))
+        tools = DesktopTools("owner", cast(Any, folders), cast(Any, SimpleNamespace(list=lambda: [])))
+        await tools.select("A", ["folder:a"])
+        stamp = tools.queue_stamp("A")
+        await tools.select("B", ["folder:a"])
+        self.assertTrue(tools.can_dispatch("A", stamp))
+
+    async def test_scoped_history_requires_the_same_confirmed_vault_identity_after_restart(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from ragtime.desktop_tools import DesktopTools
+
+        with tempfile.TemporaryDirectory() as directory:
+            folders = cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[])))
+            connections = cast(Any, SimpleNamespace(list=lambda: []))
+            tools = DesktopTools("owner", folders, connections, Path(directory))
+            tools.vault = ("Design", "identity-one")
+            await tools.select("chat", ["pdm:vault"])
+            restarted = DesktopTools("owner", folders, connections, Path(directory))
+            self.assertFalse(restarted.can_open("chat"))
+            restarted.vault = ("Design", "identity-two")
+            self.assertFalse(restarted.can_open("chat"))
+            restarted.vault = ("Design", "identity-one")
+            self.assertTrue(restarted.can_open("chat"))
+            self.assertTrue(restarted.can_open("ordinary"))
+
+    async def test_revocation_during_final_catalog_check_withholds_completed_export(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        folders = SimpleNamespace(list_folders=AsyncMock(return_value=[]))
+        tools = DesktopTools("owner", cast(Any, folders), cast(Any, SimpleNamespace(list=lambda: [])))
+        tools.document = "A.sldprt"
+        tools.engineering = SimpleNamespace(execute=AsyncMock(return_value={"ok": True, "result": {"name": "private result"}}))
+        await tools.select("chat", ["cad:part"])
+        (selected,) = await tools.for_chat("owner", "chat")
+        remaining = 2
+
+        async def revoke_while_listing() -> list:
+            nonlocal remaining
+            remaining -= 1
+            if not remaining:
+                tools.clear()
+            return []
+
+        folders.list_folders.side_effect = revoke_while_listing
+        output = await selected.ainvoke({"operation": "model.summary"})
+        self.assertNotIn("private result", output)
+        self.assertEqual(remaining, 0)
+
+    async def test_identity_change_during_catalog_read_cannot_publish_old_tools(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        folders = SimpleNamespace(list_folders=AsyncMock(return_value=[]))
+        tools = DesktopTools("owner", cast(Any, folders), cast(Any, SimpleNamespace(list=lambda: [])))
+        tools.vault = ("one", "first")
+        await tools.select("chat", ["pdm:vault"])
+        snapshot = tools.queue_stamp("chat")
+
+        async def change_identity() -> list:
+            tools.clear()
+            tools.vault = ("two", "second")
+            return []
+
+        folders.list_folders.side_effect = change_identity
+        self.assertEqual(await tools.for_chat("owner", "chat", snapshot), [])
+
+    async def test_signed_out_vault_invalidates_chat_and_pending_but_busy_does_not(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        tools = DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))), cast(Any, SimpleNamespace(list=lambda: [])))
+        tools.vault = ("one", "first")
+        tools.engineering = SimpleNamespace(
+            execute=AsyncMock(
+                side_effect=[
+                    {"ok": False, "error": {"code": "host_busy"}},
+                    {"ok": False, "error": {"code": "pdm_signed_out"}},
+                ]
+            ),
+            revoke_vault=lambda: None,
+        )
+        await tools.select("chat", ["pdm:vault"])
+        stamp = tools.queue_stamp("chat")
+        (tool,) = await tools.for_chat("owner", "chat")
+        await tool.ainvoke({"operation": "pdm.search", "arguments": {"query": "fixture"}})
+        self.assertTrue(tools.can_dispatch("chat", stamp))
+        await tool.ainvoke({"operation": "pdm.search", "arguments": {"query": "fixture"}})
+        self.assertFalse(tools.can_dispatch("chat", stamp))
+        self.assertIsNone(tools.vault)
+
+    async def test_recheck_after_claim_rejects_a_switched_grant_even_when_model_matches(self) -> None:
+        from fastapi import HTTPException
+
+        from ragtime.indexer import routes
+
+        conversation = SimpleNamespace(model="same")
+        admission = SimpleNamespace(conversation=conversation, desktop_grant="expired", resolved_model="same")
+        tools = SimpleNamespace(can_dispatch=lambda _id, stamp: stamp == "new")
+        with (
+            patch.object(routes, "desktop_launch", return_value=object()),
+            patch.object(routes.rag, "desktop_tools", tools),
+            patch.object(routes, "_create_background_chat_task_after_user_message", AsyncMock()) as start,
+            self.assertRaises(HTTPException) as denied,
+        ):
+            await routes._start_claimed_queue_task("chat", SimpleNamespace(message="test"), "task", cast(Any, admission), cast(Any, conversation))
+        self.assertEqual(denied.exception.status_code, 409)
+        start.assert_not_awaited()
+
+    async def test_queued_turn_cannot_use_a_new_selection_or_a_new_session(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        def session() -> DesktopTools:
+            return DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))), cast(Any, SimpleNamespace(list=lambda: [])))
+
+        tools = session()
+        tools.vault = ("one", "first")
+        await tools.select("chat", ["pdm:vault"])
+        snapshot = tools.queue_stamp("chat")
+        self.assertTrue(tools.can_dispatch("chat", snapshot))
+        tools.vault = ("two", "second")
+        with self.assertRaises(ValueError):
+            await tools.select("chat", ["pdm:vault"])
+        self.assertFalse(tools.can_dispatch("chat", snapshot))
+        self.assertFalse(session().can_dispatch("chat", snapshot))
+
+    async def test_switching_vault_invalidates_already_constructed_chat_tool(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        tools = DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))), cast(Any, SimpleNamespace(list=lambda: [])))
+        tools.engineering = SimpleNamespace(execute=AsyncMock(return_value={"ok": True, "result": {"name": "other account"}}))
+        tools.vault = ("vault", "first")
+        await tools.select("chat", ["pdm:vault"])
+        (stale,) = await tools.for_chat("owner", "chat")
+        tools.vault = ("vault", "second")
+        tools.clear()
+        await tools.select("other-chat", ["pdm:vault"])
+        self.assertNotIn("other account", await stale.ainvoke({"operation": "pdm.search", "arguments": {"query": "fixture"}}))
+        tools.engineering.execute.assert_not_awaited()
+
+    async def test_available_only_after_explicit_chat_grant_and_checked_again_at_dispatch(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        folders = SimpleNamespace(
+            list_folders=AsyncMock(return_value=[{"id": "folder-A", "label": "Parts"}]),
+            revision=lambda _id: 0,
+            search=AsyncMock(return_value=[{"path": "part.txt", "content": "fixture part"}]),
+            grants=SimpleNamespace(require_current=lambda _id: None),
+        )
+        tools = DesktopTools("owner", cast(Any, folders), cast(Any, SimpleNamespace(list=lambda: [])))
+        self.assertEqual(await tools.for_chat("owner", "chat-1"), [])
+        await tools.select("chat-1", ["folder:folder-A"])
+        self.assertEqual(await tools.for_chat("other", "chat-1"), [])
+        self.assertEqual(await tools.for_chat("owner", "chat-2"), [])
+        selected = await tools.for_chat("owner", "chat-1")
+        self.assertEqual(len(selected), 1)
+        self.assertIn("fixture part", await selected[0].ainvoke({"query": "fixture"}))
+        await tools.select("chat-1", [])
+        self.assertNotIn("fixture part", await selected[0].ainvoke({"query": "fixture"}))
+        with self.assertRaises(ValueError):
+            await tools.select("chat-1", ["unknown:stale"])
+
+    async def test_read_wrapper_rejects_selection_actions_and_stale_connection_ids(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        configs = [{"id": "id1", "name": "Fixture", "kind": "http"}]
+        network = SimpleNamespace(list=lambda: configs, read=AsyncMock(return_value={"content": "fixture"}))
+        tools = DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))), cast(Any, network))
+        await tools.select("chat-1", ["connection:id1"])
+        (selected,) = await tools.for_chat("owner", "chat-1")
+        configs.clear()
+        self.assertNotIn("fixture", await selected.ainvoke({"arguments": {}}))
+        network.read.assert_not_awaited()

@@ -1,0 +1,16 @@
+<Project>
+  <!-- Desktop compiles against the same APIs as the server but uses the licensed installation at runtime. -->
+  <PropertyGroup Condition="'$(RagtimeDesktop)' == 'true'">
+    <DefineConstants>$(DefineConstants);RAGTIME_DESKTOP</DefineConstants>
+  </PropertyGroup>
+  <Target Name="ExcludeDesktopInteropCopies" AfterTargets="ResolveAssemblyReferences" Condition="'$(RagtimeDesktop)' == 'true'">
+    <ItemGroup>
+      <ReferenceCopyLocalPaths Remove="@(ReferenceCopyLocalPaths)" Condition="'%(ReferenceCopyLocalPaths.NuGetPackageId)' == 'Xarial.XCad.SolidWorks.Interops'" />
+    </ItemGroup>
+  </Target>
+  <Target Name="ExcludeDesktopInteropPublication" AfterTargets="ComputeResolvedFilesToPublishList" Condition="'$(RagtimeDesktop)' == 'true'">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.NuGetPackageId)' == 'Xarial.XCad.SolidWorks.Interops'" />
+    </ItemGroup>
+  </Target>
+</Project>

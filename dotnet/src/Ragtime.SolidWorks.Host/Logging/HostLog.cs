@@ -42,6 +42,9 @@ namespace Ragtime.SolidWorks.Host
             }
         }
 
+        /// <summary>Records one fixed reason code; the message returned to the user never contains it.</summary>
+        public static void ReportApiLoadFailure(string code) => ForCurrentUser().Write("solidworks_api_load_failed reason=" + code);
+
         /// <summary>Appends one timestamped line. Control characters in the message are escaped.</summary>
         public void Write(string message)
         {

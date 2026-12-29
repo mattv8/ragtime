@@ -23,3 +23,6 @@ docker/scripts/* text eol=lf
 
 # Keep Python files as LF for Docker compatibility
 *.py text eol=lf
+
+# Keep upstream license bytes intact because each filename is its SHA-256.
+desktop/packaging/license_texts/*.txt -text !eol

@@ -121,6 +121,39 @@ def test_get_model_uses_settings_and_does_not_guess_unknown_limits(monkeypatch: 
     assert result.max_output_tokens is None
 
 
+def test_live_llama_context_is_a_fallback_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fetch_live(*_args: object, **_kwargs: object) -> list[dict[str, object]]:
+        return [
+            {"id": "smollm2-360m-instruct", "meta": {"n_ctx": 8192, "n_ctx_train": 32768}},
+            {"id": "canonical", "context_length": 4096, "meta": {"n_ctx": 8192}},
+            {"id": "training-only", "meta": {"n_ctx_train": 32768}},
+            {"id": "catalog-only"},
+        ]
+
+    async def fetch_catalog(_provider: str) -> dict[str, object]:
+        return {"models": {"catalog-only": {"id": "catalog-only", "meta": {"n_ctx": 8192}}}}
+
+    monkeypatch.setattr(compatible, "_fetch_live_models", fetch_live)
+    monkeypatch.setattr(model_limits, "get_models_dev_provider_snapshot", fetch_catalog)
+    models = asyncio.run(compatible.list_models("https://one.test", catalog_provider="chosen"))
+    assert {model.id: (model.context_limit, model.context_limit_source) for model in models} == {
+        "smollm2-360m-instruct": (8192, "provider"),
+        "canonical": (4096, "provider"),
+        "training-only": (None, None),
+        "catalog-only": (None, None),
+    }
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, "8192"])
+def test_get_model_rejects_invalid_live_context(monkeypatch: pytest.MonkeyPatch, value: object) -> None:
+    async def fetch_live(*_args: object, **_kwargs: object) -> list[dict[str, object]]:
+        return [{"id": "opaque", "meta": {"n_ctx": value}}]
+
+    monkeypatch.setattr(compatible, "_fetch_live_models", fetch_live)
+    settings = SimpleNamespace(openai_compatible_base_url="https://one.test", openai_compatible_api_key="")
+    assert asyncio.run(compatible.get_model(settings, "opaque")).context_limit is None
+
+
 def test_rich_openrouter_metadata_and_explicit_non_chat_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fetch_live(*_args: object, **_kwargs: object) -> list[dict[str, object]]:
         return [

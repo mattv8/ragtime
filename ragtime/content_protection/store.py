@@ -6,13 +6,13 @@ import asyncio
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from prisma import Json
 from pydantic import BaseModel, ConfigDict, Field
 
 from ragtime.content_protection.conflicts import GroupPolicyConflictError, find_group_policy_conflicts, policy_conflict_detail
 from ragtime.content_protection.models import ContentProtectionConfig
 from ragtime.core.database import get_db
 from ragtime.core.logging import get_logger
+from ragtime.desktop_db_types import Json
 
 logger = get_logger(__name__)
 
