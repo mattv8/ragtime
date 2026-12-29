@@ -28,7 +28,7 @@ import types
 import uuid
 import zipfile
 from collections import defaultdict
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -282,6 +282,7 @@ from ragtime.indexer.export_service import (
     table_source,
     verify_token,
 )
+from ragtime.indexer.faiss_refresh import FolderBusyError, reserve_folder_names
 from ragtime.indexer.faiss_serialization import FaissSerializationError, safe_load_faiss
 from ragtime.indexer.file_utils import get_directory_size_bytes
 from ragtime.indexer.filesystem_service import filesystem_indexer
@@ -415,7 +416,7 @@ from ragtime.indexer.tool_health import tool_health_monitor
 from ragtime.indexer.tool_runtime_fields import with_runtime_fields
 from ragtime.indexer.tool_selection import intersect_tool_ids, require_valid_tool_selection_mode, resolve_effective_tool_ids
 from ragtime.indexer.utils import safe_tool_name
-from ragtime.indexer.vector_backends import FAISS_INDEX_BASE_PATH
+from ragtime.indexer.vector_backends import FAISS_INDEX_BASE_PATH, get_faiss_backend
 from ragtime.indexer.vector_utils import count_faiss_docstore_stats, ensure_pgvector_extension
 from ragtime.indexer.visualization_retry import (
     VisualizationRetryContext,
@@ -3099,6 +3100,15 @@ async def get_tool_config(tool_id: str, _user: User = Depends(require_admin)):
     return with_runtime_fields(config)
 
 
+@contextlib.contextmanager
+def _reserve_faiss_folders(*names: str | None) -> Iterator[None]:
+    try:
+        with reserve_folder_names(*names):
+            yield
+    except FolderBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.put("/tools/{tool_id}", response_model=ToolConfig, tags=["Tools"])
 async def update_tool_config(tool_id: str, request: UpdateToolConfigRequest, _user: User = Depends(require_admin)):
     """Update an existing tool configuration. Admin only.
@@ -3209,52 +3219,46 @@ async def update_tool_config(tool_id: str, request: UpdateToolConfigRequest, _us
             # For filesystem_indexer with FAISS, get the old index name before rename
             old_index_name = None
             new_index_name = None
-            is_faiss = False
-            if original_config.tool_type == ToolType.FILESYSTEM_INDEXER:
-                old_index_name = (original_config.connection_config or {}).get("index_name")
-                vector_store = (original_config.connection_config or {}).get("vector_store_type", "pgvector")
-                is_faiss = vector_store == "faiss"
+            connection_config = original_config.connection_config or {}
+            if original_config.tool_type == ToolType.FILESYSTEM_INDEXER and connection_config.get("vector_store_type") == VectorStoreType.FAISS:
+                old_index_name = connection_config.get("index_name")
                 new_index_name = safe_tool_name(new_name)
 
+            with _reserve_faiss_folders(old_index_name, new_index_name):
                 # Check for name conflicts with existing indexes
-                if is_faiss and new_index_name != old_index_name:
-                    from ragtime.indexer.vector_backends import FAISS_INDEX_BASE_PATH
-
-                    new_path = FAISS_INDEX_BASE_PATH / new_index_name
-                    if new_path.exists():
+                if new_index_name is not None and new_index_name != old_index_name:
+                    faiss_backend = get_faiss_backend()
+                    if faiss_backend._get_index_path(new_index_name).exists() or faiss_backend._artifact_root(new_index_name).exists():
                         raise HTTPException(
                             status_code=409,
                             detail=f"An index named '{new_index_name}' already exists",
                         )
 
-            # Use rename_tool_config for comprehensive name updates
-            config, update_counts = await repository.rename_tool_config(tool_id, new_name)
-            if config is None:
-                raise HTTPException(status_code=500, detail="Failed to rename tool configuration")
+                # Use rename_tool_config for comprehensive name updates
+                config, update_counts = await repository.rename_tool_config(tool_id, new_name)
+                if config is None:
+                    raise HTTPException(status_code=500, detail="Failed to rename tool configuration")
 
-            # For FAISS filesystem indexes, rename using the backend
-            if is_faiss and old_index_name and new_index_name:
-                if old_index_name != new_index_name:
-                    from ragtime.indexer.vector_backends import get_faiss_backend
-
-                    faiss_backend = get_faiss_backend()
-                    success = await faiss_backend.rename_index(old_index_name, new_index_name)
+                if old_index_name and new_index_name and old_index_name != new_index_name:
+                    success = await get_faiss_backend().rename_index(old_index_name, new_index_name)
                     if success:
                         # Also update RAG's index tracking
                         rag.rename_index(old_index_name, new_index_name)
                     else:
                         logger.warning(f"FAISS index rename failed: {old_index_name} -> {new_index_name}")
+                    if isinstance(updates.get("connection_config"), dict):
+                        updates["connection_config"]["index_name"] = new_index_name
 
-            # Log any embedding updates
-            total_updates = sum(update_counts.values())
-            if total_updates > 0:
-                logger.info(f"Tool rename updated {total_updates} embedding records: {update_counts}")
+                # Log any embedding updates
+                total_updates = sum(update_counts.values())
+                if total_updates > 0:
+                    logger.info(f"Tool rename updated {total_updates} embedding records: {update_counts}")
 
-            # Apply any remaining updates
-            if updates:
-                config = await repository.update_tool_config(tool_id, updates)
-                if config is None:
-                    raise HTTPException(status_code=404, detail="Tool configuration not found")
+                # Apply any remaining updates
+                if updates:
+                    config = await repository.update_tool_config(tool_id, updates)
+                    if config is None:
+                        raise HTTPException(status_code=404, detail="Tool configuration not found")
         else:
             # Name unchanged, just apply other updates
             config = await repository.update_tool_config(tool_id, updates)
@@ -3356,19 +3360,7 @@ async def delete_tool_config(
         docker_network = tool.connection_config.get("docker_network")
 
     # Cleanup embeddings BEFORE deleting tool config (while we still have the config)
-    if tool.tool_type == "filesystem_indexer":
-        try:
-            # Get index name and vector store type from connection config
-            index_name = tool.connection_config.get("index_name") if tool.connection_config else None
-            vector_store_type_str = tool.connection_config.get("vector_store_type") if tool.connection_config else None
-            vector_store_type = VectorStoreType(vector_store_type_str) if vector_store_type_str else None
-            if index_name:
-                deleted = await filesystem_indexer.delete_index(index_name, vector_store_type=vector_store_type)
-                logger.info(f"Cleaned up {deleted} filesystem embeddings for tool {tool_id}")
-        except Exception as e:
-            logger.warning(f"Failed to cleanup filesystem embeddings for tool {tool_id}: {e}")
-
-    elif tool.tool_type in SCHEMA_INDEXER_CAPABLE_TYPES:
+    if tool.tool_type in SCHEMA_INDEXER_CAPABLE_TYPES:
         try:
             success, msg = await schema_indexer.delete_index(tool_id, tool_name)
             if success:
@@ -3384,19 +3376,33 @@ async def delete_tool_config(
         except Exception as e:
             logger.warning(f"Failed to cleanup PDM embeddings for tool {tool_id}: {e}")
 
-    # Delete the tool (cascade deletes jobs)
-    success = await repository.delete_tool_config(tool_id)
-    if not success:
-        if cleanup is not None:
-            raise HTTPException(status_code=404, detail={"message": "Tool configuration not found", "cleanup": cleanup.as_dict()})
-        raise HTTPException(status_code=404, detail="Tool configuration not found")
+    index_name = connection_config.get("index_name") if tool.tool_type == ToolType.FILESYSTEM_INDEXER else None
+    vector_store_type_str = connection_config.get("vector_store_type")
+    # An unspecified backend makes delete_index clean up both stores.
+    with _reserve_faiss_folders(index_name if not vector_store_type_str or vector_store_type_str == VectorStoreType.FAISS else None):
+        if index_name:
+            try:
+                vector_store_type = VectorStoreType(vector_store_type_str) if vector_store_type_str else None
+                deleted = await filesystem_indexer.delete_index(index_name, vector_store_type=vector_store_type)
+                logger.info(f"Cleaned up {deleted} filesystem embeddings for tool {tool_id}")
+            except FolderBusyError:
+                raise
+            except Exception as e:
+                logger.warning(f"Failed to cleanup filesystem embeddings for tool {tool_id}: {e}")
 
-    # Cleanup: unmount filesystem for filesystem indexer tools
-    if tool.tool_type == "filesystem_indexer":
-        try:
-            await filesystem_indexer.unmount_tool(tool_id)
-        except Exception as e:
-            logger.warning(f"Failed to unmount filesystem for tool {tool_id}: {e}")
+        # Delete the tool (cascade deletes jobs)
+        success = await repository.delete_tool_config(tool_id)
+        if not success:
+            if cleanup is not None:
+                raise HTTPException(status_code=404, detail={"message": "Tool configuration not found", "cleanup": cleanup.as_dict()})
+            raise HTTPException(status_code=404, detail="Tool configuration not found")
+
+        # Cleanup: unmount filesystem for filesystem indexer tools
+        if tool.tool_type == "filesystem_indexer":
+            try:
+                await filesystem_indexer.unmount_tool(tool_id)
+            except Exception as e:
+                logger.warning(f"Failed to unmount filesystem for tool {tool_id}: {e}")
 
     # Cleanup: disconnect from network if no other tools need it
     if docker_network:
@@ -7901,7 +7907,7 @@ async def cancel_filesystem_index_job(tool_id: str, job_id: str, _user: User = D
     # Request cancellation
     cancelled = await filesystem_indexer.cancel_job(job_id)
     if not cancelled:
-        raise HTTPException(status_code=400, detail="Job not found or already completed")
+        raise HTTPException(status_code=400, detail="Job not found or past the cancellation cutoff")
 
     return {"success": True, "message": "Cancellation requested"}
 
@@ -8020,7 +8026,8 @@ async def delete_filesystem_index(tool_id: str, _user: User = Depends(require_ad
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid filesystem configuration: {str(e)}") from e
 
-    deleted_count = await filesystem_indexer.delete_index(fs_config.index_name, vector_store_type=fs_config.vector_store_type)
+    with _reserve_faiss_folders(fs_config.index_name if fs_config.vector_store_type == VectorStoreType.FAISS else None):
+        deleted_count = await filesystem_indexer.delete_index(fs_config.index_name, vector_store_type=fs_config.vector_store_type)
     return {
         "success": True,
         "message": f"Deleted {deleted_count} embeddings from index '{fs_config.index_name}'",
