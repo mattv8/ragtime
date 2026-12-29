@@ -23,6 +23,7 @@ from ragtime.config.settings import settings
 from ragtime.core.faiss_concurrency import FaissSearchBusyError, faiss_search_coordinator
 from ragtime.core.logging import get_logger
 from ragtime.indexer.embedding_errors import EmbeddingOperationError
+from ragtime.indexer.faiss_refresh import embed_folder_query
 
 logger = get_logger(__name__)
 
@@ -273,6 +274,7 @@ async def _search_commits_semantic(
     k: int,
     *,
     query_embedding: Optional[List[float] | object] = None,
+    query_model: str | None = None,
 ) -> List[Dict[str, Any]]:
     """Search embedded git commit-history documents when the index has them."""
     if not index_name:
@@ -299,7 +301,7 @@ async def _search_commits_semantic(
             )
             if embeddings is None:
                 return []
-            query_embedding = await embeddings.aembed_query(query)
+            query_embedding, query_model = await embed_folder_query(query, app_settings, embeddings)
         if not isinstance(query_embedding, list):
             return []
         semantic_query_embedding = cast(List[float], query_embedding)
@@ -345,6 +347,7 @@ async def _search_commits_semantic(
                         query_embedding=semantic_query_embedding,
                         index_name=index_name,
                         max_results=search_limit,
+                        query_model=query_model,
                     )
                     raw_results.extend(faiss_results)
         except FaissSearchBusyError:
@@ -571,9 +574,10 @@ async def _search_commits(
     k: int,
     index_name: Optional[str] = None,
     query_embedding: Optional[List[float] | object] = None,
+    query_model: str | None = None,
 ) -> str:
     """Search commits using embedded history when available, with fuzzy git-log fallback."""
-    semantic_matches = await _search_commits_semantic(index_name, query, k, query_embedding=query_embedding)
+    semantic_matches = await _search_commits_semantic(index_name, query, k, query_embedding=query_embedding, query_model=query_model)
     fuzzy_error, fuzzy_matches = await _search_commits_fuzzy(repo_path, query, k)
     if fuzzy_error and not semantic_matches:
         return fuzzy_error
@@ -863,6 +867,7 @@ async def search_git_history(
     # Execute action on each repo
     all_results = []
     query_embedding: Optional[List[float] | object] = None
+    query_model = None
 
     if action == "search_commits":
         assert query is not None
@@ -877,7 +882,7 @@ async def search_git_history(
                 logger_override=logger,
             )
             if embeddings is not None:
-                query_embedding = await embeddings.aembed_query(query)
+                query_embedding, query_model = await embed_folder_query(query, app_settings, embeddings)
         except EmbeddingOperationError as exc:
             logger.warning("Git commit semantic search unavailable: %s", exc, exc_info=True)
             query_embedding = _SEMANTIC_DISABLED
@@ -887,7 +892,7 @@ async def search_git_history(
             result: str
             if action == "search_commits":
                 assert query is not None  # Validated above
-                result = await _search_commits(repo_path, query, k, index_name=repo_name, query_embedding=query_embedding)
+                result = await _search_commits(repo_path, query, k, index_name=repo_name, query_embedding=query_embedding, query_model=query_model)
             elif action == "get_commit":
                 assert commit_hash is not None  # Validated above
                 result = await _get_commit_details(repo_path, commit_hash)
