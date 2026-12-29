@@ -7387,7 +7387,10 @@ export function ToolWizard({
                 style={{ width: '100px' }}
               />
             </div>
-            <p className="field-help">Maximum time a command can run. Use 0 for no timeout.</p>
+            <p className="field-help">
+              Maximum time a command can run. Use 0 for no tool limit. Streaming MCP calls stop on
+              disconnect. JSON-only MCP calls also use the HTTP Request Timeout minus 10 seconds.
+            </p>
           </div>
         </div>
 
@@ -7539,7 +7542,10 @@ export function ToolWizard({
                 style={{ width: '100px' }}
               />
             </div>
-            <p className="field-help">Maximum time a tool call can run. Use 0 for no timeout.</p>
+            <p className="field-help">
+              Maximum time a tool call can run. Use 0 for no tool limit. Streaming MCP calls stop on
+              disconnect. JSON-only MCP calls also use the HTTP Request Timeout minus 10 seconds.
+            </p>
           </div>
         </div>
 

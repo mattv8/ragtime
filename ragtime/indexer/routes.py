@@ -37,6 +37,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, Literal, Optional, cast
 from urllib.parse import urlsplit
 
+import anyio
 import httpx
 import psycopg2  # type: ignore[import-untyped]
 from fastapi import (
@@ -122,7 +123,6 @@ from ragtime.core.generation_policy import GenerationSurface, generation_context
 from ragtime.core.git import GIT_AUTH_FAILURE_MESSAGE, GIT_REPOSITORY_ACCESS_FAILURE_MESSAGE
 from ragtime.core.git import check_repo_visibility as git_check_visibility
 from ragtime.core.git import fetch_branches as git_fetch_branches
-from ragtime.core.http_timeouts import get_http_proxy_safe_timeout_seconds
 from ragtime.core.logging import get_logger
 from ragtime.core.model_limits import (
     MODEL_FAMILY_PATTERNS,
@@ -225,6 +225,7 @@ from ragtime.core.ssh import (
 )
 from ragtime.core.tokenization import count_tokens
 from ragtime.core.tool_access import ensure_tool_access_policy, filter_tool_ids_by_access
+from ragtime.core.tool_timeouts import http_tool_call, resolve_http_tool_timeout
 from ragtime.core.type_coercion import coerce_int_metadata, coerce_positive_int_metadata
 from ragtime.core.usage_accounting import (
     _estimate_input_tokens,
@@ -16721,23 +16722,49 @@ RERUNNABLE_TOOL_TYPES = frozenset(
 )
 
 
-async def _invoke_retry_terminal_tool_with_http_timeout(tool: Any, tool_input: dict[str, Any]) -> str:
-    timeout_seconds = await get_http_proxy_safe_timeout_seconds()
+_REPLAY_KEEPALIVE_SECONDS = 15
+
+
+async def _invoke_retry_terminal_tool(tool: Any, tool_input: dict[str, Any], maximum: int) -> RetryTerminalToolResponse:
+    token = http_tool_call.set(True)
     try:
+        requested = tool_input.get("timeout")
+        if requested is not None and (type(requested) is not int or requested < 0):
+            return RetryTerminalToolResponse(success=False, error="Timeout must be a non-negative integer.")
+        timeout_seconds = resolve_http_tool_timeout(requested, maximum)
         output = await asyncio.wait_for(
-            tool.ainvoke(tool_input),
-            timeout=timeout_seconds,
+            tool.ainvoke({**tool_input, "timeout": timeout_seconds}),
+            timeout=timeout_seconds or None,
         )
-        return str(output)
+        return RetryTerminalToolResponse(success=True, output=str(output))
     except asyncio.TimeoutError:
-        timeout_label = max(1, int(timeout_seconds))
-        timeout_unit = "second" if timeout_label == 1 else "seconds"
-        return (
-            "Error: Replay query timed out after "
-            f"{timeout_label} {timeout_unit} before the tool finished. "
-            "The original query may still need optimization or a shorter timeout; "
-            "rerun it from chat if you need a long-running background attempt."
-        )
+        duration = f" after {timeout_seconds} seconds" if timeout_seconds else ""
+        return RetryTerminalToolResponse(success=True, output=f"Error: Replay query timed out{duration}.")
+    except Exception as exc:
+        logger.exception("Error replaying tool call")
+        return RetryTerminalToolResponse(success=False, error=str(exc))
+    finally:
+        http_tool_call.reset(token)
+
+
+def _terminal_replay_response(tool: Any, tool_input: dict[str, Any], maximum: int) -> StreamingResponse:
+    async def stream() -> AsyncIterator[bytes]:
+        task = asyncio.create_task(_invoke_retry_terminal_tool(tool, tool_input, maximum))
+        try:
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=_REPLAY_KEEPALIVE_SECONDS)
+                if not done:
+                    # Leading JSON whitespace keeps the browser's existing
+                    # response.json() contract and prevents a silent upstream.
+                    yield b"\n"
+            yield task.result().model_dump_json().encode()
+        finally:
+            if not task.done():
+                task.cancel()
+                with anyio.CancelScope(shield=True), contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    return StreamingResponse(stream(), media_type="application/json", headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"})
 
 
 @router.post("/conversations/{conversation_id}/retry-visualization")
@@ -17353,18 +17380,20 @@ async def retry_terminal_tool(
     if tool_config.tool_type not in RERUNNABLE_TOOL_TYPES:
         raise HTTPException(status_code=400, detail="Tool is not replayable")
 
+    token = http_tool_call.set(True)
     try:
         tool = await rag.build_primary_runtime_tool_from_config(tool_config.model_dump())
         if tool is None:
             raise HTTPException(status_code=500, detail="Failed to build tool")
 
-        output = await _invoke_retry_terminal_tool_with_http_timeout(tool, request.input)
-        return RetryTerminalToolResponse(success=True, output=output)
+        return _terminal_replay_response(tool, request.input, tool_config.timeout_max_seconds)
     except HTTPException:
         raise
     except Exception as e:
         logger.exception(f"Error replaying tool call: {e}")
         return RetryTerminalToolResponse(success=False, error=str(e))
+    finally:
+        http_tool_call.reset(token)
 
 
 # =============================================================================
