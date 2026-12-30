@@ -7450,6 +7450,87 @@ function pastePlainText(editor: HTMLElement, text: string) {
 }
 
 describe('ChatPanel resize and mobile sidebar integration', () => {
+  it('dismisses the compact drawer after selecting a conversation and preserves the wide sidebar', async () => {
+    let compact = true;
+    let mediaChange: (event: { matches: boolean }) => void = () => {};
+    window.matchMedia = vi.fn().mockImplementation(() => ({
+      matches: compact,
+      addEventListener: (_name: string, listener: typeof mediaChange) => {
+        mediaChange = listener;
+      },
+      removeEventListener: vi.fn(),
+    }));
+    const current = makeConversation('drawer-current', 'Current reply', {
+      title: 'Current conversation',
+      workspace_id: 'ws-1',
+      active_task_id: null,
+    });
+    const other = makeConversation('drawer-other', 'Other reply', {
+      title: 'Other conversation',
+      workspace_id: 'ws-1',
+      active_task_id: null,
+    });
+    apiMock.getConversation.mockResolvedValue(other);
+    renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        workspaceId="ws-1"
+        workspaceChatState={{
+          ...makeWorkspaceChatState(current),
+          conversations: [current, other],
+          active_task: null,
+        }}
+        workspaceAvailableTools={[]}
+        workspaceSelectedToolIds={[]}
+        desktop
+      />,
+    );
+    const toggle = await screen.findByRole('button', { name: 'Open chat sidebar' });
+    fireEvent.click(toggle);
+    fireEvent.click(await screen.findByText('Other conversation'));
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(document.getElementById('chat-workbench-sidebar')).toBeNull();
+    expect(document.activeElement).toBe(toggle);
+    compact = false;
+    act(() => mediaChange({ matches: false }));
+    expect(document.getElementById('chat-workbench-sidebar')).toBeTruthy();
+  });
+
+  it('dismisses the empty compact drawer when starting a conversation', async () => {
+    window.matchMedia = vi.fn().mockImplementation(() => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const current = makeConversation('empty-drawer-current', 'Existing reply', {
+      workspace_id: 'ws-1',
+      active_task_id: null,
+    });
+    apiMock.createConversation.mockResolvedValue(makeConversation('drawer-created', ''));
+    const panel = (empty: boolean) => (
+      <AvailableModelsProvider>
+        <ChatPanel
+          currentUser={currentUser}
+          workspaceId="ws-1"
+          workspaceChatState={{
+            ...makeWorkspaceChatState(current),
+            conversations: empty ? [] : [current],
+            active_task: null,
+          }}
+          workspaceAvailableTools={[]}
+          workspaceSelectedToolIds={[]}
+          desktop
+        />
+      </AvailableModelsProvider>
+    );
+    const view = render(panel(false));
+    const toggle = await screen.findByRole('button', { name: 'Open chat sidebar' });
+    fireEvent.click(toggle);
+    view.rerender(panel(true));
+    fireEvent.click(await screen.findByRole('button', { name: 'Start a conversation' }));
+    expect(document.getElementById('chat-workbench-sidebar')).toBeNull();
+  });
+
   it('releases the desktop drawer focus trap when chat becomes inactive', async () => {
     window.matchMedia = vi.fn().mockImplementation(() => ({
       matches: true,
@@ -7515,6 +7596,7 @@ describe('ChatPanel resize and mobile sidebar integration', () => {
     const toggle = await screen.findByRole('button', { name: 'Open chat sidebar' });
     fireEvent.click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('dialog', { name: 'Chat history' }).getAttribute('aria-modal')).toBe('true');
     expect(document.activeElement?.closest('#chat-workbench-sidebar')).toBeTruthy();
     await userEvent.setup().tab({ shift: true });
     expect(document.activeElement?.closest('#chat-workbench-sidebar')).toBeTruthy();
@@ -7578,9 +7660,11 @@ describe('ChatPanel resize and mobile sidebar integration', () => {
     act(() => mediaChange({ matches: true }));
     expect(document.getElementById('chat-workbench-sidebar')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Open chat sidebar' }));
+    expect(screen.getByRole('dialog', { name: 'Chat history' })).toBeTruthy();
     fireEvent.click(document.getElementById('chat-mobile-sidebar-scrim')!);
     act(() => mediaChange({ matches: false }));
     expect(document.getElementById('chat-workbench-sidebar')).toBeTruthy();
+    expect(document.getElementById('chat-workbench-sidebar')?.getAttribute('role')).toBeNull();
   });
   it('retains a measurable desktop composer when a suspended draft changes between observer frames', async () => {
     const chat = makeConversation('measurement-rebind', 'Prior answer');
@@ -7633,6 +7717,82 @@ describe('ChatPanel resize and mobile sidebar integration', () => {
       />,
     );
   }
+
+  it('collapses at the 72px keyboard sash floor and restores that height', async () => {
+    setChatLayoutCookie(currentUser.id, {
+      showSidebar: false,
+      sidebarWidth: 280,
+      inputAreaHeight: 80,
+      isInputAreaCollapsed: false,
+      isMessagesCollapsed: false,
+      isManualResize: true,
+    });
+    const clientHeightSpy = vi
+      .spyOn(window.HTMLElement.prototype, 'clientHeight', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        return this.id === 'chat-main' ? 800 : 0;
+      });
+    renderEmbeddedComposer('compact-keyboard-floor');
+    await screen.findByLabelText('Message');
+    const { area, geometry } = configureComposerGeometry();
+    const card = area.querySelector<HTMLElement>('.chat-composer-card')!;
+    const field = area.querySelector<HTMLElement>('.chat-input-field')!;
+    area.style.padding = '0';
+    area.style.rowGap = '0';
+    card.style.rowGap = '0';
+    field.style.padding = '0';
+    geometry.footerHeight = 30;
+    notifyComposerResize();
+    expect(area.style.height).toBe('80px');
+    fireEvent.keyDown(screen.getByRole('separator', { name: 'Resize chat messages and composer' }), {
+      key: 'ArrowDown',
+    });
+    expect(area.style.height).toBe('72px');
+    fireEvent.keyDown(screen.getByRole('separator', { name: 'Resize chat messages and composer' }), {
+      key: 'ArrowDown',
+    });
+    const restore = screen.getByRole('separator', { name: 'Restore chat composer' });
+    expect(area.style.display).toBe('none');
+    fireEvent.keyDown(restore, { key: 'Enter' });
+    const restoredArea = document.getElementById('chat-workbench-composer')!;
+    expect(restoredArea.style.height).toBe('72px');
+    expect(restoredArea.style.display).not.toBe('none');
+    clientHeightSpy.mockRestore();
+  });
+
+  it.each([
+    [undefined, '72px'],
+    [96, '72px'],
+    [97, '97px'],
+  ])('uses the compact floor with legacy saved height %s', async (savedHeight, expected) => {
+    const clientHeightSpy = vi
+      .spyOn(window.HTMLElement.prototype, 'clientHeight', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        return this.id === 'chat-main' ? 800 : 0;
+      });
+    if (savedHeight !== undefined) {
+      setChatLayoutCookie(currentUser.id, {
+        showSidebar: false,
+        sidebarWidth: 280,
+        inputAreaHeight: savedHeight,
+        isInputAreaCollapsed: false,
+        isMessagesCollapsed: false,
+      });
+    }
+    renderEmbeddedComposer(`compact-floor-${savedHeight}`);
+    await screen.findByLabelText('Message');
+    const { area, geometry } = configureComposerGeometry();
+    const card = area.querySelector<HTMLElement>('.chat-composer-card')!;
+    const field = area.querySelector<HTMLElement>('.chat-input-field')!;
+    area.style.padding = '0';
+    area.style.rowGap = '0';
+    card.style.rowGap = '0';
+    field.style.padding = '0';
+    geometry.footerHeight = 30;
+    notifyComposerResize();
+    await waitFor(() => expect(area.style.height).toBe(expected));
+    clientHeightSpy.mockRestore();
+  });
 
   it('sizes the post-load composer to its natural editor, footer, gaps, and borders', async () => {
     renderEmbeddedComposer('natural-initial-height');

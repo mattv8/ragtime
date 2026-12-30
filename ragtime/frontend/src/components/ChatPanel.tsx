@@ -10736,7 +10736,11 @@ export function ChatPanel({
   const activeDenialErrorRef = useRef<PendingDenialIdentity | null>(null);
   const [showSidebar, setShowSidebar] = useState(!embedded);
   const [compactDesktop, setCompactDesktop] = useState(
-    () => desktop && window.matchMedia('(max-width: 768px)').matches,
+    () =>
+      desktop &&
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(max-width: 768px)').matches,
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
   const drawerRef = useRef<HTMLDivElement>(null);
@@ -15503,6 +15507,7 @@ export function ChatPanel({
 
   const createNewConversation = async () => {
     if (isReadOnly || isCreatingFreshConversation) return;
+    if (compactDesktop && drawerOpen) dismissDrawer();
     try {
       setIsCreatingFreshConversation(true);
       shouldAutoScrollRef.current = true;
@@ -16604,8 +16609,9 @@ export function ChatPanel({
     if (!workspaceId) {
       if (deletedConversationIdsRef.current.has(conversation.id)) return null;
       if (!embedded && window.matchMedia('(max-width: 768px)').matches) {
-        if (desktop) dismissDrawer();
-        else setShowSidebar(false);
+        if (desktop) {
+          if (compactDesktop && drawerOpen) dismissDrawer();
+        } else setShowSidebar(false);
       }
       clearActiveStreamingUi();
       shouldAutoScrollRef.current = true;
@@ -16626,8 +16632,9 @@ export function ChatPanel({
         typeof window !== 'undefined' &&
         window.matchMedia('(max-width: 768px)').matches
       ) {
-        if (desktop) dismissDrawer();
-        else setShowSidebar(false);
+        if (desktop) {
+          if (compactDesktop && drawerOpen) dismissDrawer();
+        } else setShowSidebar(false);
       }
       shouldAutoScrollRef.current = true;
       if (isSwitchingConversation) {
@@ -19663,6 +19670,9 @@ export function ChatPanel({
           id="chat-workbench-sidebar"
           className="chat-sidebar open"
           ref={drawerRef}
+          role={compactDesktop ? 'dialog' : undefined}
+          aria-modal={compactDesktop ? 'true' : undefined}
+          aria-label={compactDesktop ? 'Chat history' : undefined}
           tabIndex={compactDesktop ? -1 : undefined}
         >
           {!workspaceId && !isStandaloneSidebarLoading && (

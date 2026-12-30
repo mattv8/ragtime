@@ -37,7 +37,7 @@
 .chat-composer-card > .chat-input-field {
   flex: 1 1 auto;
   height: auto;
-  padding: var(--space-sm) var(--space-md) 0;
+  padding: 6px var(--space-md) 0;
 }
 
 .chat-composer-card > .chat-composer-footer {
@@ -107,7 +107,7 @@
 .chat-composer-card .chat-composer-send-mode-select {
   box-sizing: border-box;
   width: auto;
-  max-width: 7.5rem;
+  max-width: min(7.5rem, 100%);
   min-width: 0;
   min-height: 28px;
   height: 28px;
@@ -140,6 +140,9 @@
 
 .chat-composer-card .chat-composer-model-trigger:focus-visible,
 .chat-composer-card .chat-composer-send-mode-select:focus-visible,
+.chat-composer-card .chat-send-btn-inline:focus-visible,
+.chat-composer-card .chat-queue-btn-inline:focus-visible,
+.chat-composer-card .btn-attach-menu:focus-visible,
 .chat-composer-card .chat-composer-expand-btn:focus-visible {
   outline: 2px solid var(--color-focus, var(--color-primary));
   outline-offset: 2px;
@@ -223,11 +226,40 @@
 
   .chat-composer-card .chat-composer-footer-right {
     flex: 1 1 100%;
+    flex-wrap: wrap;
     justify-content: flex-end;
   }
 
   .chat-composer-card [data-chat-composer-model] {
     max-width: min(13rem, 62cqw);
+  }
+}
+
+@container (max-width: 240px) {
+  .chat-composer-card .chat-composer-footer-right {
+    gap: 2px;
+  }
+
+  .chat-composer-card .chat-composer-send-mode {
+    max-width: 5.25rem;
+  }
+
+  .chat-composer-card .chat-composer-send-mode-select {
+    padding: 0 2px;
+  }
+
+  .chat-composer-card [data-chat-composer-model] {
+    flex: 0 1 auto;
+    max-width: 3.75rem;
+    overflow: hidden;
+  }
+
+  .chat-composer-card .chat-composer-model-trigger {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding-inline: 2px;
   }
 }
 
@@ -238,8 +270,22 @@
 
   .chat-composer-card .chat-composer-footer-right {
     flex: 1 1 100%;
+    flex-wrap: wrap;
     justify-content: flex-end;
   }
+}
+
+.chat-composer-card .chat-composer-footer .chat-composer-expand-btn,
+.chat-composer-card .btn-attach-menu,
+.chat-composer-card .chat-send-btn-inline,
+.chat-composer-card .chat-stop-btn-inline,
+.chat-composer-card .chat-queue-btn-inline,
+.chat-composer-card .chat-composer-footer-left .userspace-toolbar-action-btn {
+  width: 30px;
+  min-width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
 }
 
 @media (pointer: coarse) {
@@ -264,6 +310,16 @@
     min-width: 44px;
   }
 
+  .chat-composer-card .chat-composer-footer .chat-composer-expand-btn,
+  .chat-composer-card .btn-attach-menu,
+  .chat-composer-card .chat-send-btn-inline,
+  .chat-composer-card .chat-stop-btn-inline,
+  .chat-composer-card .chat-queue-btn-inline,
+  .chat-composer-card .chat-composer-footer-left .userspace-toolbar-action-btn {
+    width: 44px;
+    height: 44px;
+  }
+
   .chat-composer-card .chat-composer-footer-left {
     min-width: min-content;
   }
@@ -279,6 +335,7 @@
 
 .chat-input-wrapper.chat-composer-card {
   align-items: stretch;
+  gap: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {

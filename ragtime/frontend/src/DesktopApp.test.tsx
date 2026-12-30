@@ -4,6 +4,12 @@ import { invoke } from '@tauri-apps/api/core';
 import { api, apiFetch } from '@/api/client';
 import { DesktopApp } from './DesktopApp';
 import { StrictMode } from 'react';
+// @ts-expect-error Vitest runs in Node, but the frontend tsconfig omits Node types.
+import { readFileSync } from 'node:fs';
+// @ts-expect-error Vitest runs in Node, but the frontend tsconfig omits Node types.
+import { cwd } from 'node:process';
+// @ts-expect-error Vitest runs in Node, but the frontend tsconfig omits Node types.
+import { join } from 'node:path';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: () => true }));
 vi.mock('@tauri-apps/api/window', () => ({
@@ -82,12 +88,44 @@ it('keeps Windows window controls usable during startup', async () => {
   expect(
     native.mock.calls.filter(([name]) => name === 'desktop_enable_window_chrome'),
   ).toHaveLength(1);
+  for (const name of ['Minimize', 'Maximize or restore', 'Close']) {
+    expect(
+      screen.getByRole('button', { name }).querySelector('svg[aria-hidden="true"]'),
+    ).toBeTruthy();
+  }
   fireEvent.click(screen.getByRole('button', { name: 'Minimize' }));
   fireEvent.click(screen.getByRole('button', { name: 'Maximize or restore' }));
   fireEvent.click(screen.getByRole('button', { name: 'Close' }));
   expect(minimizeWindow).toHaveBeenCalled();
   expect(maximizeWindow).toHaveBeenCalled();
   expect(native).toHaveBeenCalledWith('desktop_close');
+});
+
+it('keeps desktop modal and compact layout contracts', () => {
+  fixture();
+  const css = readFileSync(join(cwd(), 'src/styles/desktop.css'), 'utf8');
+  expect(css).toMatch(
+    /body:has\(#desktop-shell\[data-custom-chrome='true'\]\)\s*\{[^}]*--desktop-titlebar-height:\s*35px/s,
+  );
+  expect(css).toMatch(
+    /body:has\(#desktop-shell\[data-custom-chrome='true'\]\) \.modal-overlay,\s*body:has\(#desktop-shell\[data-custom-chrome='true'\]\) \.image-modal-overlay\s*\{[^}]*top:\s*var\(--desktop-titlebar-height\)/s,
+  );
+  expect(css).not.toMatch(/\.image-modal-overlay\s*\{[^}]*z-index:\s*var\(--z-modal\)/s);
+  expect(css).toMatch(
+    /body:has\(\s*\.modal-overlay,\s*\.image-modal-overlay,\s*\[role='dialog'\]\[aria-modal='true'\]:not\(#chat-workbench-sidebar\),\s*\[role='alertdialog'\]\[aria-modal='true'\]\s*\)\s*#desktop-shell\s*#workbench-topnav\s*\{[^}]*z-index:\s*calc\(var\(--z-modal\) - 1\)/s,
+  );
+  expect(css).not.toMatch(/\.chat-composer-footer\s*\{[^}]*flex-wrap:\s*nowrap/s);
+  const finePointer = css.split('@media (max-width: 768px) and (not (pointer: coarse))')[1];
+  expect(finePointer).toBeDefined();
+  expect(finePointer).toMatch(/#workbench-topnav[\s\S]*min-height:\s*28px/);
+  expect(finePointer).toMatch(/#chat-workbench-composer[\s\S]*height:\s*30px/);
+  const switcher = css.match(/#desktop-view-switcher\s*\{[^}]*appearance:\s*auto;[^}]*\}/s)?.[0];
+  expect(switcher).toContain('padding-inline: var(--space-xs);');
+  expect(switcher).toContain('min-width: calc(4ch + 28px);');
+  expect(switcher).not.toContain('1.75rem');
+  expect(css).toMatch(
+    /@media \(max-width: 260px\)\s*\{\s*#desktop-workbench #chat-workbench-header \.chat-header-title-row\s*\{[^}]*clip-path:\s*inset\(50%\)/s,
+  );
 });
 
 it('keeps the native Windows frame when custom chrome activation fails', async () => {

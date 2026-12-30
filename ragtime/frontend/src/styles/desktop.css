@@ -3,7 +3,8 @@ body:has(#desktop-workbench, #desktop-start-screen) {
   overflow: hidden;
 }
 
-#desktop-shell {
+#desktop-shell,
+body:has(#desktop-shell[data-custom-chrome='true']) {
   --desktop-titlebar-height: 35px;
 }
 
@@ -33,11 +34,21 @@ body:has(#desktop-workbench, #desktop-start-screen) {
 }
 
 #desktop-window-controls button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: var(--desktop-caption-button-width, 46px);
+  height: 100%;
+  padding: 0;
   border: 0;
   color: var(--color-text-primary);
   background: transparent;
   font-size: 16px;
+}
+
+#desktop-window-controls svg {
+  width: min(10px, calc(var(--desktop-caption-button-width, 46px) * 0.42));
+  height: min(10px, calc(var(--desktop-caption-button-width, 46px) * 0.42));
 }
 
 #desktop-window-controls button:hover {
@@ -52,6 +63,18 @@ body:has(#desktop-workbench, #desktop-start-screen) {
 #desktop-window-controls button:last-child:hover {
   color: white;
   background: #c42b1c;
+}
+
+@media (forced-colors: active) {
+  #desktop-window-controls button:hover,
+  #desktop-window-controls button:last-child:hover {
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  #desktop-window-controls button:focus-visible {
+    outline: 2px solid Highlight;
+  }
 }
 
 #desktop-workbench {
@@ -81,8 +104,24 @@ body:has(#desktop-workbench, #desktop-start-screen) {
   background: transparent;
 }
 
-body:has([role='dialog'][aria-modal='true']) #desktop-shell #workbench-topnav {
+body:has(
+    .modal-overlay,
+    .image-modal-overlay,
+    [role='dialog'][aria-modal='true']:not(#chat-workbench-sidebar),
+    [role='alertdialog'][aria-modal='true']
+  )
+  #desktop-shell
+  #workbench-topnav {
   z-index: calc(var(--z-modal) - 1);
+}
+
+body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay,
+body:has(#desktop-shell[data-custom-chrome='true']) .image-modal-overlay {
+  top: var(--desktop-titlebar-height);
+}
+
+body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal, .modal-content) {
+  max-height: calc(100dvh - var(--desktop-titlebar-height) - 2 * var(--space-md));
 }
 
 #desktop-shell[data-custom-chrome='true'] #workbench-topnav-links,
@@ -240,6 +279,10 @@ body:has([role='dialog'][aria-modal='true']) #desktop-shell #workbench-topnav {
 }
 
 @media (max-width: 768px) {
+  #desktop-workbench .chat-page-container.chat-page-fullscreen {
+    inset: var(--desktop-titlebar-height) 0 0;
+  }
+
   #desktop-workbench #desktop-content:has(> #workbench-chat-route:not([hidden])) {
     max-width: none;
   }
@@ -364,6 +407,7 @@ body:has([role='dialog'][aria-modal='true']) #desktop-shell #workbench-topnav {
   }
 
   #desktop-workbench .topnav-brand,
+  #desktop-workbench .topnav-version,
   #desktop-workbench .topnav-overflow-trigger {
     display: none;
   }
@@ -401,15 +445,31 @@ body:has([role='dialog'][aria-modal='true']) #desktop-shell #workbench-topnav {
     appearance: auto;
     -webkit-appearance: menulist;
     background-image: none;
-    min-width: 0;
-    max-width: 50%;
-    flex: 1 1 0;
+    min-width: calc(4ch + 28px);
+    max-width: 65%;
+    flex: 0 1 auto;
     box-sizing: border-box;
     min-height: 0;
     height: 28px;
     max-height: 35px;
     padding-block: 0;
-    padding-inline: var(--space-sm) 1.75rem;
+    padding-inline: var(--space-xs);
+    font-size: var(--text-sm);
+  }
+
+  #desktop-workbench .topnav-actions {
+    flex: 0 2 auto;
+  }
+}
+
+@media (max-width: 260px) {
+  #desktop-workbench #chat-workbench-header .chat-header-title-row {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }
 
@@ -442,10 +502,10 @@ body:has([role='dialog'][aria-modal='true']) #desktop-shell #workbench-topnav {
   }
 
   #desktop-workbench #chat-workbench-composer .chat-composer-footer {
-    padding: 0 var(--space-xs);
-    min-height: 36px;
+    gap: var(--space-xs);
+    padding: 2px var(--space-xs);
+    min-height: 32px;
     align-items: center;
-    flex-wrap: nowrap;
   }
 
   #desktop-workbench #chat-workbench-composer .chat-composer-footer-right {
@@ -453,15 +513,15 @@ body:has([role='dialog'][aria-modal='true']) #desktop-shell #workbench-topnav {
   }
 
   #desktop-workbench #chat-workbench-composer .chat-input-field {
-    padding: var(--space-xs) var(--space-sm);
-    min-height: 32px;
+    padding: var(--space-xs) var(--space-sm) 0;
+    min-height: 24px;
   }
 
   #desktop-workbench #chat-workbench-composer .chat-composer-send-mode-select,
   #desktop-workbench #chat-workbench-composer .chat-composer-model-trigger {
     min-height: 28px;
     height: auto;
-    font-size: var(--text-sm);
+    font-size: var(--text-xs);
     padding: 0 var(--space-xs);
   }
 
@@ -485,11 +545,6 @@ body:has([role='dialog'][aria-modal='true']) #desktop-shell #workbench-topnav {
     overflow-y: auto;
   }
 
-  #desktop-workbench [data-chat-composer-footer] button {
-    min-height: 32px;
-    height: 32px;
-  }
-
   #desktop-workbench [data-chat-composer-model] {
     max-width: 34vw;
     white-space: nowrap;
@@ -508,5 +563,45 @@ body:has([role='dialog'][aria-modal='true']) #desktop-shell #workbench-topnav {
 
   #desktop-workbench #chat-workbench-main .message-actions {
     margin-block: 0;
+  }
+}
+
+@media (max-width: 768px) and (not (pointer: coarse)) {
+  #desktop-workbench #workbench-topnav .topnav-link,
+  #desktop-workbench #workbench-topnav button.btn,
+  #desktop-workbench #chat-workbench-header button.btn {
+    min-height: 28px;
+    height: 28px;
+  }
+
+  #desktop-workbench #chat-workbench-composer .chat-rich-input {
+    min-height: 24px;
+    font-size: var(--text-base);
+  }
+
+  #desktop-workbench
+    #chat-workbench-composer
+    .chat-composer-footer
+    :is(
+      .btn-attach-menu,
+      .chat-composer-expand-btn,
+      .chat-send-btn-inline,
+      .chat-stop-btn-inline,
+      .chat-queue-btn-inline,
+      .userspace-toolbar-action-btn
+    ) {
+    width: 30px;
+    min-width: 30px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0;
+  }
+
+  #desktop-workbench
+    #chat-workbench-composer
+    .chat-composer-footer
+    :is(.chat-composer-model-trigger, .chat-composer-send-mode-select) {
+    min-height: 28px;
+    height: 28px;
   }
 }

@@ -114,7 +114,7 @@
 [data-theme-pack='modern'] .chat-panel-embedded :is(.chat-input-field,
   .chat-input,
   .rich-chat-input,
-  .rich-chat-input-editor) {
+  .chat-rich-input) {
   background: transparent;
   border-color: transparent;
   box-shadow: none;
@@ -784,7 +784,7 @@
 [data-theme-pack='modern'] .chat-input-field,
 [data-theme-pack='modern'] .chat-input,
 [data-theme-pack='modern'] .rich-chat-input,
-[data-theme-pack='modern'] .rich-chat-input-editor {
+[data-theme-pack='modern'] .chat-rich-input {
   min-height: 0;
 }
 
@@ -816,7 +816,7 @@
 [data-theme-pack='modern'] .chat-input-field,
 [data-theme-pack='modern'] .chat-input,
 [data-theme-pack='modern'] .rich-chat-input,
-[data-theme-pack='modern'] .rich-chat-input-editor {
+[data-theme-pack='modern'] .chat-rich-input {
   background: transparent;
   border-color: transparent;
   box-shadow: none;
@@ -902,6 +902,7 @@
 
   [data-theme-pack='modern'] .chat-panel-desktop .chat-sidebar {
     z-index: calc(var(--z-modal) - 1);
+    width: min(280px, 85%);
   }
 
   [data-theme-pack='modern'] .chat-panel > .resize-handle-horizontal.chat-resize-handle,

@@ -22,6 +22,15 @@ function read(filePath: string): string {
 }
 
 describe('Chat workbench surface contract', () => {
+  it('gives footer controls independent focus outlines and uses the current editor selector', () => {
+    const composer = read(join(cwd(), 'src/styles/chat-composer.css'));
+    for (const selector of ['chat-send-btn-inline', 'chat-queue-btn-inline', 'btn-attach-menu']) {
+      expect(composer).toMatch(
+        new RegExp(`\\.${selector}:focus-visible[\\s\\S]*?\\{\\s*outline:\\s*2px solid`),
+      );
+    }
+    expect(read(cssPath)).not.toContain('.rich-chat-input-editor');
+  });
   it('defines token-driven chat workbench surfaces and responsive states', () => {
     const css = read(cssPath);
     const chatCss = read(chatCssPath);

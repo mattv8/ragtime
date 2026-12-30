@@ -2567,7 +2567,7 @@ textarea.chat-header-title-input {
   z-index: 800;
 }
 .chat-input-area:has(> :where(.chat-composer-card)) {
-  padding-block: 0 env(safe-area-inset-bottom, 0px);
+  padding: var(--space-xs) var(--space-md) max(var(--space-xs), env(safe-area-inset-bottom, 0px));
 }
 /* Content-driven auto-resize: smooth grow, fast shrink */
 .chat-input-area.auto-resizing {
