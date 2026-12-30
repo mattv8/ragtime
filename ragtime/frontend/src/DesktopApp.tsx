@@ -488,8 +488,14 @@ function Workbench({
       >
         Skip to message
       </button>
-      <div id="workbench-shell-stack">
-        <nav id="workbench-topnav" className="topnav" aria-label="Ragtime" hidden={fullscreen}>
+      <div id="workbench-shell-stack" data-tauri-drag-region>
+        <nav
+          id="workbench-topnav"
+          className="topnav"
+          aria-label="Ragtime"
+          hidden={fullscreen}
+          data-tauri-drag-region="deep"
+        >
           <span className="topnav-brand">
             Ragtime
             {lifecycle.version && <span className="topnav-version">{lifecycle.version}</span>}
@@ -559,6 +565,7 @@ function Workbench({
               aria-labelledby="desktop-status-popover-title"
               hidden={!statusOpen}
               tabIndex={-1}
+              data-tauri-drag-region="false"
             >
               <strong id="desktop-status-popover-title">Ragtime Desktop {lifecycle.version}</strong>
               <span>

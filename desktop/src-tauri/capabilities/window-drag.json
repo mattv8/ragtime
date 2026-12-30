@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window-drag",
-  "description": "Main window drag region on platforms with an app-drawn title bar (macOS overlay, Windows borderless); Linux keeps its native frame",
+  "description": "Main window drag region across all desktop platforms (macOS overlay, Windows borderless/native fallback, Linux top bar and frame)",
   "windows": ["main"],
-  "platforms": ["macOS", "windows"],
+  "platforms": ["macOS", "windows", "linux"],
   "permissions": ["core:window:allow-start-dragging"]
 }

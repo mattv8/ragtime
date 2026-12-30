@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { api, apiFetch } from '@/api/client';
+import { getRuleBody } from '@/testHelpers/cssRuleUtils';
 import { DesktopApp } from './DesktopApp';
 import { StrictMode } from 'react';
 // @ts-expect-error Vitest runs in Node, but the frontend tsconfig omits Node types.
@@ -176,6 +177,119 @@ it('keeps desktop modal and compact layout contracts', () => {
   expect(css).toMatch(
     /@media \(max-width: 260px\)\s*\{\s*#desktop-workbench #chat-workbench-header \.chat-header-title-row\s*\{[^}]*clip-path:\s*inset\(50%\)/s,
   );
+});
+
+it.each([
+  ['macos', 'Macintosh; Intel Mac OS X 10_15_7', true],
+  ['windows', 'Windows NT 10.0', true],
+  ['linux', 'X11; Linux x86_64', false],
+] as const)(
+  'marks frame drag regions and excludes interactive controls on %s',
+  async (platform, userAgent, hasTitlebar) => {
+    fixture();
+    vi.stubGlobal('navigator', { ...navigator, userAgent });
+    native.mockImplementation(async (name) => {
+      if (name === 'desktop_status') return { ...status, platform };
+      return undefined;
+    });
+    render(<DesktopApp />);
+    await screen.findByLabelText('Draft');
+    if (platform === 'windows') {
+      await waitFor(() =>
+        expect(document.getElementById('desktop-shell')?.getAttribute('data-custom-chrome')).toBe(
+          'true',
+        ),
+      );
+    }
+    expect(
+      document.getElementById('workbench-topnav')?.getAttribute('data-tauri-drag-region'),
+    ).toBe('deep');
+    expect(
+      document.getElementById('workbench-shell-stack')?.getAttribute('data-tauri-drag-region'),
+    ).toBe('true');
+    expect(
+      document.getElementById('desktop-status-popover')?.getAttribute('data-tauri-drag-region'),
+    ).toBe('false');
+    for (const control of [
+      screen.getByRole('button', { name: 'Chat' }),
+      screen.getByRole('button', { name: 'Settings' }),
+      document.getElementById('desktop-view-switcher'),
+      document.getElementById('desktop-status-chip'),
+    ]) {
+      expect(control?.hasAttribute('data-tauri-drag-region')).toBe(false);
+    }
+    if (hasTitlebar) {
+      expect(document.getElementById('desktop-titlebar')).toBeTruthy();
+      expect(
+        document.getElementById('desktop-drag-region')?.hasAttribute('data-tauri-drag-region'),
+      ).toBe(true);
+    } else {
+      expect(document.getElementById('desktop-titlebar')).toBeNull();
+    }
+  },
+);
+
+it('keeps desktop window drag layout contracts', () => {
+  fixture();
+  const css = readFileSync(join(cwd(), 'src/styles/desktop.css'), 'utf8');
+  const linksRule = css.match(/#desktop-workbench #workbench-topnav-links\s*\{[^}]*\}/s)?.[0];
+  expect(linksRule).toContain('justify-self: start;');
+  expect(linksRule).toContain('max-width: 100%;');
+  expect(css).toMatch(
+    /#desktop-shell\[data-custom-chrome='true'\] \.topnav-actions > \*\s*\{[^}]*pointer-events:\s*auto;/s,
+  );
+  expect(css).not.toMatch(/\.topnav-actions\s*\{[^}]*pointer-events:\s*auto/s);
+  expect(css).not.toMatch(/#desktop-drag-region\s*\{[^}]*margin-left:/s);
+  const topnavRule = css.match(/#desktop-workbench #workbench-topnav\s*\{[^}]*\}/s)?.[0];
+  expect(topnavRule).toContain('margin-block: 0;');
+  expect(topnavRule).toContain('user-select: none;');
+  const customTopnavRule = css.match(
+    /#desktop-shell\[data-custom-chrome='true'\] #workbench-topnav\s*\{[^}]*\}/s,
+  )?.[0];
+  expect(customTopnavRule).toContain('padding-block: 0;');
+  expect(customTopnavRule).toContain('pointer-events: none;');
+  const popoverRule = css.match(/#desktop-status-popover\s*\{[^}]*\}/s)?.[0];
+  expect(popoverRule).toContain('user-select: text;');
+});
+
+it('keeps balanced desktop frame spacing contracts', () => {
+  fixture();
+  const css = readFileSync(join(cwd(), 'src/styles/desktop.css'), 'utf8');
+  const shellRule = css.match(/#desktop-workbench #workbench-shell-stack\s*\{[^}]*\}/s)?.[0];
+  expect(shellRule).toContain('gap: var(--workbench-gap, var(--space-xs));');
+  expect(shellRule).toContain('padding-inline: var(--workbench-padding, var(--space-sm));');
+  expect(shellRule).toContain('padding-bottom: var(--workbench-padding, var(--space-sm));');
+  const topnavRule = css.match(/#desktop-workbench #workbench-topnav\s*\{[^}]*\}/s)?.[0];
+  expect(topnavRule).toContain(
+    'width: calc(100% + 2 * var(--workbench-padding, var(--space-sm)));',
+  );
+  expect(topnavRule).toContain('max-width: none;');
+  expect(topnavRule).toContain(
+    'margin-inline: calc(-1 * var(--workbench-padding, var(--space-sm)));',
+  );
+  expect(css).not.toContain("[data-theme-pack='modern'] #desktop-workbench #workbench-topnav");
+  expect(css).not.toMatch(
+    /\[data-theme-pack='modern'\]\s+#desktop-workbench\s+#workbench-shell-stack:has/,
+  );
+  const compact = getRuleBody(css, '@media (max-width: 768px)');
+  const compactShellRule = compact.match(
+    /#desktop-workbench #workbench-shell-stack\s*\{[^}]*\}/s,
+  )?.[0];
+  expect(compactShellRule).toContain('padding-inline: var(--space-xs);');
+  expect(compactShellRule).toContain('padding-bottom: var(--space-xs);');
+  const compactChatShellRule = compact.match(
+    /#desktop-workbench\s+#workbench-shell-stack:has\(> #desktop-content > #workbench-chat-route:not\(\[hidden\]\)\)\s*\{[^}]*\}/s,
+  )?.[0];
+  expect(compactChatShellRule).toContain('padding-inline: 0;');
+  expect(compactChatShellRule).toContain('padding-bottom: 0;');
+  const compactTopnavRule = compact.match(/#desktop-workbench #workbench-topnav\s*\{[^}]*\}/s)?.[0];
+  expect(compactTopnavRule).toContain('width: calc(100% + 2 * var(--space-xs));');
+  expect(compactTopnavRule).toContain('margin-inline: calc(-1 * var(--space-xs));');
+  const compactChatTopnavRule = compact.match(
+    /#desktop-workbench\s+#workbench-shell-stack:has\(> #desktop-content > #workbench-chat-route:not\(\[hidden\]\)\)\s*>\s*#workbench-topnav\s*\{[^}]*\}/s,
+  )?.[0];
+  expect(compactChatTopnavRule).toContain('width: 100%;');
+  expect(compactChatTopnavRule).toContain('margin-inline: 0;');
 });
 
 it('keeps the native Windows frame when custom chrome activation fails', async () => {

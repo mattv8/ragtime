@@ -440,6 +440,35 @@ mod tests {
     }
 
     #[test]
+    fn window_drag_capability_allows_dragging_on_all_desktop_platforms() {
+        let capability: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/window-drag.json")).unwrap();
+        let windows: Vec<&str> = capability["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert_eq!(windows, ["main"]);
+        let platforms: Vec<&str> = capability["platforms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        for platform in ["macOS", "windows", "linux"] {
+            assert!(platforms.contains(&platform), "missing platform {platform}");
+        }
+        let permissions: Vec<&str> = capability["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert!(permissions.contains(&"core:window:allow-start-dragging"));
+    }
+
+    #[test]
     fn compact_minimum_from_shipped_config_validates_compact_geometry() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
