@@ -10510,12 +10510,15 @@ interface ChatPanelProps {
   onOpenDesktopTools?: () => void;
   onOpenDesktopIndexer?: () => void;
   desktopRouteActive?: boolean;
+  focusComposerRequest?: number;
+  onHasPersistedChatsChange?: (hasChats: boolean) => void;
   currentUser: User;
   desktopLaunchId?: string;
   desktopReconnecting?: boolean;
   pasteShortcut?: string;
   onDesktopProviderError?: (kind: DesktopProviderError | null) => void;
-  modelSetup?: ReactNode;
+  needsModel?: boolean;
+  onOpenModelSetup?: () => void;
   activeProviderModel?: string | null;
   personalOnly?: boolean;
   debugMode?: boolean;
@@ -10583,12 +10586,15 @@ export function ChatPanel({
   onOpenDesktopTools,
   onOpenDesktopIndexer,
   desktopRouteActive = true,
+  focusComposerRequest = 0,
+  onHasPersistedChatsChange,
   currentUser,
   desktopLaunchId,
   desktopReconnecting = false,
   pasteShortcut = 'Ctrl+V',
   onDesktopProviderError,
-  modelSetup,
+  needsModel = false,
+  onOpenModelSetup,
   activeProviderModel,
   personalOnly = false,
   debugMode = false,
@@ -10629,7 +10635,6 @@ export function ChatPanel({
   const workspaceId = personalOnly ? undefined : requestedWorkspaceId;
   const workspaceChatState = personalOnly ? undefined : requestedWorkspaceChatState;
   const canShareConversation = !personalOnly && sharingAllowed;
-  const needsModel = modelSetup != null;
   // Reset child-owned menus and portals without replacing the editor or scroll viewport.
   const floatingSession = useMemo(
     () => ({ key: JSON.stringify([desktopLaunchId, desktopReconnecting]) }),
@@ -10649,7 +10654,7 @@ export function ChatPanel({
   const sendDescription = desktopReconnecting
     ? 'desktop-chat-reconnecting'
     : needsModel
-      ? 'desktop-connect-model'
+      ? 'desktop-chat-needs-model'
       : undefined;
   const sendBlockRef = useRef(sendBlockReason);
   const providerCallback = useRef(onDesktopProviderError);
@@ -10673,6 +10678,66 @@ export function ChatPanel({
   const [conversationSummaries, setConversationSummaries] = useState<ConversationSummary[]>([]);
   const [standaloneNavigationTick, setStandaloneNavigationTick] = useState(0);
   const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
+  const hasVisiblePersistedChats = useMemo(
+    () =>
+      conversationSummaries.some(
+        (summary) => summary.message_count > 0 || summary.active_task_id !== null,
+      ) ||
+      (activeConversation !== null &&
+        (activeConversation.messages.length > 0 || activeConversation.active_task_id !== null)),
+    [conversationSummaries, activeConversation],
+  );
+  const [hasArchivedPersistedChats, setHasArchivedPersistedChats] = useState(false);
+  const shouldProbeArchivedChats =
+    onHasPersistedChatsChange !== undefined &&
+    !workspaceId &&
+    needsModel &&
+    !hasVisiblePersistedChats;
+  useEffect(() => {
+    setHasArchivedPersistedChats(false);
+    if (!shouldProbeArchivedChats) return;
+    const controller = new AbortController();
+    const probeArchivedChats = async () => {
+      let cursor: ConversationArchiveCursor | null = null;
+      let more = true;
+      try {
+        while (more) {
+          const page = await api.listConversationSummaries(
+            undefined,
+            {
+              limit: ARCHIVE_PAGE_SIZE,
+              owner_scope: 'self',
+              cursorUpdatedAt: cursor?.cursorUpdatedAt ?? null,
+              cursorId: cursor?.cursorId ?? null,
+            },
+            controller.signal,
+          );
+          if (
+            page.some((summary) => summary.message_count > 0 || summary.active_task_id !== null)
+          ) {
+            setHasArchivedPersistedChats(true);
+            return;
+          }
+          cursor = cursorFromLastRow(page[page.length - 1]);
+          more = hasMorePages(page, ARCHIVE_PAGE_SIZE) && cursor !== null;
+        }
+      } catch {
+        // Archive probing is best-effort: keep the flag false on abort or fetch errors.
+      }
+    };
+    void probeArchivedChats();
+    return () => controller.abort();
+  }, [shouldProbeArchivedChats, standaloneNavigationTick]);
+  useEffect(() => {
+    if (workspaceId || !personalOnly) return;
+    const refreshAfterImport = () => setStandaloneNavigationTick((tick) => tick + 1);
+    window.addEventListener('ragtime-desktop-chats-imported', refreshAfterImport);
+    return () => window.removeEventListener('ragtime-desktop-chats-imported', refreshAfterImport);
+  }, [personalOnly, workspaceId]);
+  const hasPersistedChats = hasVisiblePersistedChats || hasArchivedPersistedChats;
+  useEffect(() => {
+    onHasPersistedChatsChange?.(hasPersistedChats);
+  }, [hasPersistedChats, onHasPersistedChatsChange]);
   const [standaloneSelectedId, setStandaloneSelectedId] = useState<string | null>(
     initialConversationId?.trim() || null,
   );
@@ -12647,8 +12712,9 @@ export function ChatPanel({
   }, [compactingConversationId]);
 
   useEffect(() => {
+    if (needsModel && !desktopRouteActive && !activeConversationId) return;
     onActiveConversationChange?.(activeConversationId);
-  }, [activeConversationId, onActiveConversationChange]);
+  }, [activeConversationId, onActiveConversationChange, needsModel, desktopRouteActive]);
 
   useEffect(() => {
     streamingEventsRef.current = streamingEvents;
@@ -12691,6 +12757,17 @@ export function ChatPanel({
     scrollTop: number;
   } | null>(null);
   const inputRef = useRef<HTMLDivElement>(null);
+  const handledFocusComposerRequestRef = useRef(0);
+  useEffect(() => {
+    if (
+      focusComposerRequest > handledFocusComposerRequestRef.current &&
+      desktopRouteActive &&
+      inputRef.current
+    ) {
+      handledFocusComposerRequestRef.current = focusComposerRequest;
+      inputRef.current.focus();
+    }
+  }, [focusComposerRequest, desktopRouteActive, activeConversation?.id, isInputAreaCollapsed, needsModel]);
   useEffect(() => {
     if (needsModel) {
       setIsInputAreaCollapsed(false);
@@ -13081,6 +13158,7 @@ export function ChatPanel({
       const footer = card?.querySelector<HTMLElement>('[data-chat-composer-footer]') ?? null;
       const previews = card?.querySelector<HTMLElement>('.chat-composer-attachments') ?? null;
       const readOnlyNote = area?.querySelector<HTMLElement>(':scope > .chat-readonly-note') ?? null;
+      const modelNotice = area?.querySelector<HTMLElement>(':scope > #desktop-chat-needs-model') ?? null;
 
       const editorStyle = getComputedStyle(editor);
       const minimumEditorHeight = Math.max(px(editorStyle.minHeight), px(editorStyle.lineHeight));
@@ -13098,11 +13176,13 @@ export function ChatPanel({
         : 0;
       const fixedCardHeight = fieldOverhead + footerHeight + previewHeight + cardOverhead;
       const readOnlyHeight = readOnlyNote?.getBoundingClientRect().height ?? 0;
-      const areaChildren = 1 + (readOnlyHeight > 0 ? 1 : 0);
+      const modelNoticeHeight = modelNotice?.getBoundingClientRect().height ?? 0;
+      const areaChildren = 1 + (readOnlyHeight > 0 ? 1 : 0) + (modelNoticeHeight > 0 ? 1 : 0);
       const areaOverhead = area
         ? verticalBoxOverhead(area) +
           verticalGap(area) * Math.max(0, areaChildren - 1) +
-          readOnlyHeight
+          readOnlyHeight +
+          modelNoticeHeight
         : 0;
 
       return {
@@ -13459,8 +13539,11 @@ export function ChatPanel({
     observer.observe(panel);
     const footer = panel.querySelector<HTMLElement>('[data-chat-composer-footer]');
     const previews = panel.querySelector<HTMLElement>('.chat-composer-attachments');
+    const area = editor.closest('.chat-input-area');
+    const modelNotice = area?.querySelector<HTMLElement>(':scope > #desktop-chat-needs-model');
     if (footer) observer.observe(footer);
     if (previews) observer.observe(previews);
+    if (modelNotice) observer.observe(modelNotice);
     return () => observer.disconnect();
   }, [
     activeConversationId,
@@ -13471,7 +13554,9 @@ export function ChatPanel({
     getMaxInputAreaHeight,
     getStructuralMinimumInputHeight,
     isComposeMode,
+    isReadOnly,
     measureNaturalComposerHeight,
+    needsModel,
     renderedConversation,
   ]);
 
@@ -13506,6 +13591,8 @@ export function ChatPanel({
     isComposeMode,
     isMessagesCollapsed,
     isReadOnly,
+    needsModel,
+    desktopReconnecting,
     measureNaturalComposerHeight,
     messageSegments,
   ]);
@@ -14465,7 +14552,7 @@ export function ChatPanel({
           standaloneSelectedIdRef.current = summary.id;
           setStandaloneSelectedId(summary.id);
         } else if (!bootstrapController.signal.aborted) {
-          if (needsModel) await createNewConversation();
+          if (needsModel && desktopRouteActive) await createNewConversation();
           setStandaloneBootstrapPending(false);
         }
       } catch (err) {
@@ -14608,6 +14695,7 @@ export function ChatPanel({
     standaloneBootstrapPending,
     hydrateSidebarSummaries,
     standaloneSummaryCutoff,
+    standaloneNavigationTick,
   ]);
   const summaryLoading = personalOnly ? isSidebarSummaryLoading : standaloneSummaryScopes.loading;
   const summaryError = personalOnly
@@ -15528,6 +15616,29 @@ export function ChatPanel({
       setIsCreatingFreshConversation(false);
     }
   };
+
+  const autoCreateFirstDesktopChatRef = useRef(needsModel && !desktopRouteActive);
+  useEffect(() => {
+    if (needsModel && !desktopRouteActive) autoCreateFirstDesktopChatRef.current = true;
+  }, [needsModel, desktopRouteActive]);
+  useEffect(() => {
+    if (
+      autoCreateFirstDesktopChatRef.current &&
+      desktopRouteActive &&
+      !workspaceId &&
+      !standaloneBootstrapPending &&
+      !isConversationListLoading &&
+      !isCreatingFreshConversation &&
+      !activeConversation &&
+      !standaloneSelectedId &&
+      conversationSummaries.length === 0 &&
+      !initialConversationLoadError
+    ) {
+      autoCreateFirstDesktopChatRef.current = false;
+      void createNewConversation();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [desktopRouteActive, standaloneBootstrapPending, isConversationListLoading, isCreatingFreshConversation, activeConversation, standaloneSelectedId, conversationSummaries.length, initialConversationLoadError, workspaceId]);
 
   // Listen for conversation events (auto-generated titles + chat task
   // lifecycle) per active conversation using SSE.
@@ -21575,7 +21686,6 @@ export function ChatPanel({
                       </div>
                     )}
 
-                  {modelSetup}
                   <div ref={messagesEndRef} />
                 </div>
                 {!isConversationSwitchLoading &&
@@ -21667,6 +21777,20 @@ export function ChatPanel({
                     Reconnecting. You can keep editing your draft. Sending is unavailable until
                     Ragtime reconnects.
                   </span>
+                )}
+                {needsModel && !desktopReconnecting && (
+                  <div id="desktop-chat-needs-model" className="desktop-chat-needs-model" role="status">
+                    <span>Connect a model to send messages.</span>
+                    {onOpenModelSetup && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        onClick={onOpenModelSetup}
+                      >
+                        Connect a model
+                      </button>
+                    )}
+                  </div>
                 )}
                 {!sendBlocked && activeConversationMetadata && (
                   <QueuedMessagesStrip
@@ -22001,12 +22125,8 @@ export function ChatPanel({
           renderFullChatSkeleton()
         ) : (
           <div className="chat-no-conversation">
-            {modelSetup ?? (
-              <>
-                <h2>Welcome to Chat</h2>
-                <p>Select a conversation or start a new one to begin.</p>
-              </>
-            )}
+            <h2>Welcome to Chat</h2>
+            <p>Select a conversation or start a new one to begin.</p>
             <button
               className="btn"
               onClick={createNewConversation}

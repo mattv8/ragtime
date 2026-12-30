@@ -111,7 +111,9 @@ describe('DesktopProviderSignIn: device providers', () => {
     await flush();
 
     expect(screen.getByText('GitHub Copilot is connected.')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Reauthorize' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Reauthorize' }).className).toContain(
+      'btn-secondary',
+    );
     expect(onConnected).not.toHaveBeenCalled();
     expect(calls('POST')).toEqual([]);
   });
@@ -126,6 +128,9 @@ describe('DesktopProviderSignIn: device providers', () => {
 
     renderSignIn('github_copilot');
     await flush();
+    expect(screen.getByRole('button', { name: 'Authorize' }).className).not.toContain(
+      'btn-secondary',
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
     await flush();
 
@@ -339,6 +344,31 @@ describe('DesktopProviderSignIn: device providers', () => {
     });
     expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
   });
+
+  it('keeps Try again secondary when a reauthorization fails on a connected provider', async () => {
+    mockBackend({
+      'GET /desktop/provider-auth/github_copilot/status': () =>
+        json({ connected: true, base_url: 'https://api.githubcopilot.com' }),
+      'POST /desktop/provider-auth/github_copilot/start': () => json(DEVICE_START),
+      'POST /desktop/provider-auth/github_copilot/poll': () => json({}, 500),
+      'POST /desktop/provider-auth/github_copilot/cancel': () => json({ success: true }),
+    });
+
+    renderSignIn('github_copilot');
+    await flush();
+    expect(screen.getByRole('button', { name: 'Reauthorize' }).className).toContain(
+      'btn-secondary',
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Reauthorize' }));
+    await flush();
+    await advance(5_000);
+    await flush();
+
+    expect(screen.getByRole('alert').textContent).toContain('Request failed');
+    const tryAgain = screen.getByRole('button', { name: 'Try again' });
+    expect(tryAgain.className).toContain('btn-secondary');
+    expect(tryAgain.className).not.toMatch(/(^|\s)btn-primary(\s|$)/);
+  });
 });
 
 describe('DesktopProviderSignIn: Claude Code', () => {
@@ -358,6 +388,7 @@ describe('DesktopProviderSignIn: Claude Code', () => {
     expect(screen.getByText('Choose the executable first.')).toBeTruthy();
     const save = () => screen.getByRole('button', { name: 'Save executable' }) as HTMLButtonElement;
     expect(save().disabled).toBe(true);
+    expect(save().className).not.toContain('btn-secondary');
 
     fireEvent.change(screen.getByLabelText('Executable path'), { target: { value: 'claude' } });
     fireEvent.click(screen.getByRole('checkbox'));
@@ -373,6 +404,38 @@ describe('DesktopProviderSignIn: Claude Code', () => {
     expect(bodiesOf(`PUT ${EXEC}`)).toEqual([{ path: '/opt/claude' }]);
     expect(screen.getByText(/Using \/opt\/claude/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Authorize' })).toBeTruthy();
+  });
+
+  it('keeps one filled primary button per state: secondary Reauthorize and Save executable when connected', async () => {
+    mockBackend({
+      'GET /desktop/provider-auth/claude_code/status': () =>
+        json({ connected: true, installed: true, command: '/opt/claude' }),
+    });
+
+    renderSignIn('claude_code');
+    await flush();
+    expect(screen.getByRole('button', { name: 'Reauthorize' }).className).toContain(
+      'btn-secondary',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change executable' }));
+    await flush();
+    expect(screen.getByRole('button', { name: 'Save executable' }).className).toContain(
+      'btn-secondary',
+    );
+  });
+
+  it('keeps Authorize primary when Claude Code is disconnected', async () => {
+    mockBackend({
+      'GET /desktop/provider-auth/claude_code/status': () =>
+        json({ connected: false, installed: true, command: '/opt/claude' }),
+    });
+
+    renderSignIn('claude_code');
+    await flush();
+    const authorize = screen.getByRole('button', { name: 'Authorize' });
+    expect(authorize.className).toContain('btn');
+    expect(authorize.className).not.toContain('btn-secondary');
   });
 
   it('never starts a sign-in on its own and shows the approved executable', async () => {
@@ -673,6 +736,73 @@ describe('DesktopProviderSignIn: readiness reporting', () => {
     await flush();
 
     expect(onReadinessChange).not.toHaveBeenCalled();
+  });
+});
+
+describe('DesktopProviderSignIn: authorization prompt reporting', () => {
+  it('reports the device-code prompt open while waiting and closed after cancel', async () => {
+    mockBackend({
+      'GET /desktop/provider-auth/github_copilot/status': () => json({ connected: false }),
+      'POST /desktop/provider-auth/github_copilot/start': () => json(DEVICE_START),
+      'POST /desktop/provider-auth/github_copilot/poll': () =>
+        json({ success: true, status: 'pending', message: '' }),
+      'POST /desktop/provider-auth/github_copilot/cancel': () => json({ success: true, outcome: 'won' }),
+    });
+    const onAuthPromptChange = vi.fn();
+    render(
+      <DesktopProviderSignIn provider="github_copilot" onAuthPromptChange={onAuthPromptChange} />,
+    );
+    await flush();
+    expect(onAuthPromptChange.mock.calls).toEqual([[false]]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
+    await flush();
+    expect(onAuthPromptChange).toHaveBeenLastCalledWith(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await flush();
+    expect(onAuthPromptChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('reports the pasted-code prompt open for Claude Code and closed after cancel', async () => {
+    mockBackend({
+      'GET /desktop/provider-auth/claude_code/status': () =>
+        json({ connected: false, installed: true, command: '/opt/claude' }),
+      'POST /desktop/provider-auth/claude_code/start': () => json(CLAUDE_START),
+      'POST /desktop/provider-auth/claude_code/cancel': () => json({ success: true }),
+    });
+    const onAuthPromptChange = vi.fn();
+    render(
+      <DesktopProviderSignIn provider="claude_code" onAuthPromptChange={onAuthPromptChange} />,
+    );
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
+    await flush();
+    expect(onAuthPromptChange).toHaveBeenLastCalledWith(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await flush();
+    expect(onAuthPromptChange).toHaveBeenLastCalledWith(false);
+    expect(onAuthPromptChange.mock.calls).toEqual([[false], [true], [false]]);
+  });
+
+  it('reports the prompt closed when the sign-in panel unmounts mid-prompt', async () => {
+    mockBackend({
+      'GET /desktop/provider-auth/claude_code/status': () =>
+        json({ connected: false, installed: true, command: '/opt/claude' }),
+      'POST /desktop/provider-auth/claude_code/start': () => json(CLAUDE_START),
+      'POST /desktop/provider-auth/claude_code/cancel': () => json({ success: true }),
+    });
+    const onAuthPromptChange = vi.fn();
+    const view = render(
+      <DesktopProviderSignIn provider="claude_code" onAuthPromptChange={onAuthPromptChange} />,
+    );
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
+    await flush();
+    view.unmount();
+
+    expect(onAuthPromptChange).toHaveBeenLastCalledWith(false);
   });
 });
 

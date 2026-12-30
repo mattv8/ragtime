@@ -33,7 +33,6 @@ import { useDesktopChatTools } from '@/hooks/useDesktopChatTools';
 import { invoke } from '@tauri-apps/api/core';
 import { desktopEventSource, desktopFetch, isDesktop } from '@/api/desktopTransport';
 import { AvailableModelsProvider } from '@/contexts/AvailableModelsContext';
-import { DesktopModelSetup } from './DesktopModelSetup';
 import {
   ChatPanel,
   ReasoningDisplay,
@@ -2498,7 +2497,178 @@ describe('ChatPanel standalone first-paint loading', () => {
     },
   );
 
+  it('does not create an empty conversation while onboarding hides chat', async () => {
+    const onChange = vi.fn();
+    const created = makeConversation('first-chat', '', { messages: [] });
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.createConversation.mockResolvedValueOnce(created);
+    apiMock.getConversation.mockResolvedValue(created);
+    const panel = (active: boolean) => (
+      <AvailableModelsProvider>
+        <ChatPanel currentUser={currentUser} personalOnly needsModel={!active}
+          desktopRouteActive={active} onActiveConversationChange={onChange} />
+      </AvailableModelsProvider>
+    );
+    const { rerender } = render(panel(false));
+    await waitFor(() => expect(apiMock.listConversationSummaries).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByText('Loading chats…')).toBeNull());
+    expect(apiMock.createConversation).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+    rerender(panel(true));
+    await waitFor(() => expect(apiMock.createConversation).toHaveBeenCalledOnce());
+    const input = await screen.findByLabelText('Message');
+    await waitFor(() => expect(document.activeElement).toBe(input));
+  });
+
+  it('reports persisted history but not an empty draft', async () => {
+    const onChange = vi.fn();
+    const created = makeConversation('empty', '', { messages: [] });
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.createConversation.mockResolvedValueOnce(created);
+    apiMock.getConversation.mockResolvedValue(created);
+    const { unmount } = renderChatPanel(
+      <ChatPanel currentUser={currentUser} desktop personalOnly needsModel onHasPersistedChatsChange={onChange} />,
+    );
+    await screen.findByLabelText('Message');
+    expect(onChange).toHaveBeenLastCalledWith(false);
+    unmount();
+    onChange.mockClear();
+    apiMock.listConversationSummaries.mockResolvedValue([makeSummary('restored', 'Restored')]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(
+      makeWindow(makeConversation('restored', 'Restored')),
+    );
+    renderChatPanel(
+      <ChatPanel currentUser={currentUser} desktop personalOnly desktopRouteActive={false}
+        onHasPersistedChatsChange={onChange} />,
+    );
+    await waitFor(() => expect(onChange).toHaveBeenLastCalledWith(true));
+  });
+
+  it('reports archived persisted history outside the sidebar window', async () => {
+    const onHasPersistedChatsChange = vi.fn();
+    const archivedAt = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
+    apiMock.listConversationSummaries.mockImplementation(async (_workspaceId, options) =>
+      options?.since
+        ? []
+        : [makeSummary('archived', 'Archived', { message_count: 2, updated_at: archivedAt })],
+    );
+    renderChatPanel(
+      <ChatPanel currentUser={currentUser} personalOnly needsModel desktopRouteActive={false}
+        onHasPersistedChatsChange={onHasPersistedChatsChange} />,
+    );
+    await waitFor(() => expect(onHasPersistedChatsChange).toHaveBeenCalledWith(true));
+  });
+
+  it('re-probes persisted history after an imported chat without remounting', async () => {
+    const onHasPersistedChatsChange = vi.fn();
+    const archivedAt = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
+    let imported = false;
+    apiMock.listConversationSummaries.mockImplementation(async (_workspaceId, options) =>
+      imported && !options?.since
+        ? [makeSummary('imported', 'Imported', { message_count: 2, updated_at: archivedAt })]
+        : [],
+    );
+    renderChatPanel(
+      <ChatPanel currentUser={currentUser} personalOnly needsModel desktopRouteActive={false}
+        onHasPersistedChatsChange={onHasPersistedChatsChange} />,
+    );
+    await waitFor(() => expect(apiMock.listConversationSummaries).toHaveBeenCalled());
+    await waitFor(() => expect(onHasPersistedChatsChange).toHaveBeenLastCalledWith(false));
+    expect(onHasPersistedChatsChange).not.toHaveBeenCalledWith(true);
+    imported = true;
+    await act(async () => {
+      window.dispatchEvent(new Event('ragtime-desktop-chats-imported'));
+    });
+    await waitFor(() => expect(onHasPersistedChatsChange).toHaveBeenCalledWith(true));
+  });
+
+  it('rehydrates the sidebar after an imported chat while keeping the selected chat active', async () => {
+    const existing = makeConversation('existing-selected', 'Existing reply', {
+      title: 'Existing chat',
+    });
+    const importedChat = makeConversation('imported-recent', 'Imported reply', {
+      title: 'Imported recent chat',
+    });
+    const updatedAt = new Date().toISOString();
+    let imported = false;
+    apiMock.listConversationSummaries.mockImplementation(async () => [
+      makeSummary(existing.id, existing.title, { updated_at: updatedAt }),
+      ...(imported
+        ? [makeSummary(importedChat.id, importedChat.title, { updated_at: updatedAt })]
+        : []),
+    ]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(existing));
+    apiMock.getConversationMessageWindow.mockResolvedValue(makeWindow(existing));
+    apiMock.getConversation.mockResolvedValue(existing);
+    renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        personalOnly
+        needsModel
+        desktopRouteActive={false}
+        initialConversationId={existing.id}
+      />,
+    );
+    expect(await screen.findByText('Existing reply')).toBeDefined();
+    await waitFor(() => expect(apiMock.listConversationSummaries).toHaveBeenCalled());
+    expect(screen.queryByText('Imported recent chat')).toBeNull();
+
+    imported = true;
+    apiMock.listConversationSummaries.mockClear();
+    await act(async () => {
+      window.dispatchEvent(new Event('ragtime-desktop-chats-imported'));
+    });
+
+    expect(await screen.findByText('Imported recent chat')).toBeDefined();
+    expect(apiMock.listConversationSummaries).toHaveBeenCalled();
+    expect(screen.getByText('Existing reply')).toBeDefined();
+    expect(apiMock.getConversation).not.toHaveBeenCalledWith(importedChat.id, expect.anything());
+  });
+
+  it('does not report empty archived conversations as persisted history', async () => {
+    const onHasPersistedChatsChange = vi.fn();
+    const emptyConversation = makeConversation('empty', '', { messages: [] });
+    apiMock.listConversationSummaries.mockImplementation(async () => [
+      makeSummary('empty', 'Empty', { message_count: 0, active_task_id: null }),
+    ]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(emptyConversation));
+    apiMock.getConversationMessageWindow.mockResolvedValue(makeWindow(emptyConversation));
+    apiMock.getConversation.mockResolvedValue(emptyConversation);
+    renderChatPanel(
+      <ChatPanel currentUser={currentUser} personalOnly needsModel desktopRouteActive={false}
+        onHasPersistedChatsChange={onHasPersistedChatsChange} />,
+    );
+    await waitFor(() => expect(onHasPersistedChatsChange).toHaveBeenCalledWith(false));
+    await waitFor(() =>
+      expect(
+        apiMock.listConversationSummaries.mock.calls.some(([, options]) => !options || !('since' in options)),
+      ).toBe(true),
+    );
+    expect(onHasPersistedChatsChange).not.toHaveBeenCalledWith(true);
+  });
+
+  it('honors focusComposerRequest after asynchronous conversation creation', async () => {
+    const created = makeConversation('delayed', '', { messages: [] });
+    let resolve!: (conversation: Conversation) => void;
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.createConversation.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    apiMock.getConversation.mockResolvedValue(created);
+    const panel = (request: number) => (
+      <AvailableModelsProvider>
+        <ChatPanel currentUser={currentUser} desktop personalOnly desktopRouteActive needsModel
+          focusComposerRequest={request} />
+      </AvailableModelsProvider>
+    );
+    const { rerender } = render(panel(0));
+    await waitFor(() => expect(apiMock.createConversation).toHaveBeenCalled());
+    rerender(panel(1));
+    await act(async () => resolve(created));
+    const input = await screen.findByLabelText('Message');
+    await waitFor(() => expect(document.activeElement).toBe(input));
+  });
+
   it('keeps the first draft editable until the model connects, then waits for Ctrl+Enter', async () => {
+    const openSetup = vi.fn();
     const created = makeConversation('first-chat', '', { messages: [] });
     apiMock.listConversationSummaries.mockResolvedValue([]);
     apiMock.createConversation.mockResolvedValueOnce(created);
@@ -2509,20 +2679,22 @@ describe('ChatPanel standalone first-paint loading', () => {
           currentUser={currentUser}
           personalOnly
           activeProviderModel={setup ? null : 'fixture-fastener'}
-          modelSetup={setup ? <DesktopModelSetup onConnected={vi.fn()} /> : undefined}
+          needsModel={setup}
+          onOpenModelSetup={openSetup}
         />
       </AvailableModelsProvider>
     );
     const { rerender } = render(panel(true));
     const input = await screen.findByLabelText('Message');
-    expect(document.activeElement).toBe(screen.getByRole('radio', { name: 'OpenAI' }));
     const user = userEvent.setup();
     await user.type(input, 'First draft');
     fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
     const send = screen.getByRole('button', { name: 'Connect a model first' });
     expect(document.querySelector('[data-chat-composer-model]')?.textContent).toContain('No model');
     expect(send.hasAttribute('disabled')).toBe(true);
-    expect(send.getAttribute('aria-describedby')).toBe('desktop-connect-model');
+    expect(send.getAttribute('aria-describedby')).toBe('desktop-chat-needs-model');
+    await user.click(screen.getByRole('button', { name: 'Connect a model' }));
+    expect(openSetup).toHaveBeenCalledOnce();
     expect(input.textContent).toBe('First draft');
     expect(apiMock.sendMessageBackground).not.toHaveBeenCalled();
     input.blur();
@@ -7568,6 +7740,26 @@ function pastePlainText(editor: HTMLElement, text: string) {
 }
 
 describe('ChatPanel resize and mobile sidebar integration', () => {
+  it('includes needs-model notice height and observes wrapping', async () => {
+    const created = makeConversation('notice-height', '', { messages: [] });
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.createConversation.mockResolvedValueOnce(created);
+    apiMock.getConversation.mockResolvedValue(created);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(created));
+    renderChatPanel(<ChatPanel currentUser={currentUser} desktop personalOnly needsModel />);
+    await screen.findByLabelText('Message');
+    const { area } = configureComposerGeometry();
+    const notice = document.getElementById('desktop-chat-needs-model') as HTMLElement;
+    let height = 60;
+    notice.getBoundingClientRect = () => ({ height }) as DOMRect;
+    notifyComposerResize(notice);
+    await waitFor(() => expect(parseFloat(area.style.height)).toBeGreaterThanOrEqual(155));
+    const initialHeight = parseFloat(area.style.height);
+    height = 100;
+    notifyComposerResize(notice);
+    await waitFor(() => expect(parseFloat(area.style.height)).toBe(initialHeight + 40));
+  });
+
   it('dismisses the compact drawer after selecting a conversation and preserves the wide sidebar', async () => {
     let compact = true;
     let mediaChange: (event: { matches: boolean }) => void = () => {};

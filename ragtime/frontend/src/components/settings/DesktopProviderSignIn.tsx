@@ -24,6 +24,8 @@ export interface DesktopProviderSignInProps {
   onReadinessChange?: (readiness: DesktopSignInReadiness) => void;
   /** Called after Disconnect removes the saved sign-in. */
   onDisconnected?: () => void;
+  /** Reports whether an authorization prompt (device code or pasted code) is open. */
+  onAuthPromptChange?: (open: boolean) => void;
 }
 
 const PROVIDER_LABELS: Record<DesktopSignInProvider, string> = {
@@ -207,6 +209,7 @@ export function DesktopProviderSignIn({
   onConnected,
   onReadinessChange,
   onDisconnected,
+  onAuthPromptChange,
 }: DesktopProviderSignInProps) {
   if (provider === 'claude_code') {
     return (
@@ -215,6 +218,7 @@ export function DesktopProviderSignIn({
         onConnected={onConnected}
         onReadinessChange={onReadinessChange}
         onDisconnected={onDisconnected}
+        onAuthPromptChange={onAuthPromptChange}
       />
     );
   }
@@ -225,8 +229,28 @@ export function DesktopProviderSignIn({
       onConnected={onConnected}
       onReadinessChange={onReadinessChange}
       onDisconnected={onDisconnected}
+      onAuthPromptChange={onAuthPromptChange}
     />
   );
+}
+
+/**
+ * Reports whether an authorization prompt is open. Reports false on unmount, so the parent
+ * never keeps a prompt state for a sign-in that no longer exists. The callback is read through a
+ * ref, so a new callback identity does not re-report.
+ */
+function useAuthPromptReporter(
+  open: boolean,
+  onAuthPromptChange: ((open: boolean) => void) | undefined,
+) {
+  const callbackRef = useRef(onAuthPromptChange);
+  useEffect(() => {
+    callbackRef.current = onAuthPromptChange;
+  });
+  useEffect(() => {
+    callbackRef.current?.(open);
+  }, [open]);
+  useEffect(() => () => callbackRef.current?.(false), []);
 }
 
 /** Hook: a stable readiness reporter, and a check that the component is still mounted. */
@@ -295,11 +319,13 @@ function DeviceSignIn({
   onConnected,
   onReadinessChange,
   onDisconnected,
+  onAuthPromptChange,
 }: {
   provider: DeviceProvider;
   onConnected?: () => void;
   onReadinessChange?: (readiness: DesktopSignInReadiness) => void;
   onDisconnected?: () => void;
+  onAuthPromptChange?: (open: boolean) => void;
 }) {
   const label = PROVIDER_LABELS[provider];
   const base = `/desktop/provider-auth/${provider}`;
@@ -326,6 +352,8 @@ function DeviceSignIn({
     onConnectedRef.current = onConnected;
     onDisconnectedRef.current = onDisconnected;
   });
+
+  useAuthPromptReporter(view.kind === 'waiting', onAuthPromptChange);
 
   useEffect(() => {
     let current = true;
@@ -593,7 +621,7 @@ function DeviceSignIn({
             <button
               id={authorizeId}
               type="button"
-              className="btn btn-sm"
+              className={connected ? 'btn btn-sm btn-secondary' : 'btn btn-sm'}
               disabled={busy}
               onClick={() => void start()}
             >
@@ -655,10 +683,12 @@ function ClaudeCodeSignIn({
   onConnected,
   onReadinessChange,
   onDisconnected,
+  onAuthPromptChange,
 }: {
   onConnected?: () => void;
   onReadinessChange?: (readiness: DesktopSignInReadiness) => void;
   onDisconnected?: () => void;
+  onAuthPromptChange?: (open: boolean) => void;
 }) {
   const label = PROVIDER_LABELS.claude_code;
   const { report, isAlive } = useReadinessReporter('claude_code', onReadinessChange);
@@ -694,6 +724,8 @@ function ClaudeCodeSignIn({
     onConnectedRef.current = onConnected;
     onDisconnectedRef.current = onDisconnected;
   });
+
+  useAuthPromptReporter(view.kind === 'paste', onAuthPromptChange);
 
   useEffect(() => {
     let current = true;
@@ -993,7 +1025,9 @@ function ClaudeCodeSignIn({
           <div className="desktop-claude-executable-actions">
             <button
               type="button"
-              className="btn btn-sm"
+              className={
+                status.connected && status.installed ? 'btn btn-sm btn-secondary' : 'btn btn-sm'
+              }
               onClick={() => void saveExecutable()}
               disabled={!executableReady || savingExecutable}
             >
@@ -1060,7 +1094,7 @@ function ClaudeCodeSignIn({
               <button
                 id={authorizeId}
                 type="button"
-                className="btn btn-sm"
+                className={status.connected ? 'btn btn-sm btn-secondary' : 'btn btn-sm'}
                 onClick={() => void start()}
               >
                 {view.kind === 'failed'

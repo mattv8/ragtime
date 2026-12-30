@@ -103,6 +103,28 @@ it('never announces an old restore result to the replacement session', async () 
   }
 });
 
+it('announces only a successful chat import to mounted chat views', async () => {
+  native
+    .mockResolvedValueOnce({ ok: true, imported: 2 })
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ ok: false, imported: null });
+  const imported = vi.fn();
+  window.addEventListener('ragtime-desktop-chats-imported', imported);
+  try {
+    render(<DesktopData />);
+    fireEvent.click(button('Import chats'));
+    await screen.findByText(/imported 2 chats/i);
+    expect(imported).toHaveBeenCalledTimes(1);
+    fireEvent.click(button('Import chats'));
+    await screen.findByText(/cancelled/i);
+    fireEvent.click(button('Import chats'));
+    await screen.findByRole('alert');
+    expect(imported).toHaveBeenCalledTimes(1);
+  } finally {
+    window.removeEventListener('ragtime-desktop-chats-imported', imported);
+  }
+});
+
 it('places the password hint under the field, before the backup actions', () => {
   render(<DesktopData />);
   const field = document.getElementById('desktop-backup-password') as HTMLElement;

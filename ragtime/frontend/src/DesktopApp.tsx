@@ -28,7 +28,8 @@ import { createDesktopToolsCapabilities } from '@/types/toolCapabilities';
 import { DesktopData } from '@/components/DesktopData';
 import { DesktopEngineering } from '@/components/DesktopEngineering';
 import { DesktopFolders } from '@/components/DesktopFolders';
-import { DesktopModelSetup, type ProviderDestination } from '@/components/DesktopModelSetup';
+import type { ProviderDestination } from '@/components/DesktopModelSetup';
+import { DesktopOnboardingPage } from '@/components/DesktopOnboardingPage';
 import { DesktopAiModels } from '@/components/settings/DesktopAiModels';
 import { DesktopSupport } from '@/components/DesktopSupport';
 import { DesktopUpdates } from '@/components/DesktopUpdates';
@@ -39,6 +40,7 @@ import { DesktopMcpServers } from '@/components/settings/DesktopMcpServers';
 import {
   DesktopSettings,
   type DesktopSettingsRequest,
+  type DesktopSettingsSectionId,
 } from '@/components/settings/DesktopSettings';
 import { DesktopStartup, useDesktopStartup } from '@/components/settings/DesktopStartup';
 import { desktopPlatform } from '@/desktopWindow';
@@ -113,11 +115,33 @@ function focusProviderSetting(failure: DesktopProviderError, provider: Provider)
       : failure === 'offline' || failure === 'other'
         ? settings?.querySelector<HTMLElement>('#desktop-provider-url')
         : null;
-  (
-    signIn ??
-    field ??
-    settings?.querySelector<HTMLInputElement>('#desktop-provider-options :checked')
-  )?.focus();
+  const controls = [
+    signIn,
+    field,
+    settings?.querySelector<HTMLElement>('#desktop-provider-select'),
+    settings?.querySelector<HTMLElement>('#desktop-setup-step-provider-trigger'),
+  ];
+  controls.find((element) => element && !element.closest('[hidden]'))?.focus();
+}
+function focusOnboardingControl() {
+  requestAnimationFrame(() => {
+    const route = document.getElementById('workbench-onboarding-route');
+    const controls = [
+      '#desktop-provider-select',
+      '#desktop-provider-key',
+      '#desktop-provider-url',
+      '#desktop-setup-step-provider-trigger',
+    ].map((selector) => route?.querySelector<HTMLElement>(selector));
+    controls.find((element) => element && !element.closest('[hidden]'))?.focus();
+  });
+}
+
+function focusSettingsSection(sectionId: DesktopSettingsSectionId) {
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    const section = document.getElementById(`desktop-settings-item-${sectionId}`);
+    (section?.querySelector<HTMLElement>('.settings-accordion-header') ??
+      section?.querySelector<HTMLElement>('button'))?.focus();
+  }));
 }
 type Session = {
   profile: ProfileView;
@@ -169,6 +193,22 @@ function Workbench({
     destination?: ProviderDestination;
   }>();
   const { model, destination } = configured?.session === session ? configured : session;
+  const [onboardingLatched, setOnboardingLatched] = useState(() => !session.model);
+  const [browsingChatsWithoutModel, setBrowsingChatsWithoutModel] = useState(false);
+  const [hadModelInSession, setHadModelInSession] = useState(() => Boolean(session.model));
+  const [persistedHistory, setPersistedHistory] = useState<{
+    session: Session;
+    launchId: string | undefined;
+    hasChats: boolean;
+  }>();
+  const hasPersistedChats =
+    persistedHistory?.session === session &&
+    persistedHistory.launchId === activity?.launch_id &&
+    persistedHistory.hasChats;
+  const [focusComposerRequest, setFocusComposerRequest] = useState(0);
+  const reportPersistedChats = useCallback((hasChats: boolean) => {
+    setPersistedHistory({ session, launchId: activity?.launch_id, hasChats });
+  }, [session, activity?.launch_id]);
   const [visitedTools, setVisitedTools] = useState(false);
   const platform = lifecycle.platform;
   const startup = useDesktopStartup(platform, activity?.launch_id);
@@ -283,6 +323,9 @@ function Workbench({
   const selectionGeneration = useRef(0);
   useEffect(() => {
     selectionGeneration.current += 1;
+    setOnboardingLatched(!session.model);
+    setBrowsingChatsWithoutModel(false);
+    setHadModelInSession(Boolean(session.model));
   }, [session, activity?.launch_id]);
   useEffect(
     () => () => {
@@ -306,7 +349,12 @@ function Workbench({
         model: config.configured ? config.model : null,
         destination: config.provider ? config : undefined,
       });
-      if (config.configured) setProviderFailure(null);
+      if (config.configured) {
+        setProviderFailure(null);
+        setHadModelInSession(true);
+        setOnboardingLatched(false);
+        setBrowsingChatsWithoutModel(false);
+      }
       refresh(true);
       window.dispatchEvent(new Event('ragtime-desktop-tools-changed'));
     } catch {
@@ -318,12 +366,22 @@ function Workbench({
     ++selectionSequence.current;
     refresh(true);
     setConfigured({ session, model: name, destination: selected });
+    setHadModelInSession(true);
+    setOnboardingLatched(false);
+    setBrowsingChatsWithoutModel(false);
     setProviderFailure(null);
+    if (active === 'chat') setFocusComposerRequest((value) => value + 1);
     setNotice(
       active === 'chat' ? `Connected to ${name} at ${providerSubjects[selected.provider]}.` : '',
     );
     window.dispatchEvent(new Event('ragtime-desktop-tools-changed'));
   };
+  const openChatView = useCallback((options?: { showOnboarding?: boolean }) => {
+    setStatusOpen(false);
+    setActive('chat');
+    if (!model) setOnboardingLatched(true);
+    if (options?.showOnboarding) setBrowsingChatsWithoutModel(false);
+  }, [model]);
   const changeZoom = useCallback(
     (value: number) => {
       const percent = Math.max(80, Math.min(200, Math.round(value)));
@@ -398,10 +456,12 @@ function Workbench({
       }
       if (event.key.toLowerCase() === 'n') {
         event.preventDefault();
-        setActive('chat');
-        document
-          .querySelector<HTMLButtonElement>('#workbench-chat-route .chat-new-chat-btn')
-          ?.click();
+        openChatView({ showOnboarding: true });
+        if (model) {
+          document
+            .querySelector<HTMLButtonElement>('#workbench-chat-route .chat-new-chat-btn')
+            ?.click();
+        }
       }
     }
     function openLink(event: MouseEvent) {
@@ -431,16 +491,12 @@ function Workbench({
       document.removeEventListener('pointerdown', dismiss);
       document.removeEventListener('focusin', dismiss);
     };
-  }, [fullscreen, activity?.pending, reconnecting, changeZoom]);
+  }, [fullscreen, activity?.pending, reconnecting, changeZoom, model, openChatView]);
   const failureProvider = destination?.provider ?? 'openai_compatible';
-  const setup = !reconnecting && (
-    <DesktopModelSetup
-      key={activity?.launch_id}
-      context="chat"
-      initial={destination}
-      onConnected={connected}
-    />
-  );
+  const onboardingMounted = onboardingLatched && !model && !reconnecting;
+  const onboardingActive = onboardingMounted && !browsingChatsWithoutModel;
+  const hasExistingProfile =
+    destination?.needs === 'openai_key' || Boolean(destination?.provider) || hadModelInSession || hasPersistedChats;
   const stateLabel = reconnecting
     ? 'Reconnecting…'
     : activity?.pending
@@ -478,22 +534,23 @@ function Workbench({
         id="desktop-skip-message"
         className="btn btn-secondary"
         onClick={() => {
-          setActive('chat');
-          requestAnimationFrame(() =>
-            document
-              .querySelector<HTMLElement>('#chat-workbench-composer [role="textbox"]')
-              ?.focus(),
-          );
+          if (onboardingActive) {
+            openChatView({ showOnboarding: true });
+            focusOnboardingControl();
+          } else {
+            setActive('chat');
+            setFocusComposerRequest((value) => value + 1);
+          }
         }}
       >
-        Skip to message
+        {onboardingActive && active === 'chat' ? 'Skip to model setup' : 'Skip to message'}
       </button>
       <div id="workbench-shell-stack" data-tauri-drag-region>
         <nav
           id="workbench-topnav"
           className="topnav"
           aria-label="Ragtime"
-          hidden={fullscreen}
+          hidden={fullscreen && !onboardingActive}
           data-tauri-drag-region="deep"
         >
           <span className="topnav-brand">
@@ -508,7 +565,8 @@ function Workbench({
               const view = event.target.value as DesktopView;
               setStatusOpen(false);
               if (view === 'tools') setVisitedTools(true);
-              setActive(view);
+              if (view === 'chat') openChatView();
+              else setActive(view);
             }}
           >
             {profile.views.map((view) => (
@@ -528,7 +586,8 @@ function Workbench({
                 onClick={() => {
                   setStatusOpen(false);
                   if (view === 'tools') setVisitedTools(true);
-                  setActive(view);
+                  if (view === 'chat') openChatView();
+                  else setActive(view);
                 }}
               >
                 {labels[view]}
@@ -641,9 +700,37 @@ function Workbench({
           </div>
         )}
         <div className="container" id="desktop-content">
+          {onboardingMounted && (
+            <div
+              id="workbench-onboarding-route"
+              hidden={!chatRouteActive || !onboardingActive}
+              data-workbench-route-root="onboarding"
+            >
+              <DesktopOnboardingPage
+                key={activity?.launch_id}
+                initial={destination}
+                hasExistingProfile={hasExistingProfile}
+                onConnected={connected}
+                onDisconnected={refreshSelection}
+                onOpenBackupRestore={() => {
+                  setSettingsVisited(true);
+                  setActive('settings');
+                  setSettingsRequest((previous) => ({
+                    id: 'data',
+                    request: (previous?.request ?? 0) + 1,
+                  }));
+                  focusSettingsSection('data');
+                }}
+                onViewExistingChats={() => {
+                  setBrowsingChatsWithoutModel(true);
+                  setFocusComposerRequest((value) => value + 1);
+                }}
+              />
+            </div>
+          )}
           <div
             id="workbench-chat-route"
-            hidden={!chatRouteActive}
+            hidden={!chatRouteActive || onboardingActive}
             data-workbench-route-root="chat"
             className={`chat-page-container${fullscreen ? ' chat-page-fullscreen' : ''}`}
           >
@@ -656,7 +743,9 @@ function Workbench({
                 setActive('tools');
               }}
               onOpenDesktopIndexer={() => setActive('indexer')}
-              desktopRouteActive={chatInteractive}
+              desktopRouteActive={chatInteractive && !onboardingActive}
+              focusComposerRequest={focusComposerRequest}
+              onHasPersistedChatsChange={reportPersistedChats}
               currentUser={owner}
               personalOnly
               desktopReconnecting={reconnecting}
@@ -667,7 +756,11 @@ function Workbench({
               initialConversationId={initial}
               onActiveConversationChange={remember}
               onFullscreenChange={setFullscreen}
-              modelSetup={!model && active === 'chat' ? setup : undefined}
+              needsModel={!model}
+              onOpenModelSetup={() => {
+                openChatView({ showOnboarding: true });
+                focusOnboardingControl();
+              }}
             />
           </div>
           {active === 'indexer' && (
@@ -740,14 +833,20 @@ function Workbench({
                     content: (
                       <div id="desktop-provider-settings">
                         {model && (
-                          <p>
-                            Model: {model} · Messages go to: {recipient}
+                          <p className="desktop-provider-summary">
+                            <span>Model: {model}</span>
+                            <span>Messages go to: {recipient}</span>
                           </p>
                         )}
                         {settingsActive && (
                           <DesktopAiModels
                             key={activity?.launch_id}
                             initial={destination}
+                            onboardingActive={onboardingMounted}
+                            onContinueSetup={() => {
+                              openChatView({ showOnboarding: true });
+                              focusOnboardingControl();
+                            }}
                             onConnected={connected}
                             onSelectionChanged={refreshSelection}
                           />

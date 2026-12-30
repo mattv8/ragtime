@@ -139,6 +139,22 @@ describe('DesktopAiModels', () => {
     expect(await screen.findByText(/No verified models/)).toBeDefined();
   });
 
+  it('shows the onboarding pointer instead of setup while onboarding is active', async () => {
+    vi.mocked(apiFetch).mockImplementation(async () =>
+      Response.json({ models: [], allowed_models: [], default_model: null }),
+    );
+    const onContinueSetup = vi.fn();
+    render(
+      <DesktopAiModels onboardingActive onContinueSetup={onContinueSetup} onConnected={vi.fn()} />,
+    );
+    expect(screen.queryByRole('button', { name: 'settings' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue setup' }));
+    expect(onContinueSetup).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledWith('/desktop/provider/catalog'));
+    expect(document.getElementById('desktop-setup-pointer')).not.toBeNull();
+    expect(document.getElementById('desktop-setup-continue')).not.toBeNull();
+  });
+
   it('reloads the catalog when a connection is saved', async () => {
     vi.mocked(apiFetch).mockImplementation(async () =>
       Response.json({ models: [], allowed_models: [], default_model: null }),

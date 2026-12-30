@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiFetch } from '@/api/client';
 import { DesktopModelSetup } from './DesktopModelSetup';
+import { DesktopOnboardingPage } from './DesktopOnboardingPage';
 
 vi.mock('@/api/client', () => ({ apiFetch: vi.fn() }));
 
@@ -18,10 +19,12 @@ vi.mock('./settings/DesktopProviderSignIn', async () => {
       provider,
       onConnected,
       onReadinessChange,
+      onAuthPromptChange,
     }: {
       provider: string;
       onConnected?: () => void;
       onReadinessChange?: (report: { provider: string; ready: boolean }) => void;
+      onAuthPromptChange?: (open: boolean) => void;
     }) => {
       useEffect(() => {
         if (!onReadinessChange) return;
@@ -29,15 +32,23 @@ vi.mock('./settings/DesktopProviderSignIn', async () => {
         onReadinessChange({ provider, ready: signIn.ready });
       }, [provider, onReadinessChange]);
       return (
-        <button
-          type="button"
-          onClick={() => {
-            onReadinessChange?.({ provider, ready: true });
-            onConnected?.();
-          }}
-        >
-          Connect {provider}
-        </button>
+        <>
+          <button
+            type="button"
+            onClick={() => {
+              onReadinessChange?.({ provider, ready: true });
+              onConnected?.();
+            }}
+          >
+            Connect {provider}
+          </button>
+          <button type="button" onClick={() => onAuthPromptChange?.(true)}>
+            Open sign-in prompt {provider}
+          </button>
+          <button type="button" onClick={() => onAuthPromptChange?.(false)}>
+            Close sign-in prompt {provider}
+          </button>
+        </>
       );
     },
   };
@@ -48,14 +59,37 @@ const models = [
   { id: 'one', name: 'Model One', context_limit: null },
   { id: 'two', name: 'Model Two', context_limit: 8192 },
 ];
-const button = (name: string) => screen.getByRole('button', { name });
-const choose = (name: RegExp) => fireEvent.click(screen.getByRole('radio', { name }));
-const check = () => fireEvent.click(button('Show models'));
+const button = (name: string) => screen.getByRole('button', {
+  name: name === 'Save' && !document.querySelector('[data-setup-context="settings"]') ? 'Connect' : name,
+});
+const choose = (name: RegExp) => {
+  const select = document.getElementById('desktop-provider-select') as HTMLSelectElement;
+  if (select.closest('[hidden]')) fireEvent.click(document.getElementById('desktop-setup-step-provider-trigger')!);
+  const option = Array.from(select.options).find((item) => name.test(item.text));
+  if (!option) throw new Error(`Provider not found: ${name}`);
+  fireEvent.change(select, { target: { value: option.value } });
+};
+const check = () => {
+  const trigger = document.getElementById('desktop-setup-step-connect-trigger');
+  if (trigger?.getAttribute('aria-expanded') === 'false') fireEvent.click(trigger);
+  fireEvent.click(button('Show models'));
+};
 const body = (index: number) => JSON.parse(String(request.mock.calls[index][1]?.body));
 const failure = (code: string) =>
   Response.json({ detail: { code, message: 'test-secret' } }, { status: 502 });
-const edit = (label: RegExp, value: string) =>
+const edit = (label: RegExp, value: string) => {
+  if (!document.getElementById('desktop-provider-key') && label.test('API key')) choose(/^OpenAI$/);
+  const connect = document.getElementById('desktop-setup-step-connect-trigger');
+  if ((label.test('API key') || label.test('Server address') || label.test('Ollama address')) && connect?.getAttribute('aria-expanded') === 'false') fireEvent.click(connect);
   fireEvent.change(screen.getByLabelText(label), { target: { value } });
+};
+
+it('starts with a blank provider and unavailable later steps', () => {
+  render(<DesktopModelSetup onConnected={vi.fn()} />);
+  expect((screen.getByLabelText('Model provider') as HTMLSelectElement).value).toBe('');
+  expect((document.getElementById('desktop-setup-step-connect-trigger') as HTMLButtonElement).disabled).toBe(true);
+  expect((document.getElementById('desktop-setup-step-model-trigger') as HTMLButtonElement).disabled).toBe(true);
+});
 
 afterEach(() => {
   cleanup();
@@ -65,6 +99,144 @@ afterEach(() => {
 });
 
 describe('DesktopModelSetup', () => {
+  it.each(['failed', 'throwing'])('opens connection when discovery retry is %s', async (retry) => {
+    request.mockResolvedValueOnce(Response.json({ models: [models[1]] })).mockResolvedValueOnce(failure('model_unavailable'));
+    if (retry === 'failed') request.mockResolvedValueOnce(failure('settings_changed'));
+    else request.mockRejectedValueOnce(new Error('network'));
+    render(<DesktopModelSetup initial={{ provider: 'ollama', base_url: 'http://127.0.0.1:11434' }} onConnected={vi.fn()} />);
+    check();
+    await screen.findByLabelText('Model');
+    fireEvent.click(button('Save'));
+    const alert = await screen.findByRole('alert');
+    expect(alert.closest('[hidden]')).toBeNull();
+    expect(document.getElementById('desktop-setup-step-connect-trigger')?.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('focuses discovery when settings change during checking', async () => {
+    request.mockResolvedValueOnce(failure('settings_changed'));
+    render(<DesktopModelSetup initial={{ provider: 'ollama', base_url: 'http://127.0.0.1:11434' }} onConnected={vi.fn()} />);
+    check();
+    expect((await screen.findByRole('alert')).textContent).toContain('Not checked.');
+    expect(document.activeElement?.id).toBe('desktop-provider-check');
+  });
+
+  it('summarizes only the origin of a compatible server', async () => {
+    request.mockResolvedValueOnce(Response.json({ models: [models[1]] }));
+    render(<DesktopModelSetup initial={{ provider: 'openai_compatible', base_url: 'https://gateway.example/secret-token/v1' }} onConnected={vi.fn()} />);
+    check();
+    await screen.findByLabelText('Model');
+    const summary = document.getElementById('desktop-setup-step-connect-trigger')!;
+    expect(summary.textContent).toContain('https://gateway.example');
+    expect(summary.textContent).not.toContain('secret-token');
+  });
+
+  it('focuses newly opened triggers and never marks an unsaved model complete', async () => {
+    request.mockResolvedValueOnce(Response.json({ models: [models[1]] }));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/Ollama/);
+    expect(document.activeElement?.id).toBe('desktop-setup-step-connect-trigger');
+    check();
+    await screen.findByLabelText('Model');
+    fireEvent.click(document.getElementById('desktop-setup-step-provider-trigger')!);
+    expect(document.getElementById('desktop-setup-step-model')?.getAttribute('data-step-state')).toBe('upcoming');
+    expect(document.getElementById('desktop-setup-step-model-trigger')?.textContent).not.toContain('Completed:');
+    fireEvent.click(button('Continue with Ollama'));
+    expect(document.activeElement?.id).toBe('desktop-setup-step-connect-trigger');
+    fireEvent.click(button('Back to models'));
+    expect(document.activeElement?.id).toBe('desktop-setup-step-model-trigger');
+  });
+
+  it('focuses discovery after reauthorizing an already ready subscription', () => {
+    signIn.ready = true;
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    fireEvent.click(button('Connect github_copilot'));
+    expect(document.activeElement?.id).toBe('desktop-provider-check');
+  });
+
+  it('summarizes provider and connection without exposing the key', async () => {
+    request.mockResolvedValueOnce(Response.json({ models: [models[1]] }));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^OpenAI$/);
+    expect(document.getElementById('desktop-setup-step-provider-trigger')?.textContent).toContain('OpenAI');
+    expect(document.getElementById('desktop-setup-step-connect-trigger')?.getAttribute('aria-expanded')).toBe('true');
+    edit(/^API key/, 'unique-secret');
+    check();
+    await screen.findByLabelText('Model');
+    const connection = document.getElementById('desktop-setup-step-connect-trigger');
+    expect(connection?.textContent).toContain('API key entered');
+    expect(connection?.textContent).not.toContain('unique-secret');
+    expect(document.getElementById('desktop-setup-step-model-trigger')?.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('keeps subscription sign-in mounted while reopening connection', async () => {
+    signIn.ready = true;
+    request.mockResolvedValueOnce(Response.json({ models }));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    const signInButton = button('Connect github_copilot');
+    check();
+    await screen.findByLabelText('Model');
+    fireEvent.click(document.getElementById('desktop-setup-step-connect-trigger')!);
+    expect(button('Connect github_copilot')).toBe(signInButton);
+    fireEvent.click(button('Back to models'));
+    expect(screen.getByLabelText('Model')).toBeDefined();
+  });
+
+  it('waits for Enter or Continue after keyboard browsing providers', () => {
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    const select = screen.getByLabelText('Model provider');
+    fireEvent.keyDown(select, { key: 'ArrowDown' });
+    fireEvent.change(select, { target: { value: 'openai' } });
+    expect(document.getElementById('desktop-setup-step-provider-trigger')?.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.keyDown(select, { key: 'Enter' });
+    expect(document.getElementById('desktop-setup-step-connect-trigger')?.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement?.id).toBe('desktop-setup-step-connect-trigger');
+    fireEvent.click(document.getElementById('desktop-setup-step-provider-trigger')!);
+    fireEvent.click(button('Continue with OpenAI'));
+    expect(document.getElementById('desktop-setup-step-connect-trigger')?.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('opens connection and focuses the key when saving credentials fails', async () => {
+    request.mockResolvedValueOnce(Response.json({ models: [models[1]] })).mockResolvedValueOnce(failure('credentials'));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^OpenAI$/);
+    edit(/^API key/, 'secret');
+    check();
+    await screen.findByLabelText('Model');
+    fireEvent.click(button('Save'));
+    await screen.findByRole('alert');
+    expect(document.activeElement?.id).toBe('desktop-provider-key');
+    expect(document.getElementById('desktop-setup-step-connect-trigger')?.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('focuses discovery when subscription sign-in completes', () => {
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    fireEvent.click(button('Connect github_copilot'));
+    expect(document.activeElement?.id).toBe('desktop-provider-check');
+  });
+
+  it('labels settings and offers Save instead of Connect', async () => {
+    request.mockResolvedValueOnce(Response.json({ models: [models[1]] }));
+    render(<DesktopModelSetup context="settings" initial={{ provider: 'ollama', base_url: 'http://127.0.0.1:11434' }} onConnected={vi.fn()} />);
+    expect(document.getElementById('desktop-connect-model')?.getAttribute('aria-labelledby')).toBe('desktop-provider-settings-title');
+    check();
+    expect(await screen.findByRole('button', { name: 'Save' })).toBeDefined();
+  });
+
+  it('offers the appropriate onboarding alternative for each profile', () => {
+    const restore = vi.fn();
+    const chats = vi.fn();
+    const props = { onConnected: vi.fn(), onOpenBackupRestore: restore, onViewExistingChats: chats };
+    const view = render(<DesktopOnboardingPage {...props} hasExistingProfile={false} />);
+    expect(screen.getByRole('heading', { name: 'Connect a model' })).toBeDefined();
+    fireEvent.click(button('Open Data & backups'));
+    expect(restore).toHaveBeenCalledOnce();
+    view.rerender(<DesktopOnboardingPage {...props} hasExistingProfile initial={{ provider: 'openai', base_url: null, needs: 'openai_key' }} />);
+    fireEvent.click(button('View existing chats'));
+    expect(chats).toHaveBeenCalledOnce();
+  });
   it.each([
     ['OpenRouter', 'openrouter', undefined, true],
     ['llama.cpp', 'llama_cpp', 'http://127.0.0.1:8080', false],
@@ -128,6 +300,52 @@ describe('DesktopModelSetup', () => {
     expect(screen.queryByRole('button', { name: 'Show models' })).toBeNull();
     fireEvent.click(button('Connect github_copilot'));
     expect(button('Show models')).toBeDefined();
+  });
+
+  it('makes Show models secondary while a sign-in prompt is open on a ready subscription', () => {
+    signIn.ready = true;
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    fireEvent.click(button('Connect github_copilot'));
+    expect(button('Show models').className).toContain('btn-primary');
+
+    fireEvent.click(button('Open sign-in prompt github_copilot'));
+    expect(button('Show models').className).toContain('btn-secondary');
+    expect(button('Show models').className).not.toMatch(/(^|\s)btn-primary(\s|$)/);
+
+    fireEvent.click(button('Close sign-in prompt github_copilot'));
+    expect(button('Show models').className).toContain('btn-primary');
+  });
+
+  it('makes Back to models secondary while a sign-in prompt is open on reopened models', async () => {
+    signIn.ready = true;
+    request.mockResolvedValueOnce(Response.json({ models }));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    fireEvent.click(button('Connect github_copilot'));
+    check();
+    await screen.findByLabelText('Model');
+    fireEvent.click(document.getElementById('desktop-setup-step-connect-trigger')!);
+    expect(button('Back to models').className).toContain('btn-primary');
+
+    fireEvent.click(button('Open sign-in prompt github_copilot'));
+    expect(button('Back to models').className).toContain('btn-secondary');
+    expect(button('Back to models').className).not.toMatch(/(^|\s)btn-primary(\s|$)/);
+
+    fireEvent.click(button('Close sign-in prompt github_copilot'));
+    expect(button('Back to models').className).toContain('btn-primary');
+  });
+
+  it('clears an open sign-in prompt when the provider changes', () => {
+    signIn.ready = true;
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    fireEvent.click(button('Open sign-in prompt github_copilot'));
+    expect(button('Show models').className).toContain('btn-secondary');
+
+    choose(/^OpenAI Codex$/);
+    fireEvent.click(button('Connect openai_codex'));
+    expect(button('Show models').className).toContain('btn-primary');
   });
 
   it('issues no status request of its own; readiness comes from the sign-in child', () => {
@@ -212,7 +430,7 @@ describe('DesktopModelSetup', () => {
         }}
       />,
     );
-    expect((screen.getByRole('radio', { name: /Other/ }) as HTMLInputElement).checked).toBe(true);
+    expect((document.getElementById('desktop-provider-select') as HTMLSelectElement).value).toBe('openai_compatible');
     expect((screen.getByLabelText('Server address') as HTMLInputElement).value).toBe(
       'https://model.example/v1',
     );
@@ -262,7 +480,7 @@ describe('DesktopModelSetup', () => {
     choose(/Ollama/);
     check();
     expect((await screen.findByRole<HTMLSelectElement>('combobox')).value).toBe('one');
-    expect(screen.getByRole('status').textContent).toMatch(/1 model found.*Save/);
+    expect(screen.getByRole('status').textContent).toMatch(/1 model found.*Connect/);
     check();
     expect((await screen.findByRole<HTMLSelectElement>('combobox')).value).toBe('');
     expect(screen.getByRole('status').textContent).toMatch(/2 models found.*Choose/);
@@ -271,17 +489,11 @@ describe('DesktopModelSetup', () => {
     const user = userEvent.setup();
     request.mockResolvedValueOnce(Response.json({ models }));
     render(<DesktopModelSetup onConnected={vi.fn()} />);
-    const radios = screen.getAllByRole<HTMLInputElement>('radio');
-    expect(radios).toHaveLength(11);
-    expect(
-      radios.every(
-        (r) => document.getElementById(r.getAttribute('aria-describedby')!)?.textContent,
-      ),
-    ).toBe(true);
-    expect(document.activeElement).toBe(radios[0]);
-    expect(radios[0].checked).toBe(true);
-    await user.tab();
-    expect(document.activeElement).toBe(screen.getByLabelText('API key'));
+    const provider = screen.getByLabelText('Model provider');
+    expect(document.activeElement).toBe(provider);
+    await user.selectOptions(provider, 'openai');
+    const key = screen.getByLabelText('API key');
+    key.focus();
     await user.keyboard('synthetic{Enter}');
     const select = await screen.findByRole('combobox');
     expect(document.activeElement).toBe(select);
@@ -364,7 +576,7 @@ describe('DesktopModelSetup', () => {
     await act(async () => finish(Response.json({ models })));
     expect(screen.queryByRole('combobox')).toBeNull();
     edit(/^API key/, 'another-secret');
-    fireEvent.click(screen.getByRole('radio', { name: /Ollama/ }));
+    choose(/Ollama/);
     choose(/Other/);
     expect((screen.getByLabelText(/^API key/) as HTMLInputElement).value).toBe('');
   });
@@ -433,6 +645,8 @@ describe('DesktopModelSetup', () => {
     edit(/^API key/, 'test-secret');
     check();
     const move = await screen.findByRole('button', { name: 'Switch to OpenAI' });
+    expect(button('Show models').className).toContain('btn-secondary');
+    expect(move.className).toContain('btn-primary');
     expect(document.activeElement).toBe(move);
     fireEvent.click(move);
     expect(document.activeElement).toBe(screen.getByLabelText('API key'));
@@ -505,14 +719,15 @@ describe('DesktopModelSetup', () => {
       render(<DesktopModelSetup onConnected={vi.fn()} />);
       edit(/^API key/, 'synthetic');
       check();
-      fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+      await screen.findByRole('button', { name: 'Connect' });
+      fireEvent.click(button('Save'));
       const alert = await screen.findByRole('alert');
       expect(alert.textContent).not.toContain('test-secret');
       if (code === 'model_unavailable') {
         expect(alert.textContent).toContain('Model Two');
         expect(screen.getByRole<HTMLSelectElement>('combobox').value).toBe('one');
       } else if (code === 'settings_changed') {
-        expect(alert.textContent).toMatch(/Not saved.*Select Save/);
+        expect(alert.textContent).toMatch(/Not saved.*Select Connect/);
       } else {
         expect(document.activeElement).toBe(screen.getByLabelText(/Context size/));
       }

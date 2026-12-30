@@ -126,7 +126,7 @@ flowchart LR
 Open a [development build](CONTRIBUTING.md#build-ragtime-desktop) of **Ragtime** as your regular OS user. Unlock your system key store (Secret Service on Linux) because Ragtime needs it to open the local database and protect saved credentials. The app opens in **Chat**. You can skip the Docker setup below.
 
 - **Search offline:** In **Indexer**, choose **Add a folder**. When the scan finishes, use **Search files**. The search model is bundled, so you don't need a chat provider or API key.
-- **Chat:** Under **Connect a model**, choose a running local Ollama instance or enter an OpenAI-compatible API URL (ending in `/v1`) and a key if required. Select **Show models**, choose a model and **Save**. Ragtime saves history locally, but your model provider receives messages, included file content and tool results.
+- **Chat:** On the **Connect a model** setup page, choose a provider and enter credentials or a local server address, or sign in for a subscription provider. Select **Show models**, choose a model and select **Connect**. Ragtime saves history locally, but your model provider receives messages, included file content and tool results.
 - **Tools:** Select tools under **Tools for this chat**. PostgreSQL, MySQL, SQL Server, HTTPS, SSH and Odoo over SSH can contact remote hosts. For company tools, use **Settings → Connect to Ragtime** and a separate chat. Your company server receives the tool arguments.
 - **Windows only:** CAD needs licensed SolidWorks and a standalone `.sldprt` outside the vault cache with no external references. For PDM, sign in to the vault in the PDM client first.
 

@@ -67,6 +67,8 @@ export function DesktopData({ disabled = false, onBusyChange }: DesktopDataProps
         stayBusy = true;
         setRestored(true);
         window.dispatchEvent(new Event('ragtime-desktop-restored'));
+      } else if (operation === 'import') {
+        window.dispatchEvent(new Event('ragtime-desktop-chats-imported'));
       }
     } catch (error) {
       setTransferNotice({

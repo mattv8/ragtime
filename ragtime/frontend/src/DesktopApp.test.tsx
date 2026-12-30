@@ -5,7 +5,7 @@ import { listen } from '@tauri-apps/api/event';
 import { api, apiFetch } from '@/api/client';
 import { getRuleBody } from '@/testHelpers/cssRuleUtils';
 import { DesktopApp } from './DesktopApp';
-import { StrictMode } from 'react';
+import { StrictMode, useEffect, useRef } from 'react';
 // @ts-expect-error Vitest runs in Node, but the frontend tsconfig omits Node types.
 import { readFileSync } from 'node:fs';
 // @ts-expect-error Vitest runs in Node, but the frontend tsconfig omits Node types.
@@ -87,27 +87,43 @@ vi.mock('@/components/ChatPanel', () => ({
   ChatPanel: ({
     desktopReconnecting,
     desktopRouteActive,
-    modelSetup,
+    needsModel,
+    onOpenModelSetup,
+    onActiveConversationChange,
+    onHasPersistedChatsChange,
+    focusComposerRequest,
     onDesktopProviderError,
   }: {
     desktopReconnecting: boolean;
     desktopRouteActive?: boolean;
-    modelSetup?: React.ReactNode;
+    needsModel?: boolean;
+    onOpenModelSetup?: () => void;
+    onActiveConversationChange?: (id: string | null) => void;
+    onHasPersistedChatsChange?: (hasChats: boolean) => void;
+    focusComposerRequest?: number;
     onDesktopProviderError: (kind: string) => void;
-  }) => (
+  }) => {
+    const input = useRef<HTMLInputElement>(null);
+    useEffect(() => {
+      if (focusComposerRequest && desktopRouteActive) input.current?.focus();
+    }, [focusComposerRequest, desktopRouteActive]);
+    return (
     <section
       id="chat-workbench-panel"
       aria-busy={desktopReconnecting}
       data-route-active={String(desktopRouteActive)}
     >
-      <input aria-label="Draft" />
+      <input ref={input} aria-label="Draft" />
+      <button onClick={() => onActiveConversationChange?.('auto-empty')}>Set empty chat</button>
+      <button onClick={() => onHasPersistedChatsChange?.(true)}>Report persisted chats</button>
       <a href="https://manual.example/help">Help</a>
-      {modelSetup}
+      {needsModel && onOpenModelSetup && <button type="button" onClick={onOpenModelSetup}>Connect a model</button>}
       <button onClick={() => onDesktopProviderError('credentials')}>Reject key</button>
       <button onClick={() => onDesktopProviderError('rate_limited')}>Throttle</button>
       <button onClick={() => onDesktopProviderError('quota')}>Out of credit</button>
     </section>
-  ),
+    );
+  },
 }));
 
 const native = vi.mocked(invoke);
@@ -117,6 +133,9 @@ const status = {
   version: '1.0.0',
   platform: 'macos',
   activity: { ...grant, mode: 'ordinary', pending: false },
+};
+const configuredProvider = {
+  configured: true, provider: 'openai', model: 'gpt-4.1', base_url: null, has_key: true,
 };
 
 it('keeps Windows window controls usable during startup', async () => {
@@ -150,6 +169,99 @@ it('keeps Windows window controls usable during startup', async () => {
   expect(minimizeWindow).toHaveBeenCalled();
   expect(maximizeWindow).toHaveBeenCalled();
   expect(native).toHaveBeenCalledWith('desktop_close');
+});
+
+it('shows onboarding while keeping the chat panel mounted on a fresh launch', async () => {
+  fixture();
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  expect(await screen.findByRole('heading', { name: 'Connect a model' })).toBeTruthy();
+  expect(document.getElementById('workbench-onboarding-route')?.hidden).toBe(false);
+  expect(document.getElementById('workbench-chat-route')?.hidden).toBe(true);
+  expect(document.getElementById('chat-workbench-panel')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'No model' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Chat' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Settings' })).toBeTruthy();
+});
+
+it('preserves an onboarding key while visiting settings', async () => {
+  fixture();
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  fireEvent.change(await screen.findByLabelText('Model provider'), { target: { value: 'openai' } });
+  const key = screen.getByLabelText('API key') as HTMLInputElement;
+  fireEvent.change(key, { target: { value: 'unsaved-key' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
+  expect(document.getElementById('desktop-setup-pointer')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Continue setup' }));
+  expect(screen.getByLabelText('API key')).toBe(key);
+  expect(key.value).toBe('unsaved-key');
+  await waitFor(() => expect(document.activeElement).toBe(key));
+});
+
+it('opens Data and backups from first-run onboarding', async () => {
+  fixture();
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Open Data & backups' }));
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: /Data & backups/i }).getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement).toBe(document.querySelector('#desktop-settings-item-data .settings-accordion-header'));
+  });
+});
+
+it('keeps first-run restore available when a new empty chat is reported', async () => {
+  fixture();
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  await screen.findByRole('button', { name: 'Open Data & backups' });
+  fireEvent.click(screen.getByText('Set empty chat', { selector: 'button' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Chat' }));
+  expect(screen.getByRole('button', { name: 'Open Data & backups' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'View existing chats' })).toBeNull();
+});
+
+it('offers existing chats when restored persisted history is reported without a stored chat id', async () => {
+  fixture();
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  await screen.findByRole('button', { name: 'Open Data & backups' });
+  fireEvent.click(screen.getByText('Report persisted chats', { selector: 'button' }));
+  fireEvent.click(screen.getByRole('button', { name: 'View existing chats' }));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByLabelText('Draft')));
+});
+
+it('allows recovery profiles to view chats and return to setup', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], {
+    configured: false, provider: 'openai', needs: 'openai_key', base_url: null,
+  });
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  const key = await screen.findByLabelText('API key');
+  await waitFor(() => expect(document.activeElement).toBe(key));
+  fireEvent.click(screen.getByRole('button', { name: 'View existing chats' }));
+  expect(screen.getByLabelText('Draft')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Connect a model' }));
+  expect(screen.getByLabelText('API key')).toBe(key);
+  await waitFor(() => expect(document.activeElement).toBe(key));
+});
+
+it('keeps settings setup open after disconnect until returning to chat', async () => {
+  const provider: Record<string, unknown> = { ...configuredProvider };
+  fixture(null, ['chat'], ['chat', 'settings'], provider);
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
+  Object.assign(provider, { configured: false, provider: null, model: null, has_key: false });
+  fireEvent.click(screen.getByText('Selection changed'));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'No model' })).toBeTruthy());
+  expect(document.getElementById('desktop-connect-model')?.closest('[hidden]')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Chat' }));
+  expect(screen.getByRole('heading', { name: 'Connect a model' })).toBeTruthy();
 });
 
 it('keeps desktop modal and compact layout contracts', () => {
@@ -333,12 +445,13 @@ it('mounts only the active route model setup after visiting settings', async () 
   fixture();
   native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
   render(<DesktopApp />);
-  await screen.findByLabelText('Draft');
-  expect(document.querySelectorAll('#desktop-provider-options')).toHaveLength(1);
+  await screen.findByRole('heading', { name: 'Connect a model' });
+  expect(document.querySelectorAll('#desktop-connect-model')).toHaveLength(1);
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-  expect(document.querySelectorAll('#desktop-provider-options')).toHaveLength(1);
-  fireEvent.click(screen.getByRole('button', { name: 'Chat' }));
-  expect(document.querySelectorAll('#desktop-provider-options')).toHaveLength(1);
+  expect(document.querySelectorAll('#desktop-connect-model')).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
+  fireEvent.click(screen.getByRole('button', { name: 'Continue setup' }));
+  expect(screen.getByRole('heading', { name: 'Connect a model' })).toBeTruthy();
 });
 
 it('serializes rapid zoom changes and persists the latest applied value', async () => {
@@ -796,7 +909,7 @@ it('waits for a mounted workbench and a paint before acknowledging that exact la
 it.each(['original', 'replacement'])(
   'recovers after a reversible close into %s exactly once',
   async (next) => {
-    fixture();
+    fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
     vi.useFakeTimers();
     const running = (id: string) => ({
       ...status,
@@ -836,7 +949,7 @@ it.each(['original', 'replacement'])(
 );
 
 it('keeps an unsaved draft through closing, failed restart and explicit retry', async () => {
-  fixture();
+  fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
   vi.useFakeTimers();
   let reply: unknown = status;
   native.mockImplementation(async (command) => (command === 'desktop_status' ? reply : undefined));
@@ -866,7 +979,7 @@ it('keeps an unsaved draft through closing, failed restart and explicit retry', 
 });
 
 it('withdraws chat drawer capability while the workbench settles and restores it after', async () => {
-  fixture();
+  fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
   vi.useFakeTimers();
   let reply: unknown = status;
   native.mockImplementation(async (command) => (command === 'desktop_status' ? reply : undefined));
@@ -1055,7 +1168,7 @@ it('retires the failed activation before shutdown even when focus arrives during
 it.each(['same', 'reaped', 'replacement', 'settling', 'unavailable'])(
   'reconciles a rejected live profile switch: %s',
   async (outcome) => {
-    fixture();
+    fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
     vi.useFakeTimers();
     vi.mocked(api.getCurrentUser).mockRejectedValueOnce(new Error('bootstrap failed'));
     const replacement = { ...status, activity: { ...status.activity, launch_id: 'replacement' } };
@@ -1116,7 +1229,7 @@ it.each(['same', 'reaped', 'replacement', 'settling', 'unavailable'])(
 );
 
 it('ignores a failed-switch status that completes after a newer explicit retry', async () => {
-  fixture();
+  fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
   vi.mocked(api.getCurrentUser).mockRejectedValueOnce(new Error('bootstrap failed'));
   let inFlight = false;
   let finish!: (next: unknown) => void;
@@ -1158,7 +1271,7 @@ it.each([
 ] as const)(
   'waits out %s contention without spending a different operation’s retry',
   async (step, expected) => {
-    fixture();
+    fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
     vi.useFakeTimers();
     let reply: unknown = status;
     native.mockImplementation(async (command) => {
@@ -1186,13 +1299,13 @@ it.each([
 
 it.each([
   ['anthropic', 'Reject key', /Anthropic.*API key/, 'desktop-provider-key'],
-  ['anthropic', 'Throttle', /Anthropic.*minute/, 'desktop-provider-options'],
-  ['openai_compatible', 'Throttle', /^Your server.*minute/, 'desktop-provider-options'],
+  ['anthropic', 'Throttle', /Anthropic.*minute/, 'desktop-setup-step-provider'],
+  ['openai_compatible', 'Throttle', /^Your server.*minute/, 'desktop-setup-step-provider'],
   [
     'openai_compatible',
     'Out of credit',
     /Add credit with that service/,
-    'desktop-provider-options',
+    'desktop-setup-step-provider',
   ],
 ] as const)(
   'routes %s failure %s to the right action and Settings field',
@@ -1288,9 +1401,10 @@ it('shows the selected display name after connecting rather than a raw model ide
     return previous(path, ...args);
   });
   render(<DesktopApp />);
+  fireEvent.change(await screen.findByLabelText('Model provider'), { target: { value: 'openai' } });
   fireEvent.change(await screen.findByLabelText('API key'), { target: { value: 'synthetic' } });
   fireEvent.click(screen.getByRole('button', { name: 'Show models' }));
-  fireEvent.click(await screen.findByRole('button', { name: 'Save' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Connect' }));
   await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Chat Model'));
   fireEvent.click(screen.getByRole('button', { name: 'Ready' }));
   expect(document.getElementById('desktop-status-popover')?.textContent).toContain('Chat Model');
@@ -1389,7 +1503,7 @@ it.each([null, 'unrelated'])(
 );
 
 it('rechecks a busy retry race and restarts only the launch that died', async () => {
-  fixture();
+  fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
   vi.useFakeTimers();
   let reply: unknown = status;
   let busy = true;
@@ -1421,7 +1535,7 @@ it('rechecks a busy retry race and restarts only the launch that died', async ()
 });
 
 it('keeps the composer mounted during a single reconnect and uses native HTTPS handoff', async () => {
-  fixture();
+  fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
   let release!: () => void;
   const retry = new Promise<void>((resolve) => {
     release = resolve;
