@@ -3407,6 +3407,7 @@
           "python/lib/python3.12/site-packages/pydantic_core/*",
           "python/lib/python3.12/site-packages/pymssql/*",
           "python/lib/python3.12/site-packages/regex/*",
+          "python/lib/python3.12/site-packages/rpds/*",
           "python/lib/python3.12/site-packages/sqlalchemy/*",
           "python/lib/python3.12/site-packages/tiktoken/*",
           "python/lib/python3.12/site-packages/tokenizers/*",

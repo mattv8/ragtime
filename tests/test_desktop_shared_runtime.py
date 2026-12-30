@@ -3,11 +3,12 @@ from unittest.mock import AsyncMock
 import pytest
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk
+from pydantic import SecretStr
 
 from ragtime.rag import components
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("provider", ["llama_cpp", "lmstudio", "omlx", "openrouter"])
 async def test_verified_shared_provider_uses_guarded_client_and_isolated_transport(monkeypatch, provider):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
@@ -37,7 +38,7 @@ async def test_verified_shared_provider_uses_guarded_client_and_isolated_transpo
     client["http_client"].close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_new_provider_without_verified_snapshot_is_not_built(monkeypatch):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
     rag = components.RAGComponents()
@@ -45,7 +46,7 @@ async def test_new_provider_without_verified_snapshot_is_not_built(monkeypatch):
     assert await rag._build_llm("openrouter", "model", 100) is None
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("finish,complete", [("stop", True), ("length", False), (None, False)])
 async def test_shared_adapter_applies_desktop_finish_guard(monkeypatch, finish, complete):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
@@ -54,7 +55,7 @@ async def test_shared_adapter_applies_desktop_finish_guard(monkeypatch, finish, 
         yield ChatGenerationChunk(message=AIMessageChunk(content="reply"), generation_info={"finish_reason": finish})
 
     monkeypatch.setattr(components.ChatOpenAI, "_astream", stream)
-    model = components._CopilotChatOpenAI(model="model", api_key="synthetic")
+    model = components._CopilotChatOpenAI(model="model", api_key=SecretStr("synthetic"))
     chunks = [chunk async for chunk in model._astream_attempt([])]
     assert any(chunk.message.additional_kwargs.get("desktop_complete") for chunk in chunks) is complete
     assert any(chunk.message.additional_kwargs.get("desktop_incomplete") for chunk in chunks) is not complete

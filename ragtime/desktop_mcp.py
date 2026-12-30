@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import json
 import threading
 import uuid
@@ -174,7 +175,7 @@ class McpConnections:
     def save(
         self,
         config: McpConnectionConfig,
-        tools: list[McpTool],
+        tools: builtins.list[McpTool],
         *,
         oauth: dict,
         server_id: str | None,
@@ -235,16 +236,16 @@ class McpConnections:
         server = next(server for server in self.list() if server.id == server_id)
         return f"Source: {server.name}. {tool.description} Arguments: {json.dumps(tool.input_schema)}"
 
-    async def probe(self, config: McpConnectionConfig, *, auth: httpx.Auth | None) -> list[McpTool]:
+    async def probe(self, config: McpConnectionConfig, *, auth: httpx.Auth | None) -> builtins.list[McpTool]:
         try:
             interactive = config.auth.mode == "oauth" and auth is not None
             timeout = _INTERACTIVE_TIMEOUT if interactive else _TIMEOUT
             setup_options = {"setup_timeout": timeout} if interactive else {}
             async with asyncio.timeout(timeout):
                 async with open_mcp_session(_transport(config), auth=auth, **setup_options) as session:
-                    result = []
+                    result: builtins.list[McpTool] = []
                     cursor = None
-                    seen = set()
+                    seen: set[str] = set()
                     while True:
                         page = await session.list_tools(cursor=cursor)
                         result.extend(McpTool(name=t.name, description=t.description or "", input_schema=t.inputSchema) for t in page.tools)

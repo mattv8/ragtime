@@ -1,4 +1,5 @@
 import asyncio
+from typing import Any, cast
 
 import pytest
 from fastapi import FastAPI
@@ -12,7 +13,7 @@ class Connections:
     def __init__(self):
         self.revision = 0
         self.items = {}
-        self.gate = None
+        self.gate: asyncio.Event | None = None
         self._locks = {}
         self.oauth_version = 0
 
@@ -88,7 +89,7 @@ def test_inherited_oauth_receipt_preserves_or_rejects_rotation(tmp_path, monkeyp
             return []
 
         monkeypatch.setattr(connections, "probe", probe)
-        operations = McpOperations(connections)
+        operations = McpOperations(cast(Any, connections))
         receipt = operations.begin(config(name="Renamed", auth={"mode": "oauth"}), server.id)["id"]
         for _ in range(10):
             await asyncio.sleep(0)
@@ -111,7 +112,7 @@ def test_inherited_oauth_receipt_preserves_or_rejects_rotation(tmp_path, monkeyp
 def test_receipt_is_single_use_and_revision_bound():
     async def run():
         connections = Connections()
-        operations = McpOperations(connections)
+        operations = McpOperations(cast(Any, connections))
         result = operations.begin(config())
         await asyncio.sleep(0)
         assert operations.status(result["id"])["status"] == "ready"
@@ -131,7 +132,7 @@ def test_receipt_is_single_use_and_revision_bound():
 def test_wrong_put_id_keeps_receipt_for_create():
     connections = Connections()
     app = FastAPI()
-    app.state.mcp_operations = McpOperations(connections)
+    app.state.mcp_operations = McpOperations(cast(Any, connections))
     app.include_router(router)
     with TestClient(app) as client:
         operation = client.post("/desktop/mcp/servers/test", json={"config": config().model_dump(mode="json")}).json()
@@ -162,7 +163,7 @@ def test_refresh_rereads_latest_oauth_record_under_server_lock(monkeypatch):
         connections = Connections()
         saved = config(auth={"mode": "oauth"})
         connections.items["one"] = (saved, {"tokens": {"refresh_token": "old"}})
-        operations = McpOperations(connections)
+        operations = McpOperations(cast(Any, connections))
         async with connections.oauth_lock("one"):
             operation_id = operations.refresh("one")["id"]
             await asyncio.sleep(0)
@@ -181,7 +182,7 @@ def test_refresh_rereads_latest_oauth_record_under_server_lock(monkeypatch):
 def test_router_returns_background_status_and_redacts_errors():
     connections = Connections()
     app = FastAPI()
-    app.state.mcp_operations = McpOperations(connections)
+    app.state.mcp_operations = McpOperations(cast(Any, connections))
     app.include_router(router)
     with TestClient(app) as client:
         response = client.post("/desktop/mcp/servers/test", json={"config": config().model_dump(mode="json")})
@@ -199,7 +200,7 @@ def test_cancellation_and_expiry_stop_inflight_tasks(monkeypatch):
     async def run():
         connections = Connections()
         connections.gate = asyncio.Event()
-        operations = McpOperations(connections)
+        operations = McpOperations(cast(Any, connections))
         first = operations.begin(config())["id"]
         await asyncio.sleep(0)
         assert operations.status(first)["status"] == "testing"
@@ -221,7 +222,7 @@ def test_refresh_publishes_and_wrong_edit_id_cannot_consume_receipt():
     async def run():
         connections = Connections()
         connections.items["one"] = (config(), {})
-        operations = McpOperations(connections)
+        operations = McpOperations(cast(Any, connections))
         result = operations.begin(config(), "one")
         await asyncio.sleep(0)
         with pytest.raises(ValueError):
@@ -242,7 +243,7 @@ def test_error_and_catalog_never_return_credentials():
             return [McpTool(name="search", description="secret-password", input_schema={})]
 
     async def run():
-        operations = McpOperations(LeakyConnections())
+        operations = McpOperations(cast(Any, LeakyConnections()))
         result = operations.begin(config(auth={"mode": "bearer", "token": "secret-password"}))
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -263,7 +264,7 @@ def test_changed_endpoint_never_inherits_credentials():
     async def run():
         connections = CapturingConnections()
         connections.items["one"] = (config(auth={"mode": "bearer", "token": "password"}), {})
-        operations = McpOperations(connections)
+        operations = McpOperations(cast(Any, connections))
         operations.begin(config(url="https://other.example/mcp", auth={"mode": "bearer"}), "one")
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -291,7 +292,7 @@ def test_oauth_sign_in_and_cancel_close_flow(monkeypatch):
     async def run():
         connections = Connections()
         connections.gate = asyncio.Event()
-        operations = McpOperations(connections)
+        operations = McpOperations(cast(Any, connections))
         result = operations.begin(config(auth={"mode": "oauth"}))
         await asyncio.sleep(0)
         status = operations.status(result["id"])
@@ -309,7 +310,7 @@ def test_oauth_sign_in_and_cancel_close_flow(monkeypatch):
 def test_tested_draft_is_copied_and_expired_receipt_cannot_save(monkeypatch):
     async def run():
         connections = Connections()
-        operations = McpOperations(connections)
+        operations = McpOperations(cast(Any, connections))
         draft = config()
         result = operations.begin(draft)
         draft.name = "Changed"
@@ -337,7 +338,7 @@ def test_unchanged_identity_preserves_omitted_credentials():
     async def run():
         connections = CapturingConnections()
         connections.items["one"] = (config(auth={"mode": "bearer", "token": "saved-token"}), {})
-        operations = McpOperations(connections)
+        operations = McpOperations(cast(Any, connections))
         operations.begin(config(auth={"mode": "bearer"}), "one")
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -368,7 +369,7 @@ def test_explicit_reauthorization_uses_fresh_draft_without_changing_saved_state(
     old_record = {"tokens": {"access_token": "old-private-token"}}
     connections.items["one"] = (saved_config, old_record)
     app = FastAPI()
-    app.state.mcp_operations = McpOperations(connections)
+    app.state.mcp_operations = McpOperations(cast(Any, connections))
     app.include_router(router)
     with TestClient(app) as client:
         body = {"config": saved_config.model_dump(mode="json"), "server_id": "one", "reauthorize": True}
@@ -392,7 +393,7 @@ def test_reauthorization_rejects_nonmatching_or_non_oauth_edits():
     saved = config(auth={"mode": "oauth"})
     connections.items["one"] = (saved, {"tokens": {"access_token": "private-token"}})
     app = FastAPI()
-    app.state.mcp_operations = McpOperations(connections)
+    app.state.mcp_operations = McpOperations(cast(Any, connections))
     app.include_router(router)
     with TestClient(app) as client:
         for body in (
@@ -427,7 +428,7 @@ def test_passive_refresh_reuses_saved_oauth(monkeypatch):
         connections = Connections()
         old_record = {"tokens": {"access_token": "old-private-token"}}
         connections.items["one"] = (config(auth={"mode": "oauth"}), old_record)
-        operations = McpOperations(connections)
+        operations = McpOperations(cast(Any, connections))
         operation_id = operations.refresh("one")["id"]
         await asyncio.sleep(0)
         await asyncio.sleep(0)
@@ -457,7 +458,7 @@ def test_cancelled_reauthorization_keeps_saved_oauth(monkeypatch):
         saved = config(auth={"mode": "oauth"})
         old_record = {"tokens": {"access_token": "old-private-token"}}
         connections.items["one"] = (saved, old_record)
-        operations = McpOperations(connections)
+        operations = McpOperations(cast(Any, connections))
         operation_id = operations.begin(saved, "one", reauthorize=True)["id"]
         await asyncio.sleep(0)
         await operations.cancel(operation_id)

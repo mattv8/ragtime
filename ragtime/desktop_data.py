@@ -9,7 +9,7 @@ import json
 import os
 import uuid
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, LiteralString, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import psycopg
@@ -365,7 +365,7 @@ class BackupService:
     def _write_portable_data(self, url: str, data: Path) -> None:
         export_history(url, self.profile, data / "history.json")
         with psycopg.Connection[DictRow].connect(url, row_factory=dict_row) as db:
-            settings = db.execute(f"SELECT {', '.join(_PORTABLE_SETTINGS)} FROM app_settings WHERE id='default'").fetchone()
+            settings = db.execute(cast(LiteralString, f"SELECT {', '.join(_PORTABLE_SETTINGS)} FROM app_settings WHERE id='default'")).fetchone()
             if not settings:
                 raise ValueError("No local provider settings")
             (data / "provider.json").write_text(json.dumps(settings), encoding="utf-8")

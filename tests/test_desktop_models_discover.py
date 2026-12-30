@@ -49,6 +49,7 @@ class DiscoverNewFamilyTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(routes, "_fetch_llm_models_for_provider", AsyncMock(return_value=response)) as fetch:
             result = await desktop_models.discover("lmstudio", "http://127.0.0.1:1234/v1", "")
 
+        assert fetch.await_args is not None
         passed = fetch.await_args.kwargs["settings"]
         self.assertIsInstance(passed, desktop_models._UnconfiguredSettings)
         self.assertEqual(passed.lmstudio_api_key, "")

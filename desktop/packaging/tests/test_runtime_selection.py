@@ -97,6 +97,23 @@ class RuntimeSelectionTests(unittest.TestCase):
             trim_python(root, "windows-x64")
             self.assertEqual(sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()), sorted(keep))
 
+    def test_windows_drops_pywin32_python2_test_helper_but_keeps_adodbapi(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            drop = ["Lib/site-packages/adodbapi/test/setuptestframework.py"]
+            keep = [
+                "Lib/site-packages/adodbapi/__init__.py",
+                "Lib/site-packages/adodbapi/license.txt",
+                "Lib/site-packages/adodbapi/test/unexpected.py",
+                "Lib/site-packages/pywin32-312.dist-info/licenses/adodbapi/license.txt",
+            ]
+            for name in drop + keep:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+            trim_python(root, "windows-x64")
+            self.assertEqual(sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()), sorted(keep))
+
     def test_macos_readline_removed_but_libedit_retained(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

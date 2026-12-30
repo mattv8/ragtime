@@ -33,7 +33,7 @@ class CatalogDatabase:
             if self.commit:
                 await self.commit(vars(tx.settings))
             else:
-                vars(self.saved).update(vars(tx.settings))
+                cast(dict[str, Any], vars(self.saved)).update(vars(tx.settings))
             self.catalog = tx.catalog
 
 
@@ -177,6 +177,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             result = await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "model": "chat"})
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(self.saved.llm_lmstudio_base_url, self.url)
+        assert providers.rag._app_settings is not None
         self.assertEqual(providers.rag._app_settings["_desktop_verified_models"], {"lmstudio::chat": 8192})
 
     async def test_save_persists_verified_context_in_same_transaction(self):
@@ -195,8 +196,10 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         ):
             result = await self.client.put(ROOT, json={**self.config, "model": "chat"})
             self.assertEqual(result.status_code, 200, result.text)
+            assert db.catalog is not None
             self.assertEqual(db.catalog["providers"]["openai_compatible"]["models"], {"openai_compatible::chat": 8192})
             self.assertEqual(self.saved.default_chat_model, "openai_compatible::chat")
+            assert providers.rag._app_settings is not None
             self.assertEqual(providers.rag._app_settings["_desktop_verified_models"], {"openai_compatible::chat": 8192})
             self.assertNotIn(SECRET, json.dumps(db.catalog))
 
@@ -207,6 +210,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             first = await self.client.put(ROOT, json={**self.config, "model": "chat"})
             second = await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "model": "chat"})
         self.assertEqual((first.status_code, second.status_code), (200, 200))
+        assert providers.rag._app_settings is not None
         self.assertEqual(providers.rag._app_settings["_desktop_verified_models"], {"openai_compatible::chat": 8192, "lmstudio::chat": 8192})
         self.assertEqual(self.saved.allowed_chat_models, ["openai_compatible::chat", "lmstudio::chat"])
         async with self.db.tx() as tx:
@@ -233,6 +237,8 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             for config in cases:
                 response = await self.client.put(ROOT, json={**config, "model": "chat"})
                 self.assertEqual(response.status_code, 200, response.text)
+        assert self.db.catalog is not None
+        assert providers.rag._app_settings is not None
         self.assertEqual(len(self.db.catalog["providers"]), 8)
         self.assertEqual(len(providers.rag._app_settings["_desktop_verified_models"]), 8)
         self.assertEqual(self.saved.lmstudio_api_key, SECRET)
@@ -381,6 +387,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await task
         self.assertEqual(self.saved.llm_provider, "openai_compatible")
+        assert providers.rag._app_settings is not None
         self.assertEqual(providers.rag._app_settings["llm_provider"], "openai_compatible")
 
     async def test_openai_save_does_not_replace_compatible_limit_for_same_id(self):
@@ -391,6 +398,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             response = await self.client.put(ROOT, json={"provider": "openai", "api_key": SECRET, "model": "chat"})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(self.saved.openai_compatible_model_limits, {"chat": {"context_limit": 4096}})
+        assert providers.rag._app_settings is not None
         self.assertEqual(providers.rag._app_settings["_desktop_verified_models"]["openai::chat"], 8192)
 
     async def test_changed_endpoint_discards_old_models_and_limits(self):
@@ -404,6 +412,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             second = await self.client.put(ROOT, json={**self.config, "base_url": self.url + "/other/v1", "model": "chat", "context_limit": 8192})
         self.assertEqual((first.status_code, second.status_code), (200, 200))
         self.assertEqual(self.saved.openai_compatible_model_limits, {"chat": {"context_limit": 8192}})
+        assert providers.rag._app_settings is not None
         self.assertEqual(providers.rag._app_settings["_desktop_verified_models"], {"openai_compatible::chat": 8192})
 
     async def test_failed_catalog_write_preserves_settings_and_runtime(self):
@@ -446,6 +455,8 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await task
         self.assertEqual(self.saved.llm_model, "chat")
+        assert providers.rag._app_settings is not None
+        assert self.db.catalog is not None
         self.assertEqual(providers.rag._app_settings["_desktop_verified_models"], {"openai_compatible::chat": 8192})
         self.assertEqual(self.db.catalog["providers"]["openai_compatible"]["models"], {"openai_compatible::chat": 8192})
 
@@ -503,6 +514,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(selection["configured"])
                 self.assertFalse(selection["has_key"])
             self.assertEqual(len((await self.client.get(ROOT + "/catalog")).json()["models"]), 3)
+            assert providers.rag._app_settings is not None
             self.assertEqual(providers.rag._app_settings["openai_codex_access_token"], "codex-token")
             self.assertEqual(providers.rag._app_settings["github_copilot_access_token"], "copilot-token")
             self.saved.test_token = "rotated"
@@ -555,6 +567,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             ):
                 response = await self.client.put(ROOT, json=config)
                 self.assertEqual(response.status_code, 200, response.text)
+            assert providers.rag._app_settings is not None
             self.assertEqual(set(providers.rag._app_settings["_desktop_verified_identities"]), {"openai_compatible", "lmstudio", "openai"})
             preferences = await self.client.patch(
                 ROOT + "/preferences",
@@ -576,10 +589,12 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(self.saved.default_chat_model, "lmstudio::chat")
         self.assertEqual(self.saved.allowed_chat_models, ["openai_compatible::chat", "lmstudio::chat"])
+        assert providers.rag._app_settings is not None
         self.assertEqual(set(providers.rag._app_settings["_desktop_verified_identities"]), {"openai_compatible", "lmstudio"})
 
     async def test_claude_disconnect_deletes_only_after_commit_and_publishes_on_failure(self):
         removed = []
+        assert isinstance(self.client._transport, httpx.ASGITransport)
         app = self.client._transport.app
 
         @asynccontextmanager
@@ -616,6 +631,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(providers, "discover", return_value=model), patch.object(providers, "_prepare_client", return_value=staged) as prepare:
             result = await self.client.put(ROOT, json={**self.config, "model": "chat"})
         self.assertEqual(result.status_code, 200, result.text)
+        assert prepare.await_args is not None
         self.assertEqual(prepare.await_args.args[0]["openai_compatible_model_limits"], {})
         self.assertEqual(self.saved.openai_compatible_model_limits, {})
 
@@ -632,6 +648,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             calls.append("claude_code")
             yield
 
+        assert isinstance(self.client._transport, httpx.ASGITransport)
         app = self.client._transport.app
         app.state.desktop_device_auth = SimpleNamespace(hold_for_disconnect=hold)
         app.state.claude_code_auth = SimpleNamespace(hold_for_disconnect=hold_claude)
@@ -695,7 +712,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
 
     def _claude_profile_double(self):
         """A rotatable Claude profile: state["token"] None models a missing, expired, or unusable login."""
-        state = {"token": "account-a"}
+        state: dict[str, Any] = {"token": "account-a"}
 
         def connection():
             if state["token"] is None:

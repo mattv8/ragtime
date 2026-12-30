@@ -4,6 +4,7 @@ import hashlib
 import json
 import unittest
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest import mock
 
 from fastapi import HTTPException
@@ -16,7 +17,7 @@ class DesktopToolRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_update_eagerly_revokes_write_and_disabled_choices(self):
         from ragtime.desktop_tools import DesktopTools
 
-        tools = DesktopTools("owner", None, None)
+        tools = DesktopTools("owner", cast(Any, None), cast(Any, None))
         item = "toolconfig:one"
         tools._selected["chat"] = frozenset({item})
         tools._write_selected["chat"] = frozenset({item})
@@ -69,7 +70,7 @@ class DesktopToolRouteTests(unittest.IsolatedAsyncioTestCase):
         request = routes.HttpApiOAuthStartRequest(connection_config={"oauth_flow": "authorization_code"})
         with mock.patch.object(routes, "desktop_launch", return_value=object()), mock.patch.object(routes, "http_api_oauth_manager", manager):
             with self.assertRaises(HTTPException) as error:
-                await routes.start_http_api_oauth(request, None)
+                await routes.start_http_api_oauth(request, cast(Any, None))
         self.assertEqual(error.exception.status_code, 422)
         manager.start.assert_not_awaited()
 
@@ -114,13 +115,13 @@ class DesktopToolRouteTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(routes, "invalidate_settings_cache"),
             mock.patch.object(routes, "notify_tools_changed"),
         ):
-            self.assertEqual(await routes.delete_tool_config("one", None), {"message": "Tool configuration deleted"})
+            self.assertEqual(await routes.delete_tool_config("one", cast(Any, None)), {"message": "Tool configuration deleted"})
             await routes.toggle_tool_config("one", False)
         self.assertEqual(desktop_tools.remove_choice.call_count, 2)
         self.assertEqual(rag.refresh_desktop_tool_configs.await_count, 2)
 
     async def test_import_rejects_invalid_desktop_config_before_write(self):
-        payload = {field: "" for field in routes._TOOL_EXPORTABLE_FIELDS}
+        payload: dict[str, Any] = {field: "" for field in routes._TOOL_EXPORTABLE_FIELDS}
         payload.update(tool_type=ToolType.POSTGRES.value, connection_config={"container": "db"})
         repository = SimpleNamespace(create_tool_config=mock.AsyncMock())
         request = routes.ToolImportRequest(file_content=json.dumps({"payload": "token", "kdf": {"salt": "salt"}}), password="password")
@@ -205,7 +206,7 @@ class DesktopToolRouteTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(routes, "_assert_conversation_mutable"),
             mock.patch.object(routes, "_resolve_acl_visible_tool_selection", mock.AsyncMock(return_value=(["one"], [], ["one"]))),
         ):
-            result = await routes.update_conversation_tools("chat", {"tool_config_ids": ["one"]}, SimpleNamespace(id="user", role="user"))
+            result = await routes.update_conversation_tools("chat", {"tool_config_ids": ["one"]}, cast(Any, SimpleNamespace(id="user", role="user")))
         self.assertEqual(result, {"success": True})
         tx.conversationtoolselection.create.assert_awaited_once()
         context.__aexit__.assert_awaited_once()

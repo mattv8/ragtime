@@ -193,7 +193,7 @@ class DesktopDeviceAuth:
         self._request_tasks: dict[str, dict[str, asyncio.Task]] = {provider: {} for provider in PROVIDERS}
         self._decisions: dict[str, dict[str, str]] = {provider: {} for provider in PROVIDERS}
         self._writing: dict[str, str | None] = dict.fromkeys(PROVIDERS)
-        self._generations = dict.fromkeys(PROVIDERS, 0)
+        self._generations: dict[str, int] = dict.fromkeys(PROVIDERS, 0)
         self._closed = False
 
     @property
@@ -224,8 +224,13 @@ class DesktopDeviceAuth:
         self._tasks[provider].add(task)
         task.add_done_callback(self._tasks[provider].discard)
         if request_id is not None:
-            self._request_tasks[provider][request_id] = task
-            task.add_done_callback(lambda _done, p=provider, r=request_id: self._request_tasks[p].pop(r, None))
+            tracked_request_id = request_id
+            self._request_tasks[provider][tracked_request_id] = task
+
+            def _discard_request(_done: object, p: str = provider, r: str = tracked_request_id) -> None:
+                self._request_tasks[p].pop(r, None)
+
+            task.add_done_callback(_discard_request)
         return task
 
     async def _commit(

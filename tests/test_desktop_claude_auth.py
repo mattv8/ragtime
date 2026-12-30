@@ -8,7 +8,9 @@ import stat
 import tempfile
 import time
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from fastapi import FastAPI
@@ -49,8 +51,13 @@ class _FakeProcess:
         return self.returncode
 
 
-def _session(expires_in: float = 600.0) -> ClaudeCodeLoginSession:
-    return ClaudeCodeLoginSession(
+@dataclass
+class _FakeLoginSession(ClaudeCodeLoginSession):
+    process: Any
+
+
+def _session(expires_in: float = 600.0) -> _FakeLoginSession:
+    return _FakeLoginSession(
         process=_FakeProcess(),
         authorization_url=AUTH_URL,
         state="abc",
@@ -642,8 +649,8 @@ class DesktopClaudeAuthBrokenPipeTests(_ServiceTestCase):
 
     def _run_with_stdin(self, stdin: _BrokenStdin) -> ClaudeCodeAuthResult:
         session = _session()
-        session.process.stdin = stdin  # type: ignore[attr-defined]
-        session.process.stdout = None  # type: ignore[attr-defined]
+        session.process.stdin = stdin
+        session.process.stdout = None
         self.service._sessions["req"] = session
         return self.run_async(self.service.complete("req", "abc123"))
 
@@ -729,7 +736,7 @@ class DesktopClaudeAuthPausedShutdownTests(_ServiceTestCase):
         set_claude_code_executable_resolver(lambda: ClaudeCodeExecutableLookup(command="/approved/claude"))
 
     def test_paused_close_refuses_admissions_and_drains_both_waiting_sessions(self) -> None:
-        async def scenario() -> dict[str, object]:
+        async def scenario() -> dict[str, Any]:
             release = asyncio.Event()
             first = _session()
             first.process = _PausedProcess(release)
@@ -745,7 +752,7 @@ class DesktopClaudeAuthPausedShutdownTests(_ServiceTestCase):
             ):
                 closing = asyncio.ensure_future(self.service.close())
                 await _settle()
-                observed: dict[str, object] = {
+                observed: dict[str, Any] = {
                     "close_paused": not closing.done(),
                     "second_killed_while_paused": second.process.kill_calls,
                     "sessions_detached": dict(self.service._sessions),
@@ -1080,7 +1087,7 @@ class DesktopClaudeAuthSettingsCacheTests(_ServiceTestCase):
         real_open = os.open
         swapped: list[bool] = []
 
-        def swap_after_directory_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        def swap_after_directory_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             fd = real_open(path, flags, *args, **kwargs)
             if not swapped and "dir_fd" not in kwargs and os.fspath(path) == os.fspath(self.config_dir):
                 swapped.append(True)
@@ -1130,6 +1137,7 @@ class DesktopClaudeAuthSettingsCacheTests(_ServiceTestCase):
         ):
             result = self.run_async(self.service.complete("req", "code"))
             self.assertEqual(result.status, "connected")
+            assert rag._app_settings is not None
             self.assertEqual(rag._app_settings["_desktop_verified_models"], {"other::model": 200})
             self.assertEqual(rag._app_settings["_desktop_verified_identities"], {"other": "keep"})
             self.assertIsNone(rag.llm)
@@ -1148,6 +1156,7 @@ class DesktopClaudeAuthSettingsCacheTests(_ServiceTestCase):
             mock.patch.object(self.service, "status", mock.AsyncMock()),
         ):
             self.run_async(self.service.choose_executable("/approved/claude"))
+            assert rag._app_settings is not None
             self.assertEqual(rag._app_settings["_desktop_verified_models"], {})
             self.assertEqual(rag._app_settings["_desktop_verified_identities"], {})
 

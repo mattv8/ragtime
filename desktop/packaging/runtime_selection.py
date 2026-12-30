@@ -64,9 +64,18 @@ def trim_python(python: Path, target: str) -> None:
     _remove_patterns(python, (f"{library}/ensurepip", f"{library}/site-packages/pip", f"{library}/site-packages/pip-*.dist-info"))
     if target == "windows-x64":
         # These demo commands and the preference generator launch external wish/tclsh.
-        # Retain the libraries, generated preferences and demo license. New scripts must pass the scanner.
+        # adodbapi/test/setuptestframework.py is a pywin32 Python 2 test helper that starts /usr/bin/python2.
+        # Retain the libraries, adodbapi, generated preferences and demo license. New scripts must pass the scanner.
         demos = ("browse", "hello", "ixset", "rmt", "rolodex", "square", "tcolor", "timer", "widget")
-        _remove_patterns(python, ("Scripts", "tcl/tix8.4.3/demos/widget", "tcl/tix8.4.3/pref/tixmkpref"))
+        _remove_patterns(
+            python,
+            (
+                "Scripts",
+                "Lib/site-packages/adodbapi/test/setuptestframework.py",
+                "tcl/tix8.4.3/demos/widget",
+                "tcl/tix8.4.3/pref/tixmkpref",
+            ),
+        )
         _remove_patterns(python, tuple(f"tcl/tk8.6/demos/{name}" for name in demos))
     else:
         for path in (python / "bin").glob("*"):

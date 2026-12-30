@@ -7,6 +7,7 @@ import httpx
 import pytest
 from mcp.client.auth.exceptions import OAuthFlowError
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from pydantic import AnyUrl
 
 from ragtime.desktop_mcp_oauth import McpOAuthFlow
 
@@ -19,7 +20,9 @@ def test_token_storage_and_callback():
         try:
             token = OAuthToken(access_token="secret", token_type="Bearer")
             await flow.set_tokens(token)
-            assert (await flow.get_tokens()).access_token == "secret"
+            stored_token = await flow.get_tokens()
+            assert stored_token is not None
+            assert stored_token.access_token == "secret"
             assert updates[-1]["tokens"]["access_token"] == "secret"
             await flow.redirect_handler("https://auth.example.test/authorize?state=abc")
             uri = urlsplit(flow.redirect_uri)
@@ -63,9 +66,12 @@ def test_storage_preserves_registration_and_cancellation_closes_listener():
         flow = McpOAuthFlow("https://example.test/mcp", {}, on_update=updates.append)
         await flow.start()
         port = urlsplit(flow.redirect_uri).port
-        registration = OAuthClientInformationFull(client_id="client", client_secret="secret", redirect_uris=[flow.redirect_uri])
+        assert flow.redirect_uri is not None
+        registration = OAuthClientInformationFull(client_id="client", client_secret="secret", redirect_uris=[AnyUrl(flow.redirect_uri)])
         await flow.set_client_info(registration)
-        assert (await flow.get_client_info()).client_secret == "secret"
+        client_info = await flow.get_client_info()
+        assert client_info is not None
+        assert client_info.client_secret == "secret"
         assert updates[-1]["client_info"]["client_id"] == "client"
         await flow.close()
         with pytest.raises(OSError):
@@ -109,6 +115,7 @@ def test_rejects_bad_host_state_and_http_authorization():
                 assert b"400 Bad Request" in await reader.read()
                 writer.close()
                 await writer.wait_closed()
+            assert flow._result is not None
             assert not flow._result.done()
         finally:
             await flow.close()

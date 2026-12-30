@@ -233,7 +233,9 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(HTTPException) as raised:
                     await routes._validate_conversation_model_selection(provider=provider, model_id="other")
                 self.assertEqual(raised.exception.status_code, 400)
-                self.assertEqual(raised.exception.detail["code"], "model_unavailable")
+                detail = cast(object, raised.exception.detail)
+                assert isinstance(detail, dict)
+                self.assertEqual(detail["code"], "model_unavailable")
 
     async def test_older_chat_continues_with_the_saved_model(self) -> None:
         scoped = f"anthropic::{CLAUDE}"
@@ -259,10 +261,12 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
                 with self.subTest(stored=stored), self.assertRaises(HTTPException) as raised:
                     await routes._validate_conversation_model_before_send(stored)
                 self.assertEqual(raised.exception.status_code, 400)
-                self.assertEqual(raised.exception.detail["code"], "model_unavailable")
+                detail = cast(object, raised.exception.detail)
+                assert isinstance(detail, dict)
+                self.assertEqual(detail["code"], "model_unavailable")
 
         # Without a verified catalog only the original default is admitted; a cleared default refuses it.
-        legacy = {"llm_provider": "ollama", "llm_model": "local", "default_chat_model": "ollama::local", "allowed_chat_models": []}
+        legacy: dict[str, Any] = {"llm_provider": "ollama", "llm_model": "local", "default_chat_model": "ollama::local", "allowed_chat_models": []}
         self.rag._app_settings = legacy
         ollama = SimpleNamespace(llm_provider="ollama", llm_model="local", default_chat_model="ollama::local", allowed_chat_models=[])
         with (
@@ -275,7 +279,9 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as raised:
                 await routes._validate_conversation_model_before_send("ollama::local")
             self.assertEqual(raised.exception.status_code, 400)
-            self.assertEqual(raised.exception.detail["code"], "model_unavailable")
+            detail = cast(object, raised.exception.detail)
+            assert isinstance(detail, dict)
+            self.assertEqual(detail["code"], "model_unavailable")
 
     async def test_complete_tool_call_that_ends_with_stop_is_released(self) -> None:
         self.server.limit = "stop"

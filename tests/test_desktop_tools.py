@@ -125,7 +125,9 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(HTTPException) as error:
                     await select_chat_tools(cast(Any, None), "chat", choice)
                 self.assertEqual(error.exception.status_code, 409)
-                self.assertEqual(error.exception.detail["mcp_revision"], 0)
+                detail = cast(object, error.exception.detail)
+                assert isinstance(detail, dict)
+                self.assertEqual(detail["mcp_revision"], 0)
             await select_chat_tools(cast(Any, None), "chat", ToolChoice(ids=[item], mcp_revision=0))
             await select_chat_tools(cast(Any, None), "local", ToolChoice(ids=["connection:local"]))
             local_stamp = tools.queue_stamp("local")
@@ -138,7 +140,9 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as error:
                 await select_chat_tools(cast(Any, None), "chat", ToolChoice(ids=[item], mcp_revision=0))
             self.assertEqual(error.exception.status_code, 409)
-            self.assertEqual(error.exception.detail["selected"], [])
+            detail = cast(object, error.exception.detail)
+            assert isinstance(detail, dict)
+            self.assertEqual(detail["selected"], [])
             await select_chat_tools(cast(Any, None), "local", ToolChoice(ids=[]))
 
     async def test_mcp_revision_change_during_selection_is_rejected(self) -> None:
@@ -173,8 +177,10 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as error:
                 await pending
         self.assertEqual(error.exception.status_code, 409)
-        self.assertEqual(error.exception.detail["mcp_revision"], 1)
-        self.assertEqual(error.exception.detail["selected"], [])
+        detail = cast(object, error.exception.detail)
+        assert isinstance(detail, dict)
+        self.assertEqual(detail["mcp_revision"], 1)
+        self.assertEqual(detail["selected"], [])
 
     async def test_mcp_admission_rechecked_after_paused_setup_before_dispatch(self) -> None:
         from ragtime.desktop_tools import DesktopTools

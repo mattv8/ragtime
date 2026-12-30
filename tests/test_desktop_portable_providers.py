@@ -2,6 +2,7 @@ import json
 import re
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -41,7 +42,7 @@ def restore(tmp_path, monkeypatch, settings):
 
     monkeypatch.setattr(desktop_data, "history_import", history_import)
     service = desktop_data.BackupService(tmp_path, tmp_path, DESTINATION_KEY)
-    assert service._restore_portable_data("", tmp_path, SOURCE_KEY, None) == 2
+    assert service._restore_portable_data("", tmp_path, SOURCE_KEY, cast(Any, None)) == 2
     query, values = updates[0]
     fields = re.findall(r'"([^"]+)"=%s', query.as_string())
     return dict(zip(fields, values))
@@ -79,7 +80,7 @@ def test_multi_model_canonical_openai_alias_is_rejected_before_restore(tmp_path,
     monkeypatch.setattr(desktop_data, "_recover_openai", unexpected)
     service = desktop_data.BackupService(tmp_path, tmp_path, "k" * 32)
     with pytest.raises(ValueError, match="Invalid saved selection"):
-        service._restore_portable_data("", tmp_path, "k" * 32, None)
+        service._restore_portable_data("", tmp_path, "k" * 32, cast(Any, None))
 
 
 @pytest.mark.parametrize("version", ["legacy", "previous", "extended"])
@@ -109,7 +110,7 @@ def test_single_model_openai_alias_still_reconciles(tmp_path, monkeypatch, versi
 
     monkeypatch.setattr(desktop_data, "history_import", history_import)
     service = desktop_data.BackupService(tmp_path, tmp_path, DESTINATION_KEY)
-    assert service._restore_portable_data("", tmp_path, SOURCE_KEY, None) == 2
+    assert service._restore_portable_data("", tmp_path, SOURCE_KEY, cast(Any, None)) == 2
     assert any("UPDATE conversations" in str(query) and values == ("openai::example", "openai_compatible::example") for query, values in statements)
 
 

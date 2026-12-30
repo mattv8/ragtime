@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path, PureWindowsPath
+from typing import cast
 from unittest.mock import patch
 
 from ragtime import desktop_windows_files as windows
@@ -16,10 +17,10 @@ class WindowsPathTests(unittest.TestCase):
         with patch.object(windows, "_kernel") as kernel:
             kernel.GetDriveTypeW.return_value = 4
             with self.assertRaises(windows.NetworkDriveError):
-                with windows.pinned_root(PureWindowsPath(r"C:\docs")):
+                with windows.pinned_root(cast(Path, PureWindowsPath(r"C:\docs"))):
                     pass
             with self.assertRaisesRegex(OSError, "not a local folder"):
-                with windows.pinned_root(PureWindowsPath(r"\\server\share")):
+                with windows.pinned_root(cast(Path, PureWindowsPath(r"\\server\share"))):
                     pass
 
     def test_only_plain_drive_paths_below_root(self) -> None:

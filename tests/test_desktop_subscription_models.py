@@ -1,3 +1,4 @@
+import base64
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -12,7 +13,34 @@ from ragtime.core import claude_code
 from ragtime.indexer import routes
 
 
-@pytest.mark.asyncio
+def codex_jwt(account):
+    payload = base64.urlsafe_b64encode(json.dumps({"chatgpt_account_id": account}).encode()).decode().rstrip("=")
+    return f"header.{payload}.signature"
+
+
+@pytest.mark.anyio
+async def test_codex_discovery_recovers_account_from_snapshot(monkeypatch):
+    requests = []
+    client = httpx.AsyncClient
+    monkeypatch.setattr(discovery.httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(
+        lambda request: (requests.append(request), httpx.Response(200, json={"models": [{"slug": "codex", "context_window": 1234}]}))[1]
+    ), **kwargs))
+    monkeypatch.setattr(discovery, "connection_identity", lambda provider, endpoint, credential: credential)
+    token = codex_jwt("recovered")
+    snapshot = settings("openai_codex") | {"openai_codex_access_token": token, "openai_codex_account_id": ""}
+    result = await discovery.discover("openai_codex", snapshot)
+    assert result.identity == discovery.identity_for_snapshot("openai_codex", snapshot) == json.dumps([token, "recovered"], separators=(",", ":"))
+    assert requests[0].headers["chatgpt-account-id"] == "recovered"
+
+
+@pytest.mark.parametrize("stored,claim", [("bad\r\nid", "valid"), ("   ", "valid"), ("", "bad\nid")])
+def test_codex_discovery_rejects_invalid_accounts(stored, claim):
+    snapshot = settings("openai_codex") | {"openai_codex_access_token": codex_jwt(claim), "openai_codex_account_id": stored}
+    with pytest.raises(ValueError):
+        discovery.identity_for_snapshot("openai_codex", snapshot)
+
+
+@pytest.mark.anyio
 async def test_copilot_uses_snapshot_token_and_returns_bound_identity(monkeypatch):
     fetch = AsyncMock(return_value=SimpleNamespace(success=True, models=[SimpleNamespace(id="model", name="Model", context_limit=1024, max_output_tokens=100)]))
     monkeypatch.setattr(discovery, "_copilot_fetch", fetch)
@@ -37,7 +65,7 @@ def settings(provider):
     }
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("provider", ["github_copilot", "openai_codex"])
 @pytest.mark.parametrize(
     "change",
@@ -60,7 +88,7 @@ async def test_invalid_connection_never_fetches(monkeypatch, provider, change):
     fetch.assert_not_awaited()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_codex_live_fetch_and_account_bound_identity(monkeypatch):
     requests = []
 
@@ -78,7 +106,7 @@ async def test_codex_live_fetch_and_account_bound_identity(monkeypatch):
     assert str(requests[0].url).startswith(discovery.OPENAI_CODEX_MODELS_ENDPOINT)
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_rejects_enterprise_and_missing_codex_account(monkeypatch):
     copilot = settings("github_copilot") | {"github_copilot_enterprise_url": "https://github.example"}
     codex = settings("openai_codex") | {"openai_codex_account_id": ""}
@@ -103,7 +131,7 @@ def claude_profile(tmp_path, monkeypatch):
     claude_code.set_claude_code_host_profile(None)
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_claude_profile_token_is_bound_to_approved_executable(claude_profile, monkeypatch):
     fetch = AsyncMock(return_value=[discovery.ProviderModel(id="claude-model", name="claude-model", context_limit=1024)])
     monkeypatch.setattr(discovery, "_claude_fetch", fetch, raising=False)
@@ -116,7 +144,7 @@ async def test_claude_profile_token_is_bound_to_approved_executable(claude_profi
         discovery.identity_for_snapshot("claude_code", {})
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_claude_requires_launch_binding_and_file_without_ambient_fallback(claude_profile, monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-secret")
     monkeypatch.setattr(claude_code.shutil, "which", lambda *_: pytest.fail("PATH accessed"))
@@ -132,14 +160,14 @@ async def test_claude_requires_launch_binding_and_file_without_ambient_fallback(
     fetch.assert_not_awaited()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_claude_rejects_binding_of_another_profile(claude_profile, tmp_path, monkeypatch):
     monkeypatch.setattr(discovery, "desktop_launch", lambda: SimpleNamespace(profile_root=tmp_path / "other"))
     with pytest.raises(ValueError, match="binding"):
         await discovery.discover("claude_code", {})
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_claude_fixed_http_and_no_untrusted_title(claude_profile, monkeypatch):
     requests = []
 
@@ -156,10 +184,11 @@ async def test_claude_fixed_http_and_no_untrusted_title(claude_profile, monkeypa
     assert requests[0].headers["authorization"] == "Bearer STUB-token"
     assert result.models.models[0].name == "claude-model"
     assert "STUB-token" not in repr(result)
+    assert builder.await_args is not None
     assert builder.await_args.args[0]["data"][0]["display_name"] == "claude-model"
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_claude_rotated_credential_invalidates_inflight_discovery(claude_profile, monkeypatch):
     async def fetch(token):
         claude_profile[1].write_text('{"claudeAiOauth":{"accessToken":"replacement","expiresAt":4102444800000}}')
@@ -170,7 +199,7 @@ async def test_claude_rotated_credential_invalidates_inflight_discovery(claude_p
         await discovery.discover("claude_code", {})
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "oauth",
     [
@@ -190,7 +219,7 @@ async def test_claude_discovery_rejects_unknown_malformed_or_skew_boundary_expir
     fetch.assert_not_awaited()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_claude_discovery_accepts_expiry_just_past_the_skew_window(claude_profile, monkeypatch):
     monkeypatch.setattr(claude_code, "time", SimpleNamespace(time=lambda: 1_700_000_000.0))
     claude_profile[1].write_text(json.dumps({"claudeAiOauth": {"accessToken": "STUB-token", "expiresAt": 1_700_000_061_000}}))
@@ -201,7 +230,7 @@ async def test_claude_discovery_accepts_expiry_just_past_the_skew_window(claude_
     fetch.assert_awaited_once_with("STUB-token")
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_identity_uses_captured_snapshot_and_changes_with_account(monkeypatch):
     monkeypatch.setattr(desktop_provider_catalog, "desktop_launch", lambda: SimpleNamespace(encryption_key="profile-key"))
     snapshot = settings("openai_codex")
@@ -221,7 +250,7 @@ async def test_identity_uses_captured_snapshot_and_changes_with_account(monkeypa
     assert discovery.identity_for_snapshot("openai_codex", snapshot) != result.identity
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_provider_failure_does_not_expose_secrets(monkeypatch):
     monkeypatch.setattr(discovery, "connection_identity", lambda *args: "identity")
     monkeypatch.setattr(discovery, "_copilot_fetch", AsyncMock(side_effect=RuntimeError("secret")))
@@ -230,7 +259,7 @@ async def test_provider_failure_does_not_expose_secrets(monkeypatch):
     assert "secret" not in str(exc.value)
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "response",
     [
@@ -257,7 +286,7 @@ async def test_codex_rejects_redirect_or_missing_live_models(monkeypatch, respon
 _ACCOUNT_B_CREDENTIAL = '{"claudeAiOauth":{"accessToken":"replacement","expiresAt":4102444800000}}'
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_claude_fetch_failure_after_rotation_reports_identity_change(claude_profile, monkeypatch):
     tokens = []
 
@@ -273,7 +302,7 @@ async def test_claude_fetch_failure_after_rotation_reports_identity_change(claud
     assert tokens == ["STUB-token"]
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "replacement",
     [
@@ -297,7 +326,7 @@ async def test_claude_successful_fetch_with_unusable_rotation_reports_identity_c
     assert type(exc.value) is discovery.SubscriptionIdentityChangedError
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_claude_fetch_failure_with_unchanged_credential_stays_generic(claude_profile, monkeypatch):
     fetch = AsyncMock(
         side_effect=httpx.HTTPStatusError(

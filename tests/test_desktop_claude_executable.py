@@ -569,7 +569,7 @@ class DesktopClaudeLoginUsabilityTests(unittest.IsolatedAsyncioTestCase):
             return await get_claude_code_status()
 
     async def test_status_is_connected_only_with_a_usable_profile_login(self) -> None:
-        cases = {
+        cases: dict[str, tuple[dict[str, object], bool]] = {
             "missing expiry": ({"accessToken": "profile-token", "refreshToken": "profile-refresh"}, False),
             "malformed expiry": ({"accessToken": "profile-token", "refreshToken": "profile-refresh", "expiresAt": "soon"}, False),
             "exactly sixty seconds": (self._expiring_in(60), False),
@@ -593,7 +593,7 @@ class DesktopClaudeLoginUsabilityTests(unittest.IsolatedAsyncioTestCase):
         real_open = os.open
         swapped: list[bool] = []
 
-        def swap_after_directory_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        def swap_after_directory_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
             fd = real_open(path, flags, *args, **kwargs)
             if not swapped and "dir_fd" not in kwargs and os.fspath(path) == os.fspath(self.config_dir):
                 swapped.append(True)
@@ -961,7 +961,7 @@ class _FakeWindowsHandles:
         self.leaf_status = leaf_status
         self.data = data
         self.created: list[str] = []
-        self.nt_calls: list[dict[str, object]] = []
+        self.nt_calls: list[dict[str, Any]] = []
         self.disposed: list[int] = []
         self.closed: list[int] = []
         self.kernel32 = SimpleNamespace(
@@ -1026,8 +1026,8 @@ class WindowsHandleRelativeCredentialTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._temp.cleanup()
 
-    def _api(self, **kwargs: object) -> _FakeWindowsHandles:
-        api = _FakeWindowsHandles(**kwargs)
+    def _api(self, *, leaf_attributes: int = 0, leaf_status: int = 0, data: bytes = b"{}") -> _FakeWindowsHandles:
+        api = _FakeWindowsHandles(leaf_attributes=leaf_attributes, leaf_status=leaf_status, data=data)
         patcher = mock.patch.object(claude_code, "_windows_api", return_value=api)
         patcher.start()
         self.addCleanup(patcher.stop)

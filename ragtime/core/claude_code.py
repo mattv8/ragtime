@@ -625,8 +625,9 @@ def _windows_api() -> Any:
             ("Information", ctypes.c_size_t),
         ]
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+    win_dll: Any = getattr(ctypes, "WinDLL")
+    kernel32 = win_dll("kernel32", use_last_error=True)
+    ntdll = win_dll("ntdll", use_last_error=True)
     ntdll.NtOpenFile.argtypes = (
         ctypes.POINTER(wintypes.HANDLE),
         wintypes.DWORD,
@@ -668,10 +669,18 @@ def _windows_api() -> Any:
     )
 
 
+def _windows_error(code: int | None = None) -> OSError:
+    win_error: Any = getattr(ctypes, "WinError")
+    if code is None:
+        get_last_error: Any = getattr(ctypes, "get_last_error")
+        code = get_last_error()
+    return win_error(code)
+
+
 def _windows_open(api: Any, path: str, access: int, flags: int, share: int) -> int:
     handle = api.kernel32.CreateFileW(path, access, share, None, _WIN_OPEN_EXISTING, flags, None)
     if handle is None or handle == _WIN_INVALID_HANDLE_VALUE:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise _windows_error()
     return handle
 
 
@@ -708,14 +717,14 @@ def _windows_open_relative(api: Any, directory_handle: int, name: str, access: i
     if status == _WIN_STATUS_FILE_IS_A_DIRECTORY:
         raise IsADirectoryError(name)
     if status:
-        raise ctypes.WinError(api.ntdll.RtlNtStatusToDosError(status))
+        raise _windows_error(api.ntdll.RtlNtStatusToDosError(status))
     return handle.value
 
 
 def _windows_information(api: Any, handle: int) -> Any:
     information = api.information()
     if not api.kernel32.GetFileInformationByHandle(handle, ctypes.byref(information)):
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise _windows_error()
     return information
 
 
@@ -770,7 +779,7 @@ def _windows_read_profile_file(config_dir: Path) -> bytes | None:
                 read = api.wintypes.DWORD(0)
                 address = ctypes.c_void_p(ctypes.addressof(buffer) + total)
                 if not api.kernel32.ReadFile(leaf, address, len(buffer) - total, ctypes.byref(read), None):
-                    raise ctypes.WinError(ctypes.get_last_error())
+                    raise _windows_error()
                 if read.value == 0:
                     break
                 total += read.value
@@ -803,7 +812,7 @@ def _windows_remove_profile_file(config_dir: Path) -> None:
             disposition = api.disposition(True)
             address = ctypes.c_void_p(ctypes.addressof(disposition))
             if not api.kernel32.SetFileInformationByHandle(leaf, _WIN_FILE_DISPOSITION_INFO_CLASS, address, ctypes.sizeof(disposition)):
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise _windows_error()
         finally:
             api.kernel32.CloseHandle(leaf)
     finally:
@@ -917,7 +926,7 @@ def _stored_claude_code_login_has_ended() -> bool:
 def _read_credentials_file_token() -> str | None:
     if _host_profile is not None:
         login = _stored_login_from_payload(_read_credentials_payload())
-        return login.access_token if is_usable_desktop_claude_login(login) else None
+        return login.access_token if login is not None and is_usable_desktop_claude_login(login) else None
     return _token_from_credentials_payload(_read_credentials_payload())
 
 

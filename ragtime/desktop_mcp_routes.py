@@ -5,6 +5,7 @@ import secrets
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -65,7 +66,7 @@ def _check_catalog(operation: _Operation) -> None:
 def _inherit_secrets(config: McpConnectionConfig, previous: McpConnectionConfig) -> McpConnectionConfig:
     if _identity(config) != _identity(previous):
         return config
-    updates = {}
+    updates: dict[str, Any] = {}
     if "env" not in config.model_fields_set:
         updates["env"] = deepcopy(previous.env)
     auth_updates = {name: deepcopy(getattr(previous.auth, name)) for name in ("token", "headers") if name not in config.auth.model_fields_set}
@@ -162,6 +163,8 @@ class McpOperations:
     async def _probe_and_save(self, operation: _Operation) -> None:
         auth = None
         if operation.config.auth.mode == "oauth":
+            if not operation.config.url:
+                raise ValueError("MCP OAuth requires an HTTP endpoint")
             operation.flow = McpOAuthFlow(operation.config.url, operation.oauth)
             auth = await operation.flow.start()
         remaining = max(0, operation.expires - time.monotonic())
@@ -188,7 +191,7 @@ class McpOperations:
         operation = self._operations.get(operation_id)
         if not operation:
             raise ValueError("Unknown operation")
-        result = {"id": operation_id, "status": operation.status}
+        result: dict[str, Any] = {"id": operation_id, "status": operation.status}
         if operation.status == "testing" and operation.flow and operation.flow.authorization_url:
             result.update(status="sign_in", authorization_url=operation.flow.authorization_url)
         if operation.status == "ready":

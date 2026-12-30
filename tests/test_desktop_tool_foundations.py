@@ -5,6 +5,7 @@ import io
 import subprocess
 import sys
 from contextlib import asynccontextmanager
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import paramiko
@@ -32,7 +33,7 @@ def test_desktop_tool_validation():
     validate_desktop_tool_config("odoo_shell", {"mode": "ssh"})
     for config in ([], {"auth_mode": []}, {"auth_mode": "oauth2", "oauth_flow": []}):
         with pytest.raises(ValueError):
-            validate_desktop_tool_config("http_api", config)
+            validate_desktop_tool_config("http_api", cast(Any, config))
 
 
 @pytest.mark.parametrize("flow", ["authorization_code", "authorization_code_pkce"])
@@ -169,7 +170,7 @@ def test_skill_routes_desktop_refresh(monkeypatch):
     monkeypatch.setattr(routes.rag, "refresh_desktop_tool_configs", AsyncMock(), raising=False)
     monkeypatch.setattr(routes, "invalidate_settings_cache", lambda: None)
     asyncio.run(routes._refresh("tool"))
-    routes.rag.refresh_desktop_tool_configs.assert_awaited_once()
+    cast(AsyncMock, routes.rag.refresh_desktop_tool_configs).assert_awaited_once()
     monkeypatch.setattr(routes.repository, "instruction_skill_summary", AsyncMock(return_value={"tools": 1}))
     monkeypatch.setattr(routes.proposal_repository, "pending_counts", AsyncMock(side_effect=AssertionError))
     assert asyncio.run(routes.get_instruction_skill_summary()) == {"tools": 1, "proposals": {}}

@@ -2,6 +2,7 @@ import copy
 import inspect
 import json
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -40,14 +41,14 @@ def test_verify_tool_credentials(key, token, valid):
         execute=lambda query: SimpleNamespace(fetchall=lambda: [{"id": "tool", "tool_type": "postgres", "connection_config": {"nested": [token]}}])
     )
     if valid:
-        desktop_data.verify_tool_configs_decryptable(db, key)
+        desktop_data.verify_tool_configs_decryptable(cast(Any, db), key)
     else:
         with pytest.raises(ValueError, match="Cannot verify saved tool credentials"):
-            desktop_data.verify_tool_configs_decryptable(db, key)
+            desktop_data.verify_tool_configs_decryptable(cast(Any, db), key)
 
 
 def tool_archive():
-    tool = dict.fromkeys(desktop_data._TOOL_COLUMNS)
+    tool: dict[str, Any] = dict.fromkeys(desktop_data._TOOL_COLUMNS)
     tool.update(
         id="tool",
         name="example",
@@ -67,7 +68,9 @@ def tool_archive():
 def load_archive(tmp_path, body):
     path = tmp_path / "tools.json"
     path.write_text(json.dumps(body))
-    return desktop_data._load_tools(path, SOURCE, DESTINATION)
+    body = desktop_data._load_tools(path, SOURCE, DESTINATION)
+    assert body is not None
+    return body
 
 
 @pytest.mark.parametrize("tool_type", ["postgres", "mysql", "mssql", "http_api", "ssh_shell", "windows_shell", "odoo_shell"])
@@ -146,7 +149,7 @@ def test_invalid_version_rejected(tmp_path):
 @pytest.mark.parametrize("mode,valid", [("always", True), ("on_demand", True), ("other", False)])
 def test_skill_modes(tmp_path, mode, valid):
     body = tool_archive()
-    skill = dict.fromkeys(desktop_data._SKILL_COLUMNS)
+    skill: dict[str, Any] = dict.fromkeys(desktop_data._SKILL_COLUMNS)
     skill.update(id="skill", tool_config_id="tool", name="skill", description="description", content="text", mode=mode, enabled=True, sort_order=0)
     body["skills"] = [skill]
     if valid:
@@ -171,7 +174,7 @@ def test_history_import_rejects_nonempty_tools(tmp_path, monkeypatch, table):
     monkeypatch.setattr(desktop_history, "_load", lambda path: {"chats": [], "branches": [], "attachments": []})
     monkeypatch.setattr(desktop_history.psycopg.Connection, "connect", lambda *args, **kwargs: Database())
     with pytest.raises(ValueError, match="Restore into a new profile only"):
-        with desktop_history.history_import("", None, tmp_path, require_empty=True):
+        with desktop_history.history_import("", cast(Any, None), tmp_path, require_empty=True):
             pytest.fail("Must reject nonempty tools")
 
 
@@ -221,9 +224,9 @@ def test_empty_store_omits_tools_archive(tmp_path, monkeypatch):
 
 def test_nonempty_tools_export_restores_roundtrip(tmp_path, monkeypatch):
     settings = dict.fromkeys(desktop_data._PORTABLE_SETTINGS, "value")
-    group = dict.fromkeys(desktop_data._GROUP_COLUMNS, None)
+    group: dict[str, Any] = dict.fromkeys(desktop_data._GROUP_COLUMNS, None)
     group.update(id="group", name="Group", description="", sort_order=0)
-    tool = dict.fromkeys(desktop_data._TOOL_COLUMNS, None)
+    tool: dict[str, Any] = dict.fromkeys(desktop_data._TOOL_COLUMNS, None)
     tool.update(
         id="tool",
         name="example",
@@ -237,7 +240,7 @@ def test_nonempty_tools_export_restores_roundtrip(tmp_path, monkeypatch):
         connection_config={"base_url": "https://example.test", "oauth_access_token": "transient"},
         group_id="group",
     )
-    skill = dict.fromkeys(desktop_data._SKILL_COLUMNS, None)
+    skill: dict[str, Any] = dict.fromkeys(desktop_data._SKILL_COLUMNS, None)
     skill.update(id="skill", tool_config_id="tool", name="skill", description="description", content="text", mode="always", enabled=True, sort_order=0)
     tables = {"tool_groups": [group], "tool_configs": [tool], "instruction_skills": [skill]}
 
@@ -245,13 +248,14 @@ def test_nonempty_tools_export_restores_roundtrip(tmp_path, monkeypatch):
     assert (data / "tools.json").is_file()
 
     body = desktop_data._load_tools(data / "tools.json", SOURCE, DESTINATION)
+    assert body is not None
     assert [row["id"] for row in body["groups"]] == ["group"]
     assert body["tools"][0]["connection_config"] == {"base_url": "https://example.test"}
     assert [row["id"] for row in body["skills"]] == ["skill"]
 
     statements = []
     restore_db = SimpleNamespace(execute=lambda query, values=None: statements.append(values))
-    desktop_data._insert_tools(restore_db, body)
+    desktop_data._insert_tools(cast(Any, restore_db), body)
     # One group, one tool and its default access policy, one skill.
     assert len(statements) == 4
 
@@ -277,7 +281,7 @@ def test_verify_rejects_plaintext_credentials():
         execute=lambda query: SimpleNamespace(fetchall=lambda: [{"id": "tool", "tool_type": "postgres", "connection_config": {"password": "plaintext"}}])
     )
     with pytest.raises(ValueError, match="Cannot verify"):
-        desktop_data.verify_tool_configs_decryptable(db, SOURCE)
+        desktop_data.verify_tool_configs_decryptable(cast(Any, db), SOURCE)
 
 
 def test_reject_invalid_tool_limits(tmp_path):
@@ -290,7 +294,7 @@ def test_reject_invalid_tool_limits(tmp_path):
 @pytest.mark.parametrize("duplicate", [True, False])
 def test_reject_invalid_skill_collection(tmp_path, duplicate):
     body = tool_archive()
-    skill = dict.fromkeys(desktop_data._SKILL_COLUMNS)
+    skill: dict[str, Any] = dict.fromkeys(desktop_data._SKILL_COLUMNS)
     skill.update(
         id="skill",
         tool_config_id="tool",
@@ -312,7 +316,9 @@ def test_non_oauth_stale_flow_exports_and_restores(tmp_path, monkeypatch):
     tool["connection_config"] = {"auth_mode": "none", "oauth_flow": "authorization_code_pkce"}
     tables = {"tool_groups": [], "tool_configs": [tool], "instruction_skills": []}
     data = export_portable(tmp_path, monkeypatch, PortableDatabase(dict.fromkeys(desktop_data._PORTABLE_SETTINGS, "value"), tables))
-    assert "oauth_flow" not in desktop_data._load_tools(data / "tools.json", SOURCE, DESTINATION)["tools"][0]["connection_config"]
+    body = desktop_data._load_tools(data / "tools.json", SOURCE, DESTINATION)
+    assert body is not None
+    assert "oauth_flow" not in body["tools"][0]["connection_config"]
 
 
 def test_runtime_grants_include_tool_crud_and_search_scope():
@@ -359,7 +365,7 @@ def test_tool_failure_rolls_back_history_transaction(tmp_path, monkeypatch, fail
     else:
         monkeypatch.setattr(desktop_data, "verify_tool_configs_decryptable", lambda *args: (_ for _ in ()).throw(ValueError("verify failed")))
     with pytest.raises(ValueError):
-        with desktop_history.history_import("", None, tmp_path) as (transaction, _):
+        with desktop_history.history_import("", cast(Any, None), tmp_path) as (transaction, _):
             desktop_data._insert_tools(transaction, body)
             desktop_data.verify_tool_configs_decryptable(transaction, DESTINATION)
     assert not db.pending

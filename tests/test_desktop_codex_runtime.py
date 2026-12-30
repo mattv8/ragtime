@@ -1,3 +1,4 @@
+import base64
 import json
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
@@ -8,6 +9,27 @@ from langchain_core.messages import HumanMessage
 
 from ragtime.rag import components
 from tests.desktop_provider_fakes import _responses
+
+
+def codex_jwt(account):
+    payload = base64.urlsafe_b64encode(json.dumps({"chatgpt_account_id": account}).encode()).decode().rstrip("=")
+    return f"header.{payload}.signature"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stored,claim,expected", [("", "recovered", "recovered"), ("bad\nid", "valid", None), ("", "bad\nid", None)])
+async def test_codex_snapshot_account_recovery_and_validation(monkeypatch, stored, claim, expected):
+    monkeypatch.setattr(components, "desktop_launch", lambda: object())
+    rag = components.RAGComponents()
+    rag._app_settings = codex_settings() | {"openai_codex_access_token": codex_jwt(claim), "openai_codex_account_id": stored}
+    model = await rag._build_llm("openai_codex", "model", 100)
+    if expected is None:
+        assert model is None
+    else:
+        assert model is not None
+        assert model.default_headers["ChatGPT-Account-Id"] == expected
+        await model.http_async_client.aclose()
+        model.http_client.close()
 
 
 def codex_settings():
@@ -25,7 +47,7 @@ def codex_settings():
     }
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_codex_uses_verified_snapshot_and_isolated_transport(monkeypatch):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
     refresh = AsyncMock(side_effect=AssertionError("global credential refresh"))
@@ -48,7 +70,7 @@ async def test_codex_uses_verified_snapshot_and_isolated_transport(monkeypatch):
     model.http_client.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "change",
     [
@@ -70,7 +92,7 @@ async def test_codex_rejects_unsafe_snapshot(monkeypatch, change):
     assert await rag._build_llm("openai_codex", "model", 100) is None
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_codex_output_budget_uses_verified_snapshot(monkeypatch):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
     monkeypatch.setattr(components, "get_output_limit", AsyncMock(side_effect=AssertionError("global metadata")))
@@ -79,7 +101,7 @@ async def test_codex_output_budget_uses_verified_snapshot(monkeypatch):
     assert await rag._resolve_chat_request_max_tokens("openai_codex", "model") == 32000
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("terminal", ["completed", "false", "missing_status", "disconnected", "incomplete"])
 async def test_codex_responses_require_real_completed_event_and_protocol_payload(monkeypatch, terminal):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
@@ -100,6 +122,7 @@ async def test_codex_responses_require_real_completed_event_and_protocol_payload
     rag = components.RAGComponents()
     rag._app_settings = codex_settings()
     model = await rag._build_llm("openai_codex", "model", 100)
+    assert model is not None
     await model.http_async_client._transport._delegate.aclose()
     model.http_async_client._transport._delegate = httpx.MockTransport(handle)
     chunks = [chunk async for chunk in model._astream_attempt([HumanMessage(content="hello")])]
@@ -120,7 +143,7 @@ async def test_codex_responses_require_real_completed_event_and_protocol_payload
     model.http_client.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("complete", [True, False])
 async def test_codex_releases_tool_calls_only_after_true_completed_event(monkeypatch, complete):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
@@ -135,6 +158,7 @@ async def test_codex_releases_tool_calls_only_after_true_completed_event(monkeyp
     rag = components.RAGComponents()
     rag._app_settings = codex_settings()
     model = await rag._build_llm("openai_codex", "model", 100)
+    assert model is not None
     await model.http_async_client._transport._delegate.aclose()
     model.http_async_client._transport._delegate = httpx.MockTransport(handle)
     chunks = [chunk async for chunk in model._astream_attempt([HumanMessage(content="hello")])]
@@ -144,7 +168,7 @@ async def test_codex_releases_tool_calls_only_after_true_completed_event(monkeyp
     model.http_client.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_expired_cached_codex_fails_before_sending_or_refresh(monkeypatch):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
     refresh = AsyncMock(side_effect=AssertionError("global refresh"))
@@ -152,6 +176,7 @@ async def test_expired_cached_codex_fails_before_sending_or_refresh(monkeypatch)
     rag = components.RAGComponents()
     rag._app_settings = codex_settings()
     model = await rag._build_llm("openai_codex", "model", 100)
+    assert model is not None
     model.token_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
     with pytest.raises(components.desktop_models.ProviderFailure) as error:
         _ = [chunk async for chunk in model._astream_attempt([HumanMessage(content="hello")])]
@@ -161,12 +186,13 @@ async def test_expired_cached_codex_fails_before_sending_or_refresh(monkeypatch)
     model.http_client.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_codex_sync_generation_fails_closed(monkeypatch):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
     rag = components.RAGComponents()
     rag._app_settings = codex_settings()
     model = await rag._build_llm("openai_codex", "model", 100)
+    assert model is not None
     for method in (model._stream, model._generate, model._stream_responses):
         with pytest.raises(components.desktop_models.ProviderFailure):
             method([])
@@ -174,13 +200,14 @@ async def test_codex_sync_generation_fails_closed(monkeypatch):
     model.http_client.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_codex_http_client_refuses_other_origins_before_sending(monkeypatch):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
     requests = []
     rag = components.RAGComponents()
     rag._app_settings = codex_settings()
     model = await rag._build_llm("openai_codex", "model", 100)
+    assert model is not None
     await model.http_async_client._transport._delegate.aclose()
     model.http_async_client._transport._delegate = httpx.MockTransport(lambda request: requests.append(request) or httpx.Response(200))
     with pytest.raises(components.desktop_models.ProviderFailure):
@@ -190,7 +217,7 @@ async def test_codex_http_client_refuses_other_origins_before_sending(monkeypatc
     model.http_client.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_codex_payload_normalization_runs_after_sdk_merges_extra_body(monkeypatch):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
     captured = []
@@ -204,6 +231,7 @@ async def test_codex_payload_normalization_runs_after_sdk_merges_extra_body(monk
     rag = components.RAGComponents()
     rag._app_settings = codex_settings()
     model = await rag._build_llm("openai_codex", "model", 100)
+    assert model is not None
     await model.http_async_client._transport._delegate.aclose()
     model.http_async_client._transport._delegate = httpx.MockTransport(handle)
     _ = [
@@ -219,7 +247,7 @@ async def test_codex_payload_normalization_runs_after_sdk_merges_extra_body(monk
     model.http_client.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_codex_async_generation_preserves_incomplete_guard(monkeypatch):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
     monkeypatch.setattr(components, "require_generation", AsyncMock())
@@ -231,6 +259,7 @@ async def test_codex_async_generation_preserves_incomplete_guard(monkeypatch):
     rag = components.RAGComponents()
     rag._app_settings = codex_settings()
     model = await rag._build_llm("openai_codex", "model", 100)
+    assert model is not None
     await model.http_async_client._transport._delegate.aclose()
     model.http_async_client._transport._delegate = httpx.MockTransport(handle)
     result = await model._agenerate([HumanMessage(content="hello")])
@@ -239,7 +268,7 @@ async def test_codex_async_generation_preserves_incomplete_guard(monkeypatch):
     model.http_client.close()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_codex_auth_rejection_requires_reconnect_without_retry(monkeypatch):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
     monkeypatch.setattr(components, "require_generation", AsyncMock())
@@ -254,12 +283,14 @@ async def test_codex_auth_rejection_requires_reconnect_without_retry(monkeypatch
     rag = components.RAGComponents()
     rag._app_settings = codex_settings()
     model = await rag._build_llm("openai_codex", "model", 100)
+    assert model is not None
     await model.http_async_client._transport._delegate.aclose()
     model.http_async_client._transport._delegate = httpx.MockTransport(handle)
     with pytest.raises(components.desktop_models.ProviderFailure) as error:
         _ = [chunk async for chunk in model._astream([HumanMessage(content="hello")])]
     resolution = components.RequestLLMResolution(llm=model, provider="openai_codex", model="model")
     event = rag._provider_error_stream_event(error.value, resolution)
+    assert event is not None
     assert len(requests) == 1
     assert event["code"] == "authentication"
     assert "reconnect" in event["content"].lower()

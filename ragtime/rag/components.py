@@ -159,7 +159,7 @@ from ragtime.core.ollama import (
     has_capability,
     warmup_model,
 )
-from ragtime.core.openai_codex_auth import OPENAI_CODEX_DEFAULT_BASE_URL, ensure_openai_codex_token_fresh
+from ragtime.core.openai_codex_auth import OPENAI_CODEX_DEFAULT_BASE_URL, ensure_openai_codex_token_fresh, resolve_openai_codex_account_id
 from ragtime.core.openai_codex_transport import (
     OpenAICodexAsyncTransport as _OpenAICodexAsyncTransport,
 )
@@ -2920,7 +2920,8 @@ class _DesktopClaudeCodeChatModel(ClaudeCodeChatModel):
         result = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
         message = result.generations[0].message
         if (
-            message.response_metadata.get("stop_reason") in {"max_tokens", "refusal"}
+            not isinstance(message, AIMessage)
+            or message.response_metadata.get("stop_reason") in {"max_tokens", "refusal"}
             or not desktop_models._sendable([message.content, message.additional_kwargs, message.tool_calls])
             or not all(desktop_models.sendable_call(call["name"], call["args"]) for call in message.tool_calls)
         ):
@@ -4325,7 +4326,7 @@ class RAGComponents:
                 except ValueError:
                     return None
                 approved = _desktop_claude_bound()
-                if approved is None:
+                if approved is None or not approved.command or approved.identity is None:
                     return None
                 return _DesktopClaudeCodeChatModel(
                     model=model,
@@ -4337,7 +4338,9 @@ class RAGComponents:
                 )
             if provider_normalized == "openai_codex":
                 token = self._app_settings.get("openai_codex_access_token")
-                account = self._app_settings.get("openai_codex_account_id")
+                if not isinstance(token, str) or not token.strip():
+                    return None
+                account = resolve_openai_codex_account_id(self._app_settings.get("openai_codex_account_id"), token)
                 expires = self._app_settings.get("openai_codex_token_expires_at")
                 if isinstance(expires, str):
                     try:
@@ -4345,17 +4348,14 @@ class RAGComponents:
                     except ValueError:
                         return None
                 if (
-                    not isinstance(token, str)
-                    or not token.strip()
-                    or not isinstance(account, str)
-                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", account)
+                    not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", account)
                     or not isinstance(expires, datetime)
                     or expires.utcoffset() is None
                     or expires <= datetime.now(timezone.utc)
                     or self._app_settings.get("openai_codex_base_url") not in (None, "", OPENAI_CODEX_DEFAULT_BASE_URL)
                 ):
                     return None
-                return _DesktopCodexChatOpenAI(
+                return cast(Any, _DesktopCodexChatOpenAI)(
                     model=model,
                     temperature=0,
                     streaming=True,
@@ -4406,7 +4406,7 @@ class RAGComponents:
                     return None
                 options = desktop_models.chat_options(COPILOT_DEFAULT_BASE_URL, token.strip())
                 options["default_headers"] = build_copilot_headers(intent="conversation-panel")
-                return _DesktopCopilotChatOpenAI(
+                return cast(Any, _DesktopCopilotChatOpenAI)(
                     model=model,
                     temperature=0,
                     streaming=True,
@@ -4563,7 +4563,7 @@ class RAGComponents:
             if desktop_launch() is not None:
                 key = str(self._app_settings.get(f"{provider_normalized}_api_key") or "")
                 root = f"{base_url}/v1"
-                return _CopilotChatOpenAI(
+                return cast(Any, _CopilotChatOpenAI)(
                     model=model,
                     temperature=0,
                     streaming=True,
@@ -4676,7 +4676,7 @@ class RAGComponents:
                 return None
 
             if desktop_launch() is not None:
-                return _CopilotChatOpenAI(
+                return cast(Any, _CopilotChatOpenAI)(
                     model=model,
                     temperature=0,
                     streaming=True,
@@ -15152,7 +15152,7 @@ class RAGComponents:
             kwargs.pop("handle_validation_error", None)
             return StructuredTool(**kwargs)
 
-    def _wrap_desktop_tool_with_revocation(self, tool: Any, *, conversation_id: str, stamp: str) -> StructuredTool:
+    def _wrap_desktop_tool_with_revocation(self, tool: Any, *, conversation_id: str, stamp: object) -> StructuredTool:
         async def invoke(*args: Any, **kwargs: Any) -> Any:
             if not self.desktop_tools or not self.desktop_tools.can_dispatch(conversation_id, stamp):
                 return "Access was revoked."
@@ -16924,6 +16924,7 @@ class RAGComponents:
             hidden_names = {name for config in candidates if str(config.get("id")) in linked_hidden_ids for name in self._derive_config_tool_names(config)}
             runtime_tools = [tool for tool in runtime_tools if getattr(tool, "name", "") not in hidden_names]
 
+        stamp: object = None
         if desktop_launch() is not None:
             stamp = (current_user_context or {}).get("desktop_grant")
             native_tools = await self.desktop_tools.for_chat(request_user_id, conversation_id or "", stamp) if self.desktop_tools and stamp else []
@@ -18395,10 +18396,11 @@ class RAGComponents:
         if desktop_launch() is not None and not provider:
             provider = (self._app_settings or {}).get("llm_provider")
         normalized_provider = normalize_provider_name(provider)
-        if desktop_launch() is not None and "_desktop_verified_models" in (self._app_settings or {}):
+        settings = self._app_settings or {}
+        if desktop_launch() is not None and "_desktop_verified_models" in settings:
             if not self._desktop_model_admitted(normalized_provider, model):
                 raise ChatContextWindowExceededError("Select a verified model in Settings > AI Models.")
-            return self._app_settings["_desktop_verified_models"][f"{normalized_provider}::{model}"]
+            return settings["_desktop_verified_models"][f"{normalized_provider}::{model}"]
         if desktop_launch() is not None and normalized_provider in desktop_models.HOSTED:
             limits = await desktop_models.hosted_limits(self._app_settings or {}, normalized_provider, model)
             if not limits.context_limit:

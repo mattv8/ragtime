@@ -724,10 +724,10 @@ async def update_provider_preferences(preferences: ProviderPreferences, request:
 async def _commit_disconnect(app: FastAPI, provider: str) -> AvailableModelsResponse:
     async with AsyncExitStack() as stack:
         device_auth = getattr(app.state, "desktop_device_auth", None)
-        if provider in {"github_copilot", "openai_codex"} and hasattr(device_auth, "hold_for_disconnect"):
+        if provider in {"github_copilot", "openai_codex"} and device_auth is not None and hasattr(device_auth, "hold_for_disconnect"):
             await stack.enter_async_context(device_auth.hold_for_disconnect(provider))
         claude_auth = getattr(app.state, "claude_code_auth", None)
-        if provider == "claude_code" and hasattr(claude_auth, "hold_for_disconnect"):
+        if provider == "claude_code" and claude_auth is not None and hasattr(claude_auth, "hold_for_disconnect"):
             await stack.enter_async_context(claude_auth.hold_for_disconnect())
         async with desktop_models.selection_lock:
             if getattr(app.state, "provider_stopping", False) or getattr(app.state, "quiescing", False):
@@ -739,6 +739,7 @@ async def _commit_disconnect(app: FastAPI, provider: str) -> AvailableModelsResp
                 locked = await repository_tx.get_settings()
                 entries = _valid_catalog(await desktop_provider_catalog.load(tx), locked)
                 entries.pop(provider, None)
+                updates: dict[str, Any]
                 if provider in {"github_copilot", "openai_codex"}:
                     updates = dict(desktop_device_auth._CLEAR_FIELDS[provider])
                 elif provider == "openai_compatible":
@@ -771,7 +772,7 @@ async def _commit_disconnect(app: FastAPI, provider: str) -> AvailableModelsResp
                 await repository_tx.update_settings(updates)
                 await desktop_provider_catalog.save(tx, entries)
             remove_error = None
-            if provider == "claude_code" and hasattr(claude_auth, "remove_credentials"):
+            if provider == "claude_code" and claude_auth is not None and hasattr(claude_auth, "remove_credentials"):
                 try:
                     claude_auth.remove_credentials()
                 except OSError as exc:

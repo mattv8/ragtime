@@ -1,5 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -70,7 +71,7 @@ def test_remote_mount_option_and_cloud_names(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("flags,attributes,expected", [(0, 0, False), (0x40000000, 0, True), (0, 0x1000, True), (0, 0x400000, True)])
 def test_offline_flags(flags, attributes, expected):
-    assert utils.is_dataless_or_offline_stat(SimpleNamespace(st_flags=flags, st_file_attributes=attributes)) is expected
+    assert utils.is_dataless_or_offline_stat(cast(Any, SimpleNamespace(st_flags=flags, st_file_attributes=attributes))) is expected
 
 
 def test_suggestions_and_existing_exclusions():

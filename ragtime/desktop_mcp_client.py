@@ -102,7 +102,7 @@ async def _reject_redirect(response: httpx.Response) -> None:
         raise RuntimeError("MCP redirects are not allowed")
 
 
-def _http_client(*, headers=None, timeout=None, auth=None) -> httpx.AsyncClient:
+def _http_client(headers: dict[str, str] | None = None, timeout: httpx.Timeout | None = None, auth: httpx.Auth | None = None) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         headers=headers,
         auth=auth,
@@ -126,19 +126,24 @@ async def open_mcp_session(config: McpTransport, *, auth: httpx.Auth | None = No
             async with asyncio.timeout(setup_timeout):
                 clients: list[httpx.AsyncClient] = []
 
-                def create_client(*, headers=None, timeout=None, auth=None):
+                def create_client(
+                    headers: dict[str, str] | None = None, timeout: httpx.Timeout | None = None, auth: httpx.Auth | None = None
+                ) -> httpx.AsyncClient:
                     client = _http_client(headers=headers, timeout=timeout, auth=auth)
                     clients.append(client)
                     return client
 
                 if config.transport == "stdio":
+                    assert config.command is not None
                     errlog = stack.enter_context(open(os.devnull, "w"))
                     params = StdioServerParameters(command=config.command, args=config.args, cwd=config.cwd, env=config.env)
                     streams = await stack.enter_async_context(stdio_client(params, errlog=errlog))
                 elif config.transport == "streamable_http":
+                    assert config.url is not None
                     client = await stack.enter_async_context(create_client(headers=config.headers, auth=auth, timeout=httpx.Timeout(setup_timeout)))
                     streams = await stack.enter_async_context(streamable_http_client(config.url, http_client=client))
                 else:
+                    assert config.url is not None
                     streams = await stack.enter_async_context(
                         sse_client(
                             config.url,

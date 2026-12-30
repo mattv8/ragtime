@@ -62,7 +62,7 @@ async def _startup(app) -> AsyncIterator[None]:
 async def _routes_and_storage(app, context, profile: Path) -> None:
     import httpx  # inline-import: keep
 
-    from ragtime.desktop_mcp import McpConnectionConfig, McpTool  # inline-import: keep
+    from ragtime.desktop_mcp import McpAuth, McpConnectionConfig, McpTool  # inline-import: keep
 
     headers = {"Authorization": f"Bearer {context.launch_token}"}
     async with (
@@ -86,7 +86,7 @@ async def _routes_and_storage(app, context, profile: Path) -> None:
                 name="Synthetic",
                 transport="streamable_http",
                 url="https://mcp.example.test/mcp",
-                auth={"mode": "bearer", "token": SECRET},
+                auth=McpAuth(mode="bearer", token=SECRET),
             ),
             [McpTool(name="lookup", description="Synthetic lookup", input_schema={"type": "object"})],
             oauth={},

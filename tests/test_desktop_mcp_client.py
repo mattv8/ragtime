@@ -8,6 +8,7 @@ import httpx
 import pytest
 import uvicorn
 from mcp.server.fastmcp import FastMCP
+from mcp.types import TextContent
 
 import ragtime.desktop_mcp_client as client
 from ragtime.desktop_mcp_client import McpTransport, open_mcp_session
@@ -36,7 +37,9 @@ def test_stdio_sdk_session_and_filtered_environment(tmp_path, monkeypatch):
         async with open_mcp_session(config) as session:
             assert [tool.name for tool in (await session.list_tools()).tools] == ["environment"]
             result = await session.call_tool("environment", {})
-            assert result.content[0].text == "absent:present"
+            item = result.content[0]
+            assert isinstance(item, TextContent)
+            assert item.text == "absent:present"
 
     asyncio.run(exercise())
 
@@ -150,7 +153,9 @@ def test_remote_sdk_session(transport, path, caplog):
             async with open_mcp_session(McpTransport(transport=transport, url=f"http://127.0.0.1:{port}{path}")) as session:
                 assert [tool.name for tool in (await session.list_tools()).tools] == ["greet"]
                 result = await session.call_tool("greet", {"name": "private-fixture-payload"})
-                assert result.content[0].text == "hello private-fixture-payload"
+                item = result.content[0]
+                assert isinstance(item, TextContent)
+                assert item.text == "hello private-fixture-payload"
         finally:
             server.should_exit = True
             await asyncio.wait_for(task, 5)

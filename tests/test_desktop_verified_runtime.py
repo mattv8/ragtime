@@ -20,7 +20,7 @@ def runtime(monkeypatch):
     return rag
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_verified_scoped_selection_does_not_fall_back_to_same_named_provider(runtime, monkeypatch):
     client = object()
     build = AsyncMock(return_value=client)
@@ -32,7 +32,7 @@ async def test_verified_scoped_selection_does_not_fall_back_to_same_named_provid
     build.assert_awaited_once_with("anthropic", "shared", 100)
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_builder_rejects_unverified_or_hidden_selection(runtime, monkeypatch):
     monkeypatch.setattr(components.desktop_models, "openai_options", AsyncMock(side_effect=AssertionError("unexpected builder")))
     runtime._app_settings["openai_api_key"] = "synthetic"
@@ -43,7 +43,7 @@ async def test_builder_rejects_unverified_or_hidden_selection(runtime, monkeypat
     assert await runtime._build_llm("openai", "shared", 100) is None
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("limit", [0, -1, True, "8000", None])
 async def test_invalid_verified_context_fails_closed(runtime, limit):
     runtime._app_settings["_desktop_verified_models"]["openai::shared"] = limit
@@ -53,13 +53,13 @@ async def test_invalid_verified_context_fails_closed(runtime, limit):
         await runtime._resolve_chat_context_limit("openai", "shared")
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_verified_context_is_used_without_provider_lookup(runtime, monkeypatch):
     monkeypatch.setattr(components.desktop_models, "hosted_limits", AsyncMock(side_effect=AssertionError("network")))
     assert await runtime._resolve_chat_context_limit("anthropic", "shared") == 16000
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_absent_map_preserves_exact_default_only(runtime, monkeypatch):
     del runtime._app_settings["_desktop_verified_models"]
     monkeypatch.setattr(runtime, "_build_llm", AsyncMock(return_value=object()))
@@ -70,7 +70,7 @@ async def test_absent_map_preserves_exact_default_only(runtime, monkeypatch):
     assert (await runtime._get_request_scoped_llm("anthropic::shared")).llm is None
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("mapping", [None, [], "invalid", {}])
 async def test_present_invalid_map_never_falls_back_to_default(runtime, mapping, monkeypatch):
     runtime._app_settings["_desktop_verified_models"] = mapping
@@ -80,7 +80,7 @@ async def test_present_invalid_map_never_falls_back_to_default(runtime, mapping,
     build.assert_not_awaited()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_builder_accepts_verified_nondefault_model(runtime, monkeypatch):
     runtime._app_settings["anthropic_api_key"] = "synthetic"
     client = object()
@@ -89,7 +89,7 @@ async def test_builder_accepts_verified_nondefault_model(runtime, monkeypatch):
     assert await runtime._build_llm("anthropic", "shared", 100) is client
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_unscoped_nondefault_model_is_not_admitted(runtime, monkeypatch):
     runtime._app_settings["allowed_chat_models"].append("openai::other")
     runtime._app_settings["_desktop_verified_models"]["openai::other"] = 8000

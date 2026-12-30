@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,7 +11,7 @@ from ragtime.indexer import routes
 from ragtime.rag.components import RAGComponents
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("model,admitted", [("anthropic::shared", True), ("ollama::shared", False)])
 async def test_send_preserves_verified_scope_and_rejects_unavailable_scope(monkeypatch, model, admitted):
     settings = {
@@ -54,18 +55,21 @@ async def test_send_preserves_verified_scope_and_rejects_unavailable_scope(monke
     monkeypatch.setattr(routes, "_to_conversation_response", lambda conv: conv)
 
     if admitted:
-        await routes.send_message("chat", routes.SendMessageRequest(message="hello"), user=user)
+        await routes.send_message("chat", routes.SendMessageRequest(message="hello"), user=cast(Any, user))
+        assert runtime.process_query.await_args is not None
         assert runtime.process_query.await_args.kwargs["conversation_model"] == model
         assert conversation.model == model
     else:
         with pytest.raises(HTTPException) as error:
-            await routes.send_message("chat", routes.SendMessageRequest(message="hello"), user=user)
-        assert error.value.detail["code"] == "model_unavailable"
-        assert "Reconnect" in error.value.detail["message"]
+            await routes.send_message("chat", routes.SendMessageRequest(message="hello"), user=cast(Any, user))
+        detail = cast(object, error.value.detail)
+        assert isinstance(detail, dict)
+        assert detail["code"] == "model_unavailable"
+        assert "Reconnect" in detail["message"]
         runtime.process_query.assert_not_awaited()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_desktop_selection_uses_snapshot_and_legacy_checks(monkeypatch):
     runtime = RAGComponents()
     runtime._app_settings = {

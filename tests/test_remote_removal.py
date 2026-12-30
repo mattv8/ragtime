@@ -174,7 +174,9 @@ def test_delete_route_attempts_cleanup_before_revocation_and_database_delete(mon
     response = asyncio.run(routes.delete_tool_config("tool-id", _request(), ssh_cleanup="disable_ssh", confirm_machine_wide=True, _user=cast(Any, None)))
 
     assert events == ["cleanup", "delete"]
-    assert response["cleanup"]["steps"]["ssh_service"] == "unconfirmed"
+    cleanup_result = cast(object, response["cleanup"])
+    assert isinstance(cleanup_result, dict)
+    assert cleanup_result["steps"]["ssh_service"] == "unconfirmed"
 
 
 def test_delete_route_deletes_after_unconfirmed_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -199,7 +201,9 @@ def test_delete_route_deletes_after_unconfirmed_cleanup(monkeypatch: pytest.Monk
     response = asyncio.run(routes.delete_tool_config("tool-id", _request(), ssh_cleanup="pairing_only", confirm_machine_wide=None, _user=cast(Any, None)))
 
     assert events == ["cleanup", "delete"]
-    assert response["cleanup"]["warnings"] == ["offline"]
+    cleanup_result = cast(object, response["cleanup"])
+    assert isinstance(cleanup_result, dict)
+    assert cleanup_result["warnings"] == ["offline"]
 
 
 def test_delete_route_without_cleanup_does_not_mutate_host_and_revokes_pairing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -286,7 +290,9 @@ def test_route_still_deletes_after_real_coordinator_handles_bad_inputs(monkeypat
     _patch_delete_route_dependencies(monkeypatch, routes, get_tool_config, get_pairing, execute_windows_cleanup, delete_tool)
     result = asyncio.run(routes.delete_tool_config("tool-id", _request(), ssh_cleanup="pairing_only", confirm_machine_wide=None, _user=cast(Any, None)))
     assert deleted == ["tool-id"]
-    assert result["cleanup"]["steps"]["pairing_cleanup"] == "unconfirmed"
+    cleanup_result = cast(object, result["cleanup"])
+    assert isinstance(cleanup_result, dict)
+    assert cleanup_result["steps"]["pairing_cleanup"] == "unconfirmed"
 
 
 def test_delete_route_includes_cleanup_details_when_database_delete_fails(monkeypatch: pytest.MonkeyPatch) -> None:

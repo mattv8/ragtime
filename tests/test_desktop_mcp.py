@@ -48,6 +48,7 @@ def test_overlapping_oauth_calls_serialize_rotations(tmp_path, monkeypatch):
             seen_refresh_tokens.append(current)
             await asyncio.sleep(0)
             self.record = {"tokens": {"refresh_token": f"{current}+"}}
+            assert self._on_update is not None
             self._on_update(deepcopy(self.record))
             return None
 

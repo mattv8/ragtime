@@ -3,6 +3,7 @@ import json
 import os
 import time
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -49,11 +50,12 @@ def approved_profile(tmp_path, monkeypatch):
     claude_code.set_claude_code_host_profile(None)
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_changed_credentials_refuse_spawn_and_refresh(approved_profile, monkeypatch):
     rag = components.RAGComponents()
     rag._app_settings = settings()
     model = await rag._build_llm("claude_code", "model", 1000)
+    assert model is not None
     credentials = approved_profile.parent / "claude-code-config" / ".credentials.json"
     credentials.write_text(json.dumps({"claudeAiOauth": {"accessToken": "other", "expiresAt": (time.time() + 3600) * 1000}}))
     spawn = AsyncMock()
@@ -64,12 +66,12 @@ async def test_changed_credentials_refuse_spawn_and_refresh(approved_profile, mo
     claude_code_chat.ensure_claude_code_token_fresh.assert_not_awaited()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_child_reads_checked_login_even_when_shared_profile_rotates_before_it_reads(approved_profile, monkeypatch):
     shared_credentials = approved_profile.parent / "claude-code-config" / ".credentials.json"
     spawned = asyncio.Event()
     release = asyncio.Event()
-    child: dict[str, object] = {}
+    child: dict[str, Any] = {}
 
     class PausedChild:
         returncode = 0
@@ -93,6 +95,7 @@ async def test_child_reads_checked_login_even_when_shared_profile_rotates_before
     rag = components.RAGComponents()
     rag._app_settings = settings()
     model = await rag._build_llm("claude_code", "model", 1000)
+    assert model is not None
     invocation = asyncio.ensure_future(model._invoke_cli(b"", ""))
     await asyncio.wait_for(spawned.wait(), timeout=5)
     shared_credentials.write_text(json.dumps({"claudeAiOauth": {"accessToken": "account-b", "expiresAt": (time.time() + 3600) * 1000}}))
@@ -123,7 +126,7 @@ def test_desktop_login_expiry_requires_known_expiry_past_skew(approved_profile, 
     assert components._desktop_claude_runtime_ready() is accepted
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_linked_credentials_rejected_by_status_discovery_and_runtime(approved_profile, monkeypatch):
     credentials = approved_profile.parent / "claude-code-config" / ".credentials.json"
     target = approved_profile.parent / "other-credentials.json"
@@ -142,7 +145,7 @@ async def test_linked_credentials_rejected_by_status_discovery_and_runtime(appro
         await desktop_subscription_models.discover("claude_code", {})
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_verified_claude_constructs_only_with_approved_profile(approved_profile, monkeypatch):
     monkeypatch.setattr(components, "get_output_limit", AsyncMock(side_effect=AssertionError("global metadata")))
     rag = components.RAGComponents()
@@ -154,7 +157,7 @@ async def test_verified_claude_constructs_only_with_approved_profile(approved_pr
     assert await rag._resolve_chat_request_max_tokens("claude_code", "model") == 32000
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_unverified_claude_never_resolves_or_spawns(approved_profile, monkeypatch):
     resolve = AsyncMock(side_effect=AssertionError("status probe"))
     monkeypatch.setattr(components, "get_claude_code_status", resolve)
@@ -164,7 +167,7 @@ async def test_unverified_claude_never_resolves_or_spawns(approved_profile, monk
     resolve.assert_not_awaited()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_profile_is_fail_closed_without_compiled_readiness(approved_profile, monkeypatch):
     monkeypatch.setattr(components, "_desktop_claude_runtime_ready", lambda: False, raising=False)
     rag = components.RAGComponents()
@@ -205,7 +208,7 @@ def test_profile_readiness_requires_matching_binding_and_credentials(approved_pr
     assert components._desktop_claude_runtime_ready() is False
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_missing_or_changed_approval_never_builds(approved_profile):
     rag = components.RAGComponents()
     rag._app_settings = settings()
@@ -215,7 +218,7 @@ async def test_missing_or_changed_approval_never_builds(approved_profile):
     assert await rag._build_llm("claude_code", "model", 1000) is None
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_missing_core_profile_binding_never_builds(approved_profile, monkeypatch):
     claude_code.set_claude_code_host_profile(None)
     monkeypatch.setattr(claude_code.shutil, "which", lambda *_: (_ for _ in ()).throw(AssertionError("PATH lookup")))
@@ -224,20 +227,21 @@ async def test_missing_core_profile_binding_never_builds(approved_profile, monke
     assert await rag._build_llm("claude_code", "model", 1000) is None
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_changed_approval_after_construction_never_spawns(approved_profile, monkeypatch):
     spawn = AsyncMock(side_effect=AssertionError("spawn"))
     monkeypatch.setattr(claude_code_chat.asyncio, "create_subprocess_exec", spawn)
     rag = components.RAGComponents()
     rag._app_settings = settings()
     model = await rag._build_llm("claude_code", "model", 1000)
+    assert model is not None
     approved_profile.write_text("changed fixture contents")
     with pytest.raises(components.desktop_models.ProviderFailure):
         await model._agenerate([HumanMessage(content="hello")])
     spawn.assert_not_awaited()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("terminal,allowed", [("completed", True), ("failed", False)])
 async def test_claude_tool_calls_require_confirmed_terminal(approved_profile, monkeypatch, terminal, allowed):
     response = {
@@ -255,6 +259,7 @@ async def test_claude_tool_calls_require_confirmed_terminal(approved_profile, mo
     rag = components.RAGComponents()
     rag._app_settings = settings()
     model = await rag._build_llm("claude_code", "model", 1000)
+    assert model is not None
     tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
     model = model.bind_tools([tool])
     if allowed:
@@ -270,7 +275,7 @@ async def test_claude_tool_calls_require_confirmed_terminal(approved_profile, mo
     assert args[args.index("--setting-sources") + 1] == ""
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("failure", ["max_tokens", "refusal", "ungranted", "nonjson"])
 async def test_claude_refuses_incomplete_or_ungranted_tool_output(approved_profile, monkeypatch, failure):
     arguments = {"query": float("nan")} if failure == "nonjson" else {"query": "x"}
@@ -290,6 +295,7 @@ async def test_claude_refuses_incomplete_or_ungranted_tool_output(approved_profi
     rag = components.RAGComponents()
     rag._app_settings = settings()
     model = await rag._build_llm("claude_code", "model", 1000)
+    assert model is not None
     tool = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
     with pytest.raises((RuntimeError, components.desktop_models.ProviderFailure)):
         await model.bind_tools([tool])._agenerate([HumanMessage(content="hello")])

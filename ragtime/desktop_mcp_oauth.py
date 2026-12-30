@@ -7,6 +7,7 @@ import logging
 import math
 from collections.abc import AsyncGenerator, Callable
 from copy import deepcopy
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -14,7 +15,7 @@ from mcp.client.auth.oauth2 import OAuthClientProvider
 from mcp.client.auth.utils import validate_metadata_issuer
 from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAuthMetadata, OAuthToken, ProtectedResourceMetadata
 from mcp.shared.auth_utils import calculate_token_expiry
-from pydantic import ValidationError
+from pydantic import AnyUrl, ValidationError
 
 _CALLBACK_TIMEOUT = 300
 _REQUEST_LIMIT = 8192
@@ -60,7 +61,10 @@ class _GuardedOAuthProvider(OAuthClientProvider):
 
     async def _perform_authorization(self) -> httpx.Request:
         info = self.context.client_info
-        redirect = str(self.context.client_metadata.redirect_uris[0])
+        redirect_uris = self.context.client_metadata.redirect_uris
+        if not redirect_uris:
+            raise ValueError("OAuth redirect URI required")
+        redirect = str(redirect_uris[0])
         if info and redirect not in [str(uri) for uri in info.redirect_uris or []]:
             self.context.client_info = None
             raise _RegistrationRequired()
@@ -111,6 +115,8 @@ class _GuardedOAuthProvider(OAuthClientProvider):
                                 if origin(fallback) != origin(issuer) or origin(fallback) != origin(endpoint):
                                     raise ValueError("OAuth registration endpoint required")
                         if outgoing is request and retried:
+                            if initial_response is None:
+                                raise ValueError("OAuth registration failed")
                             response = initial_response
                             retried = False
                         else:
@@ -161,7 +167,7 @@ class McpOAuthFlow:
         port = self._server.sockets[0].getsockname()[1]
         self.redirect_uri = f"http://127.0.0.1:{port}/callback"
         metadata = OAuthClientMetadata(
-            redirect_uris=[self.redirect_uri],
+            redirect_uris=[AnyUrl(self.redirect_uri)],
             client_name="Ragtime Desktop",
             grant_types=["authorization_code", "refresh_token"],
             response_types=["code"],
@@ -188,12 +194,12 @@ class McpOAuthFlow:
         self._update({"client_info": client_info.model_dump(mode="json", exclude_none=True), "tokens": None, "token_expires_at": None})
 
     def _update(self, values: dict) -> None:
-        context = self.auth.context if self.auth else None
-        binding = {
+        binding: dict[str, Any] = {
             "server_url": self.server_url,
             "issuer": None,
         }
-        if self.auth:
+        if self.auth is not None:
+            context = self.auth.context
             binding["issuer"] = self.auth._expected_issuer()
             binding["oauth_metadata"] = context.oauth_metadata.model_dump(mode="json", exclude_none=True) if context.oauth_metadata else None
             binding["resource_metadata"] = (

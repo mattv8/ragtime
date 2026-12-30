@@ -85,7 +85,7 @@ def catalog(key="locked-key"):
     return {"version": 1, "providers": {"openrouter": {"identity": identity, "models": {"openrouter::model": 32000}}}}
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_restart_hydrates_verified_model_with_locked_decrypted_settings(runtime, monkeypatch):
     rag, build = runtime
     tx = Transaction(saved(), catalog())
@@ -99,7 +99,7 @@ async def test_restart_hydrates_verified_model_with_locked_decrypted_settings(ru
     assert any("desktop_verified_models" in query and "FOR SHARE" in query for query in tx.queries)
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_restart_publishes_verified_identities(runtime, monkeypatch):
     rag, _ = runtime
     tx = Transaction(saved(), catalog())
@@ -114,7 +114,7 @@ async def test_restart_publishes_verified_identities(runtime, monkeypatch):
     assert rag._app_settings["_desktop_verified_identities"] == {"claude_code": "identity"}
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize("stale_catalog", ["stale", "empty", "missing", "corrupt"])
 async def test_stale_or_unverified_new_provider_starts_without_a_client(runtime, monkeypatch, stale_catalog):
     rag, build = runtime
@@ -137,7 +137,7 @@ async def test_stale_or_unverified_new_provider_starts_without_a_client(runtime,
     assert "reconnect" in resolution.error_message.lower()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_legacy_no_catalog_still_admits_original_default(runtime, monkeypatch):
     rag, build = runtime
     tx = Transaction(saved("ollama"), None)
@@ -148,7 +148,7 @@ async def test_legacy_no_catalog_still_admits_original_default(runtime, monkeypa
     build.assert_awaited_once_with("ollama", "model", 1024)
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_restart_does_not_build_when_default_disagrees_with_provider(runtime, monkeypatch):
     rag, build = runtime
     locked = saved()
@@ -160,7 +160,7 @@ async def test_restart_does_not_build_when_default_disagrees_with_provider(runti
     build.assert_not_awaited()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_restart_with_expired_subscription_starts_without_client(runtime, monkeypatch):
     rag, _ = runtime
     rag.__dict__.pop("_build_llm")
@@ -179,7 +179,7 @@ async def test_restart_with_expired_subscription_starts_without_client(runtime, 
     assert "reconnect" in resolution.error_message.lower()
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_overlapping_save_wins_while_restart_build_is_pending(runtime, monkeypatch):
     rag, build = runtime
     tx = Transaction(saved(), catalog())

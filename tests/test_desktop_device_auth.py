@@ -1,6 +1,8 @@
 """Desktop device sign-in router tests: synthetic HTTP and stub tokens only."""
 
 import asyncio
+import base64
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -104,17 +106,67 @@ def copilot_handler(poll_responses=None):
     return handler
 
 
-def codex_handler(request: httpx.Request) -> httpx.Response:
-    if request.url.path == "/api/accounts/deviceauth/usercode":
-        return httpx.Response(200, json={"device_auth_id": "stub-auth", "user_code": "CODEX-1", "interval": 1, "expires_in": 600})
-    if request.url.path == "/api/accounts/deviceauth/token":
-        if not getattr(codex_handler, "ready", False):
-            codex_handler.ready = True
-            return httpx.Response(403, json={})
-        return httpx.Response(200, json={"authorization_code": "stub-code", "code_verifier": "stub-verifier"})
-    if request.url.path == "/oauth/token":
-        return httpx.Response(200, json={"access_token": "STUB-CODEX-ACCESS", "refresh_token": "STUB-CODEX-REFRESH", "expires_in": 3600})
-    raise AssertionError(request.url)
+class _CodexHandler:
+    def __init__(self) -> None:
+        self.ready = False
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/accounts/deviceauth/usercode":
+            return httpx.Response(200, json={"device_auth_id": "stub-auth", "user_code": "CODEX-1", "interval": 1, "expires_in": 600})
+        if request.url.path == "/api/accounts/deviceauth/token":
+            if not self.ready:
+                self.ready = True
+                return httpx.Response(403, json={})
+            return httpx.Response(200, json={"authorization_code": "stub-code", "code_verifier": "stub-verifier"})
+        if request.url.path == "/oauth/token":
+            return httpx.Response(200, json={"access_token": "STUB-CODEX-ACCESS", "refresh_token": "STUB-CODEX-REFRESH", "expires_in": 3600})
+        raise AssertionError(request.url)
+
+
+codex_handler = _CodexHandler()
+
+
+def test_codex_poll_persists_nested_account_claim(monkeypatch):
+    payload = base64.urlsafe_b64encode(json.dumps({"https://api.openai.com/auth": {"chatgpt_account_id": "nested-account"}}).encode()).decode().rstrip("=")
+    handler = _CodexHandler()
+    handler.ready = True
+
+    def respond(request):
+        if request.url.path == "/oauth/token":
+            return httpx.Response(200, json={"access_token": "stub", "refresh_token": "stub-refresh", "id_token": f"header.{payload}.signature", "expires_in": 3600})
+        return handler(request)
+
+    install_http(monkeypatch, respond)
+    repo = FakeRepository()
+    app = make_app(DesktopDeviceAuth(repository=repo))
+
+    async def scenario():
+        started = await call(app, "POST", "/desktop/provider-auth/openai_codex/start")
+        response = await call(app, "POST", "/desktop/provider-auth/openai_codex/poll", json={"request_id": started.json()["request_id"]})
+        assert response.json()["status"] == "connected"
+
+    asyncio.run(scenario())
+    assert repo.updates[0]["openai_codex_account_id"] == "nested-account"
+
+
+def test_write_settings_clears_codex_expiry(monkeypatch):
+    repo = IndexerRepository()
+    updates = []
+
+    class Appsettings:
+        async def update(self, where, data):
+            updates.append(data)
+
+    async def get_db():
+        return SimpleNamespace(appsettings=Appsettings())
+
+    async def get_settings():
+        return None
+
+    monkeypatch.setattr(repo, "_get_db", get_db)
+    monkeypatch.setattr(repo, "get_settings", get_settings)
+    asyncio.run(repo.write_settings({"openai_codex_token_expires_at": None}))
+    assert updates == [{"openaiCodexTokenExpiresAt": None}]
 
 
 def use_copilot_exchange(monkeypatch, exchange=None) -> None:

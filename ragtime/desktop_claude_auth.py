@@ -327,9 +327,9 @@ class DesktopClaudeAuth:
             # Shutdown already owns this child. Answer only once it has been reaped.
             await asyncio.shield(drain)
             return ClaudeCodeAuthResult(success=False, status="expired", message=_ENDED_MESSAGE)
-        session = self._sessions.pop(request_id, None)
-        if session is not None:
-            await _stop_session(session)
+        pending = self._sessions.pop(request_id, None)
+        if pending is not None:
+            await _stop_session(pending)
             return ClaudeCodeAuthResult(success=True, status="failed", message=_CANCELLED_MESSAGE)
         # Unknown, already connected, already failed, or already cancelled: nothing to cancel.
         return ClaudeCodeAuthResult(success=False, status="expired", message=_ENDED_MESSAGE)

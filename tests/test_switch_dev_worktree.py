@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any, cast
 from unittest import mock
 
 from scripts.switch_dev_worktree import (
@@ -481,7 +482,7 @@ class SwitchTests(unittest.TestCase):
             seen.append(path.name)
             return path.name == "keep"
 
-        found = worktrees(Runner(), Path("/x"), "", eligible=eligible, is_active=lambda path: path.name == "keep")
+        found = worktrees(cast(Any, Runner()), Path("/x"), "", eligible=eligible, is_active=lambda path: path.name == "keep")
         self.assertEqual(seen, ["keep", "skip"])
         self.assertEqual([(item.branch, item.active) for item in found], [("keep", True)])
 
@@ -495,7 +496,7 @@ class SwitchTests(unittest.TestCase):
                 stdout = listing if "worktree" in args else ""
                 return subprocess.CompletedProcess(args, 0, stdout, "")
 
-        found = worktrees(Runner(), primary, str(target.resolve() / "ragtime"))
+        found = worktrees(cast(Any, Runner()), primary, str(target.resolve() / "ragtime"))
         self.assertEqual([(item.branch, item.active) for item in found], [("main", False), ("feature", True)])
 
     def test_stale_lock_from_dead_process_is_reclaimed(self):

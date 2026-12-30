@@ -117,8 +117,10 @@ class DesktopToolRouteAdmissionTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"INDEX_DATA_PATH": directory}), _desktop_app(directory) as (app, _token):
             from ragtime import application  # inline-import: keep; use the test's temporary index path.
 
-            included = [route.original_router for route in app.routes if hasattr(route, "original_router")]
-            mounted = {(method, route.path) for router in included for route in router.routes if isinstance(route, APIRoute) for method in route.methods}
+            included = [router for route in app.routes if (router := getattr(route, "original_router", None)) is not None]
+            mounted = {
+                (method, route.path) for router in included for route in router.routes if isinstance(route, APIRoute) for method in route.methods or set()
+            }
 
             self.assertLessEqual(application._TOOL_ROUTES | application._SKILL_ROUTES, mounted)
 

@@ -28,13 +28,14 @@ def launch():
         yield
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_round_trip_scoped_catalog_without_credential(launch):
     tx = Transaction()
     identity = catalog.connection_identity("openai_compatible", "https://EXAMPLE.com/v1/", "synthetic-credential")
     entries = {"openai_compatible": {"identity": identity, "models": {"openai_compatible::same": 4096}}}
     assert await catalog.load(tx) == {}
     await catalog.save(tx, entries)
+    assert tx.payload is not None
     assert "synthetic-credential" not in tx.payload
     assert await catalog.load(tx) == entries
 
@@ -49,7 +50,7 @@ def test_identity_is_bound_to_provider_endpoint_credential_and_profile(launch):
         assert not catalog.identity_matches(identity, "openai_compatible", "https://example.com/v1", "key")
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "entries",
     [
@@ -67,7 +68,7 @@ async def test_rejects_malformed_catalog_without_writing(entries):
     assert tx.payload is None
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_invalid_or_unknown_version_fails_closed():
     tx = Transaction()
     tx.payload = json.dumps({"version": 2, "providers": {}})
@@ -78,7 +79,7 @@ async def test_invalid_or_unknown_version_fails_closed():
         await catalog.load(tx)
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_same_model_name_retains_distinct_provider_contexts():
     tx = Transaction()
     entries = {
@@ -89,7 +90,7 @@ async def test_same_model_name_retains_distinct_provider_contexts():
     assert await catalog.load(tx) == entries
 
 
-@pytest.mark.asyncio
+@pytest.mark.anyio
 async def test_oversized_catalog_is_rejected_without_writing():
     tx = Transaction()
     models = {f"openai::{i}": 1 for i in range(2049)}

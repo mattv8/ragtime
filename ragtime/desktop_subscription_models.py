@@ -16,6 +16,7 @@ from ragtime.core.openai_codex_auth import (
     OPENAI_CODEX_DEFAULT_BASE_URL,
     OPENAI_CODEX_MODELS_CLIENT_VERSION,
     OPENAI_CODEX_MODELS_ENDPOINT,
+    resolve_openai_codex_account_id,
 )
 from ragtime.core.profiles import desktop_launch
 from ragtime.desktop_models import ProviderModel, ProviderModels, _provider_model
@@ -59,9 +60,10 @@ def _connection(provider: str, settings: Mapping[str, Any]) -> tuple[str, str, s
         raise ValueError("Subscription credential is expired or invalid")
     account = ""
     if provider == "openai_codex":
-        account = settings.get("openai_codex_account_id")
-        if not isinstance(account, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", account):
+        raw_account = resolve_openai_codex_account_id(settings.get("openai_codex_account_id"), token)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", raw_account):
             raise ValueError("Codex account is unavailable")
+        account = raw_account
     return endpoint, token, account, expiry
 
 
