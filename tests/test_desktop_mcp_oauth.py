@@ -1,6 +1,7 @@
 import asyncio
+import json
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -171,9 +172,6 @@ def test_saved_token_expiry_is_not_reset():
 
 def test_sdk_refresh_and_new_callback_registration_without_real_services():
     async def run():
-        import json
-        from urllib.parse import parse_qs
-
         registrations = []
         refreshes = []
         client_number = 0
@@ -185,13 +183,17 @@ def test_sdk_refresh_and_new_callback_registration_without_real_services():
             if path.startswith("/.well-known/oauth-protected-resource"):
                 return httpx.Response(404, request=request)
             if path.startswith("/.well-known/oauth-authorization-server"):
-                return httpx.Response(200, request=request, json={
-                    "issuer": "https://example.test",
-                    "authorization_endpoint": "https://example.test/authorize",
-                    "token_endpoint": "https://example.test/token",
-                    "registration_endpoint": "https://example.test/register",
-                    "response_types_supported": ["code"],
-                })
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={
+                        "issuer": "https://example.test",
+                        "authorization_endpoint": "https://example.test/authorize",
+                        "token_endpoint": "https://example.test/token",
+                        "registration_endpoint": "https://example.test/register",
+                        "response_types_supported": ["code"],
+                    },
+                )
             if path == "/register":
                 client_number += 1
                 metadata = json.loads(request.content)
@@ -282,11 +284,14 @@ def test_sdk_refresh_and_new_callback_registration_without_real_services():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("issuer,token_origin,allow_register", [
-    ("https://issuer.test", "https://issuer.test", False),
-    ("https://resource.test", "https://issuer.test", False),
-    ("https://resource.test", "https://resource.test", True),
-])
+@pytest.mark.parametrize(
+    "issuer,token_origin,allow_register",
+    [
+        ("https://issuer.test", "https://issuer.test", False),
+        ("https://resource.test", "https://issuer.test", False),
+        ("https://resource.test", "https://resource.test", True),
+    ],
+)
 def test_registration_fallback_rejects_separate_issuer(issuer, token_origin, allow_register):
     async def run():
         updates = []
@@ -299,17 +304,25 @@ def test_registration_fallback_rejects_separate_issuer(issuer, token_origin, all
             if request.url.path == "/mcp":
                 return httpx.Response(401, request=request)
             if request.url.path.startswith("/.well-known/oauth-protected-resource"):
-                return httpx.Response(200, request=request, json={
-                    "resource": "https://resource.test/mcp",
-                    "authorization_servers": [issuer],
-                })
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={
+                        "resource": "https://resource.test/mcp",
+                        "authorization_servers": [issuer],
+                    },
+                )
             if request.url.path.startswith("/.well-known/oauth-authorization-server"):
-                return httpx.Response(200, request=request, json={
-                    "issuer": issuer,
-                    "authorization_endpoint": f"{issuer}/authorize",
-                    "token_endpoint": f"{token_origin}/token",
-                    "response_types_supported": ["code"],
-                })
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={
+                        "issuer": issuer,
+                        "authorization_endpoint": f"{issuer}/authorize",
+                        "token_endpoint": f"{token_origin}/token",
+                        "response_types_supported": ["code"],
+                    },
+                )
             if request.url.path == "/register":
                 return httpx.Response(400, request=request)
             raise AssertionError(request.url.path)
@@ -401,12 +414,17 @@ def test_sdk_oauth_errors_are_not_logged(caplog):
             raise ValueError("sensitive-provider-detail")
 
         auth._perform_authorization = fail
+
         async def handler(request):
             if request.url.path == "/register":
-                return httpx.Response(201, request=request, json={
-                    "client_id": "test",
-                    "redirect_uris": [flow.redirect_uri],
-                })
+                return httpx.Response(
+                    201,
+                    request=request,
+                    json={
+                        "client_id": "test",
+                        "redirect_uris": [flow.redirect_uri],
+                    },
+                )
             return httpx.Response(401 if request.url.path == "/mcp" else 404, request=request)
 
         try:

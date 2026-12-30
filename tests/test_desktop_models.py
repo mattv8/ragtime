@@ -25,6 +25,7 @@ from langchain_core.tools import StructuredTool
 from ragtime import desktop_data, desktop_models
 from ragtime import desktop_providers as providers
 from ragtime.core.encryption import reset_key_mismatch_state
+from ragtime.desktop_models import _openai_limits
 from ragtime.indexer import background_tasks, routes, title_generation
 from ragtime.indexer.models import ChatTaskStatus
 from ragtime.indexer.task_policy import make_execution_policy
@@ -94,7 +95,9 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
         update = self.enterContext(patch.object(providers.repository, "update_settings", side_effect=lambda data: vars(self.saved).update(data)))
         self.enterContext(patch.object(providers, "get_db", return_value=CatalogDatabase(self.saved, update)))
         self.enterContext(patch.object(providers, "_SettingsTransaction", CatalogSettings))
-        self.enterContext(patch.object(providers.desktop_provider_catalog, "desktop_launch", return_value=SimpleNamespace(encryption_key="synthetic-profile-key")))
+        self.enterContext(
+            patch.object(providers.desktop_provider_catalog, "desktop_launch", return_value=SimpleNamespace(encryption_key="synthetic-profile-key"))
+        )
         self.rag = components.RAGComponents()
         self.enterContext(patch.object(providers, "rag", self.rag))
         # Another suite may have left the process-wide key mismatch flag set.
@@ -1488,9 +1491,9 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
                 resolution = components.RequestLLMResolution(client, provider, "chat")
                 event = self.rag._provider_error_stream_event(httpx.ConnectError("fixture"), resolution)
                 self.assertEqual((event or {}).get("code"), "unavailable" if provider == "openai_compatible" else None)
-def test_openai_limits_ignore_compatible_limits_when_verified_snapshot_exists():
-    from ragtime.desktop_models import _openai_limits
 
+
+def test_openai_limits_ignore_compatible_limits_when_verified_snapshot_exists():
     settings = {
         "_desktop_verified_models": {"openai::shared": 8192},
         "openai_compatible_model_limits": {

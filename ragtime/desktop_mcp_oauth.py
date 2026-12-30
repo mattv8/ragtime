@@ -157,9 +157,7 @@ class McpOAuthFlow:
             raise RuntimeError("OAuth flow already started")
         self._result = asyncio.get_running_loop().create_future()
         self._server = await asyncio.start_server(self._handle_callback, "127.0.0.1", 0, limit=_REQUEST_LIMIT)
-        self._expiry = asyncio.get_running_loop().call_later(
-            _CALLBACK_TIMEOUT, lambda: asyncio.create_task(self.close())
-        )
+        self._expiry = asyncio.get_running_loop().call_later(_CALLBACK_TIMEOUT, lambda: asyncio.create_task(self.close()))
         port = self._server.sockets[0].getsockname()[1]
         self.redirect_uri = f"http://127.0.0.1:{port}/callback"
         metadata = OAuthClientMetadata(
@@ -169,9 +167,7 @@ class McpOAuthFlow:
             response_types=["code"],
             token_endpoint_auth_method="none",
         )
-        self.auth = _GuardedOAuthProvider(
-            self.server_url, metadata, self, self.redirect_handler, self.callback_handler, timeout=_CALLBACK_TIMEOUT
-        )
+        self.auth = _GuardedOAuthProvider(self.server_url, metadata, self, self.redirect_handler, self.callback_handler, timeout=_CALLBACK_TIMEOUT)
         return self.auth
 
     async def get_tokens(self) -> OAuthToken | None:
@@ -200,7 +196,9 @@ class McpOAuthFlow:
         if self.auth:
             binding["issuer"] = self.auth._expected_issuer()
             binding["oauth_metadata"] = context.oauth_metadata.model_dump(mode="json", exclude_none=True) if context.oauth_metadata else None
-            binding["resource_metadata"] = context.protected_resource_metadata.model_dump(mode="json", exclude_none=True) if context.protected_resource_metadata else None
+            binding["resource_metadata"] = (
+                context.protected_resource_metadata.model_dump(mode="json", exclude_none=True) if context.protected_resource_metadata else None
+            )
         updated = {**self.record, **values, "binding": binding}
         if self._on_update:
             self._on_update(deepcopy(updated))
@@ -292,12 +290,18 @@ class McpOAuthFlow:
             errors = params.get("error", [])
             expected_host = urlsplit(self.redirect_uri or "").netloc
             if (
-                method != "GET" or version != "HTTP/1.1" or parsed.scheme or parsed.netloc
-                or parsed.path != "/callback" or hosts != [expected_host]
+                method != "GET"
+                or version != "HTTP/1.1"
+                or parsed.scheme
+                or parsed.netloc
+                or parsed.path != "/callback"
+                or hosts != [expected_host]
                 or len(states) != 1
                 or not ((len(codes) == 1 and codes[0] and not errors) or (len(errors) == 1 and errors[0] and not codes))
-                or not self._state or not hmac.compare_digest(states[0].encode(), self._state.encode())
-                or self._result is None or self._result.done()
+                or not self._state
+                or not hmac.compare_digest(states[0].encode(), self._state.encode())
+                or self._result is None
+                or self._result.done()
             ):
                 raise ValueError("Invalid callback")
             denied = bool(errors)

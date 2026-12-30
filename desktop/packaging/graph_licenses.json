@@ -50,6 +50,12 @@
   "objc2-quartz-core@0.3.2": [
     "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
   ],
+  "objc2-security@0.3.2": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
+  "objc2-service-management@0.3.2": [
+    "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+  ],
   "objc2-web-kit@0.3.2": [
     "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
   ],

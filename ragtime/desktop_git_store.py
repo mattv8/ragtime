@@ -277,7 +277,13 @@ class DesktopGitStore:
         return self.trees_dir / _identifier(source_id) / f"{_sha(commit_sha)}.json"
 
     def save_tree_manifest(
-        self, source_id: str, commit_sha: str, entries: Sequence[tuple[str, int]], *, skipped: int, scanned: int,
+        self,
+        source_id: str,
+        commit_sha: str,
+        entries: Sequence[tuple[str, int]],
+        *,
+        skipped: int,
+        scanned: int,
     ) -> None:
         """Persist the full commit tree (path and size) so offline analysis can estimate any filter."""
         payload = {"entries": [[path, int(size)] for path, size in entries], "skipped": int(skipped), "scanned": int(scanned)}
@@ -375,8 +381,11 @@ class DesktopGitStore:
             raise ValueError("Source has no snapshot")
         parts = _parts(rel_path)
         if is_excluded_path(rel_path) or not matches_source_filters(
-            rel_path, include_code=record.include_code, file_patterns=record.file_patterns,
-            exclude_patterns=record.exclude_patterns, allowed_doc_suffixes=DESKTOP_SUFFIXES,
+            rel_path,
+            include_code=record.include_code,
+            file_patterns=record.file_patterns,
+            exclude_patterns=record.exclude_patterns,
+            allowed_doc_suffixes=DESKTOP_SUFFIXES,
             allowed_code_suffixes=_CODE_SUFFIXES,
         ):
             raise ValueError("File is excluded")

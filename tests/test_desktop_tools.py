@@ -25,12 +25,24 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
     async def test_tool_configs_write_grants_and_invalidation(self) -> None:
         from ragtime.desktop_tools import DesktopTools, ToolChoice
 
-        cfg = SimpleNamespace(id="one", name="DB", tool_type=SimpleNamespace(value="postgres"), enabled=True,
-                              allow_write=True, description="Database", group_id="g", group_name="Group")
+        cfg = SimpleNamespace(
+            id="one",
+            name="DB",
+            tool_type=SimpleNamespace(value="postgres"),
+            enabled=True,
+            allow_write=True,
+            description="Database",
+            group_id="g",
+            group_name="Group",
+        )
         invalid = SimpleNamespace(id="bad", name="Bad", tool_type=SimpleNamespace(value="influxdb"), enabled=True)
         configs = [cfg, invalid]
-        tools = DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))),
-                             cast(Any, SimpleNamespace(list=lambda: [])), tool_configs_loader=AsyncMock(return_value=configs))
+        tools = DesktopTools(
+            "owner",
+            cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))),
+            cast(Any, SimpleNamespace(list=lambda: [])),
+            tool_configs_loader=AsyncMock(return_value=configs),
+        )
         self.assertEqual(await tools.choices(), {"toolconfig:one": "DB"})
         self.assertEqual(ToolChoice(ids=["toolconfig:one"]).write_ids, [])
         for writes in (["toolconfig:bad"], ["folder:x"], ["toolconfig:one", "toolconfig:bad"]):
@@ -60,8 +72,16 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
     async def test_company_scope_survives_restart_and_catalog_disables_other_family(self) -> None:
         from ragtime.desktop_tools import DesktopTools
 
-        cfg = SimpleNamespace(id="one", name="DB", tool_type=SimpleNamespace(value="postgres"), enabled=True,
-                              allow_write=False, description=None, group_id="g", group_name="Group")
+        cfg = SimpleNamespace(
+            id="one",
+            name="DB",
+            tool_type=SimpleNamespace(value="postgres"),
+            enabled=True,
+            allow_write=False,
+            description=None,
+            group_id="g",
+            group_name="Group",
+        )
         folders = cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[{"id": "f", "label": "Files"}])))
         connections = cast(Any, SimpleNamespace(list=lambda: []))
         loader = AsyncMock(return_value=[cfg])
@@ -129,7 +149,8 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
         entered, resume = asyncio.Event(), asyncio.Event()
         item = "mcp:server:lookup"
         mcp = SimpleNamespace(
-            revision=0, choices=lambda: {item: "Search"},
+            revision=0,
+            choices=lambda: {item: "Search"},
             list=lambda: [SimpleNamespace(id="server", name="Search", tools=[SimpleNamespace(name="lookup")])],
         )
         folders = SimpleNamespace(list_folders=AsyncMock(return_value=[]))
@@ -624,10 +645,12 @@ class DesktopGitToolsTests(unittest.IsolatedAsyncioTestCase):
             revisions=revisions,
             list_for_tools=list_for_tools,
             revision=lambda source_id: revisions.get(source_id, 0),
-            search=AsyncMock(return_value=[
-                {"path": "README.md", "content": "hello docs"},
-                {"path": "src/app.py", "content": "def run(): return 'docs'", "kind": "code"},
-            ]),
+            search=AsyncMock(
+                return_value=[
+                    {"path": "README.md", "content": "hello docs"},
+                    {"path": "src/app.py", "content": "def run(): return 'docs'", "kind": "code"},
+                ]
+            ),
         )
 
     def _tools(self, git: SimpleNamespace) -> Any:
@@ -635,7 +658,9 @@ class DesktopGitToolsTests(unittest.IsolatedAsyncioTestCase):
 
         folders = cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[])))
         return DesktopTools(
-            "owner", folders, cast(Any, SimpleNamespace(list=lambda: [])),
+            "owner",
+            folders,
+            cast(Any, SimpleNamespace(list=lambda: [])),
             git_sources=git,
         )
 

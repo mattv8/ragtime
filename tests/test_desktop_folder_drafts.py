@@ -39,9 +39,7 @@ def test_lifecycle_and_concurrent_start(setup):
     async def exercise():
         draft = await manager.create_draft(root)
         reviewed = await manager.analyze_draft(draft["draft_id"])
-        results = await asyncio.gather(*[
-            manager.start_draft(draft["draft_id"], reviewed["review_token"]) for _ in range(2)
-        ])
+        results = await asyncio.gather(*[manager.start_draft(draft["draft_id"], reviewed["review_token"]) for _ in range(2)])
         assert results == [{"id": "grant-id"}, {"id": "grant-id"}]
         assert len(calls) == 1
         manager.discard_draft(draft["draft_id"])

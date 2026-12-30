@@ -127,10 +127,20 @@ class FolderStoreInputTests(unittest.TestCase):
                 ("missing", 0, 0, 0, None, 0, ""),
             ]
             result = FolderStore("unused").stats(["a", "b", "missing"])
-        self.assertEqual(result, {
-            "a": {"file_count": 2, "chunk_count": 3, "size_bytes": 2000, "last_indexed_at": "2026-01-02T00:00:00+00:00", "embedded_count": 2, "fingerprint": "pack"},
-            "b": {"file_count": 1, "chunk_count": 1, "size_bytes": 42, "last_indexed_at": None, "embedded_count": 0, "fingerprint": "legacy"},
-        })
+        self.assertEqual(
+            result,
+            {
+                "a": {
+                    "file_count": 2,
+                    "chunk_count": 3,
+                    "size_bytes": 2000,
+                    "last_indexed_at": "2026-01-02T00:00:00+00:00",
+                    "embedded_count": 2,
+                    "fingerprint": "pack",
+                },
+                "b": {"file_count": 1, "chunk_count": 1, "size_bytes": 42, "last_indexed_at": None, "embedded_count": 0, "fingerprint": "legacy"},
+            },
+        )
         self.assertEqual(db.execute.call_count, 1)
         self.assertEqual(db.execute.call_args.args[1], (["a", "b", "missing"],))
 

@@ -1,6 +1,20 @@
 {
   "components": [
     {
+      "name": "adodbapi",
+      "version": "2.6.2.0",
+      "licence": "LGPL-2.1-or-later",
+      "targets": ["windows-x64"],
+      "note": "Shipped in pywin32 312. The adodbapi directory in this archive contains the corresponding source. To use a modified copy, replace python/Lib/site-packages/adodbapi in the staged payload before sealing the installer.",
+      "files": [
+        {
+          "filename": "pywin32-2a277cb5552756c2b4d42b524dc36d25e0bb6354.tar.gz",
+          "url": "https://codeload.github.com/mhammond/pywin32/tar.gz/2a277cb5552756c2b4d42b524dc36d25e0bb6354",
+          "sha256": "c5900d127ffd1b4594080925e343725f8b896423d57e96f66863f443e9098da6"
+        }
+      ]
+    },
+    {
       "name": "certifi",
       "version": "2026.11.20",
       "licence": "MPL-2.0",

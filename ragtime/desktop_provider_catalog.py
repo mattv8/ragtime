@@ -23,10 +23,17 @@ def _canonical_endpoint(endpoint: str) -> str:
     try:
         url = urlsplit(endpoint)
         port = url.port
-        if (url.scheme not in {"http", "https"} or not url.hostname or url.username is not None
-                or url.password is not None or url.query or url.fragment or port == 0
-                or url.netloc.endswith(":")
-                or any(char.isspace() or ord(char) < 32 for char in endpoint)):
+        if (
+            url.scheme not in {"http", "https"}
+            or not url.hostname
+            or url.username is not None
+            or url.password is not None
+            or url.query
+            or url.fragment
+            or port == 0
+            or url.netloc.endswith(":")
+            or any(char.isspace() or ord(char) < 32 for char in endpoint)
+        ):
             raise ValueError
         return urlunsplit((url.scheme, url.netloc.lower(), url.path.rstrip("/"), "", ""))
     except ValueError:
@@ -69,9 +76,15 @@ def _validate(entries: Any) -> dict[str, dict[str, Any]]:
             raise ValueError("Invalid verified model catalog")
         for scoped, context in models.items():
             prefix = f"{provider}::"
-            if (not isinstance(scoped, str) or not scoped.startswith(prefix) or len(scoped) <= len(prefix)
-                    or len(scoped) > _MAX_ID_LENGTH or any(ord(char) < 32 for char in scoped)
-                    or type(context) is not int or not 0 < context < 2**63):
+            if (
+                not isinstance(scoped, str)
+                or not scoped.startswith(prefix)
+                or len(scoped) <= len(prefix)
+                or len(scoped) > _MAX_ID_LENGTH
+                or any(ord(char) < 32 for char in scoped)
+                or type(context) is not int
+                or not 0 < context < 2**63
+            ):
                 raise ValueError("Invalid verified model catalog")
     try:
         encoded = json.dumps({"version": _VERSION, "providers": entries}, ensure_ascii=True, separators=(",", ":"))
@@ -95,8 +108,7 @@ async def load(tx: Any) -> dict[str, dict[str, Any]]:
             document = json.loads(document)
         except (ValueError, RecursionError):
             raise ValueError("Invalid verified model catalog") from None
-    if (not isinstance(document, dict) or set(document) != {"version", "providers"}
-            or type(document["version"]) is not int or document["version"] != _VERSION):
+    if not isinstance(document, dict) or set(document) != {"version", "providers"} or type(document["version"]) is not int or document["version"] != _VERSION:
         raise ValueError("Invalid verified model catalog")
     return _validate(document["providers"])
 
@@ -106,7 +118,6 @@ async def save(tx: Any, entries: dict[str, dict[str, Any]]) -> None:
     _validate(entries)
     document = json.dumps({"version": _VERSION, "providers": entries}, ensure_ascii=True, separators=(",", ":"))
     await tx.execute_raw(
-        "INSERT INTO desktop_verified_models (id, catalog) VALUES (1, $1::jsonb) "
-        "ON CONFLICT (id) DO UPDATE SET catalog = EXCLUDED.catalog",
+        "INSERT INTO desktop_verified_models (id, catalog) VALUES (1, $1::jsonb) ON CONFLICT (id) DO UPDATE SET catalog = EXCLUDED.catalog",
         document,
     )

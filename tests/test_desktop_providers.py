@@ -106,7 +106,9 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         self.db = CatalogDatabase(self.saved, self.update)
         self.enterContext(patch.object(providers, "get_db", return_value=self.db))
         self.enterContext(patch.object(providers, "_SettingsTransaction", CatalogSettings))
-        self.enterContext(patch.object(providers.desktop_provider_catalog, "desktop_launch", return_value=SimpleNamespace(encryption_key="synthetic-profile-key")))
+        self.enterContext(
+            patch.object(providers.desktop_provider_catalog, "desktop_launch", return_value=SimpleNamespace(encryption_key="synthetic-profile-key"))
+        )
         self.invalidate = self.enterContext(patch.object(providers, "invalidate_settings_cache"))
         self.enterContext(patch.object(providers, "rag", components.RAGComponents()))
         self.enterContext(patch.object(components, "desktop_launch", return_value=object()))
@@ -256,13 +258,21 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "model": "chat"})
             bad = await self.client.patch(ROOT + "/preferences", json={"default_model": "chat", "allowed_models": ["chat"]})
             self.assertEqual(bad.status_code, 422)
-            bad = await self.client.patch(ROOT + "/preferences", json={
-                "default_model": "openai_compatible::chat", "allowed_models": ["lmstudio::chat"],
-            })
+            bad = await self.client.patch(
+                ROOT + "/preferences",
+                json={
+                    "default_model": "openai_compatible::chat",
+                    "allowed_models": ["lmstudio::chat"],
+                },
+            )
             self.assertEqual(bad.status_code, 422)
-            result = await self.client.patch(ROOT + "/preferences", json={
-                "default_model": "openai_compatible::chat", "allowed_models": ["openai_compatible::chat"],
-            })
+            result = await self.client.patch(
+                ROOT + "/preferences",
+                json={
+                    "default_model": "openai_compatible::chat",
+                    "allowed_models": ["openai_compatible::chat"],
+                },
+            )
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(result.json()["default_model"], "openai_compatible::chat")
         self.assertEqual(len(result.json()["models"]), 2)
@@ -277,18 +287,24 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(providers, "discover", return_value=model), patch.object(providers, "_prepare_client", return_value=staged):
             await self.client.put(ROOT, json={**self.config, "model": "chat"})
             self.saved.openai_compatible_api_key = "changed"
-            response = await self.client.patch(ROOT + "/preferences", json={
-                "default_model": "openai_compatible::chat", "allowed_models": ["openai_compatible::chat"],
-            })
+            response = await self.client.patch(
+                ROOT + "/preferences",
+                json={
+                    "default_model": "openai_compatible::chat",
+                    "allowed_models": ["openai_compatible::chat"],
+                },
+            )
         self.assertEqual(response.status_code, 422)
         self.assertEqual((await self.client.get(ROOT + "/catalog")).json()["models"], [])
         self.assertEqual((await providers.desktop_available_models()).models, [])
 
     async def test_disabled_selection_retains_restore_destination(self):
         vars(self.saved).update(
-            llm_provider="openai_compatible", llm_model="chat",
+            llm_provider="openai_compatible",
+            llm_model="chat",
             openai_compatible_base_url=self.url + "/v1",
-            default_chat_model=None, allowed_chat_models=[],
+            default_chat_model=None,
+            allowed_chat_models=[],
         )
         result = (await self.client.get(ROOT)).json()
         self.assertFalse(result["configured"])
@@ -301,9 +317,13 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             await self.client.put(ROOT, json={**self.config, "model": "chat"})
         before = providers.rag._app_settings
         with patch.object(providers, "_prepare_client", side_effect=ValueError("secret")):
-            result = await self.client.patch(ROOT + "/preferences", json={
-                "default_model": "openai_compatible::chat", "allowed_models": ["openai_compatible::chat"],
-            })
+            result = await self.client.patch(
+                ROOT + "/preferences",
+                json={
+                    "default_model": "openai_compatible::chat",
+                    "allowed_models": ["openai_compatible::chat"],
+                },
+            )
         self.assertEqual(result.status_code, 502)
         self.assertNotIn("secret", result.text)
         self.assertIs(providers.rag._app_settings, before)
@@ -316,10 +336,17 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             await self.client.put(ROOT, json={**self.config, "model": "chat"})
             await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "model": "chat"})
         before = providers.rag._app_settings
-        with patch.object(CatalogSettings, "update_settings", side_effect=RuntimeError("synthetic")), patch.object(providers, "_prepare_client", return_value=staged):
-            result = await self.client.patch(ROOT + "/preferences", json={
-                "default_model": "openai_compatible::chat", "allowed_models": ["openai_compatible::chat"],
-            })
+        with (
+            patch.object(CatalogSettings, "update_settings", side_effect=RuntimeError("synthetic")),
+            patch.object(providers, "_prepare_client", return_value=staged),
+        ):
+            result = await self.client.patch(
+                ROOT + "/preferences",
+                json={
+                    "default_model": "openai_compatible::chat",
+                    "allowed_models": ["openai_compatible::chat"],
+                },
+            )
         self.assertEqual(result.status_code, 502)
         self.assertEqual(self.saved.llm_provider, "lmstudio")
         self.assertIs(providers.rag._app_settings, before)
@@ -338,9 +365,15 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             return staged
 
         with patch.object(providers, "_prepare_client", side_effect=paused):
-            task = asyncio.create_task(self.client.patch(ROOT + "/preferences", json={
-                "default_model": "openai_compatible::chat", "allowed_models": ["openai_compatible::chat"],
-            }))
+            task = asyncio.create_task(
+                self.client.patch(
+                    ROOT + "/preferences",
+                    json={
+                        "default_model": "openai_compatible::chat",
+                        "allowed_models": ["openai_compatible::chat"],
+                    },
+                )
+            )
             await entered.wait()
             task.cancel()
             self.assertEqual(self.saved.llm_provider, "lmstudio")
@@ -523,10 +556,13 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
                 response = await self.client.put(ROOT, json=config)
                 self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(set(providers.rag._app_settings["_desktop_verified_identities"]), {"openai_compatible", "lmstudio", "openai"})
-            preferences = await self.client.patch(ROOT + "/preferences", json={
-                "default_model": "openai::chat",
-                "allowed_models": ["openai_compatible::chat", "lmstudio::chat", "openai::chat"],
-            })
+            preferences = await self.client.patch(
+                ROOT + "/preferences",
+                json={
+                    "default_model": "openai::chat",
+                    "allowed_models": ["openai_compatible::chat", "lmstudio::chat", "openai::chat"],
+                },
+            )
             self.assertEqual(preferences.status_code, 200, preferences.text)
             self.assertEqual(set(providers.rag._app_settings["_desktop_verified_identities"]), {"openai_compatible", "lmstudio", "openai"})
 
@@ -570,9 +606,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(providers.rag._app_settings["_desktop_verified_models"], {})
 
     async def test_new_compatible_endpoint_does_not_stage_old_limits(self):
-        model = providers.ProviderModels(
-            models=[providers.desktop_models.ProviderModel(id="chat", name="Chat", context_limit=8192)]
-        )
+        model = providers.ProviderModels(models=[providers.desktop_models.ProviderModel(id="chat", name="Chat", context_limit=8192)])
         providers.rag._app_settings = {
             "openai_compatible_base_url": self.url + "/old",
             "openai_compatible_api_key": SECRET,
@@ -670,7 +704,9 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
 
         connection_patch = patch.object(providers.desktop_subscription_models, "_claude_connection", side_effect=connection)
         identity_patch = patch.object(
-            providers.desktop_subscription_models, "_claude_identity", side_effect=lambda token, executable: "identity:" + token,
+            providers.desktop_subscription_models,
+            "_claude_identity",
+            side_effect=lambda token, executable: "identity:" + token,
         )
         return state, connection_patch, identity_patch
 

@@ -81,8 +81,7 @@ class _Grant:
     def __post_init__(self) -> None:
         if self.search_mode not in ("hybrid", "text") or not isinstance(self.include_code, bool):
             raise GrantError(_CORRUPT_STORE)
-        if any(not isinstance(patterns, tuple) or not all(isinstance(p, str) for p in patterns)
-               for patterns in (self.file_patterns, self.exclude_patterns)):
+        if any(not isinstance(patterns, tuple) or not all(isinstance(p, str) for p in patterns) for patterns in (self.file_patterns, self.exclude_patterns)):
             raise GrantError(_CORRUPT_STORE)
 
 
@@ -155,8 +154,9 @@ class FolderGrants:
             if renew_id:
                 grants = [replace(grant, identity=stored) if grant.id == renew_id else grant for grant in grants]
             else:
-                grants.append(_Grant(grant_id, root, stored, search_mode=search_mode, include_code=include_code,
-                                     file_patterns=norm_inc, exclude_patterns=norm_exc))
+                grants.append(
+                    _Grant(grant_id, root, stored, search_mode=search_mode, include_code=include_code, file_patterns=norm_inc, exclude_patterns=norm_exc)
+                )
             self._save(grants)
             self._selected[grant_id] = identity
         return grant_id
@@ -187,11 +187,22 @@ class FolderGrants:
     def full_options(self, grant_id: str) -> dict[str, Any]:
         with self._lock:
             grant = _find_grant(self._load(), grant_id)
-            return {"search_mode": grant.search_mode, "include_code": grant.include_code,
-                    "file_patterns": list(grant.file_patterns), "exclude_patterns": list(grant.exclude_patterns)}
+            return {
+                "search_mode": grant.search_mode,
+                "include_code": grant.include_code,
+                "file_patterns": list(grant.file_patterns),
+                "exclude_patterns": list(grant.exclude_patterns),
+            }
 
-    def configure(self, grant_id: str, *, search_mode: _SearchMode | None = None, include_code: bool | None = None,
-                  file_patterns: Sequence[str] | None = None, exclude_patterns: Sequence[str] | None = None) -> None:
+    def configure(
+        self,
+        grant_id: str,
+        *,
+        search_mode: _SearchMode | None = None,
+        include_code: bool | None = None,
+        file_patterns: Sequence[str] | None = None,
+        exclude_patterns: Sequence[str] | None = None,
+    ) -> None:
         norm_inc = _normalize_patterns(file_patterns) if file_patterns is not None else None
         norm_exc = _normalize_patterns(exclude_patterns) if exclude_patterns is not None else None
         with self._lock:
@@ -284,28 +295,46 @@ class FolderGrants:
             raise GrantError("folder overlaps application data")
         return root, identity
 
-    def analyze_grant(self, grant_id: str, *, include_code: bool | None = None,
-                      file_patterns: Sequence[str] | None = None,
-                      exclude_patterns: Sequence[str] | None = None) -> dict[str, Any]:
+    def analyze_grant(
+        self, grant_id: str, *, include_code: bool | None = None, file_patterns: Sequence[str] | None = None, exclude_patterns: Sequence[str] | None = None
+    ) -> dict[str, Any]:
         grant = self._active_grant(grant_id)
-        return self.analyze_pinned(grant.root, grant.identity,
-                                   include_code=grant.include_code if include_code is None else include_code,
-                                   file_patterns=grant.file_patterns if file_patterns is None else file_patterns,
-                                   exclude_patterns=grant.exclude_patterns if exclude_patterns is None else exclude_patterns)
+        return self.analyze_pinned(
+            grant.root,
+            grant.identity,
+            include_code=grant.include_code if include_code is None else include_code,
+            file_patterns=grant.file_patterns if file_patterns is None else file_patterns,
+            exclude_patterns=grant.exclude_patterns if exclude_patterns is None else exclude_patterns,
+        )
 
-    def analyze_pinned(self, root: Path, identity: _Identity, *, include_code: bool = False,
-                       file_patterns: Sequence[str] = (), exclude_patterns: Sequence[str] = ()) -> dict[str, Any]:
-        grant = _Grant("draft", root, identity, include_code=include_code,
-                       file_patterns=_normalize_patterns(file_patterns), exclude_patterns=_normalize_patterns(exclude_patterns))
+    def analyze_pinned(
+        self, root: Path, identity: _Identity, *, include_code: bool = False, file_patterns: Sequence[str] = (), exclude_patterns: Sequence[str] = ()
+    ) -> dict[str, Any]:
+        grant = _Grant(
+            "draft",
+            root,
+            identity,
+            include_code=include_code,
+            file_patterns=_normalize_patterns(file_patterns),
+            exclude_patterns=_normalize_patterns(exclude_patterns),
+        )
         analysis = _Analysis(grant)
         analysis.walk()
         network, warnings = detect_location_warnings(root)
         if analysis.offline:
             warnings.append("Cloud placeholder files may need to download before indexing.")
-        return build_analysis_result(label=root.name, entries=analysis.entries, seen_dirs=analysis.seen_dirs,
-                                     skipped_files=analysis.skipped, scanned_entries=analysis.scanned,
-                                     location_warnings=warnings, is_network=network, elapsed_seconds=analysis.elapsed,
-                                     truncated=analysis.truncated, current_excludes=grant.exclude_patterns)
+        return build_analysis_result(
+            label=root.name,
+            entries=analysis.entries,
+            seen_dirs=analysis.seen_dirs,
+            skipped_files=analysis.skipped,
+            scanned_entries=analysis.scanned,
+            location_warnings=warnings,
+            is_network=network,
+            elapsed_seconds=analysis.elapsed,
+            truncated=analysis.truncated,
+            current_excludes=grant.exclude_patterns,
+        )
 
     def _active_grant(self, grant_id: str) -> _Grant:
         with self._lock:
@@ -464,9 +493,14 @@ def is_folder_code(path: str) -> bool:
 
 
 def _allowed_path(path: str, grant: _Grant) -> bool:
-    return matches_source_filters(path, include_code=grant.include_code, file_patterns=grant.file_patterns,
-                                  exclude_patterns=grant.exclude_patterns, allowed_doc_suffixes=DESKTOP_SUFFIXES,
-                                  allowed_code_suffixes=_CODE_SUFFIXES)
+    return matches_source_filters(
+        path,
+        include_code=grant.include_code,
+        file_patterns=grant.file_patterns,
+        exclude_patterns=grant.exclude_patterns,
+        allowed_doc_suffixes=DESKTOP_SUFFIXES,
+        allowed_code_suffixes=_CODE_SUFFIXES,
+    )
 
 
 def _relative_parts(relative_path: object, grant: _Grant) -> tuple[str, ...]:
@@ -698,8 +732,7 @@ class _Analysis:
                 self.skipped += 1
 
 
-def _walk_subdir(dir_fd: int, name: str, prefix: tuple[str, ...], budget: _EntryBudget,
-                 exclude_patterns: Sequence[str] = ()) -> Iterator[tuple[str, str]]:
+def _walk_subdir(dir_fd: int, name: str, prefix: tuple[str, ...], budget: _EntryBudget, exclude_patterns: Sequence[str] = ()) -> Iterator[tuple[str, str]]:
     child = _open_dir_at(dir_fd, name)
     try:
         yield from _walk_dir(child, (*prefix, name), budget, exclude_patterns)
@@ -707,8 +740,7 @@ def _walk_subdir(dir_fd: int, name: str, prefix: tuple[str, ...], budget: _Entry
         os.close(child)
 
 
-def _walk_dir(dir_fd: int, prefix: tuple[str, ...], budget: _EntryBudget,
-              exclude_patterns: Sequence[str] = ()) -> Iterator[tuple[str, str]]:
+def _walk_dir(dir_fd: int, prefix: tuple[str, ...], budget: _EntryBudget, exclude_patterns: Sequence[str] = ()) -> Iterator[tuple[str, str]]:
     with os.scandir(dir_fd) as entries:
         names = [entry.name for entry in entries]
     for name in names:
@@ -725,8 +757,7 @@ def _walk_dir(dir_fd: int, prefix: tuple[str, ...], budget: _EntryBudget,
             yield "/".join((*prefix, name)), signature
 
 
-def _walk_windows(directory: Path, prefix: tuple[str, ...], budget: _EntryBudget,
-                  exclude_patterns: Sequence[str] = ()) -> Iterator[tuple[str, str]]:
+def _walk_windows(directory: Path, prefix: tuple[str, ...], budget: _EntryBudget, exclude_patterns: Sequence[str] = ()) -> Iterator[tuple[str, str]]:
     with os.scandir(directory) as entries:
         for entry in entries:
             budget.take()

@@ -9,6 +9,7 @@ from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from ragtime.core import profiles
 from ragtime.search import inference
 from ragtime.search.inference import EmbeddingError
 
@@ -34,9 +35,7 @@ _T = TypeVar("_T")
 def _assets(asset_dir: Path | None) -> Path:
     if asset_dir is not None:
         return Path(asset_dir).absolute()
-    from ragtime.core.profiles import desktop_launch
-
-    launch = desktop_launch()
+    launch = profiles.desktop_launch()
     return (launch.payload_root / "models").absolute() if launch is not None else _SERVER_ASSETS
 
 

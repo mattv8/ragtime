@@ -241,7 +241,10 @@ async def test_changed_approval_after_construction_never_spawns(approved_profile
 @pytest.mark.parametrize("terminal,allowed", [("completed", True), ("failed", False)])
 async def test_claude_tool_calls_require_confirmed_terminal(approved_profile, monkeypatch, terminal, allowed):
     response = {
-        "type": "result", "is_error": False, "subtype": "success", "terminal_reason": terminal,
+        "type": "result",
+        "is_error": False,
+        "subtype": "success",
+        "terminal_reason": terminal,
         "structured_output": {"content": "", "tool_calls": [{"name": "lookup", "arguments": {"query": "x"}}]},
     }
     process = AsyncMock()
@@ -272,7 +275,10 @@ async def test_claude_tool_calls_require_confirmed_terminal(approved_profile, mo
 async def test_claude_refuses_incomplete_or_ungranted_tool_output(approved_profile, monkeypatch, failure):
     arguments = {"query": float("nan")} if failure == "nonjson" else {"query": "x"}
     response = {
-        "type": "result", "is_error": False, "subtype": "success", "terminal_reason": "completed",
+        "type": "result",
+        "is_error": False,
+        "subtype": "success",
+        "terminal_reason": "completed",
         "structured_output": {"content": "", "tool_calls": [{"name": "other" if failure == "ungranted" else "lookup", "arguments": arguments}]},
     }
     if failure in {"max_tokens", "refusal"}:

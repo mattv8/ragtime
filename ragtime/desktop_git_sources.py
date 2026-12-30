@@ -350,9 +350,7 @@ class DesktopGitSources:
             return None
         return text if revision == self.revision(source_id) else None
 
-    async def search(
-        self, query: str, source_id: str | None = None, limit: int = 10, *, local: bool = False
-    ) -> list[dict[str, Any]]:
+    async def search(self, query: str, source_id: str | None = None, limit: int = 10, *, local: bool = False) -> list[dict[str, Any]]:
         # Remote Git code visibility is one rule for standalone search and chat reads: the source's include_code.
         del local
         if not query.strip() or limit <= 0 or self._closing:
@@ -378,13 +376,15 @@ class DesktopGitSources:
             hit_id = str(row["grant_id"]).removeprefix("git:")
             if hit_id not in active or hit_id not in revisions or self.revision(hit_id) != revisions[hit_id]:
                 continue
-            results.append({
-                **{key: row[key] for key in ("path", "ordinal", "content", "start_line", "end_line") if key in row},
-                "grant_id": hit_id,
-                "source_id": f"git:{hit_id}",
-                "source_kind": "git",
-                "score": float(row["score"]),
-            })
+            results.append(
+                {
+                    **{key: row[key] for key in ("path", "ordinal", "content", "start_line", "end_line") if key in row},
+                    "grant_id": hit_id,
+                    "source_id": f"git:{hit_id}",
+                    "source_kind": "git",
+                    "score": float(row["score"]),
+                }
+            )
         return results[:limit]
 
     async def preview(self, source_id: str, path: str) -> str:
@@ -404,8 +404,11 @@ class DesktopGitSources:
         url = validate_git_url(url, allow_local_fixture=self._allow_local_fixture)
         try:
             branches, default = await list_remote_branches(
-                url, token, allow_local_fixture=self._allow_local_fixture,
-                processes=self._processes, scrub_paths=(self._profile_root,),
+                url,
+                token,
+                allow_local_fixture=self._allow_local_fixture,
+                processes=self._processes,
+                scrub_paths=(self._profile_root,),
             )
         except GitAuthError:
             return {"branches": [], "default_branch": None, "visibility": "error", "message": _AUTH_DETAIL}
@@ -416,8 +419,13 @@ class DesktopGitSources:
     async def _fetch(self, bare: Path, url: str, branch: str | None, token: str | None) -> tuple[str, str]:
         try:
             return await fetch_bare_commit(
-                bare, url, branch, token, allow_local_fixture=self._allow_local_fixture,
-                processes=self._processes, scrub_paths=(self._profile_root,),
+                bare,
+                url,
+                branch,
+                token,
+                allow_local_fixture=self._allow_local_fixture,
+                processes=self._processes,
+                scrub_paths=(self._profile_root,),
             )
         except GitAuthError:
             raise GitAuthError(_AUTH_DETAIL) from None
@@ -497,14 +505,23 @@ class DesktopGitSources:
                     draft = await self._fetch_draft(draft_id, url, branch, token)
                 started = time.perf_counter()
                 entries, dirs, skipped, scanned = await inspect_commit_tree(
-                    self.store.draft_dir(draft_id), draft.commit_sha, processes=self._processes,
+                    self.store.draft_dir(draft_id),
+                    draft.commit_sha,
+                    processes=self._processes,
                 )
                 selected = _eligible(entries, options)
                 review_token = secrets.token_urlsafe(24)
                 analysis = _analysis(
-                    label=derive_repo_label(url), selected=selected, dirs=dirs, skipped=skipped, scanned=scanned,
-                    options=options, elapsed=time.perf_counter() - started, review_token=review_token,
-                    branch=draft.branch, commit_sha=draft.commit_sha,
+                    label=derive_repo_label(url),
+                    selected=selected,
+                    dirs=dirs,
+                    skipped=skipped,
+                    scanned=scanned,
+                    options=options,
+                    elapsed=time.perf_counter() - started,
+                    review_token=review_token,
+                    branch=draft.branch,
+                    commit_sha=draft.commit_sha,
                 )
                 draft.review_token = review_token
                 draft.reviewed_options = options
@@ -538,8 +555,15 @@ class DesktopGitSources:
         dirs = {directory for path, _ in files for directory in _ancestors(path)}
         selected = _eligible(entries, options)
         analysis = _analysis(
-            label=record.label, selected=selected, dirs=dirs, skipped=skipped, scanned=scanned, options=options,
-            elapsed=time.perf_counter() - started, branch=record.branch, commit_sha=record.commit_sha,
+            label=record.label,
+            selected=selected,
+            dirs=dirs,
+            skipped=skipped,
+            scanned=scanned,
+            options=options,
+            elapsed=time.perf_counter() - started,
+            branch=record.branch,
+            commit_sha=record.commit_sha,
         )
         if legacy:
             analysis["warnings"] = [*analysis.get("warnings", []), _LEGACY_WARNING]
@@ -577,8 +601,7 @@ class DesktopGitSources:
                 # Pin under the table lock so no burst of new drafts can evict this one while it is materialized.
                 self._pinned_drafts[draft_id] = self._pinned_drafts.get(draft_id, 0) + 1
             try:
-                if (draft.review_token is None or not _same_token(draft.review_token, review_token)
-                        or draft.reviewed_options != options):
+                if draft.review_token is None or not _same_token(draft.review_token, review_token) or draft.reviewed_options != options:
                     raise StaleReviewError(_STALE_DETAIL)
                 if draft.over_limit:
                     raise OverLimitError(_OVER_LIMIT_DETAIL)
@@ -606,7 +629,11 @@ class DesktopGitSources:
                     # A missing manifest only costs a warning on later widening analysis, so it never blocks the source.
                     with contextlib.suppress(OSError, ValueError):
                         self.store.save_tree_manifest(
-                            source_id, draft.commit_sha, [(path, size) for path, _, size in entries], skipped=skipped, scanned=scanned,
+                            source_id,
+                            draft.commit_sha,
+                            [(path, size) for path, _, size in entries],
+                            skipped=skipped,
+                            scanned=scanned,
                         )
                     self.store.save_pending(record, publication_id)
                     self.store.save_record(record)
@@ -697,7 +724,11 @@ class DesktopGitSources:
                 await self._materialize(bare, source_id, commit_sha, selected)
                 with contextlib.suppress(OSError, ValueError):
                     self.store.save_tree_manifest(
-                        source_id, commit_sha, [(path, size) for path, _, size in entries], skipped=skipped, scanned=scanned,
+                        source_id,
+                        commit_sha,
+                        [(path, size) for path, _, size in entries],
+                        skipped=skipped,
+                        scanned=scanned,
                     )
                 # Journal the candidate under a fresh publication id; sources.json keeps the settled record until the DB commits.
                 publication_id = secrets.token_urlsafe(18)
@@ -927,8 +958,11 @@ async def analyze_git_source(request: Request, source_id: str, body: GitSourceOp
     options = body or GitSourceOptions()
     try:
         return await _git(request).analyze_source(
-            source_id, search_mode=options.search_mode, include_code=options.include_code,
-            file_patterns=options.file_patterns, exclude_patterns=options.exclude_patterns,
+            source_id,
+            search_mode=options.search_mode,
+            include_code=options.include_code,
+            file_patterns=options.file_patterns,
+            exclude_patterns=options.exclude_patterns,
         )
     except KeyError:
         raise HTTPException(404, "Source not found") from None
@@ -940,11 +974,17 @@ async def analyze_git_source(request: Request, source_id: str, body: GitSourceOp
 async def refresh_git_source(request: Request, source_id: str, body: GitRefreshRequest | None = None) -> dict[str, str]:
     options = body or GitRefreshRequest()
     try:
-        return {"id": await _git(request).refresh(
-            source_id, token=_secret(options.git_token), branch=options.branch,
-            search_mode=options.search_mode, include_code=options.include_code,
-            file_patterns=options.file_patterns, exclude_patterns=options.exclude_patterns,
-        )}
+        return {
+            "id": await _git(request).refresh(
+                source_id,
+                token=_secret(options.git_token),
+                branch=options.branch,
+                search_mode=options.search_mode,
+                include_code=options.include_code,
+                file_patterns=options.file_patterns,
+                exclude_patterns=options.exclude_patterns,
+            )
+        }
     except KeyError:
         raise HTTPException(404, "Source not found") from None
     except GitAuthError as exc:
@@ -977,9 +1017,14 @@ async def remove_git_source(request: Request, source_id: str) -> dict[str, bool]
 async def analyze_git_draft(request: Request, body: GitDraftAnalyzeRequest) -> dict[str, Any]:
     try:
         return await _git(request).analyze_draft(
-            draft_id=body.draft_id, url=body.url, branch=body.branch, token=_secret(body.git_token),
-            search_mode=body.search_mode, include_code=body.include_code,
-            file_patterns=body.file_patterns, exclude_patterns=body.exclude_patterns,
+            draft_id=body.draft_id,
+            url=body.url,
+            branch=body.branch,
+            token=_secret(body.git_token),
+            search_mode=body.search_mode,
+            include_code=body.include_code,
+            file_patterns=body.file_patterns,
+            exclude_patterns=body.exclude_patterns,
         )
     except GitAuthError as exc:
         raise HTTPException(401, str(exc)) from None
@@ -990,10 +1035,16 @@ async def analyze_git_draft(request: Request, body: GitDraftAnalyzeRequest) -> d
 @git_draft_router.post("/{draft_id}/start")
 async def start_git_draft(request: Request, draft_id: str, body: GitDraftStartRequest) -> dict[str, str]:
     try:
-        return {"id": await _git(request).start_draft(
-            draft_id, body.review_token, search_mode=body.search_mode, include_code=body.include_code,
-            file_patterns=body.file_patterns, exclude_patterns=body.exclude_patterns,
-        )}
+        return {
+            "id": await _git(request).start_draft(
+                draft_id,
+                body.review_token,
+                search_mode=body.search_mode,
+                include_code=body.include_code,
+                file_patterns=body.file_patterns,
+                exclude_patterns=body.exclude_patterns,
+            )
+        }
     except DraftNotFoundError:
         raise HTTPException(404, "Draft not found") from None
     except StaleReviewError as exc:

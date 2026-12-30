@@ -478,12 +478,14 @@ async def _refresh_tools_after_mutation() -> None:
     else:
         await rag.initialize()
 
+
 def _fence_desktop_mutation(function):
     @functools.wraps(function)
     async def fenced(*args, **kwargs):
         tools = getattr(rag, "desktop_tools", None)
         with tools.mutation_fence() if desktop_launch() is not None and tools is not None else contextlib.nullcontext():
             return await function(*args, **kwargs)
+
     return fenced
 
 
@@ -5046,7 +5048,9 @@ async def discover_pdm_schema(request: PdmDiscoverRequest, _user: User = Depends
 
 
 @router.post("/tools/ssh/generate-keypair", response_model=SSHKeyPairResponse, tags=["Tools"])
-async def generate_ssh_keypair(comment: str = "ragtime", passphrase: Optional[str] = None, body: Optional[dict[str, Any]] = Body(default=None), _user: User = Depends(require_admin)):
+async def generate_ssh_keypair(
+    comment: str = "ragtime", passphrase: Optional[str] = None, body: Optional[dict[str, Any]] = Body(default=None), _user: User = Depends(require_admin)
+):
     """
     Generate a new SSH keypair for use with remote connections. Admin only.
     Returns private key, public key, and fingerprint.
@@ -10112,7 +10116,9 @@ async def _validate_conversation_model_selection(
             or normalized_model != runtime_settings.get("llm_model")
         )
         if legacy_mismatch or not snapshot._desktop_model_admitted(normalized_provider, normalized_model):
-            raise HTTPException(status_code=400, detail={"code": "model_unavailable", "message": "Reconnect the provider or choose a verified model in Settings > AI Models."})
+            raise HTTPException(
+                status_code=400, detail={"code": "model_unavailable", "message": "Reconnect the provider or choose a verified model in Settings > AI Models."}
+            )
         return
     result = await _fetch_llm_models_for_provider(
         normalized_provider,
@@ -10165,7 +10171,9 @@ async def _validate_conversation_model_before_send(
     if desktop_launch() is not None:
         await _validate_conversation_model_selection(provider=normalized_provider, model_id=model_id, settings=settings)
         if "::" not in stored_model and model_id != str(getattr(settings, "llm_model", "") or "").strip():
-            raise HTTPException(status_code=400, detail={"code": "model_unavailable", "message": "Reconnect the provider or choose a verified model in Settings > AI Models."})
+            raise HTTPException(
+                status_code=400, detail={"code": "model_unavailable", "message": "Reconnect the provider or choose a verified model in Settings > AI Models."}
+            )
         return stored_model
     allowed_models = [str(value).strip() for value in (getattr(settings, "allowed_chat_models", None) or []) if str(value).strip()]
     if allowed_models and not _identifier_in_allowed_models(f"{normalized_provider}::{model_id}", allowed_models):

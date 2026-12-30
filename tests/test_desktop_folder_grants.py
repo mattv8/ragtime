@@ -562,6 +562,7 @@ class FolderGrantTests(unittest.TestCase):
         @contextlib.contextmanager
         def counting_scandir(directory: Any) -> Iterator[Any]:
             with real_scandir(directory) as entries:
+
                 def counted() -> Iterator[os.DirEntry[str]]:
                     for entry in entries:
                         read_entries.append(entry.name)

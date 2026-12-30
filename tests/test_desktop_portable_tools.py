@@ -1,10 +1,13 @@
 import copy
+import inspect
 import json
 from types import SimpleNamespace
 
 import pytest
 
-from ragtime import desktop_data
+from ragtime import desktop_data, desktop_history
+from ragtime.desktop_storage import _Cluster
+from ragtime.skills.contract import ALWAYS_INCLUDE_BUDGET_CHARS
 
 SOURCE = "s" * 32
 DESTINATION = "d" * 32
@@ -155,8 +158,6 @@ def test_skill_modes(tmp_path, mode, valid):
 
 @pytest.mark.parametrize("table", ["tool_configs", "tool_groups"])
 def test_history_import_rejects_nonempty_tools(tmp_path, monkeypatch, table):
-    from ragtime import desktop_history
-
     class Database:
         def __enter__(self):
             return self
@@ -288,8 +289,6 @@ def test_reject_invalid_tool_limits(tmp_path):
 
 @pytest.mark.parametrize("duplicate", [True, False])
 def test_reject_invalid_skill_collection(tmp_path, duplicate):
-    from ragtime.skills.contract import ALWAYS_INCLUDE_BUDGET_CHARS
-
     body = tool_archive()
     skill = dict.fromkeys(desktop_data._SKILL_COLUMNS)
     skill.update(
@@ -317,10 +316,6 @@ def test_non_oauth_stale_flow_exports_and_restores(tmp_path, monkeypatch):
 
 
 def test_runtime_grants_include_tool_crud_and_search_scope():
-    import inspect
-
-    from ragtime.desktop_storage import _Cluster
-
     source = inspect.getsource(_Cluster)
     crud = source.split("GRANT SELECT, INSERT, UPDATE, DELETE ON", 1)[1].split("TO ragtime_app", 1)[0]
     for table in ("tool_configs", "tool_groups", "tool_access_policies", "instruction_skills"):
@@ -331,8 +326,6 @@ def test_runtime_grants_include_tool_crud_and_search_scope():
 
 @pytest.mark.parametrize("failure", ["insert", "verify"])
 def test_tool_failure_rolls_back_history_transaction(tmp_path, monkeypatch, failure):
-    from ragtime import desktop_history
-
     class Database:
         def __init__(self):
             self.pending = []

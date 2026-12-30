@@ -78,9 +78,7 @@ class DesktopIndexTests(unittest.IsolatedAsyncioTestCase):
         analysis = await self.client.post(f"/desktop/indexer/drafts/{draft_id}/analyze", json=options)
         self.assertEqual(analysis.status_code, 200, analysis.text)
         review_token = analysis.json()["review_token"]
-        response = await self.client.post(
-            f"/desktop/indexer/drafts/{draft_id}/start", json={"review_token": review_token, **options}
-        )
+        response = await self.client.post(f"/desktop/indexer/drafts/{draft_id}/start", json={"review_token": review_token, **options})
         self.assertEqual(response.status_code, 200, response.text)
         grant_id = response.json()["id"]
         await self.folders.wait(grant_id)

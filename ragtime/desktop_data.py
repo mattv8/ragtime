@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import psycopg
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, HTTPException, Request
+from psycopg import sql
 from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -26,6 +27,9 @@ from ragtime.desktop_backup import export_backup, import_backup
 from ragtime.desktop_connection_schema import Connection, read_connection_store
 from ragtime.desktop_history import _canonical, export_history, history_import, import_history
 from ragtime.desktop_recovery import Publication, TransferRecoveryError, publication
+from ragtime.indexer.models import CreateToolGroupRequest, ToolConfig
+from ragtime.skills.models import CreateInstructionSkill
+from ragtime.skills.repository import validate_instruction_skills
 
 _LEGACY_SETTINGS = (
     "llm_provider",
@@ -50,7 +54,21 @@ _OLD_PROVIDERS = frozenset(("openai", "anthropic", "ollama", "openai_compatible"
 _OAUTH_STATE = frozenset({"oauth_session_id", "oauth_access_token", "oauth_refresh_token"})
 _HTTP_SECRET_ROWS = ("request_headers", "token_request_headers", "token_request_fields", "request_body_fields")
 _GROUP_COLUMNS = ("id", "name", "description", "sort_order", "created_at", "updated_at")
-_TOOL_COLUMNS = ("id", "name", "tool_type", "enabled", "description", "connection_config", "max_results", "timeout_max_seconds", "allow_write", "group_id", "sort_order", "created_at", "updated_at")
+_TOOL_COLUMNS = (
+    "id",
+    "name",
+    "tool_type",
+    "enabled",
+    "description",
+    "connection_config",
+    "max_results",
+    "timeout_max_seconds",
+    "allow_write",
+    "group_id",
+    "sort_order",
+    "created_at",
+    "updated_at",
+)
 _SKILL_COLUMNS = ("id", "tool_config_id", "name", "description", "content", "mode", "enabled", "sort_order", "created_at", "updated_at")
 
 
@@ -75,9 +93,7 @@ def _validate_provider(provider: dict[str, Any], *, extended: bool = False) -> N
             name, separator, model_id = identifier.partition("::")
             if not separator or name not in LLM_PROVIDER_NAMES or not model_id or model_id != model_id.strip() or not model_id.isprintable():
                 raise ValueError("Invalid saved selection")
-        if (settings.default_chat_model, allowed) != (None, []) and (
-            settings.default_chat_model != scoped or scoped not in allowed
-        ):
+        if (settings.default_chat_model, allowed) != (None, []) and (settings.default_chat_model != scoped or scoped not in allowed):
             raise ValueError("Invalid saved selection")
     elif (settings.default_chat_model, settings.allowed_chat_models) not in ((None, []), (scoped, [scoped])):
         raise ValueError("Invalid saved selection")
@@ -233,10 +249,6 @@ def _load_tools(path: Path, source_key: str, dest_key: str) -> dict[str, Any] | 
 
 
 def _validate_tools(body: dict[str, Any], source_key: str, dest_key: str) -> dict[str, Any]:
-    from ragtime.indexer.models import CreateToolGroupRequest, ToolConfig
-    from ragtime.skills.models import CreateInstructionSkill
-    from ragtime.skills.repository import validate_instruction_skills
-
     for group in body["groups"]:
         CreateToolGroupRequest.model_validate({key: group[key] for key in ("name", "description", "sort_order")}, strict=True)
         if not group["name"].strip():
@@ -266,18 +278,20 @@ def _validate_tools(body: dict[str, Any], source_key: str, dest_key: str) -> dic
     for skill in body["skills"]:
         if not isinstance(skill["tool_config_id"], str) or skill["tool_config_id"] not in tool_ids or skill["mode"] not in ("always", "on_demand"):
             raise ValueError("Invalid tool skill")
-        skills_by_tool[skill["tool_config_id"]].append(CreateInstructionSkill.model_validate(
-            {key: skill[key] for key in ("name", "description", "content", "mode", "enabled", "sort_order")}, strict=True
-        ))
+        skills_by_tool[skill["tool_config_id"]].append(
+            CreateInstructionSkill.model_validate({key: skill[key] for key in ("name", "description", "content", "mode", "enabled", "sort_order")}, strict=True)
+        )
     for skills in skills_by_tool.values():
         validate_instruction_skills(skills, "tool")
     return body
 
 
 def _insert_tools(db: psycopg.Connection[DictRow], body: dict[str, Any]) -> None:
-    from psycopg import sql
-
-    for name, table, columns in (("groups", "tool_groups", _GROUP_COLUMNS), ("tools", "tool_configs", _TOOL_COLUMNS), ("skills", "instruction_skills", _SKILL_COLUMNS)):
+    for name, table, columns in (
+        ("groups", "tool_groups", _GROUP_COLUMNS),
+        ("tools", "tool_configs", _TOOL_COLUMNS),
+        ("skills", "instruction_skills", _SKILL_COLUMNS),
+    ):
         query = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
             sql.Identifier(table),
             sql.SQL(", ").join(map(sql.Identifier, columns)),
@@ -414,8 +428,6 @@ class BackupService:
                 raw = unwrap(key, blob)
                 Connection.model_validate_json(raw)
                 records[identifier] = wrap(self.key, raw)
-        from psycopg import sql
-
         staged = data / "rewrapped.json"
         if records:
             with staged.open("x", encoding="utf-8") as stream:

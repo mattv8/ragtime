@@ -40,18 +40,30 @@ class DesktopAgentSettingsTest(unittest.IsolatedAsyncioTestCase):
     async def test_get_clamps_legacy_values_but_put_rejects_them(self):
         data = {"max_iterations": 0, "max_tool_output_chars": 100000, "scratchpad_window_size": 100, "tool_skills_enabled": False}
         vars(self.saved).update(data)
-        self.assertEqual((await self.client.get("/desktop/agent-settings")).json(), {
-            "max_iterations": 1, "max_tool_output_chars": 50000, "scratchpad_window_size": 30, "tool_skills_enabled": False,
-        })
+        self.assertEqual(
+            (await self.client.get("/desktop/agent-settings")).json(),
+            {
+                "max_iterations": 1,
+                "max_tool_output_chars": 50000,
+                "scratchpad_window_size": 30,
+                "tool_skills_enabled": False,
+            },
+        )
         for key in ("max_iterations", "max_tool_output_chars", "scratchpad_window_size"):
             valid = {"max_iterations": 1, "max_tool_output_chars": 0, "scratchpad_window_size": 0, "tool_skills_enabled": False}
             self.assertEqual((await self.client.put("/desktop/agent-settings", json={**valid, key: data[key]})).status_code, 422)
 
     async def test_get_uses_defaults_for_invalid_integers(self):
         vars(self.saved).update(max_iterations=True, max_tool_output_chars=None, scratchpad_window_size="10", tool_skills_enabled=1)
-        self.assertEqual((await self.client.get("/desktop/agent-settings")).json(), {
-            "max_iterations": 30, "max_tool_output_chars": 5000, "scratchpad_window_size": 6, "tool_skills_enabled": True,
-        })
+        self.assertEqual(
+            (await self.client.get("/desktop/agent-settings")).json(),
+            {
+                "max_iterations": 30,
+                "max_tool_output_chars": 5000,
+                "scratchpad_window_size": 6,
+                "tool_skills_enabled": True,
+            },
+        )
 
     async def test_rejects_unknown_fields_and_preserves_runtime_on_store_failure(self):
         data = {"max_iterations": 1, "max_tool_output_chars": 0, "scratchpad_window_size": 0, "tool_skills_enabled": False}

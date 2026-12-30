@@ -583,7 +583,7 @@ _POSIX_DIRECTORY_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | geta
 @functools.lru_cache(maxsize=1)
 def _windows_api() -> Any:
     """Win32 handle functions used to anchor profile credential reads and deletes (Windows only)."""
-    from ctypes import wintypes
+    from ctypes import wintypes  # inline-import: keep; used only with the Win32 API.
 
     class ByHandleFileInformation(ctypes.Structure):
         _fields_ = [

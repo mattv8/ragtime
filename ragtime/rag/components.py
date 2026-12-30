@@ -4215,7 +4215,15 @@ class RAGComponents:
         max_tokens = self._app_settings.get("llm_max_tokens", DEFAULT_LLM_MAX_TOKENS)
 
         normalized_provider = normalize_provider_name(provider)
-        if desktop_launch() is not None and normalized_provider in {"llama_cpp", "lmstudio", "omlx", "openrouter", "github_copilot", "openai_codex", "claude_code"}:
+        if desktop_launch() is not None and normalized_provider in {
+            "llama_cpp",
+            "lmstudio",
+            "omlx",
+            "openrouter",
+            "github_copilot",
+            "openai_codex",
+            "claude_code",
+        }:
             if not self._desktop_model_admitted(normalized_provider, model):
                 raise ChatContextWindowExceededError("Model is not verified")
             limit = self._app_settings["_desktop_verified_models"][f"{normalized_provider}::{model}"]
@@ -4288,7 +4296,18 @@ class RAGComponents:
         raw_provider = str(provider or "").lower().strip()
         provider_normalized = "github_models" if raw_provider == "github_models" else normalize_provider_name(provider)
         if desktop_launch() is not None:
-            if provider_normalized not in {"ollama", "openai_compatible", "llama_cpp", "lmstudio", "omlx", "openrouter", "github_copilot", "openai_codex", "claude_code", *desktop_models.HOSTED}:
+            if provider_normalized not in {
+                "ollama",
+                "openai_compatible",
+                "llama_cpp",
+                "lmstudio",
+                "omlx",
+                "openrouter",
+                "github_copilot",
+                "openai_codex",
+                "claude_code",
+                *desktop_models.HOSTED,
+            }:
                 return None
             if not self._desktop_model_admitted(provider_normalized, model):
                 return None
@@ -4309,8 +4328,12 @@ class RAGComponents:
                 if approved is None:
                     return None
                 return _DesktopClaudeCodeChatModel(
-                    model=model, command=approved.command, approved_identity=approved.identity, verified_identity=verified_identity,
-                    timeout=LLM_REQUEST_TIMEOUT_SECONDS, max_tokens=max_tokens,
+                    model=model,
+                    command=approved.command,
+                    approved_identity=approved.identity,
+                    verified_identity=verified_identity,
+                    timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    max_tokens=max_tokens,
                 )
             if provider_normalized == "openai_codex":
                 token = self._app_settings.get("openai_codex_access_token")
@@ -4322,26 +4345,45 @@ class RAGComponents:
                     except ValueError:
                         return None
                 if (
-                    not isinstance(token, str) or not token.strip()
-                    or not isinstance(account, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", account)
-                    or not isinstance(expires, datetime) or expires.utcoffset() is None
+                    not isinstance(token, str)
+                    or not token.strip()
+                    or not isinstance(account, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", account)
+                    or not isinstance(expires, datetime)
+                    or expires.utcoffset() is None
                     or expires <= datetime.now(timezone.utc)
                     or self._app_settings.get("openai_codex_base_url") not in (None, "", OPENAI_CODEX_DEFAULT_BASE_URL)
                 ):
                     return None
                 return _DesktopCodexChatOpenAI(
-                    model=model, temperature=0, streaming=True, base_url=OPENAI_CODEX_DEFAULT_BASE_URL,
-                    max_tokens=max_tokens, request_timeout=LLM_REQUEST_TIMEOUT_SECONDS, max_retries=0,
-                    token_expires_at=expires, use_responses_api=True, output_version="responses/v1",
-                    reasoning={"summary": "auto", "effort": "high"}, api_key=token.strip(), organization="", openai_proxy=None,
+                    model=model,
+                    temperature=0,
+                    streaming=True,
+                    base_url=OPENAI_CODEX_DEFAULT_BASE_URL,
+                    max_tokens=max_tokens,
+                    request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    max_retries=0,
+                    token_expires_at=expires,
+                    use_responses_api=True,
+                    output_version="responses/v1",
+                    reasoning={"summary": "auto", "effort": "high"},
+                    api_key=token.strip(),
+                    organization="",
+                    openai_proxy=None,
                     default_headers=codex_response_headers(account),
                     http_client=httpx.Client(
-                        transport=_DesktopCodexTransport(), trust_env=False, follow_redirects=False,
-                        timeout=LLM_REQUEST_TIMEOUT_SECONDS, event_hooks={"request": [_request_hook(keyless=False)]},
+                        transport=_DesktopCodexTransport(),
+                        trust_env=False,
+                        follow_redirects=False,
+                        timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                        event_hooks={"request": [_request_hook(keyless=False)]},
                     ),
                     http_async_client=httpx.AsyncClient(
-                        transport=_DesktopCodexAsyncTransport(), trust_env=False, follow_redirects=False,
-                        timeout=LLM_REQUEST_TIMEOUT_SECONDS, event_hooks={"request": [_request_hook(keyless=False, asynchronous=True)]},
+                        transport=_DesktopCodexAsyncTransport(),
+                        trust_env=False,
+                        follow_redirects=False,
+                        timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                        event_hooks={"request": [_request_hook(keyless=False, asynchronous=True)]},
                     ),
                 )
             if provider_normalized == "github_copilot":
@@ -4353,8 +4395,10 @@ class RAGComponents:
                     except ValueError:
                         return None
                 if (
-                    not isinstance(token, str) or not token.strip()
-                    or not isinstance(expires, datetime) or expires.utcoffset() is None
+                    not isinstance(token, str)
+                    or not token.strip()
+                    or not isinstance(expires, datetime)
+                    or expires.utcoffset() is None
                     or expires <= datetime.now(timezone.utc)
                     or self._app_settings.get("github_copilot_enterprise_url")
                     or self._app_settings.get("github_copilot_base_url") not in (None, "", COPILOT_DEFAULT_BASE_URL)
@@ -4363,8 +4407,13 @@ class RAGComponents:
                 options = desktop_models.chat_options(COPILOT_DEFAULT_BASE_URL, token.strip())
                 options["default_headers"] = build_copilot_headers(intent="conversation-panel")
                 return _DesktopCopilotChatOpenAI(
-                    model=model, temperature=0, streaming=True, base_url=COPILOT_DEFAULT_BASE_URL,
-                    max_tokens=max_tokens, request_timeout=LLM_REQUEST_TIMEOUT_SECONDS, max_retries=0,
+                    model=model,
+                    temperature=0,
+                    streaming=True,
+                    base_url=COPILOT_DEFAULT_BASE_URL,
+                    max_tokens=max_tokens,
+                    request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    max_retries=0,
                     token_expires_at=expires,
                     **options,
                 )
@@ -4515,8 +4564,12 @@ class RAGComponents:
                 key = str(self._app_settings.get(f"{provider_normalized}_api_key") or "")
                 root = f"{base_url}/v1"
                 return _CopilotChatOpenAI(
-                    model=model, temperature=0, streaming=True, base_url=root,
-                    max_tokens=max_tokens, request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    model=model,
+                    temperature=0,
+                    streaming=True,
+                    base_url=root,
+                    max_tokens=max_tokens,
+                    request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
                     **desktop_models.chat_options(root, key),
                 )
             if provider_normalized == "llama_cpp":
@@ -4624,8 +4677,12 @@ class RAGComponents:
 
             if desktop_launch() is not None:
                 return _CopilotChatOpenAI(
-                    model=model, temperature=0, streaming=True, base_url=openrouter.DEFAULT_BASE_URL,
-                    max_tokens=max_tokens, request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    model=model,
+                    temperature=0,
+                    streaming=True,
+                    base_url=openrouter.DEFAULT_BASE_URL,
+                    max_tokens=max_tokens,
+                    request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
                     **desktop_models.chat_options(openrouter.DEFAULT_BASE_URL, api_key),
                 )
 
@@ -5462,7 +5519,9 @@ class RAGComponents:
 
         self._runtime_tools = list(tools)
         self._runtime_tools_ui = (
-            list(self._runtime_tools) if desktop_launch() is not None else [*self._runtime_tools, create_chart_tool, create_datatable_tool, create_html_component_tool]
+            list(self._runtime_tools)
+            if desktop_launch() is not None
+            else [*self._runtime_tools, create_chart_tool, create_datatable_tool, create_html_component_tool]
         )
 
         # Skip agent creation if LLM is not configured
@@ -6800,8 +6859,14 @@ class RAGComponents:
                     if not connect_host:
                         return "Error: No connection configured"
                     output = await execute_postgres_query_psycopg(
-                        connect_host, int(connect_port), user, password, database, query,
-                        allow_write=allow_write, max_results=int(config.get("max_results", 100)),
+                        connect_host,
+                        int(connect_port),
+                        user,
+                        password,
+                        database,
+                        query,
+                        allow_write=allow_write,
+                        max_results=int(config.get("max_results", 100)),
                         timeout_seconds=effective_timeout,
                     )
                     return sanitize_output(output)
@@ -16870,13 +16935,15 @@ class RAGComponents:
             selected_ids = set(selected_cfg_ids)
             selected_configs = [cfg for cfg in self._tool_configs or [] if str(cfg.get("id") or "") in selected_ids]
             selected_names = set().union(*(self._derive_config_tool_names(cfg) for cfg in selected_configs))
-            unselected_names = set().union(*(
-                self._derive_config_tool_names(cfg)
-                for cfg in self._tool_configs or []
-                if str(cfg.get("id") or "") not in selected_ids
-            ))
+            unselected_names = set().union(
+                *(self._derive_config_tool_names(cfg) for cfg in self._tool_configs or [] if str(cfg.get("id") or "") not in selected_ids)
+            )
             selected_names -= unselected_names
-            selected_config_tools = [tool for tool in self._runtime_tools if getattr(tool, "name", "") in selected_names and getattr(tool, "name", "") not in (blocked_tool_names or set())]
+            selected_config_tools = [
+                tool
+                for tool in self._runtime_tools
+                if getattr(tool, "name", "") in selected_names and getattr(tool, "name", "") not in (blocked_tool_names or set())
+            ]
             for cfg in selected_configs:
                 if cfg.get("allow_write") and str(cfg.get("id") or "") not in writable_cfg_ids:
                     names = self._derive_config_tool_names(cfg)
@@ -16888,8 +16955,7 @@ class RAGComponents:
                     except Exception:
                         logger.warning("Failed to rebuild desktop read-only tools", exc_info=True)
             selected_config_tools = [
-                self._wrap_desktop_tool_with_revocation(tool, conversation_id=conversation_id or "", stamp=stamp)
-                for tool in selected_config_tools
+                self._wrap_desktop_tool_with_revocation(tool, conversation_id=conversation_id or "", stamp=stamp) for tool in selected_config_tools
             ]
             runtime_tools = [*selected_config_tools, *native_tools]
             runtime_tool_source = list(runtime_tools)
@@ -17739,8 +17805,7 @@ class RAGComponents:
             content = (
                 "Reconnect OpenAI Codex in Settings > AI Models."
                 if failure[0] == "authentication" and provider == "openai_codex"
-                else
-                "Reconnect GitHub Copilot in Settings > AI Models."
+                else "Reconnect GitHub Copilot in Settings > AI Models."
                 if failure[0] == "authentication" and provider == "github_copilot"
                 else failure[1]
             )
@@ -17881,19 +17946,25 @@ class RAGComponents:
             legacy_mismatch = "_desktop_verified_models" not in self._app_settings and (
                 requested_provider != configured_provider or requested_model != configured_model
             )
-            if legacy_mismatch or (not provider_override and model_id and model_id != configured_model) or not self._desktop_model_admitted(requested_provider, requested_model):
+            if (
+                legacy_mismatch
+                or (not provider_override and model_id and model_id != configured_model)
+                or not self._desktop_model_admitted(requested_provider, requested_model)
+            ):
                 message = (
                     "Reconnect the AI provider or select a verified model in Settings > AI Models."
                     if requested_provider == configured_provider and requested_model == configured_model
                     else "Select a verified model in Settings > AI Models."
                 )
-                return RequestLLMResolution(
-                    llm=None, provider=requested_provider, model=requested_model, error_message=message
-                )
+                return RequestLLMResolution(llm=None, provider=requested_provider, model=requested_model, error_message=message)
 
         if not model_id:
             model_id = configured_model
-            if self.llm is not None and (provider_override is None or providers_same(provider_override, configured_provider)) and configured_provider != "claude_code":
+            if (
+                self.llm is not None
+                and (provider_override is None or providers_same(provider_override, configured_provider))
+                and configured_provider != "claude_code"
+            ):
                 await self._ensure_copilot_llm_fresh()
                 return RequestLLMResolution(
                     llm=self.llm,

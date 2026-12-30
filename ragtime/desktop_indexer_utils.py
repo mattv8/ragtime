@@ -23,12 +23,28 @@ HIGH_CHUNK_WARN = 4096
 SLOW_ENTRY_MS_WARN = 5.0
 
 _NETWORK_FILESYSTEMS = {
-    "smbfs", "nfs", "nfs4", "cifs", "smb3", "afpfs", "webdav", "davfs",
-    "fuse.sshfs", "fuse.rclone", "9p", "ceph", "glusterfs", "afs", "lustre",
+    "smbfs",
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "afpfs",
+    "webdav",
+    "davfs",
+    "fuse.sshfs",
+    "fuse.rclone",
+    "9p",
+    "ceph",
+    "glusterfs",
+    "afs",
+    "lustre",
 }
 _CLOUD_SEGMENTS = {
-    "cloudstorage": "Cloud storage", "mobile documents": "iCloud Drive",
-    "onedrive": "OneDrive", "dropbox": "Dropbox", "google drive": "Google Drive",
+    "cloudstorage": "Cloud storage",
+    "mobile documents": "iCloud Drive",
+    "onedrive": "OneDrive",
+    "dropbox": "Dropbox",
+    "google drive": "Google Drive",
     "iclouddrive": "iCloud Drive",
 }
 _SUGGESTED_DIRS = ("node_modules", "target", "dist", "build", ".venv", "venv", "vendor", "coverage", ".next", "out")
@@ -63,22 +79,22 @@ def _matches(path: str, pattern: str) -> bool:
 def is_prunable_directory(rel_dir_posix: str, exclude_patterns: Sequence[str]) -> bool:
     if is_excluded_path(rel_dir_posix):
         return True
-    return any(
-        _matches_directory_prefix(rel_dir_posix, pattern.rsplit("/", 1)[0])
-        for pattern in exclude_patterns if pattern.endswith(("/**", "/*"))
-    )
+    return any(_matches_directory_prefix(rel_dir_posix, pattern.rsplit("/", 1)[0]) for pattern in exclude_patterns if pattern.endswith(("/**", "/*")))
 
 
 def _matches_directory_prefix(path: str, pattern: str) -> bool:
     path, pattern = path.casefold(), pattern.casefold()
-    return fnmatchcase(path, pattern) or (
-        pattern.startswith("**/") and fnmatchcase(path, pattern[3:])
-    )
+    return fnmatchcase(path, pattern) or (pattern.startswith("**/") and fnmatchcase(path, pattern[3:]))
 
 
 def matches_source_filters(
-    rel_path_posix: str, *, include_code: bool, file_patterns: Sequence[str], exclude_patterns: Sequence[str],
-    allowed_doc_suffixes: AbstractSet[str], allowed_code_suffixes: AbstractSet[str],
+    rel_path_posix: str,
+    *,
+    include_code: bool,
+    file_patterns: Sequence[str],
+    exclude_patterns: Sequence[str],
+    allowed_doc_suffixes: AbstractSet[str],
+    allowed_code_suffixes: AbstractSet[str],
 ) -> bool:
     if is_excluded_path(rel_path_posix):
         return False
@@ -87,9 +103,7 @@ def matches_source_filters(
         return False
     if any(_matches(rel_path_posix, pattern) for pattern in exclude_patterns):
         return False
-    return not file_patterns or tuple(file_patterns) in (("**/*",), ("*",)) or any(
-        _matches(rel_path_posix, pattern) for pattern in file_patterns
-    )
+    return not file_patterns or tuple(file_patterns) in (("**/*",), ("*",)) or any(_matches(rel_path_posix, pattern) for pattern in file_patterns)
 
 
 def is_dataless_or_offline_stat(st: os.stat_result) -> bool:
@@ -119,8 +133,8 @@ def detect_location_warnings(root: Path) -> tuple[bool, list[str]]:
     network = network or filesystem in _NETWORK_FILESYSTEMS or "remote" in options
     warnings: list[str] = []
     if network:
-        protocol = "SMB network share" if filesystem in {"smbfs", "cifs", "smb3"} else (
-            "NFS network mount" if filesystem in {"nfs", "nfs4"} else "Network location"
+        protocol = (
+            "SMB network share" if filesystem in {"smbfs", "cifs", "smb3"} else ("NFS network mount" if filesystem in {"nfs", "nfs4"} else "Network location")
         )
         warnings.append(f"{protocol} may be slow or unavailable during indexing.")
     for part in parts:
@@ -132,7 +146,9 @@ def detect_location_warnings(root: Path) -> tuple[bool, list[str]]:
 
 
 def suggest_exclusions(
-    seen_dirs: AbstractSet[str], seen_extensions: Mapping[str, int], current_excludes: Sequence[str],
+    seen_dirs: AbstractSet[str],
+    seen_extensions: Mapping[str, int],
+    current_excludes: Sequence[str],
 ) -> list[str]:
     result: list[str] = []
     for name in _SUGGESTED_DIRS:
@@ -146,8 +162,13 @@ def suggest_exclusions(
 
 
 def build_analysis_warnings(
-    *, total_files: int, scanned_entries: int, estimated_chunks: int, location_warnings: Sequence[str],
-    elapsed_seconds: float, truncated: bool = False,
+    *,
+    total_files: int,
+    scanned_entries: int,
+    estimated_chunks: int,
+    location_warnings: Sequence[str],
+    elapsed_seconds: float,
+    truncated: bool = False,
 ) -> list[str]:
     warnings = list(dict.fromkeys(location_warnings))
     if total_files >= LARGE_FOLDER_FILE_WARN or scanned_entries >= LARGE_FOLDER_ENTRY_WARN:
@@ -164,10 +185,20 @@ def build_analysis_warnings(
 
 
 def build_analysis_result(
-    *, label: str, entries: Sequence[tuple[str, int]], seen_dirs: AbstractSet[str], skipped_files: int,
-    scanned_entries: int, location_warnings: Sequence[str], is_network: bool, elapsed_seconds: float,
-    truncated: bool = False, current_excludes: Sequence[str] = (), review_token: str = "",
-    branch: str | None = None, commit_sha: str | None = None,
+    *,
+    label: str,
+    entries: Sequence[tuple[str, int]],
+    seen_dirs: AbstractSet[str],
+    skipped_files: int,
+    scanned_entries: int,
+    location_warnings: Sequence[str],
+    is_network: bool,
+    elapsed_seconds: float,
+    truncated: bool = False,
+    current_excludes: Sequence[str] = (),
+    review_token: str = "",
+    branch: str | None = None,
+    commit_sha: str | None = None,
 ) -> dict[str, Any]:
     stats: dict[str, dict[str, Any]] = {}
     extensions: Counter[str] = Counter()
@@ -184,17 +215,35 @@ def build_analysis_result(
         total_size += size
         chunks += count
     result: dict[str, Any] = {
-        "total_files": len(entries), "total_size_bytes": total_size, "total_size_mb": total_size / _MIB,
-        "estimated_chunks": chunks, "estimated_index_size_mb": chunks * 1536 / _MIB,
+        "total_files": len(entries),
+        "total_size_bytes": total_size,
+        "total_size_mb": total_size / _MIB,
+        "estimated_chunks": chunks,
+        "estimated_index_size_mb": chunks * 1536 / _MIB,
         "file_type_stats": sorted(stats.values(), key=lambda item: (-item["estimated_chunks"], item["extension"])),
-        "warnings": build_analysis_warnings(total_files=len(entries), scanned_entries=scanned_entries, estimated_chunks=chunks,
-                                            location_warnings=location_warnings, elapsed_seconds=elapsed_seconds, truncated=truncated),
+        "warnings": build_analysis_warnings(
+            total_files=len(entries),
+            scanned_entries=scanned_entries,
+            estimated_chunks=chunks,
+            location_warnings=location_warnings,
+            elapsed_seconds=elapsed_seconds,
+            truncated=truncated,
+        ),
         "suggested_exclusions": suggest_exclusions(seen_dirs, extensions, current_excludes),
-        "analysis_duration_seconds": elapsed_seconds, "directories_scanned": len(seen_dirs),
-        "chunk_size": DESKTOP_CHUNK_CHARS, "chunk_overlap": 0, "matched_file_patterns": [],
-        "commit_history": None, "review_token": review_token, "label": label, "chunk_limit": DESKTOP_MAX_CHUNKS,
-        "over_limit": chunks > DESKTOP_MAX_CHUNKS or truncated, "truncated": truncated,
-        "skipped_files": skipped_files, "scanned_entries": scanned_entries, "is_network": is_network,
+        "analysis_duration_seconds": elapsed_seconds,
+        "directories_scanned": len(seen_dirs),
+        "chunk_size": DESKTOP_CHUNK_CHARS,
+        "chunk_overlap": 0,
+        "matched_file_patterns": [],
+        "commit_history": None,
+        "review_token": review_token,
+        "label": label,
+        "chunk_limit": DESKTOP_MAX_CHUNKS,
+        "over_limit": chunks > DESKTOP_MAX_CHUNKS or truncated,
+        "truncated": truncated,
+        "skipped_files": skipped_files,
+        "scanned_entries": scanned_entries,
+        "is_network": is_network,
     }
     if branch is not None:
         result["branch"] = branch

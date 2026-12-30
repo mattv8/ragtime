@@ -1,6 +1,8 @@
 from unittest.mock import AsyncMock
 
 import pytest
+from langchain_core.messages import AIMessageChunk
+from langchain_core.outputs import ChatGenerationChunk
 
 from ragtime.rag import components
 
@@ -46,9 +48,6 @@ async def test_new_provider_without_verified_snapshot_is_not_built(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish,complete", [("stop", True), ("length", False), (None, False)])
 async def test_shared_adapter_applies_desktop_finish_guard(monkeypatch, finish, complete):
-    from langchain_core.messages import AIMessageChunk
-    from langchain_core.outputs import ChatGenerationChunk
-
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
 
     async def stream(*args, **kwargs):

@@ -34,7 +34,10 @@ _LEGACY_WARNING = "Offline estimate covers only previously downloaded files unti
 def _git(repo: Path, *args: str) -> str:
     result = subprocess.run(
         ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", *args],
-        cwd=repo, check=True, capture_output=True, text=True,
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
     )
     return result.stdout.strip()
 
@@ -104,8 +107,10 @@ class DesktopGitSourceTests(unittest.IsolatedAsyncioTestCase):
         table = self.rows.get(key, {})
         files = {
             path: FileState(
-                records[0].metadata["signature"], len(records),
-                all(record.embedding is not None for record in records), records[0].metadata["source_hash"],
+                records[0].metadata["signature"],
+                len(records),
+                all(record.embedding is not None for record in records),
+                records[0].metadata["source_hash"],
             )
             for path, records in table.items()
         }
@@ -130,19 +135,27 @@ class DesktopGitSourceTests(unittest.IsolatedAsyncioTestCase):
         if source_revision is not None:
             self.db_revisions[key] = source_revision
 
-    def candidates(self, store_keys: list[str], fingerprint: str, query: str, embedding: Any, limit: int = 10, *,
-                   hybrid_ids: Any = None, code_ids: Any = None) -> list[dict]:
+    def candidates(
+        self, store_keys: list[str], fingerprint: str, query: str, embedding: Any, limit: int = 10, *, hybrid_ids: Any = None, code_ids: Any = None
+    ) -> list[dict]:
         rows = []
         for key in store_keys:
             for path, records in self.rows.get(key, {}).items():
                 if is_folder_code(path) and key not in (code_ids or []):
                     continue
                 for record in records:
-                    rows.append({
-                        "grant_id": key, "path": path, "ordinal": record.ordinal, "content": record.content,
-                        "score": 1.0, "source_hash": record.metadata["source_hash"],
-                        "start_line": record.start_line, "end_line": record.end_line,
-                    })
+                    rows.append(
+                        {
+                            "grant_id": key,
+                            "path": path,
+                            "ordinal": record.ordinal,
+                            "content": record.content,
+                            "score": 1.0,
+                            "source_hash": record.metadata["source_hash"],
+                            "start_line": record.start_line,
+                            "end_line": record.end_line,
+                        }
+                    )
         return rows
 
     # Helpers
@@ -183,7 +196,13 @@ class DesktopGitSourceTests(unittest.IsolatedAsyncioTestCase):
 
     async def refresh_direct(self, source_id: str) -> str:
         return await self.git.refresh(
-            source_id, token=None, branch=None, search_mode=None, include_code=None, file_patterns=None, exclude_patterns=None,
+            source_id,
+            token=None,
+            branch=None,
+            search_mode=None,
+            include_code=None,
+            file_patterns=None,
+            exclude_patterns=None,
         )
 
     def seed_publication(self, name: str, *, db_publication: str, candidate_sha: str = _SHA_2, include_code: bool = True) -> DesktopGitStore:
@@ -233,7 +252,8 @@ class DesktopGitSourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_stale_review_token_and_changed_options_conflict(self) -> None:
         analysis = await self.analyze(include_code=True)
         wrong_token = await self.client.post(
-            f"/desktop/indexer/git-drafts/{analysis['draft_id']}/start", json={"review_token": "not-the-token", "include_code": True},
+            f"/desktop/indexer/git-drafts/{analysis['draft_id']}/start",
+            json={"review_token": "not-the-token", "include_code": True},
         )
         self.assertEqual(wrong_token.status_code, 409)
         changed = await self.start(analysis, include_code=False)
@@ -262,7 +282,8 @@ class DesktopGitSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self._sources_json()), 1)
         await self.git.wait(first.json()["id"])
         stale = await self.client.post(
-            f"/desktop/indexer/git-drafts/{analysis['draft_id']}/start", json={"review_token": "bad-token"},
+            f"/desktop/indexer/git-drafts/{analysis['draft_id']}/start",
+            json={"review_token": "bad-token"},
         )
         self.assertEqual(stale.status_code, 409)
 
@@ -283,7 +304,8 @@ class DesktopGitSourceTests(unittest.IsolatedAsyncioTestCase):
                 source_id = await self.start_ready(search_mode=mode)
                 self.assertEqual((await self.row(source_id))["search_mode"], mode)
                 scoped = await self.client.post(
-                    "/desktop/folders/search", json={"query": "alpha", "source_id": f"git:{source_id}"},
+                    "/desktop/folders/search",
+                    json={"query": "alpha", "source_id": f"git:{source_id}"},
                 )
                 self.assertEqual(scoped.status_code, 200, scoped.text)
                 hits = scoped.json()
@@ -292,7 +314,8 @@ class DesktopGitSourceTests(unittest.IsolatedAsyncioTestCase):
                 merged = await self.client.post("/desktop/folders/search", json={"query": "alpha"})
                 self.assertIn(f"git:{source_id}", {hit["source_id"] for hit in merged.json()})
                 preview = await self.client.post(
-                    "/desktop/folders/preview", json={"path": "notes.txt", "source_id": f"git:{source_id}"},
+                    "/desktop/folders/preview",
+                    json={"path": "notes.txt", "source_id": f"git:{source_id}"},
                 )
                 self.assertEqual(preview.status_code, 200, preview.text)
                 self.assertIn("alpha", preview.json()["content"])
@@ -649,7 +672,8 @@ class DesktopGitSourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(held.status_code, 200, held.text)
         self.assertTrue(all(response.status_code in (200, 422) for response in burst))
         start = await self.client.post(
-            "/desktop/indexer/git-drafts/pinned-analysis/start", json={"review_token": held.json()["review_token"]},
+            "/desktop/indexer/git-drafts/pinned-analysis/start",
+            json={"review_token": held.json()["review_token"]},
         )
         self.assertEqual(start.status_code, 200, start.text)
         await self.git.wait(start.json()["id"])
@@ -689,7 +713,8 @@ class DesktopGitSourceTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(module, "fetch_bare_commit", failing):
             response = await self.client.post(
-                "/desktop/indexer/git-drafts/analyze", json={"draft_id": "failed-draft", "url": str(self.repo)},
+                "/desktop/indexer/git-drafts/analyze",
+                json={"draft_id": "failed-draft", "url": str(self.repo)},
             )
         self.assertEqual(response.status_code, 422, response.text)
         self.assertFalse(self.git.store.draft_dir("failed-draft").exists())

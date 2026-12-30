@@ -26,8 +26,13 @@ async def test_send_preserves_verified_scope_and_rejects_unavailable_scope(monke
     runtime.process_query = AsyncMock(return_value="answer")
     now = datetime.now(timezone.utc)
     conversation = SimpleNamespace(
-        id="chat", user_id="owner", model=model, title="Chat", workspace_id=None,
-        disabled_builtin_tool_ids=[], messages=[SimpleNamespace(role="user", content="hello", timestamp=now)],
+        id="chat",
+        user_id="owner",
+        model=model,
+        title="Chat",
+        workspace_id=None,
+        disabled_builtin_tool_ids=[],
+        messages=[SimpleNamespace(role="user", content="hello", timestamp=now)],
     )
     user = SimpleNamespace(id="owner", username="owner", displayName="Owner", role="user")
     monkeypatch.setattr(routes, "desktop_launch", lambda: object())
@@ -64,7 +69,9 @@ async def test_send_preserves_verified_scope_and_rejects_unavailable_scope(monke
 async def test_desktop_selection_uses_snapshot_and_legacy_checks(monkeypatch):
     runtime = RAGComponents()
     runtime._app_settings = {
-        "llm_provider": "openai", "llm_model": "shared", "default_chat_model": "openai::shared",
+        "llm_provider": "openai",
+        "llm_model": "shared",
+        "default_chat_model": "openai::shared",
         "allowed_chat_models": ["openai::shared", "anthropic::shared"],
         "_desktop_verified_models": {"openai::shared": 8000, "anthropic::shared": 16000},
     }

@@ -68,11 +68,7 @@ def _inherit_secrets(config: McpConnectionConfig, previous: McpConnectionConfig)
     updates = {}
     if "env" not in config.model_fields_set:
         updates["env"] = deepcopy(previous.env)
-    auth_updates = {
-        name: deepcopy(getattr(previous.auth, name))
-        for name in ("token", "headers")
-        if name not in config.auth.model_fields_set
-    }
+    auth_updates = {name: deepcopy(getattr(previous.auth, name)) for name in ("token", "headers") if name not in config.auth.model_fields_set}
     if auth_updates:
         updates["auth"] = config.auth.model_copy(update=auth_updates, deep=True)
     return config.model_copy(update=updates, deep=True)
@@ -96,8 +92,12 @@ class McpOperations:
                     operation.task.cancel()
 
     def begin(
-        self, config: McpConnectionConfig, server_id: str | None = None, *,
-        refresh: bool = False, reauthorize: bool = False,
+        self,
+        config: McpConnectionConfig,
+        server_id: str | None = None,
+        *,
+        refresh: bool = False,
+        reauthorize: bool = False,
     ) -> dict:
         self._expire()
         if self._closed or len(self._operations) >= _MAX_OPERATIONS:
@@ -120,8 +120,7 @@ class McpOperations:
             elif reauthorize:
                 raise ValueError("Invalid reauthorization")
         operation_id = secrets.token_urlsafe(24)
-        operation = _Operation(config, server_id, revision, oauth, time.monotonic() + _LIFETIME, refresh,
-                               inherited_oauth)
+        operation = _Operation(config, server_id, revision, oauth, time.monotonic() + _LIFETIME, refresh, inherited_oauth)
         self._operations[operation_id] = operation
         operation.task = asyncio.create_task(self._run(operation))
         self._tasks.add(operation.task)
@@ -137,9 +136,7 @@ class McpOperations:
         try:
             if (operation.refresh or operation.inherited_oauth) and operation.config.auth.mode == "oauth" and operation.server_id is not None:
                 async with self.connections.oauth_lock(operation.server_id):
-                    saved_config, saved_oauth, saved_revision, oauth_version = self.connections.saved_with_oauth_version(
-                        operation.server_id
-                    )
+                    saved_config, saved_oauth, saved_revision, oauth_version = self.connections.saved_with_oauth_version(operation.server_id)
                     if saved_revision != operation.revision or _identity(saved_config) != _identity(operation.config):
                         raise ValueError("MCP access changed")
                     if time.monotonic() >= operation.expires:
@@ -177,8 +174,11 @@ class McpOperations:
             raise TimeoutError()
         if operation.refresh:
             self.connections.save(
-                operation.config, operation.tools, oauth=operation.oauth,
-                server_id=operation.server_id, expected_revision=operation.revision,
+                operation.config,
+                operation.tools,
+                oauth=operation.oauth,
+                server_id=operation.server_id,
+                expected_revision=operation.revision,
                 preserve_oauth=operation.oauth_version is not None and not operation.oauth_changed,
                 expected_oauth_version=operation.oauth_version if operation.oauth_changed else None,
             )
@@ -221,8 +221,11 @@ class McpOperations:
                 operation.task.cancel()
             raise ValueError("Invalid test receipt")
         return self.connections.save(
-            operation.config, operation.tools, oauth=operation.oauth,
-            server_id=server_id, expected_revision=operation.revision,
+            operation.config,
+            operation.tools,
+            oauth=operation.oauth,
+            server_id=server_id,
+            expected_revision=operation.revision,
             preserve_oauth=operation.inherited_oauth and not operation.oauth_changed,
             expected_oauth_version=operation.oauth_version if operation.inherited_oauth and operation.oauth_changed else None,
         )

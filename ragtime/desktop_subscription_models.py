@@ -94,7 +94,7 @@ def _claude_identity(token: str, executable: claude_code.ClaudeCodeExecutableLoo
 
 
 async def _claude_fetch(token: str) -> list[ProviderModel]:
-    from ragtime.indexer.routes import _build_anthropic_models_from_payload
+    from ragtime.indexer.routes import _build_anthropic_models_from_payload  # inline-import: keep; defer loading the indexer routes until discovery.
 
     async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
         response = await client.get(CLAUDE_MODELS_ENDPOINT, headers=claude_code.build_claude_code_oauth_headers(token))
@@ -144,13 +144,17 @@ async def _discover_claude() -> VerifiedModels:
         raise SubscriptionIdentityChangedError("Subscription identity changed during discovery")
     if not models:
         raise ValueError("Subscription model discovery failed")
-    return VerifiedModels(identity, ProviderModels(
-        models=models, needs_context_size=any(not model.context_limit for model in models),
-    ))
+    return VerifiedModels(
+        identity,
+        ProviderModels(
+            models=models,
+            needs_context_size=any(not model.context_limit for model in models),
+        ),
+    )
 
 
 async def _copilot_fetch(token: str, endpoint: str) -> Any:
-    from ragtime.indexer.routes import _fetch_github_copilot_models
+    from ragtime.indexer.routes import _fetch_github_copilot_models  # inline-import: keep; defer loading the indexer routes until discovery.
 
     return await _fetch_github_copilot_models(token, endpoint, force_refresh=True)
 
@@ -173,11 +177,14 @@ async def _codex_fetch(token: str, account: str) -> list[ProviderModel]:
             continue
         context = row.get("max_context_window") or row.get("context_window")
         output = row.get("max_output_tokens")
-        models.append(ProviderModel(
-            id=row["slug"].strip(), name=row["slug"].strip(),
-            context_limit=context if type(context) is int and context > 0 else None,
-            max_output_tokens=output if type(output) is int and output > 0 else None,
-        ))
+        models.append(
+            ProviderModel(
+                id=row["slug"].strip(),
+                name=row["slug"].strip(),
+                context_limit=context if type(context) is int and context > 0 else None,
+                max_output_tokens=output if type(output) is int and output > 0 else None,
+            )
+        )
     return models
 
 
@@ -199,6 +206,10 @@ async def discover(provider: str, settings: Mapping[str, Any]) -> VerifiedModels
         raise ValueError("Subscription model discovery failed") from None
     if not models or expiry <= datetime.now(timezone.utc):
         raise ValueError("Subscription model discovery failed")
-    return VerifiedModels(identity, ProviderModels(
-        models=models, needs_context_size=any(not model.context_limit for model in models),
-    ))
+    return VerifiedModels(
+        identity,
+        ProviderModels(
+            models=models,
+            needs_context_size=any(not model.context_limit for model in models),
+        ),
+    )

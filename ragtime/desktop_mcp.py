@@ -97,8 +97,7 @@ def _transport(config: McpConnectionConfig) -> McpTransport:
         headers = dict(config.auth.headers)
     if config.transport == "stdio" and config.auth.mode != "none":
         raise ValueError("MCP authentication requires HTTP")
-    return McpTransport(config.transport, config.url, config.command, list(config.args),
-                        config.cwd, dict(config.env), headers)
+    return McpTransport(config.transport, config.url, config.command, list(config.args), config.cwd, dict(config.env), headers)
 
 
 def _tools(values: list[McpTool]) -> list[McpTool]:
@@ -154,10 +153,17 @@ class McpConnections:
     def _public(self, server_id: str, row: dict) -> PublicMcpServer:
         config = McpConnectionConfig.model_validate(row["config"])
         return PublicMcpServer(
-            id=server_id, name=config.name, transport=config.transport, url=config.url,
-            command=config.command, args=config.args, cwd=config.cwd, auth_mode=config.auth.mode,
+            id=server_id,
+            name=config.name,
+            transport=config.transport,
+            url=config.url,
+            command=config.command,
+            args=config.args,
+            cwd=config.cwd,
+            auth_mode=config.auth.mode,
             has_secrets=bool(config.env or config.auth.token or config.auth.headers or row["oauth"]),
-            status="ready", tools=_tools(row["tools"]),
+            status="ready",
+            tools=_tools(row["tools"]),
         )
 
     def list(self) -> list[PublicMcpServer]:
@@ -165,9 +171,17 @@ class McpConnections:
             self._require_open()
             return [self._public(key, row) for key, row in self._items.items()]
 
-    def save(self, config: McpConnectionConfig, tools: list[McpTool], *, oauth: dict,
-             server_id: str | None, expected_revision: int, expected_oauth_version: int | None = None,
-             preserve_oauth: bool = False) -> PublicMcpServer:
+    def save(
+        self,
+        config: McpConnectionConfig,
+        tools: list[McpTool],
+        *,
+        oauth: dict,
+        server_id: str | None,
+        expected_revision: int,
+        expected_oauth_version: int | None = None,
+        preserve_oauth: bool = False,
+    ) -> PublicMcpServer:
         _transport(config)
         validated_tools = _tools(tools)
         _bounded(oauth)
@@ -185,8 +199,7 @@ class McpConnections:
                 effective_oauth = deepcopy(oauth)
             server_id = server_id or uuid.uuid4().hex
             updated = deepcopy(self._items)
-            updated[server_id] = {"config": config.model_dump(), "tools": [t.model_dump() for t in validated_tools],
-                                  "oauth": effective_oauth}
+            updated[server_id] = {"config": config.model_dump(), "tools": [t.model_dump() for t in validated_tools], "oauth": effective_oauth}
             self._store.save(updated)
             self._items = updated
             if not preserve_oauth or server_id not in self._oauth_versions:
@@ -208,8 +221,7 @@ class McpConnections:
             self.revision += 1
 
     def choices(self) -> dict[str, str]:
-        return {f"mcp:{server.id}:{tool.name}": f"{server.name}: {tool.name}"
-                for server in self.list() for tool in server.tools}
+        return {f"mcp:{server.id}:{tool.name}": f"{server.name}: {tool.name}" for server in self.list() for tool in server.tools}
 
     def _find_tool(self, item: str) -> tuple[str, McpTool]:
         for server in self.list():
@@ -235,8 +247,7 @@ class McpConnections:
                     seen = set()
                     while True:
                         page = await session.list_tools(cursor=cursor)
-                        result.extend(McpTool(name=t.name, description=t.description or "", input_schema=t.inputSchema)
-                                      for t in page.tools)
+                        result.extend(McpTool(name=t.name, description=t.description or "", input_schema=t.inputSchema) for t in page.tools)
                         _tools(result)
                         cursor = page.nextCursor
                         if not cursor:
@@ -277,8 +288,7 @@ class McpConnections:
         async with self.oauth_lock(server_id):
             return await self._call(server_id, tool, arguments, admitted=admitted, oauth_locked=True)
 
-    async def _call(self, server_id: str, tool: McpTool, arguments: dict, *, admitted: Callable[[], bool],
-                    oauth_locked: bool = False) -> dict:
+    async def _call(self, server_id: str, tool: McpTool, arguments: dict, *, admitted: Callable[[], bool], oauth_locked: bool = False) -> dict:
         config, oauth, revision, oauth_version = self.saved_with_oauth_version(server_id)
         if config.auth.mode == "oauth" and not oauth_locked:
             raise ValueError("MCP access changed")

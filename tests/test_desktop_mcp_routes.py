@@ -4,7 +4,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from ragtime.desktop_mcp import McpConnectionConfig, McpTool
+from ragtime.desktop_mcp import McpConnectionConfig, McpConnections, McpTool
 from ragtime.desktop_mcp_routes import McpOperations, router
 
 
@@ -55,10 +55,15 @@ class Connections:
 
 
 def config(**changes):
-    return McpConnectionConfig.model_validate({
-        "name": "Example", "transport": "streamable_http",
-        "url": "https://example.com/mcp", "auth": {"mode": "none"}, **changes,
-    })
+    return McpConnectionConfig.model_validate(
+        {
+            "name": "Example",
+            "transport": "streamable_http",
+            "url": "https://example.com/mcp",
+            "auth": {"mode": "none"},
+            **changes,
+        }
+    )
 
 
 @pytest.mark.parametrize("probe_rotates", [False, True])
@@ -75,13 +80,13 @@ def test_inherited_oauth_receipt_preserves_or_rejects_rotation(tmp_path, monkeyp
             pass
 
     async def run():
-        from ragtime.desktop_mcp import McpConnections
-
         connections = McpConnections(tmp_path)
         saved = config(auth={"mode": "oauth"})
         server = connections.save(saved, [], oauth={"token": "old"}, server_id=None, expected_revision=0)
+
         async def probe(config, *, auth):
             return []
+
         monkeypatch.setattr(connections, "probe", probe)
         operations = McpOperations(connections)
         receipt = operations.begin(config(name="Renamed", auth={"mode": "oauth"}), server.id)["id"]
@@ -119,6 +124,7 @@ def test_receipt_is_single_use_and_revision_bound():
         with pytest.raises(ValueError):
             operations.save(result["id"], None)
         await operations.close()
+
     asyncio.run(run())
 
 
@@ -207,6 +213,7 @@ def test_cancellation_and_expiry_stop_inflight_tasks(monkeypatch):
             operations.status(second)
         await operations.close()
         assert not operations._tasks
+
     asyncio.run(run())
 
 
@@ -225,6 +232,7 @@ def test_refresh_publishes_and_wrong_edit_id_cannot_consume_receipt():
         assert operations.status(result["id"])["status"] == "ready"
         assert connections.revision == 1
         await operations.close()
+
     asyncio.run(run())
 
 
@@ -242,6 +250,7 @@ def test_error_and_catalog_never_return_credentials():
         assert status["status"] == "failed"
         assert "secret-password" not in str(status)
         await operations.close()
+
     asyncio.run(run())
 
 
@@ -260,6 +269,7 @@ def test_changed_endpoint_never_inherits_credentials():
         await asyncio.sleep(0)
         assert connections.seen.auth.token is None
         await operations.close()
+
     asyncio.run(run())
 
 
@@ -314,6 +324,7 @@ def test_tested_draft_is_copied_and_expired_receipt_cannot_save(monkeypatch):
         with pytest.raises(ValueError):
             operations.save(result["id"], None)
         await operations.close()
+
     asyncio.run(run())
 
 
@@ -332,6 +343,7 @@ def test_unchanged_identity_preserves_omitted_credentials():
         await asyncio.sleep(0)
         assert connections.seen.auth.token == "saved-token"
         await operations.close()
+
     asyncio.run(run())
 
 
@@ -386,10 +398,8 @@ def test_reauthorization_rejects_nonmatching_or_non_oauth_edits():
         for body in (
             {"config": saved.model_dump(), "reauthorize": True},
             {"config": config(auth={"mode": "none"}).model_dump(), "server_id": "one", "reauthorize": True},
-            {"config": config(url="https://other.example/mcp", auth={"mode": "oauth"}).model_dump(),
-             "server_id": "one", "reauthorize": True},
-            {"config": config(name="Changed", auth={"mode": "oauth"}).model_dump(),
-             "server_id": "one", "reauthorize": True},
+            {"config": config(url="https://other.example/mcp", auth={"mode": "oauth"}).model_dump(), "server_id": "one", "reauthorize": True},
+            {"config": config(name="Changed", auth={"mode": "oauth"}).model_dump(), "server_id": "one", "reauthorize": True},
             {"config": saved.model_dump(), "server_id": "one", "reauthorize": "true"},
         ):
             response = client.post("/desktop/mcp/servers/test", json=body)

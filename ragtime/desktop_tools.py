@@ -66,7 +66,17 @@ def _git_label(row: dict[str, Any]) -> str:
 
 
 class DesktopTools:
-    def __init__(self, owner: str, folders: DesktopFolders, connections: Connections, profile_root: Path | None = None, *, git_sources: Any = None, tool_configs_loader: Callable[[], Awaitable[list[Any]]] | None = None, tool_groups_loader: Callable[[], Awaitable[list[Any]]] | None = None) -> None:
+    def __init__(
+        self,
+        owner: str,
+        folders: DesktopFolders,
+        connections: Connections,
+        profile_root: Path | None = None,
+        *,
+        git_sources: Any = None,
+        tool_configs_loader: Callable[[], Awaitable[list[Any]]] | None = None,
+        tool_groups_loader: Callable[[], Awaitable[list[Any]]] | None = None,
+    ) -> None:
         self.owner = owner
         self.folders = folders
         self.git_sources = git_sources
@@ -94,24 +104,29 @@ class DesktopTools:
     @staticmethod
     async def _load_tool_configs() -> list[Any]:
         from ragtime.core.database import _manager
+
         if not _manager.is_connected():
             return []
         from ragtime.indexer.repository import repository
+
         return await repository.list_tool_configs(enabled_only=True)
 
     @staticmethod
     async def _load_tool_groups() -> list[Any]:
         from ragtime.core.database import _manager
+
         if not _manager.is_connected():
             return []
         from ragtime.indexer.repository import repository
+
         return await repository.list_tool_groups()
 
     async def _enabled_configs(self) -> list[Any]:
         revision = self._tool_config_revision
         configs = await self._tool_configs_loader()
-        enabled = [cfg for cfg in configs if cfg.id and getattr(cfg, "enabled", True)
-                   and getattr(cfg.tool_type, "value", cfg.tool_type) in DESKTOP_ALLOWED_TOOL_TYPES]
+        enabled = [
+            cfg for cfg in configs if cfg.id and getattr(cfg, "enabled", True) and getattr(cfg.tool_type, "value", cfg.tool_type) in DESKTOP_ALLOWED_TOOL_TYPES
+        ]
         if self._configs_need_pruning and revision == self._tool_config_revision:
             available = {f"toolconfig:{cfg.id}" for cfg in enabled}
             writable = {f"toolconfig:{cfg.id}" for cfg in enabled if bool(cfg.allow_write)}
@@ -213,7 +228,12 @@ class DesktopTools:
             self._mcp_snapshot = snapshot
 
     def can_dispatch(self, conversation_id: str, stamp: object) -> bool:
-        return not self._mutating and self.can_open(conversation_id) and isinstance(stamp, str) and secrets.compare_digest(stamp, self.queue_stamp(conversation_id))
+        return (
+            not self._mutating
+            and self.can_open(conversation_id)
+            and isinstance(stamp, str)
+            and secrets.compare_digest(stamp, self.queue_stamp(conversation_id))
+        )
 
     def clear(self) -> None:
         self._revision += 1
@@ -241,11 +261,7 @@ class DesktopTools:
     def sources(self) -> dict[str, str]:
         if not self.mcp:
             return {}
-        return {
-            f"mcp:{server.id}:{tool.name}": server.name
-            for server in self.mcp.list()
-            for tool in server.tools
-        }
+        return {f"mcp:{server.id}:{tool.name}": server.name for server in self.mcp.list() for tool in server.tools}
 
     async def select(self, conversation_id: str, ids: list[str], *, write_ids: list[str] | None = None, mcp_revision: int | None = None) -> None:
         stamp = self.queue_stamp(conversation_id)
@@ -364,18 +380,37 @@ class DesktopTools:
         local_selected = any(not item.startswith("company:") for item in selected)
         catalog: list[dict[str, Any]] = []
 
-        def add(item: str, name: str, tool_type: str, group_id: str | None, group_name: str | None, description: str | None = None, allow_write: bool = False) -> None:
+        def add(
+            item: str, name: str, tool_type: str, group_id: str | None, group_name: str | None, description: str | None = None, allow_write: bool = False
+        ) -> None:
             if item not in options:
                 return
             company = item.startswith("company:")
             unavailable = (not company and (scope == "company" or company_selected)) or (company and (scope == "pdm" or local_selected))
-            catalog.append({"id": item, "name": name, "tool_type": tool_type, "description": description,
-                            "group_id": group_id, "group_name": group_name, "allow_write": allow_write,
-                            "available": not unavailable, "disabled_reason": "Use a separate chat" if unavailable else None})
+            catalog.append(
+                {
+                    "id": item,
+                    "name": name,
+                    "tool_type": tool_type,
+                    "description": description,
+                    "group_id": group_id,
+                    "group_name": group_name,
+                    "allow_write": allow_write,
+                    "available": not unavailable,
+                    "disabled_reason": "Use a separate chat" if unavailable else None,
+                }
+            )
 
         for cfg in configs:
-            add(f"toolconfig:{cfg.id}", cfg.name, getattr(cfg.tool_type, "value", cfg.tool_type),
-                cfg.group_id, cfg.group_name, cfg.description, bool(cfg.allow_write))
+            add(
+                f"toolconfig:{cfg.id}",
+                cfg.name,
+                getattr(cfg.tool_type, "value", cfg.tool_type),
+                cfg.group_id,
+                cfg.group_name,
+                cfg.description,
+                bool(cfg.allow_write),
+            )
         for folder in folders:
             add(f"folder:{folder['id']}", f"Folder: {folder['label']}", "local_folder", "desktop:folders", "Local Folders")
         for repo in git_rows:
@@ -404,10 +439,16 @@ class DesktopTools:
                 ordered_groups.append({"id": group_id, "name": entry["group_name"]})
                 seen.add(group_id)
         writable_options = {entry["id"] for entry in catalog if entry["allow_write"]}
-        return {"options": options, "selected": sorted(selected.intersection(options)),
-                "write_ids": sorted(writes.intersection(selected, options, writable_options)),
-                "sources": sources, "mcp_revision": snapshot[1] if snapshot else None,
-                "scope": scope, "catalog": catalog, "groups": ordered_groups}
+        return {
+            "options": options,
+            "selected": sorted(selected.intersection(options)),
+            "write_ids": sorted(writes.intersection(selected, options, writable_options)),
+            "sources": sources,
+            "mcp_revision": snapshot[1] if snapshot else None,
+            "scope": scope,
+            "catalog": catalog,
+            "groups": ordered_groups,
+        }
 
     def _tool(self, conversation_id: str, item: str, label: str) -> StructuredTool:
         family, identifier = item.split(":", 1)
@@ -461,9 +502,9 @@ class DesktopTools:
                     result = await self.company.read(identifier, arguments)
                 elif family == "mcp":
                     result = await self.mcp.call(
-                        item, arguments,
-                        admitted=lambda: self.can_dispatch(conversation_id, grant)
-                        and item in self._selected.get(conversation_id, ()),
+                        item,
+                        arguments,
+                        admitted=lambda: self.can_dispatch(conversation_id, grant) and item in self._selected.get(conversation_id, ()),
                     )
                 elif family in {"cad", "pdm"}:
                     operation = kwargs.get("operation", "")

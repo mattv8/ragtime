@@ -8,11 +8,7 @@ import pytest
 from ragtime import desktop_data
 from ragtime.indexer.models import AppSettings
 
-LOCAL_FIELDS = tuple(
-    f"llm_{name}_{part}"
-    for name in ("llama_cpp", "lmstudio", "omlx")
-    for part in ("protocol", "host", "port", "base_url")
-)
+LOCAL_FIELDS = tuple(f"llm_{name}_{part}" for name in ("llama_cpp", "lmstudio", "omlx") for part in ("protocol", "host", "port", "base_url"))
 SOURCE_KEY = "source-key-" * 4
 DESTINATION_KEY = "destination-key-" * 3
 
@@ -114,8 +110,7 @@ def test_single_model_openai_alias_still_reconciles(tmp_path, monkeypatch, versi
     monkeypatch.setattr(desktop_data, "history_import", history_import)
     service = desktop_data.BackupService(tmp_path, tmp_path, DESTINATION_KEY)
     assert service._restore_portable_data("", tmp_path, SOURCE_KEY, None) == 2
-    assert any("UPDATE conversations" in str(query) and values == ("openai::example", "openai_compatible::example")
-               for query, values in statements)
+    assert any("UPDATE conversations" in str(query) and values == ("openai::example", "openai_compatible::example") for query, values in statements)
 
 
 @pytest.mark.parametrize("provider", ["llama_cpp", "lmstudio", "omlx"])
@@ -124,15 +119,18 @@ def test_selected_default_placeholder_is_not_a_valid_endpoint(tmp_path, monkeypa
         restore(tmp_path, monkeypatch, portable_settings(provider))
 
 
-@pytest.mark.parametrize("field,value", [
-    ("default_chat_model", "openai::other"),
-    ("allowed_chat_models", ["openai::example", "openai::example"]),
-    ("allowed_chat_models", ["openai::example", "codex::model"]),
-    ("allowed_chat_models", ["openai::example", "openai:: bad"]),
-    ("llm_lmstudio_host", "other"),
-    ("llm_omlx_base_url", "http://evil.example:8000"),
-    ("github_copilot_token", "synthetic-secret"),
-])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("default_chat_model", "openai::other"),
+        ("allowed_chat_models", ["openai::example", "openai::example"]),
+        ("allowed_chat_models", ["openai::example", "codex::model"]),
+        ("allowed_chat_models", ["openai::example", "openai:: bad"]),
+        ("llm_lmstudio_host", "other"),
+        ("llm_omlx_base_url", "http://evil.example:8000"),
+        ("github_copilot_token", "synthetic-secret"),
+    ],
+)
 def test_tampered_metadata_is_rejected(tmp_path, monkeypatch, field, value):
     settings = portable_settings()
     settings[field] = value

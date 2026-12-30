@@ -18,10 +18,7 @@ from pydantic import BaseModel, ConfigDict
 from ragtime.desktop_folder_grants import FolderGrants, GrantError, GrantNetworkDriveError
 from ragtime.desktop_indexer_utils import normalize_glob_patterns
 
-NETWORK_DRIVE_DETAIL = (
-    "Network drives cannot be pinned safely on Windows. Copy the files you need to a local folder, "
-    "or index a Git repository."
-)
+NETWORK_DRIVE_DETAIL = "Network drives cannot be pinned safely on Windows. Copy the files you need to a local folder, or index a Git repository."
 _STALE_DETAIL = "Review is out of date. Re-analyze before indexing."
 _UNREADABLE_DETAIL = "This folder cannot be accessed. Choose an ordinary local folder outside application data."
 _BUSY_DETAIL = "Too many folder checks are waiting on slow storage. Try again in a moment."
@@ -43,9 +40,7 @@ class OverLimitError(ValueError):
     pass
 
 
-async def run_analysis_thread(
-    fn: Callable[[], dict[str, Any]], *, timeout: float = 30.0
-) -> dict[str, Any]:
+async def run_analysis_thread(fn: Callable[[], dict[str, Any]], *, timeout: float = 30.0) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     future: asyncio.Future[dict[str, Any]] = loop.create_future()
 
@@ -140,20 +135,29 @@ class FolderDraftManager:
         return {"draft_id": draft_id, "label": root.name}
 
     async def analyze_draft(
-        self, draft_id: str, *, search_mode: Literal["hybrid", "text"] = "hybrid",
-        include_code: bool = False, file_patterns: Sequence[str] = (),
+        self,
+        draft_id: str,
+        *,
+        search_mode: Literal["hybrid", "text"] = "hybrid",
+        include_code: bool = False,
+        file_patterns: Sequence[str] = (),
         exclude_patterns: Sequence[str] = (),
     ) -> dict[str, Any]:
         async with self._locks.setdefault(draft_id, asyncio.Lock()):
             draft = self._get(draft_id)
             options: _Options = (
-                search_mode, include_code, normalize_glob_patterns(file_patterns),
+                search_mode,
+                include_code,
+                normalize_glob_patterns(file_patterns),
                 normalize_glob_patterns(exclude_patterns),
             )
             result = await run_analysis_thread(
                 lambda: self._grants.analyze_pinned(
-                    draft.root, draft.identity, include_code=include_code,
-                    file_patterns=options[2], exclude_patterns=options[3],
+                    draft.root,
+                    draft.identity,
+                    include_code=include_code,
+                    file_patterns=options[2],
+                    exclude_patterns=options[3],
                 ),
                 timeout=self._analysis_timeout,
             )
@@ -165,20 +169,31 @@ class FolderDraftManager:
             return {**result, "review_token": draft.review_token}
 
     async def analyze_grant(
-        self, grant_id: str, *, include_code: bool | None = None,
-        file_patterns: Sequence[str] | None = None, exclude_patterns: Sequence[str] | None = None,
+        self,
+        grant_id: str,
+        *,
+        include_code: bool | None = None,
+        file_patterns: Sequence[str] | None = None,
+        exclude_patterns: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         return await run_analysis_thread(
             lambda: self._grants.analyze_grant(
-                grant_id, include_code=include_code, file_patterns=file_patterns,
+                grant_id,
+                include_code=include_code,
+                file_patterns=file_patterns,
                 exclude_patterns=exclude_patterns,
             ),
             timeout=self._analysis_timeout,
         )
 
     async def start_draft(
-        self, draft_id: str, review_token: str, *, search_mode: Literal["hybrid", "text"] = "hybrid",
-        include_code: bool = False, file_patterns: Sequence[str] = (),
+        self,
+        draft_id: str,
+        review_token: str,
+        *,
+        search_mode: Literal["hybrid", "text"] = "hybrid",
+        include_code: bool = False,
+        file_patterns: Sequence[str] = (),
         exclude_patterns: Sequence[str] = (),
     ) -> dict[str, str]:
         async with self._locks.setdefault(draft_id, asyncio.Lock()):
@@ -189,12 +204,16 @@ class FolderDraftManager:
                 return {"id": started[1]}
             draft = self._get(draft_id)
             options: _Options = (
-                search_mode, include_code, normalize_glob_patterns(file_patterns),
+                search_mode,
+                include_code,
+                normalize_glob_patterns(file_patterns),
                 normalize_glob_patterns(exclude_patterns),
             )
-            if (draft.review_token is None
-                    or not secrets.compare_digest(draft.review_token.encode(), review_token.encode())
-                    or draft.reviewed_options != options):
+            if (
+                draft.review_token is None
+                or not secrets.compare_digest(draft.review_token.encode(), review_token.encode())
+                or draft.reviewed_options != options
+            ):
                 raise StaleReviewError(_STALE_DETAIL)
             if draft.over_limit:
                 raise OverLimitError("Folder exceeds the 8,192-chunk limit.")

@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -5,20 +6,24 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from ragtime import desktop_claude_executable, desktop_provider_catalog
+from ragtime import desktop_subscription_models as discovery
+from ragtime.core import claude_code
+from ragtime.indexer import routes
+
 
 @pytest.mark.asyncio
 async def test_copilot_uses_snapshot_token_and_returns_bound_identity(monkeypatch):
-    from ragtime import desktop_subscription_models as discovery
-
-    fetch = AsyncMock(return_value=SimpleNamespace(
-        success=True, models=[SimpleNamespace(id="model", name="Model", context_limit=1024, max_output_tokens=100)]
-    ))
+    fetch = AsyncMock(return_value=SimpleNamespace(success=True, models=[SimpleNamespace(id="model", name="Model", context_limit=1024, max_output_tokens=100)]))
     monkeypatch.setattr(discovery, "_copilot_fetch", fetch)
     monkeypatch.setattr(discovery, "connection_identity", lambda provider, endpoint, credential: "bound:" + credential)
-    result = await discovery.discover("github_copilot", {
-        "github_copilot_access_token": "secret",
-        "github_copilot_token_expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
-    })
+    result = await discovery.discover(
+        "github_copilot",
+        {
+            "github_copilot_access_token": "secret",
+            "github_copilot_token_expires_at": datetime.now(timezone.utc) + timedelta(hours=1),
+        },
+    )
     assert result.identity == "bound:secret"
     assert result.models.models[0].context_limit == 1024
     fetch.assert_awaited_once_with("secret", discovery.COPILOT_DEFAULT_BASE_URL)
@@ -34,16 +39,17 @@ def settings(provider):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["github_copilot", "openai_codex"])
-@pytest.mark.parametrize("change", [
-    {"token_expires_at": "2000-01-01T00:00:00Z"},
-    {"token_expires_at": "invalid"},
-    {"token_expires_at": "2099-01-01T00:00:00"},
-    {"access_token": ""},
-    {"base_url": "https://evil.example"},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"token_expires_at": "2000-01-01T00:00:00Z"},
+        {"token_expires_at": "invalid"},
+        {"token_expires_at": "2099-01-01T00:00:00"},
+        {"access_token": ""},
+        {"base_url": "https://evil.example"},
+    ],
+)
 async def test_invalid_connection_never_fetches(monkeypatch, provider, change):
-    from ragtime import desktop_subscription_models as discovery
-
     snapshot = settings(provider)
     snapshot.update({f"{provider}_{key}": value for key, value in change.items()})
     fetch = AsyncMock(side_effect=AssertionError("unexpected fetch"))
@@ -56,9 +62,8 @@ async def test_invalid_connection_never_fetches(monkeypatch, provider, change):
 
 @pytest.mark.asyncio
 async def test_codex_live_fetch_and_account_bound_identity(monkeypatch):
-    from ragtime import desktop_subscription_models as discovery
-
     requests = []
+
     def respond(request):
         requests.append(request)
         return httpx.Response(200, json={"models": [{"slug": "codex", "context_window": 1234}]})
@@ -75,8 +80,6 @@ async def test_codex_live_fetch_and_account_bound_identity(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_rejects_enterprise_and_missing_codex_account(monkeypatch):
-    from ragtime import desktop_subscription_models as discovery
-
     copilot = settings("github_copilot") | {"github_copilot_enterprise_url": "https://github.example"}
     codex = settings("openai_codex") | {"openai_codex_account_id": ""}
     for provider, snapshot in [("github_copilot", copilot), ("openai_codex", codex)]:
@@ -86,19 +89,12 @@ async def test_rejects_enterprise_and_missing_codex_account(monkeypatch):
 
 @pytest.fixture
 def claude_profile(tmp_path, monkeypatch):
-    import json
-
-    from ragtime import desktop_claude_executable, desktop_provider_catalog
-    from ragtime.core import claude_code
-
     executable = tmp_path / "approved"
     executable.write_text("fixture")
     executable.chmod(0o700)
     desktop_claude_executable.approve(tmp_path, str(executable))
     desktop_claude_executable.register_desktop_resolution(tmp_path)
     launch = SimpleNamespace(profile_root=tmp_path, encryption_key="profile-key")
-    from ragtime import desktop_subscription_models as discovery
-
     monkeypatch.setattr(discovery, "desktop_launch", lambda: launch, raising=False)
     monkeypatch.setattr(desktop_provider_catalog, "desktop_launch", lambda: launch)
     credential = tmp_path / desktop_claude_executable.CLAUDE_CONFIG_DIR_NAME / ".credentials.json"
@@ -109,8 +105,6 @@ def claude_profile(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_claude_profile_token_is_bound_to_approved_executable(claude_profile, monkeypatch):
-    from ragtime import desktop_subscription_models as discovery
-
     fetch = AsyncMock(return_value=[discovery.ProviderModel(id="claude-model", name="claude-model", context_limit=1024)])
     monkeypatch.setattr(discovery, "_claude_fetch", fetch, raising=False)
     result = await discovery.discover("claude_code", {})
@@ -124,9 +118,6 @@ async def test_claude_profile_token_is_bound_to_approved_executable(claude_profi
 
 @pytest.mark.asyncio
 async def test_claude_requires_launch_binding_and_file_without_ambient_fallback(claude_profile, monkeypatch):
-    from ragtime import desktop_subscription_models as discovery
-    from ragtime.core import claude_code
-
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-secret")
     monkeypatch.setattr(claude_code.shutil, "which", lambda *_: pytest.fail("PATH accessed"))
     monkeypatch.setattr(claude_code.asyncio, "create_subprocess_exec", AsyncMock(side_effect=AssertionError("spawn")))
@@ -143,8 +134,6 @@ async def test_claude_requires_launch_binding_and_file_without_ambient_fallback(
 
 @pytest.mark.asyncio
 async def test_claude_rejects_binding_of_another_profile(claude_profile, tmp_path, monkeypatch):
-    from ragtime import desktop_subscription_models as discovery
-
     monkeypatch.setattr(discovery, "desktop_launch", lambda: SimpleNamespace(profile_root=tmp_path / "other"))
     with pytest.raises(ValueError, match="binding"):
         await discovery.discover("claude_code", {})
@@ -152,10 +141,8 @@ async def test_claude_rejects_binding_of_another_profile(claude_profile, tmp_pat
 
 @pytest.mark.asyncio
 async def test_claude_fixed_http_and_no_untrusted_title(claude_profile, monkeypatch):
-    from ragtime import desktop_subscription_models as discovery
-    from ragtime.indexer import routes
-
     requests = []
+
     def respond(request):
         requests.append(request)
         return httpx.Response(200, json={"data": [{"id": "claude-model", "display_name": "STUB-token private title"}]})
@@ -174,8 +161,6 @@ async def test_claude_fixed_http_and_no_untrusted_title(claude_profile, monkeypa
 
 @pytest.mark.asyncio
 async def test_claude_rotated_credential_invalidates_inflight_discovery(claude_profile, monkeypatch):
-    from ragtime import desktop_subscription_models as discovery
-
     async def fetch(token):
         claude_profile[1].write_text('{"claudeAiOauth":{"accessToken":"replacement","expiresAt":4102444800000}}')
         return [discovery.ProviderModel(id="claude-model", name="claude-model")]
@@ -196,11 +181,6 @@ async def test_claude_rotated_credential_invalidates_inflight_discovery(claude_p
     ids=["missing-expiry", "malformed-expiry", "sixty-seconds"],
 )
 async def test_claude_discovery_rejects_unknown_malformed_or_skew_boundary_expiry(claude_profile, monkeypatch, oauth):
-    import json
-
-    from ragtime import desktop_subscription_models as discovery
-    from ragtime.core import claude_code
-
     monkeypatch.setattr(claude_code, "time", SimpleNamespace(time=lambda: 1_700_000_000.0))
     claude_profile[1].write_text(json.dumps({"claudeAiOauth": oauth}))
     fetch = AsyncMock(side_effect=AssertionError("unexpected network"))
@@ -212,11 +192,6 @@ async def test_claude_discovery_rejects_unknown_malformed_or_skew_boundary_expir
 
 @pytest.mark.asyncio
 async def test_claude_discovery_accepts_expiry_just_past_the_skew_window(claude_profile, monkeypatch):
-    import json
-
-    from ragtime import desktop_subscription_models as discovery
-    from ragtime.core import claude_code
-
     monkeypatch.setattr(claude_code, "time", SimpleNamespace(time=lambda: 1_700_000_000.0))
     claude_profile[1].write_text(json.dumps({"claudeAiOauth": {"accessToken": "STUB-token", "expiresAt": 1_700_000_061_000}}))
     fetch = AsyncMock(return_value=[discovery.ProviderModel(id="claude-model", name="claude-model")])
@@ -228,9 +203,6 @@ async def test_claude_discovery_accepts_expiry_just_past_the_skew_window(claude_
 
 @pytest.mark.asyncio
 async def test_identity_uses_captured_snapshot_and_changes_with_account(monkeypatch):
-    from ragtime import desktop_provider_catalog
-    from ragtime import desktop_subscription_models as discovery
-
     monkeypatch.setattr(desktop_provider_catalog, "desktop_launch", lambda: SimpleNamespace(encryption_key="profile-key"))
     snapshot = settings("openai_codex")
 
@@ -251,8 +223,6 @@ async def test_identity_uses_captured_snapshot_and_changes_with_account(monkeypa
 
 @pytest.mark.asyncio
 async def test_provider_failure_does_not_expose_secrets(monkeypatch):
-    from ragtime import desktop_subscription_models as discovery
-
     monkeypatch.setattr(discovery, "connection_identity", lambda *args: "identity")
     monkeypatch.setattr(discovery, "_copilot_fetch", AsyncMock(side_effect=RuntimeError("secret")))
     with pytest.raises(ValueError, match="discovery failed") as exc:
@@ -261,15 +231,17 @@ async def test_provider_failure_does_not_expose_secrets(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("response", [
-    httpx.Response(302, headers={"location": "https://evil.example"}),
-    httpx.Response(200, json={"models": []}),
-    httpx.Response(200, json={"other": []}),
-])
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(302, headers={"location": "https://evil.example"}),
+        httpx.Response(200, json={"models": []}),
+        httpx.Response(200, json={"other": []}),
+    ],
+)
 async def test_codex_rejects_redirect_or_missing_live_models(monkeypatch, response):
-    from ragtime import desktop_subscription_models as discovery
-
     requests = []
+
     def respond(request):
         requests.append(request)
         return response
@@ -287,8 +259,6 @@ _ACCOUNT_B_CREDENTIAL = '{"claudeAiOauth":{"accessToken":"replacement","expiresA
 
 @pytest.mark.asyncio
 async def test_claude_fetch_failure_after_rotation_reports_identity_change(claude_profile, monkeypatch):
-    from ragtime import desktop_subscription_models as discovery
-
     tokens = []
 
     async def failing_fetch(token):
@@ -314,8 +284,6 @@ async def test_claude_fetch_failure_after_rotation_reports_identity_change(claud
     ids=["deleted", "expired", "malformed-expiry"],
 )
 async def test_claude_successful_fetch_with_unusable_rotation_reports_identity_change(claude_profile, monkeypatch, replacement):
-    from ragtime import desktop_subscription_models as discovery
-
     async def fetch(token):
         if replacement is None:
             claude_profile[1].unlink()
@@ -331,11 +299,13 @@ async def test_claude_successful_fetch_with_unusable_rotation_reports_identity_c
 
 @pytest.mark.asyncio
 async def test_claude_fetch_failure_with_unchanged_credential_stays_generic(claude_profile, monkeypatch):
-    from ragtime import desktop_subscription_models as discovery
-
-    fetch = AsyncMock(side_effect=httpx.HTTPStatusError(
-        "rejected", request=httpx.Request("GET", discovery.CLAUDE_MODELS_ENDPOINT), response=httpx.Response(500),
-    ))
+    fetch = AsyncMock(
+        side_effect=httpx.HTTPStatusError(
+            "rejected",
+            request=httpx.Request("GET", discovery.CLAUDE_MODELS_ENDPOINT),
+            response=httpx.Response(500),
+        )
+    )
     monkeypatch.setattr(discovery, "_claude_fetch", fetch)
     with pytest.raises(ValueError, match="discovery failed") as exc:
         await discovery.discover("claude_code", {})

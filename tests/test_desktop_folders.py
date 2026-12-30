@@ -54,8 +54,7 @@ class FolderStatsTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.folders.close)
         self.store = cast(Any, self.folders.store)
         self.grant_id = self.folders.grants.grant(self.notes)
-        self.stats = {"file_count": 1, "chunk_count": 2, "size_bytes": 25, "last_indexed_at": "today",
-                      "embedded_count": 2, "fingerprint": "pack"}
+        self.stats = {"file_count": 1, "chunk_count": 2, "size_bytes": 25, "last_indexed_at": "today", "embedded_count": 2, "fingerprint": "pack"}
 
     async def test_cache_fetches_only_missing_keys_and_ignores_invalid_rows(self) -> None:
         self.store.stats.return_value = {self.grant_id: self.stats, "bad": {"file_count": MagicMock()}}
@@ -75,8 +74,7 @@ class FolderStatsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["exclude_patterns"], [])
         with patch.object(self.folders, "_pack_identity", new_callable=AsyncMock, return_value="pack") as pack:
             row = (await self.folders.list_with_identity())[0]
-            self.assertEqual((row["file_count"], row["chunk_count"], row["size_bytes"], row["last_indexed_at"]),
-                             (1, 2, 25, "today"))
+            self.assertEqual((row["file_count"], row["chunk_count"], row["size_bytes"], row["last_indexed_at"]), (1, 2, 25, "today"))
             self.assertTrue(row["semantic_available"])
             pack.assert_awaited_once()
         self.folders._statuses[self.grant_id] = {"state": "ready", "semantic_available": False}
@@ -104,8 +102,7 @@ class FolderStatsTests(unittest.IsolatedAsyncioTestCase):
         app.include_router(router)
         with patch.object(self.folders, "_index", new_callable=AsyncMock):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-                response = await client.post(f"/desktop/folders/{self.grant_id}/scan",
-                                             json={"file_patterns": ["*.txt"], "exclude_patterns": ["sub/**"]})
+                response = await client.post(f"/desktop/folders/{self.grant_id}/scan", json={"file_patterns": ["*.txt"], "exclude_patterns": ["sub/**"]})
             self.assertEqual(response.status_code, 200)
             options = self.folders.grants.full_options(self.grant_id)
             self.assertEqual(options["file_patterns"], ["*.txt"])
@@ -956,8 +953,7 @@ class FolderSourceSeamTests(unittest.IsolatedAsyncioTestCase):
         self.store = cast(Any, self.folders.store)
         self.store.stats.return_value = {}
         self.grant_id = self.folders.grants.grant(self.notes)
-        self.stats = {"file_count": 1, "chunk_count": 1, "size_bytes": 10, "last_indexed_at": None,
-                      "embedded_count": 0, "fingerprint": ""}
+        self.stats = {"file_count": 1, "chunk_count": 1, "size_bytes": 10, "last_indexed_at": None, "embedded_count": 0, "fingerprint": ""}
 
     def _client(self) -> httpx.AsyncClient:
         from ragtime.desktop_folders import router
@@ -1022,7 +1018,12 @@ class FolderSourceSeamTests(unittest.IsolatedAsyncioTestCase):
             return f"text of {path}"
 
         result = await self.folders.index_external_source(
-            "git:src", mode="text", files={"a.md": "sig-a"}, read_file=read, is_cancelled=lambda: False, before_commit=commit,
+            "git:src",
+            mode="text",
+            files={"a.md": "sig-a"},
+            read_file=read,
+            is_cancelled=lambda: False,
+            before_commit=commit,
         )
         self.assertEqual(result, {"semantic_available": False, "processed": 1, "skipped": 0})
         args = self.store.publish.call_args
@@ -1034,7 +1035,12 @@ class FolderSourceSeamTests(unittest.IsolatedAsyncioTestCase):
         self.store.inventory.return_value = FolderInventory("", {})
         commit = MagicMock()
         await self.folders.index_external_source(
-            "git:src", mode="text", files={}, read_file=AsyncMock(), is_cancelled=lambda: False, before_commit=commit,
+            "git:src",
+            mode="text",
+            files={},
+            read_file=AsyncMock(),
+            is_cancelled=lambda: False,
+            before_commit=commit,
         )
         self.store.touch_indexed.assert_called_once_with("git:src", "", before_commit=commit)
         self.store.publish.assert_not_called()
@@ -1046,7 +1052,11 @@ class FolderSourceSeamTests(unittest.IsolatedAsyncioTestCase):
             raise OSError("gone")
 
         result = await self.folders.index_external_source(
-            "git:src", mode="text", files={"a.md": "new"}, read_file=unreadable, is_cancelled=lambda: False,
+            "git:src",
+            mode="text",
+            files={"a.md": "new"},
+            read_file=unreadable,
+            is_cancelled=lambda: False,
         )
         self.assertEqual(result["skipped"], 1)
         self.assertEqual(self.store.publish.call_args.args[1].removed, {"a.md"})
@@ -1054,7 +1064,11 @@ class FolderSourceSeamTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_external_source_publishes_nothing(self) -> None:
         self.store.inventory.return_value = FolderInventory("", {})
         result = await self.folders.index_external_source(
-            "git:src", mode="text", files={}, read_file=AsyncMock(), is_cancelled=lambda: True,
+            "git:src",
+            mode="text",
+            files={},
+            read_file=AsyncMock(),
+            is_cancelled=lambda: True,
         )
         self.assertTrue(result["cancelled"])
         self.store.publish.assert_not_called()
@@ -1063,8 +1077,7 @@ class FolderSourceSeamTests(unittest.IsolatedAsyncioTestCase):
     async def test_search_store_keys_returns_only_rows_whose_source_still_matches(self) -> None:
         good = "good text"
         self.store.search.return_value = [
-            {"grant_id": "git:abc", "path": "a.md", "ordinal": 0, "content": good, "score": 1.0,
-             "source_hash": hashlib.sha256(good.encode()).hexdigest()},
+            {"grant_id": "git:abc", "path": "a.md", "ordinal": 0, "content": good, "score": 1.0, "source_hash": hashlib.sha256(good.encode()).hexdigest()},
             {"grant_id": "git:abc", "path": "b.md", "ordinal": 0, "content": "stale", "score": 0.9, "source_hash": "x"},
         ]
 
@@ -1093,8 +1106,7 @@ class FolderSourceSeamTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.folders.scanning)
 
     async def test_search_and_preview_routes_dispatch_by_source_id(self) -> None:
-        git_row = {"grant_id": "git:abc", "path": "README.md", "ordinal": 0, "content": "readme", "score": 0.9,
-                   "source_id": "git:abc", "source_kind": "git"}
+        git_row = {"grant_id": "git:abc", "path": "README.md", "ordinal": 0, "content": "readme", "score": 0.9, "source_id": "git:abc", "source_kind": "git"}
         git = MagicMock()
         git.scanning = False
         git.search = AsyncMock(return_value=[git_row])
@@ -1106,8 +1118,7 @@ class FolderSourceSeamTests(unittest.IsolatedAsyncioTestCase):
                 git_hits = await client.post("/desktop/folders/search", json={"query": "readme", "source_id": "git:abc"})
                 tagged = await client.post("/desktop/folders/search", json={"query": "alpha", "grant_id": self.grant_id})
                 merged = await client.post("/desktop/folders/search", json={"query": "alpha"})
-                mismatch = await client.post("/desktop/folders/search",
-                                             json={"query": "alpha", "grant_id": self.grant_id, "source_id": "git:abc"})
+                mismatch = await client.post("/desktop/folders/search", json={"query": "alpha", "grant_id": self.grant_id, "source_id": "git:abc"})
                 preview_git = await client.post("/desktop/folders/preview", json={"path": "README.md", "source_id": "git:abc"})
                 preview_none = await client.post("/desktop/folders/preview", json={"path": "a.txt"})
         git.search.assert_any_await("readme", "abc", local=True)
@@ -1154,8 +1165,11 @@ class FolderSourceSeamTests(unittest.IsolatedAsyncioTestCase):
         literal, later = folder_row("literal.txt", 0.1), folder_row("later.txt", 0.9)
         git = MagicMock()
         git.scanning = False
-        git.search = AsyncMock(return_value=[{"grant_id": "git:abc", "path": "README.md", "ordinal": 0, "content": "readme",
-                                              "score": 0.5, "source_id": "git:abc", "source_kind": "git"}])
+        git.search = AsyncMock(
+            return_value=[
+                {"grant_id": "git:abc", "path": "README.md", "ordinal": 0, "content": "readme", "score": 0.5, "source_id": "git:abc", "source_kind": "git"}
+            ]
+        )
         self.folders.attach_git_sources(git)
         with patch.object(self.folders, "search", AsyncMock(return_value=[literal, later])):
             async with self._client() as client:
@@ -1198,7 +1212,12 @@ class FolderSourceSeamTests(unittest.IsolatedAsyncioTestCase):
         await self.folders.index_external_source("git:src", mode="text", files={}, read_file=AsyncMock(), is_cancelled=lambda: False)
         self.assertNotIn("source_revision", self.store.touch_indexed.call_args.kwargs)
         await self.folders.index_external_source(
-            "git:src", mode="text", files={}, read_file=AsyncMock(), is_cancelled=lambda: False, source_revision="rev1",
+            "git:src",
+            mode="text",
+            files={},
+            read_file=AsyncMock(),
+            is_cancelled=lambda: False,
+            source_revision="rev1",
         )
         self.assertEqual(self.store.touch_indexed.call_args.kwargs["source_revision"], "rev1")
 

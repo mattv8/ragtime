@@ -34,7 +34,8 @@ class GitAuthError(GitTransportError):
 def resolve_git_executable() -> tuple[str | None, bool]:
     if sys.platform == "darwin":
         candidates = [
-            "/opt/homebrew/bin/git", "/usr/local/bin/git",
+            "/opt/homebrew/bin/git",
+            "/usr/local/bin/git",
             "/Library/Developer/CommandLineTools/usr/bin/git",
             "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
         ]
@@ -81,15 +82,19 @@ def validate_git_url(url: str, *, allow_local_fixture: bool = False) -> str:
                 return path.resolve().as_uri()
         host = parsed.hostname
         _ = parsed.port
-        if (parsed.scheme != "https" or not host or parsed.username is not None or parsed.password is not None
-                or parsed.query or parsed.fragment or len([p for p in parsed.path.split("/") if p]) < 2):
+        if (
+            parsed.scheme != "https"
+            or not host
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or len([p for p in parsed.path.split("/") if p]) < 2
+        ):
             raise ValueError
         if parsed.netloc.startswith("["):
             ipaddress.IPv6Address(host)
-        elif len(host) > 253 or any(
-            not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
-            for label in host.split(".")
-        ):
+        elif len(host) > 253 or any(not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label) for label in host.split(".")):
             raise ValueError
     except ValueError:
         raise ValueError("Invalid Git URL") from None
@@ -101,15 +106,23 @@ def derive_repo_label(url: str) -> str:
 
 
 def validate_git_branch(branch: str) -> str:
-    if (not branch or branch.startswith("-") or ".." in branch or "@{" in branch or branch.endswith((".lock", "/"))
-            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in "~^:?*[\\" for c in branch)):
+    if (
+        not branch
+        or branch.startswith("-")
+        or ".." in branch
+        or "@{" in branch
+        or branch.endswith((".lock", "/"))
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 or c in "~^:?*[\\" for c in branch)
+    ):
         raise ValueError("Invalid Git branch")
     return branch
 
 
 _WINDOWS_GIT_CA_BUNDLES = (
-    "mingw64/etc/ssl/certs/ca-bundle.crt", "mingw64/ssl/certs/ca-bundle.crt",
-    "usr/ssl/certs/ca-bundle.crt", "etc/ssl/certs/ca-bundle.crt",
+    "mingw64/etc/ssl/certs/ca-bundle.crt",
+    "mingw64/ssl/certs/ca-bundle.crt",
+    "usr/ssl/certs/ca-bundle.crt",
+    "etc/ssl/certs/ca-bundle.crt",
 )
 
 
@@ -130,20 +143,53 @@ def _windows_git_ca_bundle() -> str | None:
 
 def build_desktop_git_env(url: str, token: str | None = None, *, allow_local_fixture: bool = False) -> dict[str, str]:
     url = validate_git_url(url, allow_local_fixture=allow_local_fixture)
-    keys = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
-            "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR")
+    keys = (
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    )
     env = {key: os.environ[key] for key in keys if key in os.environ}
-    env.update(LC_ALL="C", LANG="C", GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never",
-               GIT_ASKPASS="", SSH_ASKPASS="", GIT_LFS_SKIP_SMUDGE="1", GIT_CONFIG_GLOBAL=os.devnull,
-               GIT_ATTR_NOSYSTEM="1", GIT_CONFIG_NOSYSTEM="1")
+    env.update(
+        LC_ALL="C",
+        LANG="C",
+        GIT_TERMINAL_PROMPT="0",
+        GCM_INTERACTIVE="never",
+        GIT_ASKPASS="",
+        SSH_ASKPASS="",
+        GIT_LFS_SKIP_SMUDGE="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_ATTR_NOSYSTEM="1",
+        GIT_CONFIG_NOSYSTEM="1",
+    )
     parsed = urlsplit(url)
     config = [("protocol.allow", "never"), ("protocol.https.allow", "always")]
     if allow_local_fixture:
         config.append(("protocol.file.allow", "always"))
-    config.extend([("credential.helper", ""), ("http.followRedirects", "false"),
-                   ("http.lowSpeedLimit", "1024"), ("http.lowSpeedTime", "20"), ("core.hooksPath", os.devnull),
-                   ("core.symlinks", "false"), ("core.longpaths", "true"), ("submodule.recurse", "false"),
-                   ("http.sslVerify", "true")])
+    config.extend(
+        [
+            ("credential.helper", ""),
+            ("http.followRedirects", "false"),
+            ("http.lowSpeedLimit", "1024"),
+            ("http.lowSpeedTime", "20"),
+            ("core.hooksPath", os.devnull),
+            ("core.symlinks", "false"),
+            ("core.longpaths", "true"),
+            ("submodule.recurse", "false"),
+            ("http.sslVerify", "true"),
+        ]
+    )
     if os.name == "nt" and "SSL_CERT_FILE" not in env and "SSL_CERT_DIR" not in env:
         # GIT_CONFIG_NOSYSTEM skips Git-for-Windows' etc/gitconfig, so pin TLS trust explicitly.
         ca_bundle = _windows_git_ca_bundle()
@@ -153,8 +199,7 @@ def build_desktop_git_env(url: str, token: str | None = None, *, allow_local_fix
             config.append(("http.sslBackend", "schannel"))
     if parsed.scheme == "https" and parsed.netloc:
         # Git matches origin-scoped keys first, so pin them for this host even without a token.
-        config.extend([(f"http.https://{parsed.netloc}/.followRedirects", "false"),
-                       (f"credential.https://{parsed.netloc}/.helper", "")])
+        config.extend([(f"http.https://{parsed.netloc}/.followRedirects", "false"), (f"credential.https://{parsed.netloc}/.helper", "")])
         # Exact-URL keys outrank repository-path-scoped settings that would otherwise match this URL.
         config.extend([(f"http.{url}.followRedirects", "false"), (f"credential.{url}.helper", "")])
     if token:
@@ -172,8 +217,7 @@ def build_desktop_git_env(url: str, token: str | None = None, *, allow_local_fix
 
 def _offline_env() -> dict[str, str]:
     env = build_desktop_git_env("https://example.invalid/a/b")
-    config = [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
-              for i in range(int(env["GIT_CONFIG_COUNT"]))]
+    config = [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(int(env["GIT_CONFIG_COUNT"]))]
     for key in list(env):
         if key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
             del env[key]
@@ -226,10 +270,18 @@ async def _watch_size(root: Path, limit: int) -> None:
         await asyncio.sleep(0.5)
 
 
-async def _run(args: Sequence[str], *, url: str, token: str | None = None, local: bool = False,
-               timeout: float = 90, processes: set[asyncio.subprocess.Process] | None = None,
-               scrub_paths: Sequence[Path] = (), offline: bool = False,
-               size_limit: tuple[Path, int] | None = None) -> bytes:
+async def _run(
+    args: Sequence[str],
+    *,
+    url: str,
+    token: str | None = None,
+    local: bool = False,
+    timeout: float = 90,
+    processes: set[asyncio.subprocess.Process] | None = None,
+    scrub_paths: Sequence[Path] = (),
+    offline: bool = False,
+    size_limit: tuple[Path, int] | None = None,
+) -> bytes:
     executable, available = resolve_git_executable()
     if not available or executable is None:
         raise GitTransportError("Git is unavailable")
@@ -237,18 +289,26 @@ async def _run(args: Sequence[str], *, url: str, token: str | None = None, local
     # Start Git in an empty scratch directory so an ambient repository's config is never discovered.
     with tempfile.TemporaryDirectory(prefix="ragtime-git-") as scratch:
         env["GIT_CEILING_DIRECTORIES"] = os.path.realpath(scratch)
-        return await _run_in(executable, args, env=env, cwd=scratch, url=url, token=token, timeout=timeout,
-                             processes=processes, scrub_paths=scrub_paths, size_limit=size_limit)
+        return await _run_in(
+            executable, args, env=env, cwd=scratch, url=url, token=token, timeout=timeout, processes=processes, scrub_paths=scrub_paths, size_limit=size_limit
+        )
 
 
-async def _run_in(executable: str, args: Sequence[str], *, env: Mapping[str, str], cwd: str, url: str,
-                  token: str | None = None, timeout: float = 90,
-                  processes: set[asyncio.subprocess.Process] | None = None,
-                  scrub_paths: Sequence[Path] = (), size_limit: tuple[Path, int] | None = None) -> bytes:
+async def _run_in(
+    executable: str,
+    args: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    cwd: str,
+    url: str,
+    token: str | None = None,
+    timeout: float = 90,
+    processes: set[asyncio.subprocess.Process] | None = None,
+    scrub_paths: Sequence[Path] = (),
+    size_limit: tuple[Path, int] | None = None,
+) -> bytes:
     try:
-        process = await asyncio.create_subprocess_exec(
-            executable, *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-            cwd=cwd, env=env)
+        process = await asyncio.create_subprocess_exec(executable, *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=cwd, env=env)
     except OSError:
         raise GitTransportError("Unable to start Git") from None
     if processes is not None:
@@ -258,10 +318,11 @@ async def _run_in(executable: str, args: Sequence[str], *, env: Mapping[str, str
         try:
             assert process.stdout is not None and process.stderr is not None
             stdout_stream, stderr_stream = process.stdout, process.stderr
+
             async def collect() -> tuple[bytes, bytes]:
-                stdout, stderr, _ = await asyncio.gather(
-                    _read_bounded(stdout_stream), _read_bounded(stderr_stream), process.wait())
+                stdout, stderr, _ = await asyncio.gather(_read_bounded(stdout_stream), _read_bounded(stderr_stream), process.wait())
                 return stdout, stderr
+
             task = asyncio.create_task(collect())
             async with asyncio.timeout(timeout):
                 if watcher:
@@ -294,44 +355,86 @@ async def _run_in(executable: str, args: Sequence[str], *, env: Mapping[str, str
             processes.discard(process)
 
 
-async def list_remote_branches(url: str, token: str | None = None, *, allow_local_fixture: bool = False,
-                               timeout: float = 20.0, processes: set[asyncio.subprocess.Process] | None = None,
-                               scrub_paths: Sequence[Path] = ()) -> tuple[list[str], str | None]:
+async def list_remote_branches(
+    url: str,
+    token: str | None = None,
+    *,
+    allow_local_fixture: bool = False,
+    timeout: float = 20.0,
+    processes: set[asyncio.subprocess.Process] | None = None,
+    scrub_paths: Sequence[Path] = (),
+) -> tuple[list[str], str | None]:
     url = validate_git_url(url, allow_local_fixture=allow_local_fixture)
-    data = await _run(["ls-remote", "--symref", "--heads", "--", url], url=url, token=token,
-                      local=allow_local_fixture, timeout=timeout, processes=processes, scrub_paths=scrub_paths)
-    data += await _run(["ls-remote", "--symref", "--", url, "HEAD"], url=url, token=token,
-                       local=allow_local_fixture, timeout=timeout, processes=processes, scrub_paths=scrub_paths)
+    data = await _run(
+        ["ls-remote", "--symref", "--heads", "--", url],
+        url=url,
+        token=token,
+        local=allow_local_fixture,
+        timeout=timeout,
+        processes=processes,
+        scrub_paths=scrub_paths,
+    )
+    data += await _run(
+        ["ls-remote", "--symref", "--", url, "HEAD"],
+        url=url,
+        token=token,
+        local=allow_local_fixture,
+        timeout=timeout,
+        processes=processes,
+        scrub_paths=scrub_paths,
+    )
     branches, default = [], None
     for line in data.decode(errors="replace").splitlines():
         if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
-            default = line[len("ref: refs/heads/"):].split("\t")[0]
+            default = line[len("ref: refs/heads/") :].split("\t")[0]
         elif "\trefs/heads/" in line:
             branches.append(line.split("\trefs/heads/", 1)[1])
     return branches, default
 
 
-async def fetch_bare_commit(bare_dir: Path, url: str, branch: str | None = None, token: str | None = None, *,
-                            allow_local_fixture: bool = False, max_pack_bytes: int = 128 * 1024 * 1024,
-                            timeout: float = 90.0, processes: set[asyncio.subprocess.Process] | None = None,
-                            scrub_paths: Sequence[Path] = ()) -> tuple[str, str]:
+async def fetch_bare_commit(
+    bare_dir: Path,
+    url: str,
+    branch: str | None = None,
+    token: str | None = None,
+    *,
+    allow_local_fixture: bool = False,
+    max_pack_bytes: int = 128 * 1024 * 1024,
+    timeout: float = 90.0,
+    processes: set[asyncio.subprocess.Process] | None = None,
+    scrub_paths: Sequence[Path] = (),
+) -> tuple[str, str]:
     bare_dir = Path(os.path.abspath(bare_dir))
     url = validate_git_url(url, allow_local_fixture=allow_local_fixture)
     if branch:
         validate_git_branch(branch)
     else:
-        _, branch = await list_remote_branches(url, token, allow_local_fixture=allow_local_fixture,
-                                               timeout=timeout, processes=processes, scrub_paths=scrub_paths)
+        _, branch = await list_remote_branches(
+            url, token, allow_local_fixture=allow_local_fixture, timeout=timeout, processes=processes, scrub_paths=scrub_paths
+        )
         if branch:
             validate_git_branch(branch)
     if not (bare_dir / "HEAD").is_file():
-        await _run(["init", "--bare", str(bare_dir)], url=url, token=token, local=allow_local_fixture,
-                   timeout=timeout, processes=processes, scrub_paths=(*scrub_paths, bare_dir))
+        await _run(
+            ["init", "--bare", str(bare_dir)],
+            url=url,
+            token=token,
+            local=allow_local_fixture,
+            timeout=timeout,
+            processes=processes,
+            scrub_paths=(*scrub_paths, bare_dir),
+        )
     ref = f"refs/heads/{branch}" if branch else "HEAD"
-    await _run(["-C", str(bare_dir), "fetch", "--depth", "1", "--no-tags", "--no-recurse-submodules",
-                "--filter=blob:limit=2097152", "--", url, ref], url=url, token=token, local=allow_local_fixture,
-               timeout=timeout, processes=processes, scrub_paths=(*scrub_paths, bare_dir),
-               size_limit=(bare_dir, max_pack_bytes))
+    await _run(
+        ["-C", str(bare_dir), "fetch", "--depth", "1", "--no-tags", "--no-recurse-submodules", "--filter=blob:limit=2097152", "--", url, ref],
+        url=url,
+        token=token,
+        local=allow_local_fixture,
+        timeout=timeout,
+        processes=processes,
+        scrub_paths=(*scrub_paths, bare_dir),
+        size_limit=(bare_dir, max_pack_bytes),
+    )
     if _disk_usage(bare_dir) > max_pack_bytes:
         raise GitTransportError("Repository exceeds size limit")
     sha = (bare_dir / "FETCH_HEAD").read_text().split()[0]
@@ -340,15 +443,18 @@ async def fetch_bare_commit(bare_dir: Path, url: str, branch: str | None = None,
     return branch or "", sha
 
 
-_WINDOWS_RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
-                                     *(f"LPT{i}" for i in range(1, 10))})
+_WINDOWS_RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))})
 _WINDOWS_FORBIDDEN_CHARS = frozenset('<>"|?*:\\')
 
 
 def _safe_path_part(part: str) -> bool:
-    return (bool(part) and not part.startswith(".") and not part.endswith((" ", "."))
-            and not any(c in _WINDOWS_FORBIDDEN_CHARS or ord(c) < 32 or ord(c) == 127 for c in part)
-            and part.split(".", 1)[0].upper() not in _WINDOWS_RESERVED_NAMES)
+    return (
+        bool(part)
+        and not part.startswith(".")
+        and not part.endswith((" ", "."))
+        and not any(c in _WINDOWS_FORBIDDEN_CHARS or ord(c) < 32 or ord(c) == 127 for c in part)
+        and part.split(".", 1)[0].upper() not in _WINDOWS_RESERVED_NAMES
+    )
 
 
 def _safe_path(path: str, max_depth: int = 32) -> bool:
@@ -368,14 +474,19 @@ def _claim_case_folded_path(path: str, seen_files: set[str], seen_dirs: set[str]
     return True
 
 
-async def inspect_commit_tree(bare_dir: Path, commit_sha: str, *, max_file_bytes: int = 2 * 1024 * 1024,
-                              max_depth: int = 32, processes: set[asyncio.subprocess.Process] | None = None
-                              ) -> tuple[list[tuple[str, str, int]], set[str], int, int]:
+async def inspect_commit_tree(
+    bare_dir: Path, commit_sha: str, *, max_file_bytes: int = 2 * 1024 * 1024, max_depth: int = 32, processes: set[asyncio.subprocess.Process] | None = None
+) -> tuple[list[tuple[str, str, int]], set[str], int, int]:
     if not re.fullmatch(r"[0-9a-f]{40,64}", commit_sha):
         raise ValueError("Invalid commit")
     bare_dir = Path(os.path.abspath(bare_dir))
-    data = await _run(["-C", str(bare_dir), "ls-tree", "-r", "-l", "-z", commit_sha],
-                      url="https://example.invalid/a/b", processes=processes, scrub_paths=(bare_dir,), offline=True)
+    data = await _run(
+        ["-C", str(bare_dir), "ls-tree", "-r", "-l", "-z", commit_sha],
+        url="https://example.invalid/a/b",
+        processes=processes,
+        scrub_paths=(bare_dir,),
+        offline=True,
+    )
     entries: list[tuple[str, str, int]] = []
     dirs: set[str] = set()
     seen_files: set[str] = set()
@@ -405,9 +516,14 @@ async def inspect_commit_tree(bare_dir: Path, commit_sha: str, *, max_file_bytes
     return entries, dirs, skipped, scanned
 
 
-async def materialize_blobs(bare_dir: Path, snapshot_dir: Path, blobs: Mapping[str, str], *,
-                            max_file_bytes: int = 2 * 1024 * 1024,
-                            processes: set[asyncio.subprocess.Process] | None = None) -> None:
+async def materialize_blobs(
+    bare_dir: Path,
+    snapshot_dir: Path,
+    blobs: Mapping[str, str],
+    *,
+    max_file_bytes: int = 2 * 1024 * 1024,
+    processes: set[asyncio.subprocess.Process] | None = None,
+) -> None:
     bare_dir = Path(os.path.abspath(bare_dir))
     for path, sha in blobs.items():
         if not _safe_path(path) or not re.fullmatch(r"[0-9a-f]{40,64}", sha):
@@ -430,9 +546,17 @@ async def materialize_blobs(bare_dir: Path, snapshot_dir: Path, blobs: Mapping[s
         env["GIT_CEILING_DIRECTORIES"] = os.path.realpath(bare_dir.parent)
         try:
             process = await asyncio.create_subprocess_exec(
-                executable, "-C", str(bare_dir), "cat-file", "--batch",
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, cwd=str(bare_dir), env=env)
+                executable,
+                "-C",
+                str(bare_dir),
+                "cat-file",
+                "--batch",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                cwd=str(bare_dir),
+                env=env,
+            )
         except OSError:
             raise GitTransportError("Unable to start Git") from None
         if processes is not None:

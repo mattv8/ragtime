@@ -11,6 +11,8 @@ import httpx
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
+from ragtime.core.profiles import LaunchContext
+
 
 class DesktopToolRefreshTests(unittest.IsolatedAsyncioTestCase):
     async def test_refresh_holds_selection_lock_and_mutation_fence(self):
@@ -40,7 +42,7 @@ class DesktopToolRefreshTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_candidate_rejects_undecryptable_tool_configs(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"INDEX_DATA_PATH": directory}):
-            from ragtime import application
+            from ragtime import application  # inline-import: keep; use the test's temporary index path.
 
             app = Mock()
             app.state.folders.list_folders = AsyncMock()
@@ -66,9 +68,8 @@ NOT_ADMITTED_ROUTES = (
 
 @contextmanager
 def _desktop_app(directory: str) -> Iterator[tuple[FastAPI, str]]:
-    from ragtime import application
-    from ragtime.core.profiles import LaunchContext
-    from ragtime.skills import routes as skill_routes
+    from ragtime import application  # inline-import: keep; the caller sets up the temporary index path.
+    from ragtime.skills import routes as skill_routes  # inline-import: keep; use the same test environment as the app.
 
     profile = Path(directory) / "profile"
     payload = Path(directory) / "payload"
@@ -97,8 +98,10 @@ def _client(app: FastAPI, token: str | None) -> httpx.AsyncClient:
 
 class DesktopToolRouteAdmissionTests(unittest.IsolatedAsyncioTestCase):
     async def test_desktop_skill_proposals_are_empty_for_owned_tool(self):
-        from ragtime import application
-        from ragtime.skills import routes
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, {"INDEX_DATA_PATH": directory}))
+        from ragtime import application  # inline-import: keep; use the test's temporary index path.
+        from ragtime.skills import routes  # inline-import: keep; use the same test environment as the app.
 
         self.assertIn(("GET", "/indexes/tools/{tool_id}/skill-proposals"), application._SKILL_ROUTES)
         with (
@@ -111,9 +114,9 @@ class DesktopToolRouteAdmissionTests(unittest.IsolatedAsyncioTestCase):
             proposals.assert_not_awaited()
 
     async def test_admits_exactly_the_tool_and_skill_routes(self):
-        from ragtime import application
-
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"INDEX_DATA_PATH": directory}), _desktop_app(directory) as (app, _token):
+            from ragtime import application  # inline-import: keep; use the test's temporary index path.
+
             included = [route.original_router for route in app.routes if hasattr(route, "original_router")]
             mounted = {(method, route.path) for router in included for route in router.routes if isinstance(route, APIRoute) for method in route.methods}
 
@@ -128,9 +131,10 @@ class DesktopToolRouteAdmissionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_admin_guarded_routes_admit_desktop_owner_and_reject_missing_token(self):
         from ragtime.indexer import repository as indexer_repository
-        from ragtime.skills import routes as skill_routes
 
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"INDEX_DATA_PATH": directory}), _desktop_app(directory) as (app, token):
+            from ragtime.skills import routes as skill_routes  # inline-import: keep; use the same test environment as the app.
+
             with (
                 patch.object(indexer_repository.repository, "list_tool_configs", AsyncMock(return_value=[])),
                 patch.object(indexer_repository.repository, "list_tool_groups", AsyncMock(return_value=[])),

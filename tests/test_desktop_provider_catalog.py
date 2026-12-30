@@ -50,13 +50,16 @@ def test_identity_is_bound_to_provider_endpoint_credential_and_profile(launch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entries", [
-    {"openai": {"identity": "x" * 64, "models": {"openai::m": 1}}},
-    {"openai": {"identity": "a" * 64, "models": {"anthropic::m": 1}}},
-    {"openai": {"identity": "a" * 64, "models": {"openai::m": True}}},
-    {"openai": {"identity": "a" * 64, "models": {"openai::m": 0}}},
-    {"openai": {"identity": "a" * 64, "models": {"openai::m": 1}, "credential": "secret"}},
-])
+@pytest.mark.parametrize(
+    "entries",
+    [
+        {"openai": {"identity": "x" * 64, "models": {"openai::m": 1}}},
+        {"openai": {"identity": "a" * 64, "models": {"anthropic::m": 1}}},
+        {"openai": {"identity": "a" * 64, "models": {"openai::m": True}}},
+        {"openai": {"identity": "a" * 64, "models": {"openai::m": 0}}},
+        {"openai": {"identity": "a" * 64, "models": {"openai::m": 1}, "credential": "secret"}},
+    ],
+)
 async def test_rejects_malformed_catalog_without_writing(entries):
     tx = Transaction()
     with pytest.raises(ValueError):

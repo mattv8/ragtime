@@ -17,8 +17,12 @@ def test_normalize_patterns_and_limits():
 def test_matching_and_sound_pruning():
     def matches(path, includes=(), excludes=(), code=True):
         return utils.matches_source_filters(
-            path, include_code=code, file_patterns=includes, exclude_patterns=excludes,
-            allowed_doc_suffixes={".md"}, allowed_code_suffixes={".py"},
+            path,
+            include_code=code,
+            file_patterns=includes,
+            exclude_patterns=excludes,
+            allowed_doc_suffixes={".md"},
+            allowed_code_suffixes={".py"},
         )
 
     assert matches("a.py", ("**/*.py",))
@@ -34,8 +38,11 @@ def test_matching_and_sound_pruning():
     paths = ["foo/a.py", "foo/b.md", "bar/a.py", "a/foo/c.py"]
     excludes = ("**/foo/**",)
     unpruned = {p for p in paths if matches(p, excludes=excludes)}
-    pruned = {p for p in paths if not any(utils.is_prunable_directory("/".join(p.split("/")[:i]), excludes)
-                                           for i in range(1, len(p.split("/")))) and matches(p, excludes=excludes)}
+    pruned = {
+        p
+        for p in paths
+        if not any(utils.is_prunable_directory("/".join(p.split("/")[:i]), excludes) for i in range(1, len(p.split("/")))) and matches(p, excludes=excludes)
+    }
     assert pruned == unpruned
 
 
@@ -75,13 +82,19 @@ def test_suggestions_and_existing_exclusions():
 
 @pytest.mark.parametrize(
     "files,entries,chunks,elapsed,truncated,needle",
-    [(1000, 1, 0, 0, False, "performance"), (0, 5000, 0, 0, False, "performance"),
-     (0, 1, 4097, 0, False, "capacity"), (0, 1, 8193, 0, False, "limit"),
-     (0, 1, 0, 0, True, "limit"), (0, 100, 0, 0.501, False, "slow")],
+    [
+        (1000, 1, 0, 0, False, "performance"),
+        (0, 5000, 0, 0, False, "performance"),
+        (0, 1, 4097, 0, False, "capacity"),
+        (0, 1, 8193, 0, False, "limit"),
+        (0, 1, 0, 0, True, "limit"),
+        (0, 100, 0, 0.501, False, "slow"),
+    ],
 )
 def test_analysis_warning_thresholds(files, entries, chunks, elapsed, truncated, needle):
-    warnings = utils.build_analysis_warnings(total_files=files, scanned_entries=entries, estimated_chunks=chunks,
-                                             elapsed_seconds=elapsed, truncated=truncated, location_warnings=[])
+    warnings = utils.build_analysis_warnings(
+        total_files=files, scanned_entries=entries, estimated_chunks=chunks, elapsed_seconds=elapsed, truncated=truncated, location_warnings=[]
+    )
     assert any(needle in warning.lower() for warning in warnings)
 
 
@@ -95,24 +108,32 @@ def test_truncated_warning_is_distinct_from_over_limit_warning():
 
 
 def test_warnings_deduplicate_locations_and_suppress_slow():
-    warnings = utils.build_analysis_warnings(total_files=0, scanned_entries=100, estimated_chunks=4096,
-                                             elapsed_seconds=1, location_warnings=["cloud", "cloud"])
+    warnings = utils.build_analysis_warnings(total_files=0, scanned_entries=100, estimated_chunks=4096, elapsed_seconds=1, location_warnings=["cloud", "cloud"])
     assert warnings == ["cloud"]
-    assert not utils.build_analysis_warnings(total_files=999, scanned_entries=100, estimated_chunks=4096,
-                                             elapsed_seconds=0.5, location_warnings=[])
+    assert not utils.build_analysis_warnings(total_files=999, scanned_entries=100, estimated_chunks=4096, elapsed_seconds=0.5, location_warnings=[])
 
 
 def test_analysis_result_estimates_and_metadata():
-    result = utils.build_analysis_result(label="Example", entries=[("a.py", 1401), ("b.md", 1400), ("c.py", 1)],
-                                         seen_dirs={"src", "build"}, skipped_files=2, scanned_entries=5,
-                                         location_warnings=[], is_network=False, elapsed_seconds=0.2,
-                                         review_token="nonce", branch="main", commit_sha="abc")
+    result = utils.build_analysis_result(
+        label="Example",
+        entries=[("a.py", 1401), ("b.md", 1400), ("c.py", 1)],
+        seen_dirs={"src", "build"},
+        skipped_files=2,
+        scanned_entries=5,
+        location_warnings=[],
+        is_network=False,
+        elapsed_seconds=0.2,
+        review_token="nonce",
+        branch="main",
+        commit_sha="abc",
+    )
     assert result["estimated_chunks"] == 4
     assert result["total_files"] == 3 and result["total_size_bytes"] == 2802
     assert result["file_type_stats"][0] == {"extension": ".py", "file_count": 2, "total_size_bytes": 1402, "estimated_chunks": 3}
     assert result["review_token"] == "nonce" and result["branch"] == "main"
     assert result["directories_scanned"] == 2 and result["commit_history"] is None
     assert not result["over_limit"]
-    truncated = utils.build_analysis_result(label="x", entries=[], seen_dirs=set(), skipped_files=0, scanned_entries=0,
-                                            location_warnings=[], is_network=False, elapsed_seconds=0, truncated=True)
+    truncated = utils.build_analysis_result(
+        label="x", entries=[], seen_dirs=set(), skipped_files=0, scanned_entries=0, location_warnings=[], is_network=False, elapsed_seconds=0, truncated=True
+    )
     assert truncated["over_limit"] and truncated["truncated"]

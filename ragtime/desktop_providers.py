@@ -34,19 +34,26 @@ Provider = str
 _SUBSCRIPTION_PROVIDERS = frozenset({"openai_codex", "claude_code", "github_copilot"})
 _SUBSCRIPTION_FIELDS = {
     "github_copilot": (
-        "github_copilot_access_token", "github_copilot_refresh_token",
-        "github_copilot_oauth_refresh_token", "github_copilot_token_expires_at",
-        "github_copilot_enterprise_url", "github_copilot_base_url",
+        "github_copilot_access_token",
+        "github_copilot_refresh_token",
+        "github_copilot_oauth_refresh_token",
+        "github_copilot_token_expires_at",
+        "github_copilot_enterprise_url",
+        "github_copilot_base_url",
     ),
     "openai_codex": (
-        "openai_codex_access_token", "openai_codex_refresh_token",
-        "openai_codex_token_expires_at", "openai_codex_account_id", "openai_codex_base_url",
+        "openai_codex_access_token",
+        "openai_codex_refresh_token",
+        "openai_codex_token_expires_at",
+        "openai_codex_account_id",
+        "openai_codex_base_url",
     ),
 }
 
 
 def _settings_dict(settings: Any) -> dict[str, Any]:
     return settings.model_dump() if hasattr(settings, "model_dump") else vars(settings).copy()
+
 
 _ERRORS = {
     "invalid_settings": "Check the provider settings.",
@@ -212,7 +219,9 @@ class _CheckedProvider:
 async def _request_key(config: ProviderRequest, settings: Any = None) -> str:
     key = config.api_key.get_secret_value()
     descriptor = MODEL_PROVIDERS[config.provider]
-    key_field = ("lmstudio_api_key" if config.provider == "lmstudio" else descriptor.llm_api_key_field) if config.provider not in _SUBSCRIPTION_PROVIDERS else None
+    key_field = (
+        ("lmstudio_api_key" if config.provider == "lmstudio" else descriptor.llm_api_key_field) if config.provider not in _SUBSCRIPTION_PROVIDERS else None
+    )
     if "api_key" not in config.model_fields_set and key_field:
         saved = settings if settings is not None else await repository.get_settings()
         connection = descriptor.llm_connection
@@ -221,7 +230,9 @@ async def _request_key(config: ProviderRequest, settings: Any = None) -> str:
         else:
             previous = urlsplit(getattr(saved, connection.base_url_field, "") or "")
             requested = urlsplit(config.base_url)
-            if previous._replace(netloc=previous.netloc.lower(), path=previous.path.rstrip("/")) == requested._replace(netloc=requested.netloc.lower(), path=requested.path.rstrip("/")):
+            if previous._replace(netloc=previous.netloc.lower(), path=previous.path.rstrip("/")) == requested._replace(
+                netloc=requested.netloc.lower(), path=requested.path.rstrip("/")
+            ):
                 key = getattr(saved, key_field, "") or ""
     if config.provider in (*HOSTED, "openrouter") and not key.strip():
         raise _error("key_required")
@@ -251,7 +262,12 @@ async def _read_selection() -> ProviderSelection:
         except ValueError:
             safe_endpoint = None
         key_field = "lmstudio_api_key" if provider == "lmstudio" else descriptor.llm_api_key_field
-        return ProviderSelection(provider=provider, model=model, base_url=safe_endpoint, has_key=bool(key_field and provider not in _SUBSCRIPTION_PROVIDERS and getattr(settings, key_field, "")))
+        return ProviderSelection(
+            provider=provider,
+            model=model,
+            base_url=safe_endpoint,
+            has_key=bool(key_field and provider not in _SUBSCRIPTION_PROVIDERS and getattr(settings, key_field, "")),
+        )
     if not disabled and provider == "openai_compatible" and openai_address(settings.openai_compatible_base_url):
         return ProviderSelection(provider="openai", model=model, needs="openai_key")
     if not disabled and (settings.default_chat_model != scoped or scoped not in settings.allowed_chat_models):
@@ -307,7 +323,8 @@ async def _check(config: ProviderRequest) -> _CheckedProvider:
                 raise _error("credentials", 502) from None
             raise _error("provider_error", 502) from None
         return _CheckedProvider(
-            verified.models, subscription_identity=verified.identity,
+            verified.models,
+            subscription_identity=verified.identity,
             snapshot_fields={field: snapshot.get(field) for field in _SUBSCRIPTION_FIELDS.get(config.provider, ())},
         )
     try:
@@ -385,7 +402,9 @@ async def read_verified_models(tx: Any, settings: Any) -> dict[str, int] | None:
     return state[0] if state is not None else None
 
 
-async def _persist(config: SaveProviderRequest, checked: _CheckedProvider, updates: dict[str, Any], verified: dict[str, int]) -> tuple[dict[str, int], dict[str, Any]]:
+async def _persist(
+    config: SaveProviderRequest, checked: _CheckedProvider, updates: dict[str, Any], verified: dict[str, int]
+) -> tuple[dict[str, int], dict[str, Any]]:
     db = await get_db()
     async with db.tx() as tx:
         await tx.query_raw("SELECT id FROM app_settings WHERE id='default' FOR UPDATE")
@@ -555,7 +574,13 @@ async def _save_checked(app: FastAPI, config: SaveProviderRequest, checked: _Che
         connection = descriptor.llm_connection
         updates[connection.base_url_field] = config.base_url
         if config.provider != "openai_compatible":
-            updates.update({connection.protocol_field: url.scheme, connection.host_field: url.hostname, connection.port_field: url.port or (443 if url.scheme == "https" else 80)})
+            updates.update(
+                {
+                    connection.protocol_field: url.scheme,
+                    connection.host_field: url.hostname,
+                    connection.port_field: url.port or (443 if url.scheme == "https" else 80),
+                }
+            )
     if key and config.provider not in _SUBSCRIPTION_PROVIDERS and encryption_key_mismatch_detected():
         raise _error("key_store", 503)
     try:
@@ -623,7 +648,9 @@ async def _catalog_response(settings: Any, verified: dict[str, int], *, allowed_
         current_model=default,
         discovered_model_identifiers=list(verified),
         allowed_models=allowed,
-        provider_states=[ProviderModelState(provider=provider, configured=True, connected=True, available=True) for provider in dict.fromkeys(row.provider for row in models)],
+        provider_states=[
+            ProviderModelState(provider=provider, configured=True, connected=True, available=True) for provider in dict.fromkeys(row.provider for row in models)
+        ],
     )
 
 
@@ -650,9 +677,7 @@ async def _commit_preferences(app: FastAPI, preferences: ProviderPreferences) ->
             state = await read_verified_state(tx, locked)
             verified, identities = state if state is not None else (None, {})
             allowed = preferences.allowed_models
-            if (not verified or len(set(allowed)) != len(allowed)
-                    or preferences.default_model not in allowed
-                    or any(model not in verified for model in allowed)):
+            if not verified or len(set(allowed)) != len(allowed) or preferences.default_model not in allowed or any(model not in verified for model in allowed):
                 raise _error("model_unavailable")
             provider, _, model = preferences.default_model.partition("::")
             values = locked.model_dump() if hasattr(locked, "model_dump") else vars(locked).copy()

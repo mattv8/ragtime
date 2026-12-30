@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import hashlib
 import io
 import subprocess
 import sys
@@ -8,10 +10,15 @@ from unittest.mock import AsyncMock, MagicMock
 import paramiko
 import pytest
 
+from ragtime import desktop_db_models as models
+from ragtime.core import app_settings, postgres_probe, tool_access
+from ragtime.core.ssh_keygen import compute_openssh_sha256_fingerprint, generate_ed25519_keypair
+from ragtime.core.tool_access import validate_desktop_tool_config
+from ragtime.desktop_db_repository import _OPERATIONS, Repository
+from ragtime.skills import routes
+
 
 def test_desktop_tool_validation():
-    from ragtime.core.tool_access import validate_desktop_tool_config
-
     validate_desktop_tool_config("postgres", {})
     with pytest.raises(ValueError):
         validate_desktop_tool_config("filesystem_indexer", {})
@@ -30,30 +37,21 @@ def test_desktop_tool_validation():
 
 @pytest.mark.parametrize("flow", ["authorization_code", "authorization_code_pkce"])
 def test_desktop_rejects_redirect_oauth_flows(flow):
-    from ragtime.core.tool_access import validate_desktop_tool_config
-
     with pytest.raises(ValueError, match="Browser redirect"):
         validate_desktop_tool_config("http_api", {"auth_mode": "oauth2", "oauth_flow": flow})
 
 
 @pytest.mark.parametrize("passphrase", [None, "secret"])
 def test_keypair_loads(passphrase):
-    from ragtime.core.ssh_keygen import compute_openssh_sha256_fingerprint, generate_ed25519_keypair
-
     private, public = generate_ed25519_keypair("hello\nworld", passphrase)
     key = paramiko.Ed25519Key.from_private_key(io.StringIO(private), password=passphrase)
     assert public.startswith(f"ssh-ed25519 {key.get_base64()} ")
     assert public.count("\n") == 1
-    import base64
-    import hashlib
-
     expected = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
     assert compute_openssh_sha256_fingerprint(public) == f"SHA256:{expected}"
 
 
 def test_postgres_query_options(monkeypatch):
-    from ragtime.core import postgres_probe
-
     cursor = MagicMock()
     cursor.execute = AsyncMock()
     cursor.fetchmany = AsyncMock(return_value=[("one",)])
@@ -77,8 +75,6 @@ def test_postgres_query_options(monkeypatch):
 
 
 def test_postgres_discovery_and_version(monkeypatch):
-    from ragtime.core import postgres_probe
-
     cursor = MagicMock()
     cursor.execute = AsyncMock()
     cursor.fetchall = AsyncMock(return_value=[("db", True)])
@@ -94,8 +90,6 @@ def test_postgres_discovery_and_version(monkeypatch):
 
 
 def test_postgres_connect_cancellation(monkeypatch):
-    from ragtime.core import postgres_probe
-
     cancelled = asyncio.Event()
 
     async def connect(**kwargs):
@@ -115,8 +109,6 @@ def test_postgres_connect_cancellation(monkeypatch):
 
 
 def test_postgres_query_cancellation_closes_connection(monkeypatch):
-    from ragtime.core import postgres_probe
-
     async def run():
         started = asyncio.Event()
         cursor = MagicMock()
@@ -142,9 +134,6 @@ def test_postgres_query_cancellation_closes_connection(monkeypatch):
 
 
 def test_instruction_skill_create_many(monkeypatch):
-    from ragtime import desktop_db_models as models
-    from ragtime.desktop_db_repository import _OPERATIONS, Repository
-
     assert {"create_many", "update", "delete"} <= _OPERATIONS[models.InstructionSkill]
     db = MagicMock()
     db.execute = AsyncMock(return_value=([], 1))
@@ -162,8 +151,6 @@ def test_instruction_skill_create_many(monkeypatch):
 
 
 def test_desktop_settings_and_access(monkeypatch):
-    from ragtime.core import app_settings, tool_access
-
     monkeypatch.setattr(app_settings, "desktop_launch", lambda: object())
     monkeypatch.setattr(tool_access, "desktop_launch", lambda: object())
     db = MagicMock()
@@ -178,8 +165,6 @@ def test_desktop_settings_and_access(monkeypatch):
 
 
 def test_skill_routes_desktop_refresh(monkeypatch):
-    from ragtime.skills import routes
-
     monkeypatch.setattr(routes, "desktop_launch", lambda: object())
     monkeypatch.setattr(routes.rag, "refresh_desktop_tool_configs", AsyncMock(), raising=False)
     monkeypatch.setattr(routes, "invalidate_settings_cache", lambda: None)

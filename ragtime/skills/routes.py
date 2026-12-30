@@ -28,6 +28,12 @@ from ragtime.skills.models import (
 router = APIRouter(prefix="/indexes", tags=["Instruction Skills"], dependencies=[Depends(require_admin)])
 
 
+def notify_tools_changed() -> None:
+    from ragtime.mcp.server import notify_tools_changed as notify_server_tools_changed  # inline-import: keep; hosted MCP is not loaded on desktop.
+
+    notify_server_tools_changed()
+
+
 async def _list_owned(owner_kind: SkillOwnerKind, owner_id: str) -> list[InstructionSkill]:
     if not await repository.owner_exists(owner_kind, owner_id):
         raise HTTPException(status_code=404, detail=f"{owner_kind.capitalize()} not found")
@@ -41,8 +47,6 @@ async def _refresh(owner_kind: SkillOwnerKind) -> None:
         if owner_kind == "tool":
             await rag.refresh_desktop_tool_configs()
         return
-    from ragtime.mcp.server import notify_tools_changed
-
     notify_tools_changed()
     if owner_kind == "tool":
         await rag.initialize()

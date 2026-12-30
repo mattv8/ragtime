@@ -10,6 +10,7 @@ import ragtime.core.provider_device_flow as provider_device_flow
 import ragtime.desktop_device_auth as desktop_device_auth
 from ragtime.core.openai_codex_auth import OPENAI_CODEX_ISSUER
 from ragtime.desktop_device_auth import GITHUB_COPILOT, OPENAI_CODEX, DesktopDeviceAuth, desktop_device_auth_lifetime, router
+from ragtime.indexer.repository import IndexerRepository
 
 STUB_TOKENS = ("STUB-OAUTH-TOKEN", "STUB-COPILOT-BEARER", "STUB-CODEX-ACCESS", "STUB-CODEX-REFRESH", "STUB-ACCOUNT-A-REFRESH")
 SECRET_TEXT = "gho_SECRET_LEAK_VALUE"
@@ -645,8 +646,6 @@ def test_caller_cancellation_after_admission_still_settles_the_commit(monkeypatc
 
 def test_write_settings_has_no_read_back_and_update_settings_keeps_its_contract(monkeypatch):
     """The write-only seam returns after the commit; the web update_settings still reads back."""
-    from ragtime.indexer.repository import IndexerRepository
-
     repo = IndexerRepository()
     events: list[str] = []
     settings_value = object()
@@ -818,9 +817,13 @@ def test_reauthentication_replaces_snapshot_and_invalidates_verified_account(mon
             "_desktop_verified_identities": {provider: "account-a", "other": "keep"},
         }
         fake_rag = SimpleNamespace(
-            _app_settings=old, llm=object(), desktop_context=object(),
-            agent_executor=object(), agent_executor_ui=object(),
-            _request_prompt_cache={"key": "value"}, desktop_tools=None,
+            _app_settings=old,
+            llm=object(),
+            desktop_context=object(),
+            agent_executor=object(),
+            agent_executor_ui=object(),
+            _request_prompt_cache={"key": "value"},
+            desktop_tools=None,
         )
         monkeypatch.setattr(desktop_device_auth, "rag", fake_rag)
         auth._pending[provider]["request"] = {}

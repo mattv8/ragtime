@@ -59,6 +59,7 @@
   "anstyle-query@1.1.5": ["MIT OR Apache-2.0", ["c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08", "6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6"]],
   "anstyle-wincon@3.0.11": ["MIT OR Apache-2.0", ["c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08", "6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6"]],
   "anstyle@1.0.13": ["MIT OR Apache-2.0", ["c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08", "6efb0476a1cc085077ed49357026d8c173bf33017278ef440f222fb9cbcb66e6"]],
+  "archery@1.2.3": ["MIT", ["e326b5fef9084c437878cc2184ba6dfa15503f46e5359dd67246f51761ea709f"]],
   "arrayvec@0.7.4": ["MIT OR Apache-2.0", ["a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2", "4da95ec4ecb65b738d470b7d762894ad9c97da93e6cbfb18b570fc2c96f4b871"]],
   "arrayvec@0.7.8": ["MIT OR Apache-2.0", ["a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2", "4da95ec4ecb65b738d470b7d762894ad9c97da93e6cbfb18b570fc2c96f4b871"]],
   "asn1@0.25.1": ["BSD-3-Clause", ["c6deb2d156619439e147f8b62e1b3928598c8e3652ec8b56cc039490696b3985"]],
@@ -657,6 +658,7 @@
   "resolv-conf@0.7.0": ["MIT OR Apache-2.0", ["c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08", "c303b44873acb399b27d3d3983937073246f1ab083f32990ea6015ea31d976b2"]],
   "ring@0.16.20": ["ISC AND MIT AND OpenSSL", ["76b39f9b371688eac9d8323f96ee80b3aef5ecbc2217f25377bd4e4a615296a9", "0c125a4dab5ab869473e6491db22f6c0a7f8a4de58588d03bb2b16c0c8ebd7de"]],
   "ring@0.17.7": ["ISC AND MIT AND OpenSSL", ["76b39f9b371688eac9d8323f96ee80b3aef5ecbc2217f25377bd4e4a615296a9", "43e358d7b6eb109d0f51f7b3a090fd82607965767c25fadee39e922475de2061"]],
+  "rpds@1.2.1": ["MIT", ["e326b5fef9084c437878cc2184ba6dfa15503f46e5359dd67246f51761ea709f"]],
   "rusqlite@0.29.0": ["MIT", ["f59ba65550f2a5adff98ec6478d783402c8e0a3eb515025c0b3438f3d30dc39e"]],
   "rust_decimal@1.31.0": ["MIT", ["f8218253704e32441cafea1b9b3bcb2c6a3c51c5553cd8513d179290202bccb2"]],
   "rustc-demangle@0.1.23": ["MIT OR Apache-2.0", ["a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2", "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397"]],
@@ -796,6 +798,7 @@
   "tracing-serde@0.1.3": ["MIT", ["898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1"]],
   "tracing-subscriber@0.3.17": ["MIT", ["898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1"]],
   "tracing@0.1.37": ["MIT", ["898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1"]],
+  "triomphe@0.1.16": ["MIT OR Apache-2.0", ["a6b7260485462860838b76ad1846d21f1605e6d239141c3aa949a601d992676c", "15656cc11a8331f28c0986b8ab97220d3e76f98e60ed388b5ffad37dfac4710c"]],
   "trust-dns-proto@0.21.2": ["MIT OR Apache-2.0", ["c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08", "10d73bf26900fa6dd6f2613bb962b7bd8fa1e66618fcf0f9f899aa071a4ee200"]],
   "trust-dns-resolver@0.21.2": ["MIT OR Apache-2.0", ["c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08", "10d73bf26900fa6dd6f2613bb962b7bd8fa1e66618fcf0f9f899aa071a4ee200"]],
   "twox-hash@1.6.3": ["MIT", ["f59bcb1c02654665f78a5f290bae76b6358137675f6459f51e6d474a4623d8ea"]],
@@ -1758,11 +1761,93 @@
    "reviewed": ["linux-x64", "macos-arm64", "windows-x64"],
    "embedded": {"all": [["libsodium", "1.0.20", "ISC", ["{site}/pynacl-1.6.2.dist-info/licenses/licenses/LICENSE.libsodium.txt"]]]}
   },
+  "pywin32@312": {
+   "reviewed": ["windows-x64"],
+   "embedded": {
+    "windows-x64": [
+     ["adodbapi", "2.6.2.0", "LGPL-2.1-or-later", ["{site}/pywin32-312.dist-info/licenses/adodbapi/license.txt"]],
+     [
+      "Microsoft MAPIStubLibrary",
+      "pywin32 b312 vendored snapshot",
+      "MIT",
+      ["{site}/pywin32-312.dist-info/licenses/com/win32comext/mapi/src/MAPIStubLibrary/LICENSE"],
+      {"{site}/win32comext/mapi": "mapi.pyd exchange.pyd"}
+     ],
+     [
+      "Scintilla",
+      "4.4.6",
+      "LicenseRef-Scintilla",
+      ["{site}/pywin32-312.dist-info/licenses/pythonwin/Scintilla/License.txt"],
+      {"{site}/pythonwin": "scintilla.dll"}
+     ],
+     [
+      "Microsoft Visual C++ runtime linked into Scintilla",
+      "MSVC 14.44",
+      "Microsoft Distributable Code terms",
+      ["WINDOWS-LICENSE.txt"],
+      {"{site}/pythonwin": "scintilla.dll"}
+     ]
+    ]
+   }
+  },
   "pyyaml@6.0.5": {
    "reviewed": ["linux-x64", "macos-arm64", "windows-x64"],
    "embedded": {"all": [["libyaml", "0.2.6", "MIT", ["c40112449f254b9753045925248313e9270efa36d226b22d82d4cc6c43c57f29"]]]}
   },
   "regex@2026.12.31": {"reviewed": ["linux-x64", "macos-arm64", "windows-x64"]},
+  "rpds-py@2026.12.2": {
+   "reviewed": ["linux-x64", "macos-arm64", "windows-x64"],
+   "embedded": {
+    "linux-x64": [
+     [
+      "Rust standard library",
+      "1.101.0",
+      "MIT OR Apache-2.0",
+      [
+       "172020dbfd5b53a226dfde77616190a48dcff519b0bc0e6deb91a8450782c4af",
+       "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+       "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1"
+      ]
+     ]
+    ],
+    "macos-arm64": [
+     [
+      "Rust standard library",
+      "1.100.1",
+      "MIT OR Apache-2.0",
+      [
+       "172020dbfd5b53a226dfde77616190a48dcff519b0bc0e6deb91a8450782c4af",
+       "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+       "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1"
+      ]
+     ]
+    ],
+    "windows-x64": [
+     [
+      "Rust standard library",
+      "1.100.1",
+      "MIT OR Apache-2.0",
+      [
+       "172020dbfd5b53a226dfde77616190a48dcff519b0bc0e6deb91a8450782c4af",
+       "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+       "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1"
+      ]
+     ]
+    ]
+   },
+   "crates": {
+    "all": [
+     "archery@1.2.3",
+     "libc@0.2.177",
+     "once_cell@1.21.3",
+     "pyo3@0.30.1",
+     "pyo3-ffi@0.30.1",
+     "rpds@1.2.1",
+     "smallvec@1.15.1",
+     "triomphe@0.1.16"
+    ]
+   }
+  },
   "sqlalchemy@2.1.10": {"reviewed": ["linux-x64", "macos-arm64", "windows-x64"]},
   "tiktoken@0.14.0": {
    "reviewed": ["linux-x64", "macos-arm64", "windows-x64"],

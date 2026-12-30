@@ -11,25 +11,31 @@ from ragtime.desktop_mcp import McpConnectionConfig, McpConnections, McpTool
 
 
 def config():
-    return McpConnectionConfig.model_validate({
-        "name": "Example", "transport": "streamable_http",
-        "url": "https://example.com/mcp",
-        "auth": {"mode": "bearer", "token": "secret"},
-    })
+    return McpConnectionConfig.model_validate(
+        {
+            "name": "Example",
+            "transport": "streamable_http",
+            "url": "https://example.com/mcp",
+            "auth": {"mode": "bearer", "token": "secret"},
+        }
+    )
 
 
 def oauth_config():
-    return McpConnectionConfig.model_validate({
-        "name": "Example", "transport": "streamable_http",
-        "url": "https://example.com/mcp", "auth": {"mode": "oauth"},
-    })
+    return McpConnectionConfig.model_validate(
+        {
+            "name": "Example",
+            "transport": "streamable_http",
+            "url": "https://example.com/mcp",
+            "auth": {"mode": "oauth"},
+        }
+    )
 
 
 def test_overlapping_oauth_calls_serialize_rotations(tmp_path, monkeypatch):
     connections = McpConnections(tmp_path)
     tool = McpTool(name="search", input_schema={})
-    server = connections.save(oauth_config(), [tool], oauth={"tokens": {"refresh_token": "r0"}},
-                              server_id=None, expected_revision=0)
+    server = connections.save(oauth_config(), [tool], oauth={"tokens": {"refresh_token": "r0"}}, server_id=None, expected_revision=0)
     seen_refresh_tokens = []
 
     class RotatingFlow:
@@ -73,8 +79,7 @@ def test_overlapping_oauth_calls_serialize_rotations(tmp_path, monkeypatch):
 def test_save_oauth_rejects_stale_version_without_revoking_grants(tmp_path):
     connections = McpConnections(tmp_path)
     tool = McpTool(name="search", input_schema={})
-    server = connections.save(oauth_config(), [tool], oauth={"tokens": {"refresh_token": "r0"}},
-                              server_id=None, expected_revision=0)
+    server = connections.save(oauth_config(), [tool], oauth={"tokens": {"refresh_token": "r0"}}, server_id=None, expected_revision=0)
     _, _, revision, version = connections.saved_with_oauth_version(server.id)
     with pytest.raises(ValueError):
         connections._save_oauth(server.id, revision, {"tokens": {}}, version + 1)
@@ -159,9 +164,7 @@ def test_call_checks_revision_and_close(tmp_path, monkeypatch):
 
 def test_call_returns_bounded_result_and_reloads_store(tmp_path, monkeypatch):
     connections = McpConnections(tmp_path)
-    server = connections.save(
-        config(), [McpTool(name="search")], oauth={}, server_id=None, expected_revision=0
-    )
+    server = connections.save(config(), [McpTool(name="search")], oauth={}, server_id=None, expected_revision=0)
     connections = McpConnections(tmp_path)
 
     class Session:
@@ -176,21 +179,20 @@ def test_call_returns_bounded_result_and_reloads_store(tmp_path, monkeypatch):
         yield Session()
 
     monkeypatch.setattr("ragtime.desktop_mcp.open_mcp_session", session)
-    result = asyncio.run(connections.call(
-        f"mcp:{server.id}:search", {"query": "text"}, admitted=lambda: True
-    ))
+    result = asyncio.run(connections.call(f"mcp:{server.id}:search", {"query": "text"}, admitted=lambda: True))
     assert result == {"content": [{"text": "result"}]}
     with pytest.raises(ValueError):
-        asyncio.run(connections.call(
-            f"mcp:{server.id}:search", {"query": "x" * 300000}, admitted=lambda: True
-        ))
+        asyncio.run(connections.call(f"mcp:{server.id}:search", {"query": "x" * 300000}, admitted=lambda: True))
 
 
-@pytest.mark.parametrize("url", [
-    "https://user:pass@example.com/mcp",
-    "https://example.com/mcp?token=private",
-    "https://example.com/mcp#private",
-])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:pass@example.com/mcp",
+        "https://example.com/mcp?token=private",
+        "https://example.com/mcp#private",
+    ],
+)
 def test_connection_rejects_urls_with_credential_containers(url):
     with pytest.raises(ValidationError):
         McpConnectionConfig(name="Example", transport="streamable_http", url=url)

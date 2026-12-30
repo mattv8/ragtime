@@ -114,9 +114,7 @@ def _http_client(*, headers=None, timeout=None, auth=None) -> httpx.AsyncClient:
 
 
 @asynccontextmanager
-async def open_mcp_session(
-    config: McpTransport, *, auth: httpx.Auth | None = None, setup_timeout: float = 30.0
-) -> AsyncIterator[ClientSession]:
+async def open_mcp_session(config: McpTransport, *, auth: httpx.Auth | None = None, setup_timeout: float = 30.0) -> AsyncIterator[ClientSession]:
     _validate(config)
     if config.transport == "stdio" and auth is not None:
         raise ValueError("HTTP authentication is not valid for stdio")
@@ -135,14 +133,10 @@ async def open_mcp_session(
 
                 if config.transport == "stdio":
                     errlog = stack.enter_context(open(os.devnull, "w"))
-                    params = StdioServerParameters(
-                        command=config.command, args=config.args, cwd=config.cwd, env=config.env
-                    )
+                    params = StdioServerParameters(command=config.command, args=config.args, cwd=config.cwd, env=config.env)
                     streams = await stack.enter_async_context(stdio_client(params, errlog=errlog))
                 elif config.transport == "streamable_http":
-                    client = await stack.enter_async_context(
-                        create_client(headers=config.headers, auth=auth, timeout=httpx.Timeout(setup_timeout))
-                    )
+                    client = await stack.enter_async_context(create_client(headers=config.headers, auth=auth, timeout=httpx.Timeout(setup_timeout)))
                     streams = await stack.enter_async_context(streamable_http_client(config.url, http_client=client))
                 else:
                     streams = await stack.enter_async_context(
@@ -155,9 +149,7 @@ async def open_mcp_session(
                             httpx_client_factory=create_client,
                         )
                     )
-                session = await stack.enter_async_context(
-                    ClientSession(streams[0], streams[1], read_timeout_seconds=timedelta(seconds=setup_timeout))
-                )
+                session = await stack.enter_async_context(ClientSession(streams[0], streams[1], read_timeout_seconds=timedelta(seconds=setup_timeout)))
                 await session.initialize()
                 # SDK 1.x stores the default request timeout here; initialize has no timeout argument.
                 session._session_read_timeout_seconds = timedelta(seconds=REQUEST_TIMEOUT_SECONDS)

@@ -49,17 +49,20 @@ async def test_codex_uses_verified_snapshot_and_isolated_transport(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", [
-    {"openai_codex_access_token": ""},
-    {"openai_codex_account_id": ""},
-    {"openai_codex_token_expires_at": None},
-    {"openai_codex_token_expires_at": "invalid"},
-    {"openai_codex_token_expires_at": "2000-01-01T00:00:00Z"},
-    {"openai_codex_token_expires_at": "2030-01-01T00:00:00"},
-    {"openai_codex_base_url": "https://evil.example"},
-    {"allowed_chat_models": []},
-    {"_desktop_verified_models": {}},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"openai_codex_access_token": ""},
+        {"openai_codex_account_id": ""},
+        {"openai_codex_token_expires_at": None},
+        {"openai_codex_token_expires_at": "invalid"},
+        {"openai_codex_token_expires_at": "2000-01-01T00:00:00Z"},
+        {"openai_codex_token_expires_at": "2030-01-01T00:00:00"},
+        {"openai_codex_base_url": "https://evil.example"},
+        {"allowed_chat_models": []},
+        {"_desktop_verified_models": {}},
+    ],
+)
 async def test_codex_rejects_unsafe_snapshot(monkeypatch, change):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
     rag = components.RAGComponents()
@@ -203,9 +206,12 @@ async def test_codex_payload_normalization_runs_after_sdk_merges_extra_body(monk
     model = await rag._build_llm("openai_codex", "model", 100)
     await model.http_async_client._transport._delegate.aclose()
     model.http_async_client._transport._delegate = httpx.MockTransport(handle)
-    _ = [chunk async for chunk in model._astream_attempt(
-        [HumanMessage(content="hello")], extra_body={"instructions": "test instructions", "unexpected": "drop", "store": True}
-    )]
+    _ = [
+        chunk
+        async for chunk in model._astream_attempt(
+            [HumanMessage(content="hello")], extra_body={"instructions": "test instructions", "unexpected": "drop", "store": True}
+        )
+    ]
     assert captured[0]["instructions"] == "test instructions"
     assert captured[0]["store"] is False
     assert "unexpected" not in captured[0]

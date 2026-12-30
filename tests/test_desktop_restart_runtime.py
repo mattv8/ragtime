@@ -71,8 +71,12 @@ def runtime(monkeypatch):
 def saved(provider="openrouter", model="model"):
     scoped = f"{provider}::{model}"
     return Settings(
-        llm_provider=provider, llm_model=model, default_chat_model=scoped,
-        allowed_chat_models=[scoped], llm_max_tokens=1024, openrouter_api_key="locked-key",
+        llm_provider=provider,
+        llm_model=model,
+        default_chat_model=scoped,
+        allowed_chat_models=[scoped],
+        llm_max_tokens=1024,
+        openrouter_api_key="locked-key",
     )
 
 
@@ -101,7 +105,8 @@ async def test_restart_publishes_verified_identities(runtime, monkeypatch):
     tx = Transaction(saved(), catalog())
     monkeypatch.setattr(components, "get_db", AsyncMock(return_value=Database(tx)))
     monkeypatch.setattr(
-        desktop_providers, "read_verified_state",
+        desktop_providers,
+        "read_verified_state",
         AsyncMock(return_value=({"openrouter::model": 32000}, {"claude_code": "identity"})),
         raising=False,
     )
@@ -113,8 +118,12 @@ async def test_restart_publishes_verified_identities(runtime, monkeypatch):
 @pytest.mark.parametrize("stale_catalog", ["stale", "empty", "missing", "corrupt"])
 async def test_stale_or_unverified_new_provider_starts_without_a_client(runtime, monkeypatch, stale_catalog):
     rag, build = runtime
-    data = {"stale": lambda: catalog("old-key"), "empty": lambda: {"version": 1, "providers": {}},
-            "missing": lambda: None, "corrupt": lambda: {"bad": "catalog"}}[stale_catalog]()
+    data = {
+        "stale": lambda: catalog("old-key"),
+        "empty": lambda: {"version": 1, "providers": {}},
+        "missing": lambda: None,
+        "corrupt": lambda: {"bad": "catalog"},
+    }[stale_catalog]()
     tx = Transaction(saved(), data)
     monkeypatch.setattr(components, "get_db", AsyncMock(return_value=Database(tx)))
     await rag._do_initialize()

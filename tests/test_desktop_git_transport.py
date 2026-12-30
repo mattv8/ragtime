@@ -65,10 +65,10 @@ def test_timeout_and_cancel_stop_process(tmp_path, monkeypatch, cancel):
     fake.write_text("#!/bin/sh\nexec /bin/sleep 30\n")
     fake.chmod(0o755)
     monkeypatch.setattr(transport, "resolve_git_executable", lambda: (str(fake), True))
+
     async def check():
         processes = set()
-        task = asyncio.create_task(transport._run(
-            [], url="https://example.com/owner/repo", timeout=0.2, processes=processes))
+        task = asyncio.create_task(transport._run([], url="https://example.com/owner/repo", timeout=0.2, processes=processes))
         while not processes:
             await asyncio.sleep(0.01)
         process = next(iter(processes))
@@ -78,6 +78,7 @@ def test_timeout_and_cancel_stop_process(tmp_path, monkeypatch, cancel):
             await task
         assert process.returncode is not None
         assert not processes
+
     asyncio.run(check())
 
 
@@ -90,10 +91,11 @@ def test_fetch_watchdog_stops_process(tmp_path, monkeypatch):
     bare.mkdir()
     (bare / "HEAD").write_text("ref: refs/heads/main")
     (bare / "large").write_bytes(b"x" * 1024)
+
     async def check():
         with pytest.raises(GitTransportError, match="size limit"):
-            await asyncio.wait_for(fetch_bare_commit(
-                bare, "https://example.com/owner/repo", branch="main", max_pack_bytes=100), 3)
+            await asyncio.wait_for(fetch_bare_commit(bare, "https://example.com/owner/repo", branch="main", max_pack_bytes=100), 3)
+
     asyncio.run(check())
 
 
@@ -102,10 +104,10 @@ def test_cancel_kills_descendant(tmp_path, monkeypatch):
     fake.write_text("#!/bin/sh\n/bin/sleep 30 &\nwait\n")
     fake.chmod(0o755)
     monkeypatch.setattr(transport, "resolve_git_executable", lambda: (str(fake), True))
+
     async def check():
         processes = set()
-        task = asyncio.create_task(transport._run(
-            [], url="https://example.com/owner/repo", processes=processes))
+        task = asyncio.create_task(transport._run([], url="https://example.com/owner/repo", processes=processes))
         while not processes:
             await asyncio.sleep(0.01)
         parent = psutil.Process(next(iter(processes)).pid)
@@ -121,6 +123,7 @@ def test_cancel_kills_descendant(tmp_path, monkeypatch):
             await task
         _, alive = psutil.wait_procs(children, timeout=1)
         assert all(child.status() == psutil.STATUS_ZOMBIE for child in alive)
+
     asyncio.run(check())
 
 
@@ -145,11 +148,18 @@ def test_symlink_target_refused(tmp_path):
             os.close(fd)
 
 
-@pytest.mark.parametrize("url", [
-    "ssh://example.com/a/b", "git@example.com:a/b", "file:///tmp/repo",
-    "https://user:pass@example.com/a/b", "https://example.com/a/b?q=1",
-    "https://example.com/a/b#fragment", "-upload-pack",
-])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ssh://example.com/a/b",
+        "git@example.com:a/b",
+        "file:///tmp/repo",
+        "https://user:pass@example.com/a/b",
+        "https://example.com/a/b?q=1",
+        "https://example.com/a/b#fragment",
+        "-upload-pack",
+    ],
+)
 def test_rejects_invalid_url(url):
     with pytest.raises(ValueError):
         validate_git_url(url)
@@ -163,13 +173,11 @@ def test_rejects_invalid_branch(branch):
 
 def test_hardened_environment():
     env = build_desktop_git_env("https://github.com/owner/repo", "secret")
-    config = [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
-              for i in range(int(env["GIT_CONFIG_COUNT"]))]
+    config = [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(int(env["GIT_CONFIG_COUNT"]))]
     assert ("protocol.allow", "never") in config
     assert ("protocol.https.allow", "always") in config
     assert env["GCM_INTERACTIVE"] == "never"
-    assert any(key == "http.https://github.com/.extraheader" and value.startswith("Authorization: Basic ")
-               for key, value in config)
+    assert any(key == "http.https://github.com/.extraheader" and value.startswith("Authorization: Basic ") for key, value in config)
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git unavailable")
@@ -180,8 +188,10 @@ def test_fetch_and_materialize_pinned_commit(tmp_path):
 async def _check_fetch_and_materialize(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
+
     def git(*args):
         return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL).decode().strip()
+
     git("init", "-b", "main")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.com")
@@ -204,8 +214,7 @@ async def _check_fetch_and_materialize(tmp_path):
     assert "--no-lazy-fetch" not in spawn.call_args.args
     assert "--batch" in spawn.call_args.args
     env = spawn.call_args.kwargs["env"]
-    config = [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
-              for i in range(int(env["GIT_CONFIG_COUNT"]))]
+    config = [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(int(env["GIT_CONFIG_COUNT"]))]
     assert env["GIT_NO_LAZY_FETCH"] == "1"
     assert ("protocol.allow", "never") in config
     assert not any(key in {"protocol.https.allow", "protocol.file.allow"} for key, _ in config)
@@ -220,8 +229,10 @@ def test_tree_skips_links_and_oversized_blobs(tmp_path):
 async def _check_tree_skips_links(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
+
     def git(*args):
         return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL).decode().strip()
+
     git("init", "-b", "main")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.com")
@@ -333,19 +344,15 @@ def test_ambient_repository_config_is_ignored(tmp_path, monkeypatch):
     ambient = tmp_path / "ambient"
     ambient.mkdir()
     subprocess.run(["git", "init", str(ambient)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(ambient), "config", "url.https://example.invalid/.insteadOf",
-                    "https://example.com/"], check=True)
-    subprocess.run(["git", "-C", str(ambient), "config", "http.https://example.com/.followRedirects", "true"],
-                   check=True)
+    subprocess.run(["git", "-C", str(ambient), "config", "url.https://example.invalid/.insteadOf", "https://example.com/"], check=True)
+    subprocess.run(["git", "-C", str(ambient), "config", "http.https://example.com/.followRedirects", "true"], check=True)
     monkeypatch.chdir(ambient)
-    output = asyncio.run(transport._run(["config", "--list", "--show-origin"],
-                                        url="https://example.com/owner/repo")).decode()
+    output = asyncio.run(transport._run(["config", "--list", "--show-origin"], url="https://example.com/owner/repo")).decode()
     assert "insteadof" not in output.lower()
     assert "file:" not in output
 
 
-@pytest.mark.parametrize("path", ["CON.md", "aux.txt", "bad. ", "docs/nul", "COM1.log", "LPT9", "a?b", "a<b",
-                                  "tab\tname", "trailing."])
+@pytest.mark.parametrize("path", ["CON.md", "aux.txt", "bad. ", "docs/nul", "COM1.log", "LPT9", "a?b", "a<b", "tab\tname", "trailing."])
 def test_safe_path_rejects_windows_unsafe_names(path):
     assert not transport._safe_path(path)
 
@@ -369,15 +376,20 @@ def test_tree_skips_windows_unsafe_and_case_colliding_paths(tmp_path):
 async def _check_windows_unsafe_tree(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
+
     def git(*args):
         return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL).decode().strip()
+
     git("init", "-b", "main")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.com")
     # Index entries are added via hash-object/update-index so case-colliding names coexist on macOS/Windows too.
     for name in ("CON.md", "aux.txt", "bad. ", "Guide.md", "guide.md"):
-        sha = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=name.encode(),
-                             capture_output=True, check=True).stdout.decode().strip()
+        sha = (
+            subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=name.encode(), capture_output=True, check=True)
+            .stdout.decode()
+            .strip()
+        )
         git("update-index", "--add", "--cacheinfo", f"100644,{sha},{name}")
     git("commit", "-m", "names")
     bare = tmp_path / "bare"
@@ -398,10 +410,13 @@ def test_materialize_rejects_file_directory_case_collisions(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git unavailable")
-@pytest.mark.parametrize(("names", "kept"), [
-    (("Docs.md", "docs.md/note.txt"), "Docs.md"),
-    (("Zdir/note.txt", "zdir"), "Zdir/note.txt"),
-])
+@pytest.mark.parametrize(
+    ("names", "kept"),
+    [
+        (("Docs.md", "docs.md/note.txt"), "Docs.md"),
+        (("Zdir/note.txt", "zdir"), "Zdir/note.txt"),
+    ],
+)
 def test_tree_keeps_first_file_directory_case_collision(tmp_path, names, kept):
     asyncio.run(_check_file_directory_collision(tmp_path, names, kept))
 
@@ -409,15 +424,20 @@ def test_tree_keeps_first_file_directory_case_collision(tmp_path, names, kept):
 async def _check_file_directory_collision(tmp_path, names, kept):
     repo = tmp_path / "repo"
     repo.mkdir()
+
     def git(*args):
         return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.DEVNULL).decode().strip()
+
     git("init", "-b", "main")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.com")
     # Added via update-index so case-colliding file and directory names coexist in the index on macOS too.
     for name in names:
-        sha = subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=f"{name}\n".encode(),
-                             capture_output=True, check=True).stdout.decode().strip()
+        sha = (
+            subprocess.run(["git", "-C", str(repo), "hash-object", "-w", "--stdin"], input=f"{name}\n".encode(), capture_output=True, check=True)
+            .stdout.decode()
+            .strip()
+        )
         git("update-index", "--add", "--cacheinfo", f"100644,{sha},{name}")
     git("commit", "-m", "collision")
     bare = tmp_path / "bare"
@@ -437,4 +457,5 @@ def test_error_scrubs_local_path(tmp_path):
         with pytest.raises(GitTransportError) as exc:
             await list_remote_branches(str(missing_repo), allow_local_fixture=True, scrub_paths=(tmp_path,))
         assert str(tmp_path) not in str(exc.value)
+
     asyncio.run(check())

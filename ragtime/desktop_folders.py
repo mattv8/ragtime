@@ -64,9 +64,7 @@ async def _finish_write(write: Coroutine[Any, Any, _T]) -> _T:
     return result
 
 
-async def _apply_text(
-    delta: FolderDelta, rel_path: str, text: str, signature: str, old: Any, repair: bool
-) -> int:
+async def _apply_text(delta: FolderDelta, rel_path: str, text: str, signature: str, old: Any, repair: bool) -> int:
     """Record one read file in the delta and return the chunks it contributes."""
     if old and not signature and old.source_hash == _hash(text) and not repair:
         return old.count
@@ -187,10 +185,7 @@ class DesktopFolders:
                     if self._stats_epochs.get(key, 0) != epochs[key]:
                         continue  # Written while the query ran; the fetched row may be stale.
                     item = fetched.get(key)
-                    if isinstance(item, dict) and all(
-                        isinstance(name, str) and type(value) in (int, str, type(None))
-                        for name, value in item.items()
-                    ):
+                    if isinstance(item, dict) and all(isinstance(name, str) and type(value) in (int, str, type(None)) for name, value in item.items()):
                         self._stats_cache[key] = item
             return {key: dict(self._stats_cache[key]) for key in store_keys if key in self._stats_cache}
 
@@ -272,9 +267,10 @@ class DesktopFolders:
             row.update({key: item[key] for key in ("file_count", "chunk_count", "size_bytes", "last_indexed_at") if key in item})
             if "semantic_available" not in row:
                 row["semantic_available"] = (
-                    row["search_mode"] == "hybrid" and bool(pack) and item.get("fingerprint") == pack
-                    and (item.get("chunk_count") == 0 or
-                         (item.get("chunk_count") is not None and item.get("embedded_count") == item.get("chunk_count")))
+                    row["search_mode"] == "hybrid"
+                    and bool(pack)
+                    and item.get("fingerprint") == pack
+                    and (item.get("chunk_count") == 0 or (item.get("chunk_count") is not None and item.get("embedded_count") == item.get("chunk_count")))
                 )
         return rows
 
@@ -319,25 +315,44 @@ class DesktopFolders:
         await self.scan(grant_id)
         return grant_id
 
-    async def start_pinned_grant(self, root: Path, identity: Any, search_mode: _SearchMode, include_code: bool,
-                                 file_patterns: Sequence[str], exclude_patterns: Sequence[str]) -> str:
+    async def start_pinned_grant(
+        self, root: Path, identity: Any, search_mode: _SearchMode, include_code: bool, file_patterns: Sequence[str], exclude_patterns: Sequence[str]
+    ) -> str:
         grant_id = await asyncio.to_thread(
-            self.grants.grant, root, expected=_Selection(root, identity, None), search_mode=search_mode,
-            include_code=include_code, file_patterns=file_patterns, exclude_patterns=exclude_patterns,
+            self.grants.grant,
+            root,
+            expected=_Selection(root, identity, None),
+            search_mode=search_mode,
+            include_code=include_code,
+            file_patterns=file_patterns,
+            exclude_patterns=exclude_patterns,
         )
         await self.scan(grant_id)
         return grant_id
 
-    async def scan(self, grant_id: str, *, search_mode: _SearchMode | None = None, include_code: bool | None = None,
-                   file_patterns: Sequence[str] | None = None, exclude_patterns: Sequence[str] | None = None) -> None:
+    async def scan(
+        self,
+        grant_id: str,
+        *,
+        search_mode: _SearchMode | None = None,
+        include_code: bool | None = None,
+        file_patterns: Sequence[str] | None = None,
+        exclude_patterns: Sequence[str] | None = None,
+    ) -> None:
         async with self._grant_locks.setdefault(grant_id, asyncio.Lock()):
             if self._closing or not any(row["id"] == grant_id for row in await self.list_folders()):
                 raise GrantError("Unknown folder")
             if any(option is not None for option in (search_mode, include_code, file_patterns, exclude_patterns)):
                 if grant_id in self._jobs:
                     await self.cancel(grant_id)
-                write = asyncio.to_thread(self.grants.configure, grant_id, search_mode=search_mode, include_code=include_code,
-                                          file_patterns=file_patterns, exclude_patterns=exclude_patterns)
+                write = asyncio.to_thread(
+                    self.grants.configure,
+                    grant_id,
+                    search_mode=search_mode,
+                    include_code=include_code,
+                    file_patterns=file_patterns,
+                    exclude_patterns=exclude_patterns,
+                )
                 await self._update_grant(grant_id, write)
             elif grant_id in self._jobs:
                 return
@@ -546,7 +561,9 @@ class DesktopFolders:
                 if delta.changed or delta.removed or delta.fingerprint != previous.fingerprint:
                     await _finish_write(asyncio.to_thread(functools.partial(self.store.publish, store_key, delta, before_commit=before_commit, **extra)))
                 else:
-                    await _finish_write(asyncio.to_thread(functools.partial(self.store.touch_indexed, store_key, delta.fingerprint, before_commit=before_commit, **extra)))
+                    await _finish_write(
+                        asyncio.to_thread(functools.partial(self.store.touch_indexed, store_key, delta.fingerprint, before_commit=before_commit, **extra))
+                    )
             finally:
                 # The DB may have committed before a cancel or error, so cached stats are always dropped.
                 self._invalidate_stats(store_key)
@@ -620,8 +637,14 @@ class DesktopFolders:
             return []
         fingerprint, vector = await self._query_vector(list(hybrid_keys), query)
         candidates = await asyncio.to_thread(
-            self.store.search, list(store_keys), fingerprint, query, vector, min(100, limit * 3),
-            hybrid_ids=list(hybrid_keys), code_ids=list(code_keys),
+            self.store.search,
+            list(store_keys),
+            fingerprint,
+            query,
+            vector,
+            min(100, limit * 3),
+            hybrid_ids=list(hybrid_keys),
+            code_ids=list(code_keys),
         )
         results = []
         for row in candidates:
@@ -695,9 +718,9 @@ def _source_ref(grant_id: str | None, source_id: str | None) -> tuple[Literal["f
     if source_id is None:
         return ("folder", grant_id) if grant_id is not None else None
     if source_id.startswith(_FOLDER_PREFIX):
-        return ("folder", source_id[len(_FOLDER_PREFIX):])
+        return ("folder", source_id[len(_FOLDER_PREFIX) :])
     if source_id.startswith(_GIT_PREFIX):
-        return ("git", source_id[len(_GIT_PREFIX):])
+        return ("git", source_id[len(_GIT_PREFIX) :])
     raise HTTPException(422, "The source is not recognized.")
 
 
@@ -707,11 +730,7 @@ def _tag_folder_hits(rows: list[dict]) -> list[dict]:
 
 def _interleave_by_rank(sources: Sequence[list[dict]]) -> list[dict]:
     """Order hits by their rank inside each source, so each store's literal-first order survives; score breaks ties."""
-    ranked = [
-        (rank, -float(hit["score"]), source_index, hit)
-        for source_index, source in enumerate(sources)
-        for rank, hit in enumerate(source)
-    ]
+    ranked = [(rank, -float(hit["score"]), source_index, hit) for source_index, source in enumerate(sources) for rank, hit in enumerate(source)]
     return [hit for *_, hit in sorted(ranked, key=lambda item: item[:3])]
 
 
@@ -775,8 +794,9 @@ async def preview(request: Request, citation: Citation) -> dict:
 async def analyze_folder(request: Request, grant_id: str, options: FolderOptions | None = None) -> dict:
     options = options or FolderOptions()
     try:
-        return await _folders(request).drafts.analyze_grant(grant_id, include_code=options.include_code,
-                                                            file_patterns=options.file_patterns, exclude_patterns=options.exclude_patterns)
+        return await _folders(request).drafts.analyze_grant(
+            grant_id, include_code=options.include_code, file_patterns=options.file_patterns, exclude_patterns=options.exclude_patterns
+        )
     except (GrantError, ValueError, OSError):
         raise HTTPException(422, "This folder is no longer available.") from None
 
@@ -785,8 +805,13 @@ async def analyze_folder(request: Request, grant_id: str, options: FolderOptions
 async def rescan_folder(request: Request, grant_id: str, options: FolderOptions | None = None) -> None:
     options = options or FolderOptions()
     try:
-        await _folders(request).scan(grant_id, search_mode=options.search_mode, include_code=options.include_code,
-                                     file_patterns=options.file_patterns, exclude_patterns=options.exclude_patterns)
+        await _folders(request).scan(
+            grant_id,
+            search_mode=options.search_mode,
+            include_code=options.include_code,
+            file_patterns=options.file_patterns,
+            exclude_patterns=options.exclude_patterns,
+        )
     except (GrantError, OSError):
         raise HTTPException(422, "This folder is no longer available.") from None
 
