@@ -548,6 +548,61 @@ class SwitchTests(unittest.TestCase):
         ready_second = switch._services_ready()
         self.assertTrue(ready_second)
 
+    def test_single_published_port_reports_host_url_and_checks_internal_listeners(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        original_inspect = runner.inspect_payload
+
+        def inspect(container):
+            payload = original_inspect(container)
+            if container == "ragtime-dev":
+                payload["Config"]["Env"].remove("PORT=8123")
+                payload["Config"]["Env"].append("PORT=8000")
+                payload["Config"]["Env"].append("RAGTIME_DEV_VITE_PORT=8124")
+                payload["NetworkSettings"]["Ports"] = {"8124/tcp": [{"HostIp": "0.0.0.0", "HostPort": "9000"}]}
+            return payload
+
+        runner.inspect_payload = inspect
+        stdout = io.StringIO()
+        with patcher, mock.patch("sys.stdout", stdout):
+            switch.run()
+        self.assertIn("http://localhost:9000", stdout.getvalue())
+        calls = [" ".join(call) for call in runner.calls]
+        self.assertTrue(any("localhost:8000/health" in call for call in calls))
+        self.assertTrue(any("localhost:8124" in call and "urllib.request" in call for call in calls))
+
+    def test_legacy_published_ports_report_vite_host_url_and_check_legacy_backend(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        original_inspect = runner.inspect_payload
+
+        def inspect(container):
+            payload = original_inspect(container)
+            if container == "ragtime-dev":
+                payload["NetworkSettings"]["Ports"] = {
+                    "8123/tcp": [{"HostIp": "0.0.0.0", "HostPort": "9001"}],
+                    "8124/tcp": [{"HostIp": "0.0.0.0", "HostPort": "9002"}],
+                }
+            return payload
+
+        runner.inspect_payload = inspect
+        stdout = io.StringIO()
+        with patcher, mock.patch("sys.stdout", stdout):
+            switch.run()
+        self.assertIn("http://localhost:9002", stdout.getvalue())
+        self.assertTrue(any("localhost:8123/health" in " ".join(call) for call in runner.calls))
+
+    def test_missing_published_port_metadata_reports_unavailable(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        stdout = io.StringIO()
+        with patcher, mock.patch("sys.stdout", stdout):
+            switch.run()
+        self.assertIn("; App unavailable\n", stdout.getvalue())
+
     def test_repository_root_uses_common_dir(self):
         runner = mock.Mock()
         runner.run.return_value.stdout = "/tmp/primary/.git\n"
