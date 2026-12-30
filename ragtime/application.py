@@ -274,7 +274,7 @@ def create_desktop_app(
     original = original_root or context.profile_root
     app.state.original_root = original
     roots = {original, context.profile_root, context.payload_root}
-    if original.parent.name == "com.ragtime.desktop":
+    if original.parent.name == "com.ragtime.desktop" or original.parent.name.startswith("com.ragtime.desktop."):
         roots.add(original.parent)
     app.state.protected_roots = tuple(root.resolve() for root in roots)
     app.state.storage_session = storage_session

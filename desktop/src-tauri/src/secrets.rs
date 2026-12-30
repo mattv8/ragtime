@@ -24,13 +24,25 @@ pub struct DesktopSecrets {
 }
 
 /// The caller holds the exclusive profile lock and owns the private root.
-pub fn load_or_create(root: &Path) -> Result<DesktopSecrets, String> {
-    if !root.is_absolute() {
+pub fn load_or_create(service: &str, root: &Path) -> Result<DesktopSecrets, String> {
+    load_or_create_with(service, root, make_entry)
+}
+
+fn make_entry(service: &str, account: &str) -> Result<Entry, &'static str> {
+    Entry::new(service, account).map_err(|_| STORE_ERROR)
+}
+
+fn load_or_create_with(
+    service: &str,
+    root: &Path,
+    entry_for: impl FnOnce(&str, &str) -> Result<Entry, &'static str>,
+) -> Result<DesktopSecrets, String> {
+    if service.is_empty() || !root.is_absolute() {
         return Err(PROFILE_ERROR.into());
     }
     let root = root.canonicalize().map_err(|_| PROFILE_ERROR)?;
     let account = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
-    let entry = Entry::new("com.ragtime.desktop", &account).map_err(|_| STORE_ERROR)?;
+    let entry = entry_for(service, &account)?;
     load_record(&root, &entry)
 }
 
@@ -125,6 +137,37 @@ fn mark_ready(root: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use keyring::mock::MockCredential;
+
+    #[test]
+    fn empty_service_is_rejected_before_accessing_the_store() {
+        let result = load_or_create("", Path::new("/"));
+        assert!(matches!(result, Err(error) if error == PROFILE_ERROR));
+        let result = load_or_create_with("", Path::new("/"), |_, _| {
+            panic!("an empty service must not reach entry construction")
+        });
+        assert!(matches!(result, Err(error) if error == PROFILE_ERROR));
+    }
+
+    #[test]
+    fn production_and_dev_services_use_distinct_keychain_services_with_root_account() {
+        for service in ["com.ragtime.desktop", "com.ragtime.desktop.dev"] {
+            // Each service gets its own fresh profile: a completed load marks the root ready.
+            with_profile(|root, _| {
+                let canonical = root.canonicalize().unwrap();
+                let expected = format!(
+                    "{:x}",
+                    Sha256::digest(canonical.as_os_str().as_encoded_bytes())
+                );
+                let mut seen = None;
+                let result = load_or_create_with(service, root, |svc, account| {
+                    seen = Some((svc.to_owned(), account.to_owned()));
+                    Ok(Entry::new_with_credential(Box::<MockCredential>::default()))
+                });
+                assert!(result.is_ok());
+                assert_eq!(seen, Some((service.to_owned(), expected)));
+            });
+        }
+    }
 
     fn with_profile(test: impl FnOnce(&Path, &Entry)) {
         let root =

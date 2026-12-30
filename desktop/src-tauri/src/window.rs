@@ -18,6 +18,7 @@ pub fn create<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .find(|w| w.label == "main")
         .ok_or(tauri::Error::WindowNotFound)?;
     let builder = WebviewWindowBuilder::from_config(app, config)?
+        .title(window_title(app))
         .on_navigation(bundled)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .visible(false);
@@ -35,6 +36,10 @@ pub fn create<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         window.show()?;
     }
     Ok(())
+}
+
+fn window_title<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
+    app.package_info().name.clone()
 }
 
 fn bundled(url: &Url) -> bool {
@@ -281,6 +286,14 @@ pub fn save(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_title_uses_the_configured_product_name() {
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.package_info_mut().name = "Ragtime_dev".into();
+        let app = tauri::test::mock_builder().build(context).unwrap();
+        assert_eq!(window_title(app.handle()), "Ragtime_dev");
+    }
 
     #[test]
     fn chrome_transition_preserves_normal_size_and_rolls_back_failures() {

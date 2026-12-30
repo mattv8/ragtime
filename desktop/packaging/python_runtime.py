@@ -90,14 +90,23 @@ def _validate_runtime(site: Path) -> None:
             raise RuntimeError("Unexpected pilot database dependency in the desktop runtime")
 
 
-def install_python_runtime(python_root: Path, target: str, repo_root: Path, *, lock: Path | None = None) -> Path:
-    """Install the locked maintained-driver graph and return the bundled executable."""
+def _check_target(target: str) -> None:
     if target not in _TARGETS:
         raise ValueError(f"Unknown Python target: {target}")
+
+
+def site_packages_dir(python_root: Path, target: str) -> Path:
+    _check_target(target)
+    return python_root / ("Lib/site-packages" if target == "windows-x64" else "lib/python3.12/site-packages")
+
+
+def install_python_packages(python_root: Path, target: str, *, lock: Path | None = None) -> Path:
+    """Install the locked maintained-driver graph and return the bundled executable."""
+    _check_target(target)
     root = python_root.resolve(strict=True)
     windows = target == "windows-x64"
     python = root / ("python.exe" if windows else "bin/python3")
-    site = root / ("Lib/site-packages" if windows else "lib/python3.12/site-packages")
+    site = site_packages_dir(root, target)
     if not python.is_file():
         raise FileNotFoundError(python)
     if not python.resolve().is_relative_to(root) or site.resolve() != site or not site.is_dir():
@@ -128,6 +137,28 @@ def install_python_runtime(python_root: Path, target: str, repo_root: Path, *, l
             check=True,
         )
     _remove_launchers(site)
-    _copy_ragtime(repo_root / "ragtime", site / "ragtime")
     _validate_runtime(site)
+    return python
+
+
+def install_ragtime_source(python_root: Path, target: str, repo_root: Path, *, replace: bool = False) -> None:
+    _check_target(target)
+    site = site_packages_dir(python_root.resolve(strict=True), target)
+    if site.resolve() != site or not site.is_dir():
+        raise ValueError("Invalid standalone Python layout")
+    destination = site / "ragtime"
+    if replace:
+        if destination.is_symlink() or destination.is_junction():
+            raise ValueError("Unexpected link in the desktop runtime")
+        if destination.exists():
+            if not destination.is_dir():
+                raise ValueError("Unexpected file in the desktop runtime")
+            shutil.rmtree(destination)
+    _copy_ragtime(repo_root / "ragtime", destination)
+    _validate_runtime(site)
+
+
+def install_python_runtime(python_root: Path, target: str, repo_root: Path, *, lock: Path | None = None) -> Path:
+    python = install_python_packages(python_root, target, lock=lock)
+    install_ragtime_source(python_root, target, repo_root)
     return python

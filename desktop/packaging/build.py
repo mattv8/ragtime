@@ -120,7 +120,7 @@ def _map_windows_vector_sources(postgres: Path, vector: Path) -> None:
         path.write_bytes(f'#line 1 "{path.name}"\n'.encode("ascii") + path.read_bytes())
 
 
-def _prepare_database(assets: dict[str, Path], payload: Path, work: Path, target: str) -> None:
+def prepare_postgres_runtime(assets: dict[str, Path], payload: Path, work: Path, target: str, *, remap_host_paths: bool = True) -> None:
     postgres = extract_root(assets["postgres"], work / "database")
     vector = extract_root(assets["pgvector"], work / "vector")
     if target == "windows-x64":
@@ -130,7 +130,9 @@ def _prepare_database(assets: dict[str, Path], payload: Path, work: Path, target
         for command in (["nmake", "/F", "Makefile.win"], ["nmake", "/F", "Makefile.win", "install"]):
             subprocess.run(command, env=environment, cwd=vector, check=True)
     else:
-        options = ["OPTFLAGS=", "with_llvm=no", f"PG_CONFIG={postgres / 'bin' / 'pg_config'}", f"COPT={make_flags(ROOT, work.parent)}"]
+        options = ["OPTFLAGS=", "with_llvm=no", f"PG_CONFIG={postgres / 'bin' / 'pg_config'}"]
+        if remap_host_paths:
+            options.append(f"COPT={make_flags(ROOT, work.parent)}")
         environment = os.environ.copy()
         if target == "linux-x64":
             options.append("enable_rpath=no")
@@ -147,10 +149,14 @@ def _prepare_database(assets: dict[str, Path], payload: Path, work: Path, target
     shutil.copytree(postgres, payload / "pg", ignore=shutil.ignore_patterns("include", "*.a", "*.lib", "bitcode", "*.bc", "doc", "man"))
     trim_postgres(payload / "pg", target)
     shutil.copyfile(vector / "LICENSE", payload / "pg" / "PGVECTOR-LICENSE")
+
+
+def stage_prisma_sources(payload: Path, repo_root: Path = ROOT) -> None:
+    repo_root = repo_root.resolve()
     prisma = payload / "prisma"
     prisma.mkdir()
-    shutil.copyfile(ROOT / "prisma" / "schema.prisma", prisma / "schema.prisma")
-    migrations = ROOT / "prisma" / "migrations"
+    shutil.copyfile(repo_root / "prisma" / "schema.prisma", prisma / "schema.prisma")
+    migrations = repo_root / "prisma" / "migrations"
     for path in [migrations / "migration_lock.toml", *sorted(migrations.glob("*/migration.sql"))]:
         if path.is_symlink() or not path.resolve().is_relative_to(migrations):
             raise ValueError("Untrusted migration source")
@@ -159,7 +165,12 @@ def _prepare_database(assets: dict[str, Path], payload: Path, work: Path, target
         shutil.copyfile(path, destination)
 
 
-def _prepare_engine(assets: dict[str, Path], payload: Path, target: str) -> None:
+def _prepare_database(assets: dict[str, Path], payload: Path, work: Path, target: str) -> None:
+    prepare_postgres_runtime(assets, payload, work, target)
+    stage_prisma_sources(payload, ROOT)
+
+
+def prepare_schema_engine(assets: dict[str, Path], payload: Path, target: str) -> None:
     engine = payload / "engine"
     engine.mkdir()
     windows = target == "windows-x64"
@@ -167,6 +178,16 @@ def _prepare_engine(assets: dict[str, Path], payload: Path, target: str) -> None
     with gzip.open(assets["schema_engine"], "rb") as source, path.open("xb") as destination:
         shutil.copyfileobj(source, destination)
     path.chmod(0o755)
+
+
+_prepare_engine = prepare_schema_engine
+
+
+def stage_models(assets: dict[str, Path], payload: Path) -> None:
+    models = payload / "models"
+    models.mkdir()
+    for name in ("model", "tokenizer", "model_license", "cl100k_base"):
+        shutil.copyfile(assets[name], models / assets[name].name)
 
 
 def stage_host(published: Path, destination: Path) -> None:
@@ -197,16 +218,20 @@ def stage_host(published: Path, destination: Path) -> None:
     (destination / "LICENSES.txt").write_text(notice.rstrip() + "\n", encoding="utf-8")
 
 
-def _prepare_windows_host(payload: Path) -> None:
+def prepare_windows_host(payload: Path, *, verify_host_paths: bool = True) -> None:
     project = ROOT / "dotnet" / "src" / "Ragtime.SolidWorks.Host" / "Ragtime.SolidWorks.Host.csproj"
     with tempfile.TemporaryDirectory(dir=payload.parent) as private:
         published = Path(private) / "publish"
         subprocess.run(["dotnet", "restore", str(project), "--locked-mode"], check=True)
         publish = ["dotnet", "publish", str(project), "-c", "Release", "--no-restore", "-p:RagtimeDesktop=true", "-o", str(published)]
         subprocess.run([*publish, f"-p:PathMap={ROOT}=/build/source"], check=True)
-        binaries = (file for file in published.iterdir() if file.suffix.lower() in {".dll", ".exe"})
-        check_shipped(published, binaries, roots=[str(ROOT), str(payload.parent)])
+        if verify_host_paths:
+            binaries = (file for file in published.iterdir() if file.suffix.lower() in {".dll", ".exe"})
+            check_shipped(published, binaries, roots=[str(ROOT), str(payload.parent)])
         stage_host(published, payload / "solidworks")
+
+
+_prepare_windows_host = prepare_windows_host
 
 
 def add_notices(payload: Path, output: Path, target: str) -> None:
@@ -225,10 +250,7 @@ def prepare(target: str, output: Path, runtime: str = "cpu") -> Path:
     select_runtime(payload, target, runtime)
     _prepare_database(assets, payload, work, target)
     _prepare_engine(assets, payload, target)
-    models = payload / "models"
-    models.mkdir()
-    for name in ("model", "tokenizer", "model_license", "cl100k_base"):
-        shutil.copyfile(assets[name], models / assets[name].name)
+    stage_models(assets, payload)
     shutil.copyfile(Path(__file__).with_name("sources.json"), payload / "sources.json")
     shutil.copyfile(ROOT / "LICENSE", payload / "LICENSE")
     if target == "windows-x64":

@@ -143,3 +143,31 @@ assert "ragtime.userspace.service" not in sys.modules
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual(json.loads(result.stdout), {"event": "error", "code": "launch_context"})
             self.assertFalse((root / "untrusted").exists())
+
+    def test_desktop_identifier_parent_is_protected(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = """
+import sys
+from pathlib import Path
+from ragtime.core.profiles import read_launch_context, select_desktop_profile, set_desktop_database_url
+context = read_launch_context(sys.stdin.buffer)
+select_desktop_profile(context)
+set_desktop_database_url("postgresql://fixture@127.0.0.1:8754/ragtime")
+from ragtime.application import create_desktop_app
+for name, protected in (("com.ragtime.desktop", True), ("com.ragtime.desktop.dev", True), ("unrelated-parent", False)):
+    parent = Path(sys.argv[1]) / name
+    app = create_desktop_app(context, 8755, original_root=parent / "profile")
+    assert (parent.resolve() in app.state.protected_roots) is protected, name
+"""
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", code, str(root)],
+                cwd=root,
+                env={**os.environ, "PYTHONPATH": str(ROOT)},
+                input=json.dumps(launch_fields(root)) + "\n",
+                capture_output=True,
+                text=True,
+                timeout=45,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)

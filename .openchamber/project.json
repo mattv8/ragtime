@@ -11,6 +11,25 @@
         "linux"
       ],
       "runIn": "parent"
+    },
+    {
+      "id": "build-open-desktop-dev",
+      "name": "Build & Open Desktop App (Dev)",
+      "icon": "rocket",
+      "command": "bash scripts/build-open-desktop-dev.sh",
+      "platforms": [
+        "macos",
+        "linux"
+      ]
+    },
+    {
+      "id": "build-open-desktop-dev-windows",
+      "name": "Build & Open Desktop App (Dev)",
+      "icon": "rocket",
+      "command": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-open-desktop-dev.ps1",
+      "platforms": [
+        "windows"
+      ]
     }
   ]
 }

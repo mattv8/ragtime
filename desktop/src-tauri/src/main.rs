@@ -636,12 +636,13 @@ async fn start(app: &AppHandle, state: &Shared) -> Result<(), String> {
         runtime.root.clone().ok_or(UNAVAILABLE)?
     };
     let steps = state.clone();
+    let service = app.config().identifier.clone();
     let launch = tauri::async_runtime::spawn_blocking(move || {
         profiles::guard_target(&root)?;
         resources::verify_payload(&payload)?;
         *steps.step.lock().unwrap() = "key";
         profiles::guard_target(&root)?;
-        let keys = secrets::load_or_create(&root)?;
+        let keys = secrets::load_or_create(&service, &root)?;
         Ok::<_, String>((root, payload, keys))
     })
     .await
@@ -1370,8 +1371,19 @@ fn desktop_close(window: tauri::WebviewWindow) -> Result<(), String> {
     window.close().map_err(|_| UNAVAILABLE.into())
 }
 
+#[cfg(test)]
 fn build_desktop<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Result<tauri::App<R>> {
-    let context = tauri::generate_context!();
+    build_desktop_with_context(builder, desktop_context())
+}
+
+fn desktop_context<R: tauri::Runtime>() -> tauri::Context<R> {
+    tauri::generate_context!()
+}
+
+fn build_desktop_with_context<R: tauri::Runtime>(
+    builder: tauri::Builder<R>,
+    context: tauri::Context<R>,
+) -> tauri::Result<tauri::App<R>> {
     #[cfg(test)]
     let context = {
         // A test must never signal a running desktop instance or open its profile.
@@ -1554,9 +1566,22 @@ fn startup_dialog(message: &str) {
     show();
 }
 
+static APP_IDENTIFIER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn app_identifier() -> &'static str {
+    APP_IDENTIFIER
+        .get()
+        .map(String::as_str)
+        .unwrap_or("com.ragtime.desktop")
+}
+
+fn startup_log_base(local_data: Option<PathBuf>, identifier: &str) -> Option<PathBuf> {
+    local_data.map(|dir| dir.join(identifier))
+}
+
 fn startup_failure(stage: &str, error: impl std::fmt::Display) -> ! {
     use std::io::Write;
-    let base = dirs::data_local_dir().map(|dir| dir.join("com.ragtime.desktop"));
+    let base = startup_log_base(dirs::data_local_dir(), app_identifier());
     let message = startup_message(base.as_deref(), stage, &error.to_string());
     let _ = writeln!(std::io::stderr(), "{message}");
     startup_dialog(&message);
@@ -1614,9 +1639,23 @@ mod startup_tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
         std::fs::remove_file(file).unwrap();
     }
+
+    #[test]
+    fn production_and_dev_startup_logs_are_distinct_siblings() {
+        let local = PathBuf::from("/tmp/local");
+        let production = startup_log_base(Some(local.clone()), "com.ragtime.desktop");
+        let dev = startup_log_base(Some(local.clone()), "com.ragtime.desktop.dev");
+        assert_eq!(production, Some(local.join("com.ragtime.desktop")));
+        assert_eq!(dev, Some(local.join("com.ragtime.desktop.dev")));
+        assert_ne!(production, dev);
+        assert_eq!(startup_log_base(None, "com.ragtime.desktop"), None);
+        assert_eq!(app_identifier(), "com.ragtime.desktop");
+    }
 }
 
 fn main() {
+    let context = desktop_context();
+    let _ = APP_IDENTIFIER.set(context.config().identifier.clone());
     // The pinned Tao backend expects GTK initialization to succeed and otherwise panics.
     #[cfg(target_os = "linux")]
     gtk::init().unwrap_or_else(|error| startup_failure("connect to the graphical display", error));
@@ -1674,7 +1713,7 @@ fn main() {
             ));
             Ok(())
         });
-    let app = build_desktop(builder)
+    let app = build_desktop_with_context(builder, context)
         .unwrap_or_else(|error| startup_failure("initialize the desktop application", error));
     #[cfg(target_os = "macos")]
     mac_quit::install()

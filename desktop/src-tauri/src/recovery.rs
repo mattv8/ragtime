@@ -288,9 +288,10 @@ pub async fn desktop_switch_profile(
     }
     state.runtime.lock().await.begin_profile_switch(&action);
     let directory = base.clone();
+    let service = app.config().identifier.clone();
     let target = tauri::async_runtime::spawn_blocking(move || {
         let target = choose_target(&directory, &action)?;
-        secrets::load_or_create(&target)?;
+        secrets::load_or_create(&service, &target)?;
         Ok::<_, String>(target)
     })
     .await

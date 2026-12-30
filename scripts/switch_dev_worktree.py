@@ -19,7 +19,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 CODE_SERVICES = ("ragtime", "runtime", "runtime-s3")
 CONTAINERS = {"ragtime": "ragtime-dev", "runtime": "runtime-dev", "runtime-s3": "runtime-s3-dev"}
@@ -75,7 +75,19 @@ def repository_root(runner: Runner, script: Path) -> Path:
     return common.parent.resolve()
 
 
-def worktrees(runner: Runner, root: Path, active_source: str = "") -> list[Worktree]:
+def is_compose_worktree(path: Path) -> bool:
+    return (path / "docker/docker-compose.dev.yml").is_file() and (path / "prisma/schema.prisma").is_file()
+
+
+def worktrees(
+    runner: Runner,
+    root: Path,
+    active_source: str = "",
+    *,
+    eligible: Callable[[Path], bool] | None = None,
+    is_active: Callable[[Path], bool] | None = None,
+) -> list[Worktree]:
+    is_eligible = eligible or is_compose_worktree
     raw = git(runner, root, "worktree", "list", "--porcelain")
     records: list[dict[str, str]] = []
     current: dict[str, str] = {}
@@ -92,13 +104,14 @@ def worktrees(runner: Runner, root: Path, active_source: str = "") -> list[Workt
     result = []
     for record in records:
         path = Path(record["worktree"]).resolve()
-        if not (path / "docker/docker-compose.dev.yml").is_file() or not (path / "prisma/schema.prisma").is_file():
+        if not is_eligible(path):
             continue
         branch = record.get("branch", "detached")
         if branch.startswith("refs/heads/"):
             branch = branch.removeprefix("refs/heads/")
         dirty = bool(git(runner, path, "status", "--porcelain"))
-        result.append(Worktree(path, record.get("HEAD", "unknown"), branch, dirty, active_source == str(path / "ragtime")))
+        active = is_active(path) if is_active else active_source == str(path / "ragtime")
+        result.append(Worktree(path, record.get("HEAD", "unknown"), branch, dirty, active))
     return result
 
 
@@ -603,16 +616,39 @@ class Switcher:
             self.release_lock()
 
 
-def choose(items: list[Worktree]) -> Worktree | None:
+def choose(
+    items: list[Worktree],
+    *,
+    default_index: int | None = None,
+    active_label: str = "active",
+    inactive_label: str = "inactive",
+    eof_cancels: bool = True,
+) -> Worktree | None:
+    if default_index is not None and not 1 <= default_index <= len(items):
+        raise SwitchRefusal(f"invalid default index: {default_index}")
     number_width = len(str(len(items)))
     branch_width = max((len(item.branch) for item in items), default=0)
+    state_width = max(8, len(active_label), len(inactive_label))
     for number, item in enumerate(items, 1):
-        dirty, active = worktree_labels(item)
-        print(f"{number:>{number_width}}) {item.branch:<{branch_width}} | {dirty:<5} | {active:<8} | {item.path}")
+        dirty = "dirty" if item.dirty else "clean"
+        state = active_label if item.active else inactive_label
+        print(f"{number:>{number_width}}) {item.branch:<{branch_width}} | {dirty:<5} | {state:<{state_width}} | {item.path}")
+    if default_index is None:
+        prompt = "Selection (0/q/Esc to cancel): "
+    else:
+        prompt = f"Selection [default {default_index}] (Enter for default, 0/q/Esc to cancel): "
     try:
-        answer = input("Selection (0/q/Esc to cancel): ").strip()
-    except (EOFError, KeyboardInterrupt):
-        return None
+        answer = input(prompt).strip()
+    except EOFError:
+        if eof_cancels:
+            return None
+        raise SwitchRefusal("interactive selection requires a terminal") from None
+    except KeyboardInterrupt:
+        if eof_cancels:
+            return None
+        raise
+    if answer == "" and default_index is not None:
+        return items[default_index - 1]
     if answer in {"", "0", "q", "Q", "\x1b"}:
         return None
     if not answer.isdigit() or not 1 <= int(answer) <= len(items):

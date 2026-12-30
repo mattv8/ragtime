@@ -7,6 +7,126 @@ from pathlib import Path
 
 
 class BuilderTests(unittest.TestCase):
+    def test_stage_prisma_sources(self) -> None:
+        from desktop.packaging.build import stage_prisma_sources
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "repo/prisma"
+            migration = source / "migrations/001/migration.sql"
+            migration.parent.mkdir(parents=True)
+            (source / "schema.prisma").write_text("schema")
+            (source / "migrations/migration_lock.toml").write_text("lock")
+            migration.write_text("migration")
+            payload = root / "payload"
+            payload.mkdir()
+            stage_prisma_sources(payload, root / "repo")
+            for path in ("schema.prisma", "migrations/migration_lock.toml", "migrations/001/migration.sql"):
+                self.assertEqual((payload / "prisma" / path).read_bytes(), (source / path).read_bytes())
+
+    def test_stage_prisma_sources_rejects_symlink(self) -> None:
+        from desktop.packaging.build import stage_prisma_sources
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "repo/prisma"
+            (source / "migrations/001").mkdir(parents=True)
+            (source / "schema.prisma").touch()
+            (source / "migrations/migration_lock.toml").touch()
+            try:
+                (source / "migrations/001/migration.sql").symlink_to(source / "schema.prisma")
+            except OSError as error:
+                self.skipTest(f"Symlinks unavailable: {error}")
+            payload = root / "payload"
+            payload.mkdir()
+            with self.assertRaises(ValueError):
+                stage_prisma_sources(payload, root / "repo")
+
+    def test_stage_prisma_sources_accepts_repo_through_symlinked_parent(self) -> None:
+        from desktop.packaging.build import stage_prisma_sources
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "real/repo/prisma"
+            (source / "migrations/001").mkdir(parents=True)
+            (source / "schema.prisma").write_text("schema")
+            (source / "migrations/migration_lock.toml").write_text("lock")
+            (source / "migrations/001/migration.sql").write_text("migration")
+            try:
+                (root / "linked").symlink_to(root / "real", target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"Symlinks unavailable: {error}")
+            payload = root / "payload"
+            payload.mkdir()
+            stage_prisma_sources(payload, root / "linked/repo")
+            self.assertEqual((payload / "prisma/migrations/001/migration.sql").read_text(), "migration")
+
+            (source / "migrations/002").mkdir()
+            (source / "migrations/002/migration.sql").symlink_to(source / "schema.prisma")
+            rejected = root / "rejected"
+            rejected.mkdir()
+            with self.assertRaises(ValueError):
+                stage_prisma_sources(rejected, root / "linked/repo")
+
+    def test_postgres_runtime_omits_host_path_remap_when_disabled(self) -> None:
+        from unittest.mock import patch
+
+        from desktop.packaging import build
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            postgres = root / "postgres-src"
+            vector = root / "vector-src"
+            (postgres / "lib").mkdir(parents=True)
+            (postgres / "lib/vector.control").touch()
+            (postgres / "lib/vector.so").touch()
+            vector.mkdir()
+            (vector / "LICENSE").write_text("license")
+            sources = {"postgres": postgres, "pgvector": vector}
+            payload = root / "payload"
+            payload.mkdir()
+            with (
+                patch.object(build, "extract_root", side_effect=lambda archive, work: sources[archive]),
+                patch.object(build, "trim_postgres"),
+                patch.object(build.subprocess, "run") as run,
+            ):
+                build.prepare_postgres_runtime({"postgres": "postgres", "pgvector": "pgvector"}, payload, root / "work", "linux-x64", remap_host_paths=False)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(len(commands), 2)
+            for command in commands:
+                self.assertFalse(any(option.startswith("COPT=") for option in command))
+
+    def test_windows_host_without_path_verification_still_stages_the_agent(self) -> None:
+        from unittest.mock import patch
+
+        from desktop.packaging import build
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(build.subprocess, "run"),
+            patch.object(build, "check_shipped") as check,
+            patch.object(build, "stage_host") as stage,
+        ):
+            payload = Path(directory) / "payload"
+            payload.mkdir()
+            build.prepare_windows_host(payload, verify_host_paths=False)
+        check.assert_not_called()
+        stage.assert_called_once()
+        self.assertEqual(stage.call_args.args[1], payload / "solidworks")
+
+    def test_stage_models(self) -> None:
+        from desktop.packaging.build import stage_models
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            assets = {}
+            for name in ("model", "tokenizer", "model_license", "cl100k_base"):
+                assets[name] = root / name
+                assets[name].write_text(name)
+            stage_models(assets, root)
+            for name, path in assets.items():
+                self.assertEqual((root / "models" / path.name).read_text(), name)
+
     def test_windows_downloads_webview_only_when_needed_and_preserves_wry_defaults(self) -> None:
         import tomllib
 

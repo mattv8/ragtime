@@ -20,6 +20,7 @@ from scripts.switch_dev_worktree import (
     print_error,
     repository_root,
     select_worktree,
+    worktrees,
     write_override,
 )
 
@@ -417,6 +418,85 @@ class SwitchTests(unittest.TestCase):
     def test_choose_empty_choices_cancels_without_crashing(self):
         with mock.patch("builtins.input", return_value="q"):
             self.assertIsNone(choose([]))
+
+    def test_choose_default_index_accepts_empty_enter(self):
+        items = [
+            Worktree(Path("/tmp/one"), "h", "a", False, False),
+            Worktree(Path("/tmp/two"), "h", "b", False, False),
+        ]
+        with mock.patch("builtins.input", return_value="") as prompt, mock.patch("builtins.print"):
+            self.assertIs(choose(items, default_index=2), items[1])
+        prompt.assert_called_once_with("Selection [default 2] (Enter for default, 0/q/Esc to cancel): ")
+
+    def test_choose_empty_enter_without_default_cancels(self):
+        items = [Worktree(Path("/tmp/one"), "h", "a", False, False)]
+        with mock.patch("builtins.input", return_value=""), mock.patch("builtins.print"):
+            self.assertIsNone(choose(items))
+
+    def test_choose_uses_custom_state_labels(self):
+        items = [
+            Worktree(Path("/tmp/one"), "h", "a", False, True),
+            Worktree(Path("/tmp/two"), "h", "b", False, False),
+        ]
+        with mock.patch("builtins.input", return_value="q"), mock.patch("builtins.print") as printed:
+            choose(items, active_label="current", inactive_label="other")
+        rows = [call.args[0] for call in printed.call_args_list]
+        self.assertIn("| current  |", rows[0])
+        self.assertIn("| other    |", rows[1])
+
+    def test_choose_rejects_out_of_range_default_index(self):
+        items = [Worktree(Path("/tmp/one"), "h", "a", False, False)]
+        for default_index in (0, 2):
+            with self.subTest(default_index=default_index), mock.patch("builtins.input") as prompt:
+                with self.assertRaisesRegex(SwitchRefusal, f"invalid default index: {default_index}"):
+                    choose(items, default_index=default_index)
+                prompt.assert_not_called()
+
+    def test_choose_eof_refuses_when_not_cancelling(self):
+        items = [Worktree(Path("/tmp/one"), "h", "a", False, False)]
+        with mock.patch("builtins.input", side_effect=EOFError), mock.patch("builtins.print"):
+            self.assertIsNone(choose(items))
+            with self.assertRaisesRegex(SwitchRefusal, "interactive selection requires a terminal"):
+                choose(items, eof_cancels=False)
+
+    def test_choose_keyboard_interrupt_reraises_when_not_cancelling(self):
+        items = [Worktree(Path("/tmp/one"), "h", "a", False, False)]
+        with mock.patch("builtins.input", side_effect=KeyboardInterrupt), mock.patch("builtins.print"):
+            self.assertIsNone(choose(items))
+            with self.assertRaises(KeyboardInterrupt):
+                choose(items, eof_cancels=False)
+
+    def test_worktrees_accepts_custom_eligible_and_active_predicates(self):
+        class Runner:
+            def run(self, args, *, capture=False, check=True):
+                if "worktree" in args:
+                    stdout = "worktree /x/keep\nHEAD aaa\nbranch refs/heads/keep\n\nworktree /x/skip\nHEAD bbb\nbranch refs/heads/skip\n"
+                else:
+                    stdout = ""
+                return subprocess.CompletedProcess(args, 0, stdout, "")
+
+        seen = []
+
+        def eligible(path):
+            seen.append(path.name)
+            return path.name == "keep"
+
+        found = worktrees(Runner(), Path("/x"), "", eligible=eligible, is_active=lambda path: path.name == "keep")
+        self.assertEqual(seen, ["keep", "skip"])
+        self.assertEqual([(item.branch, item.active) for item in found], [("keep", True)])
+
+    def test_worktrees_default_predicates_keep_compose_eligibility(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        listing = f"worktree {primary}\nHEAD aaa\nbranch refs/heads/main\n\nworktree {target}\nHEAD bbb\nbranch refs/heads/feature\n"
+
+        class Runner:
+            def run(self, args, *, capture=False, check=True):
+                stdout = listing if "worktree" in args else ""
+                return subprocess.CompletedProcess(args, 0, stdout, "")
+
+        found = worktrees(Runner(), primary, str(target.resolve() / "ragtime"))
+        self.assertEqual([(item.branch, item.active) for item in found], [("main", False), ("feature", True)])
 
     def test_stale_lock_from_dead_process_is_reclaimed(self):
         temp, primary, target = self.make_tree()

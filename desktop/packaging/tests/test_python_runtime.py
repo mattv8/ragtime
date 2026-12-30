@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from desktop.packaging import python_runtime
 
@@ -11,7 +12,7 @@ class PythonRuntimeTests(unittest.TestCase):
     def setUp(self) -> None:
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
-        self.repo = Path(root.name)
+        self.repo = Path(root.name).resolve()
         self.source = self.repo / "ragtime"
         self.source.mkdir()
         self.destination = self.repo / "site-packages" / "ragtime"
@@ -58,6 +59,45 @@ class PythonRuntimeTests(unittest.TestCase):
     def test_rejects_missing_interpreter_before_installing(self) -> None:
         with self.assertRaises(FileNotFoundError):
             python_runtime.install_python_runtime(self.repo, "linux-x64", self.repo)
+
+    def test_site_packages_dir(self) -> None:
+        self.assertEqual(python_runtime.site_packages_dir(self.repo, "windows-x64"), self.repo / "Lib/site-packages")
+        for target in ("linux-x64", "macos-arm64"):
+            self.assertEqual(python_runtime.site_packages_dir(self.repo, target), self.repo / "lib/python3.12/site-packages")
+        with self.assertRaises(ValueError):
+            python_runtime.site_packages_dir(self.repo, "unknown")
+
+    def test_install_packages_does_not_copy_source(self) -> None:
+        python = self.repo / "bin/python3"
+        python.parent.mkdir()
+        python.touch()
+        site = python_runtime.site_packages_dir(self.repo, "linux-x64")
+        site.mkdir(parents=True)
+        with patch.object(python_runtime.subprocess, "run") as run:
+            result = python_runtime.install_python_packages(self.repo, "linux-x64")
+        self.assertEqual(result, python.resolve())
+        self.assertEqual(run.call_args.args[0][:4], ["uv", "--no-config", "pip", "install"])
+        self.assertFalse((site / "ragtime").exists())
+
+    def test_replace_source_and_refuse_link(self) -> None:
+        site = python_runtime.site_packages_dir(self.repo, "linux-x64")
+        site.mkdir(parents=True)
+        destination = site / "ragtime"
+        destination.mkdir()
+        (destination / "old.py").touch()
+        (self.source / "new.py").write_text("new")
+        python_runtime.install_ragtime_source(self.repo, "linux-x64", self.repo, replace=True)
+        self.assertFalse((destination / "old.py").exists())
+        self.assertEqual((destination / "new.py").read_text(), "new")
+        (destination / "new.py").unlink()
+        destination.rmdir()
+        try:
+            destination.symlink_to(self.source, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(f"Symlinks unavailable: {error}")
+        with self.assertRaises(ValueError):
+            python_runtime.install_ragtime_source(self.repo, "linux-x64", self.repo, replace=True)
+        self.assertTrue((self.source / "new.py").exists())
 
     def test_drops_wheel_launchers_and_their_records_only(self) -> None:
         site = self.repo / "site"
