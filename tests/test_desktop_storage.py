@@ -564,6 +564,26 @@ def _admin_url(root: Path, payload: Path, secret: str, session_url: str) -> str:
 
 @unittest.skipUnless(os.getenv("RAGTIME_DESKTOP_TEST_PAYLOAD"), "Requires a disposable local desktop payload")
 class DesktopStorageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_verify_probes_verified_models_locking_read_privilege(self) -> None:
+        import psycopg
+
+        from ragtime import desktop_storage as storage
+
+        payload = Path(os.environ["RAGTIME_DESKTOP_TEST_PAYLOAD"]).resolve()
+        secret = secrets.token_urlsafe(32)
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory).resolve() / "stable"
+            async with storage.open_desktop_session(profile, payload, secret) as session:
+                cluster = storage._Cluster(profile, payload, secret)
+                cluster.directory = profile / "postgres"
+                port = urlsplit(session.url).port
+                self.assertIsNotNone(port)
+                assert port is not None
+                with psycopg.connect(cluster.url(port, storage._OWNER), autocommit=True) as db:
+                    db.execute("REVOKE UPDATE ON desktop_verified_models FROM ragtime_app")
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    cluster.verify(port)
+
     async def test_inconclusive_scan_refuses_upgrade_without_journal_changes(self) -> None:
         from unittest.mock import Mock, patch
 

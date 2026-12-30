@@ -86,6 +86,29 @@ class DesktopDatabaseTests(unittest.IsolatedAsyncioTestCase):
         await self.db.connect()
         self.addAsyncCleanup(self.db.disconnect)
 
+    async def test_verified_model_catalog_locking_read_and_upsert_under_runtime_role(self) -> None:
+        from types import SimpleNamespace
+
+        from ragtime import desktop_provider_catalog as catalog
+        from ragtime.desktop_db import DesktopDatabaseError
+
+        with mock.patch("ragtime.desktop_provider_catalog.desktop_launch", return_value=SimpleNamespace(encryption_key="synthetic-profile-key")):
+            identity = catalog.connection_identity("openai_compatible", "https://example.com/v1", "synthetic-key")
+            initial = {"openai_compatible": {"identity": identity, "models": {"openai_compatible::m1": 8192}}}
+            updated = {"openai_compatible": {"identity": identity, "models": {"openai_compatible::m1": 16384, "openai_compatible::m2": 32768}}}
+            async with self.db.tx() as tx:
+                self.assertEqual(await tx.query_raw("SELECT id FROM desktop_verified_models WHERE id = 1 FOR SHARE"), [])
+                self.assertEqual(await catalog.load(tx), {})
+                await catalog.save(tx, initial)
+                self.assertEqual(await catalog.load(tx), initial)
+                await catalog.save(tx, updated)
+            async with self.db.tx() as tx:
+                self.assertEqual(await tx.query_raw("SELECT id FROM desktop_verified_models WHERE id = 1 FOR SHARE"), [{"id": 1}])
+                self.assertEqual(await catalog.load(tx), updated)
+        with self.assertRaises(DesktopDatabaseError) as failure:
+            await self.db.execute_raw("DELETE FROM desktop_verified_models")
+        self.assertEqual(failure.exception.sqlstate, "42501")
+
     async def test_pinned_tls_and_native_dollar_parameters(self) -> None:
         from ragtime.desktop_db import DesktopDatabase, DesktopDatabaseError
 

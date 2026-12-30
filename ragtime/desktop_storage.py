@@ -746,7 +746,7 @@ class _Cluster:
                    tool_configs, tool_groups, tool_access_policies, instruction_skills
                    TO ragtime_app"""
             )
-            db.execute("GRANT SELECT, INSERT, UPDATE ON users, user_usage_attempts TO ragtime_app")
+            db.execute("GRANT SELECT, INSERT, UPDATE ON users, user_usage_attempts, desktop_verified_models TO ragtime_app")
             db.execute("GRANT SELECT, INSERT ON content_protection_decisions TO ragtime_app")
             db.execute("GRANT SELECT, INSERT, DELETE ON provider_prompt_debug_records TO ragtime_app")
             db.execute("GRANT SELECT, INSERT, DELETE ON desktop_transfer_commits TO ragtime_app")
@@ -776,6 +776,7 @@ class _Cluster:
             db.execute("SELECT id FROM tool_groups LIMIT 1")
             db.execute("SELECT metadata, embedding IS NULL FROM desktop_folder_chunks LIMIT 1")
             db.execute("SELECT fingerprint, last_indexed_at, source_revision FROM desktop_folder_indexes LIMIT 1")
+            db.execute("SELECT id, catalog FROM desktop_verified_models WHERE id = 1 FOR SHARE")
 
 
 @dataclass
