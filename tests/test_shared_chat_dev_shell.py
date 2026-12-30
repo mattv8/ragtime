@@ -6,6 +6,7 @@ from unittest import mock
 
 import httpx
 import pytest
+from fastapi.responses import FileResponse
 
 import ragtime.main as main
 from tests.test_share_link_analytics_routes import _build_request
@@ -72,6 +73,7 @@ async def test_vite_redirect_falls_back_to_dist(monkeypatch, tmp_path):
     with mock.patch("httpx.AsyncClient", return_value=client):
         response = await main._shared_chat_shell_response()
 
+    assert isinstance(response, FileResponse)
     assert response.path == tmp_path / "index.html"
     assert len(requests) == 1
 
@@ -106,8 +108,9 @@ async def test_stalled_vite_request_uses_dist_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "DIST_DIR", tmp_path)
     (tmp_path / "index.html").write_text("built shell")
 
-    async def stall(request):
+    async def stall(request: httpx.Request) -> httpx.Response:
         await asyncio.Event().wait()
+        raise AssertionError("The stalled request must be cancelled")
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(stall))
     real_timeout = asyncio.timeout
@@ -118,6 +121,7 @@ async def test_stalled_vite_request_uses_dist_fallback(monkeypatch, tmp_path):
         async with real_timeout(0.1):
             response = await main._shared_chat_shell_response()
 
+    assert isinstance(response, FileResponse)
     assert response.path == tmp_path / "index.html"
 
 

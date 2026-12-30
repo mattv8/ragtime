@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from scripts.switch_dev_worktree import (
@@ -46,7 +47,7 @@ class FakeRunner(Runner):
             "runtime-s3": {"type": "volume", "source": "object-storage-key", "target": "/run/ragtime-storage-key", "read_only": True},
         }
 
-    def inspect_payload(self, container: str) -> dict[str, object]:
+    def inspect_payload(self, container: str) -> dict[str, Any]:
         mounts = [{"Source": str(self.primary / ".data"), "Destination": "/data", "RW": True}]
         if container == "ragtime-dev":
             mounts.append({"Source": str(self.target / "ragtime"), "Destination": "/ragtime/ragtime", "RW": True})
