@@ -128,7 +128,7 @@ same importer and preserves the older `[Branch debug]` title prefix.
 
 ## Verify and report
 
-Open the imported chat at `http://localhost:8001/?view=chat`. Reproduce the exact
+Open the imported chat at `http://localhost:8000/?view=chat`. Reproduce the exact
 branch sequence. Compare the selected branch ID, API message contents, visible
 messages, and navigation counter. Exercise ancestor/child round trips, live versus
 saved Current, empty delete paths, and late responses as relevant to the failure.

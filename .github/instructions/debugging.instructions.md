@@ -67,13 +67,9 @@ curl -s http://localhost:8000/indexes/jobs -H "Cookie: ragtime_session=$TOKEN" |
 
 If login appears successful but requests are anonymous, check `SESSION_COOKIE_SECURE` vs actual HTTP/HTTPS protocol in `/auth/status`.
 
-## Frontend Testing on Port 8000
+## Frontend Testing
 
-When testing against port 8000 (non-Vite production build), frontend changes require manual rebuild:
-```bash
-docker exec ragtime-dev sh -c "cd /ragtime/ragtime/frontend && npm run build"
-```
-Port 8001 (Vite dev server) has hot-reload and does not require this step.
+Open `http://localhost:8000` in your browser. The dev stack serves Vite's live source and proxies API requests through the same published port. Frontend edits hot reload without a build.
 
 ## Indexing and Tool Debugging
 

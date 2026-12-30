@@ -233,7 +233,8 @@ class UserSpaceRuntimeService:
             return urlunsplit((parsed.scheme, parsed.netloc, "", "", "")).rstrip("/")
 
         scheme = "https" if bool(getattr(settings, "enable_https", False)) else "http"
-        port = int(getattr(settings, "port", 8000) or 8000)
+        dev_public_port = os.getenv("RAGTIME_DEV_PUBLIC_PORT") if settings.debug_mode else None
+        port = int(dev_public_port or settings.port or 8000)
         host = "localhost"
         default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
         netloc = host if default_port else f"{host}:{port}"

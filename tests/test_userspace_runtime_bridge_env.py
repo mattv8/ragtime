@@ -19,6 +19,19 @@ class RuntimeBridgeEnvTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.service = UserSpaceRuntimeService()
 
+    def test_default_preview_url_uses_the_published_dev_port(self) -> None:
+        with (
+            mock.patch.dict("os.environ", {"RAGTIME_DEV_PUBLIC_PORT": "18080"}),
+            mock.patch.object(settings, "debug_mode", True),
+            mock.patch.object(settings, "external_base_url", ""),
+            mock.patch.object(settings, "userspace_preview_base_domain", ""),
+            mock.patch.object(settings, "enable_https", False),
+            mock.patch.object(settings, "port", 8000),
+        ):
+            preview = self.service._build_preview_origin("ws-1")
+
+        self.assertEqual(preview, "http://ws-1.userspace-preview.lvh.me:18080")
+
     def test_bridge_env_contains_url_and_token_file(self) -> None:
         env = self.service._build_runtime_bridge_env("ws-1", "sess-1")
         self.assertIn("RAGTIME_BRIDGE_URL", env)

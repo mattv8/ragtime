@@ -238,7 +238,13 @@ print_banner() {
         api_docs_url="/docs"
     fi
 
-    if [ "$ui_port" = "$api_port" ]; then
+    if [ -n "${RAGTIME_DEV_VITE_PORT:-}" ]; then
+        log "NOTICE" "${GREEN}  ➜  UI Bind:  $bind_protocol://0.0.0.0:$ui_port${NC}"
+        log "NOTICE" "${GREEN}  ➜  Public:   $bind_protocol://localhost:${RAGTIME_DEV_PUBLIC_PORT:-$ui_port}${NC}"
+        log "NOTICE" "${GREEN}  ➜  API Bind: $bind_protocol://0.0.0.0:$api_port (internal)${NC}"
+        log "NOTICE" "${GREEN}  ➜  External: $external_url${NC}"
+        log "NOTICE" "${GREEN}  ➜  API Docs: $api_docs_url${NC}"
+    elif [ "$ui_port" = "$api_port" ]; then
         # Production: single port serves both UI and API
         log "NOTICE" "${GREEN}  ➜  Bind:     $bind_protocol://0.0.0.0:$api_port${NC}"
         log "NOTICE" "${GREEN}  ➜  External: $external_url${NC}"
@@ -357,7 +363,6 @@ if [ "$DEBUG_MODE" = "true" ]; then
         fi
     done
 
-    # Print banner with dev ports (UI on API_PORT, API on PORT)
     print_banner "$API_PORT" "$PORT"
 
     cd /ragtime/ragtime/frontend

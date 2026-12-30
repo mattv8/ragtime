@@ -2,7 +2,7 @@
 Application settings loaded from environment variables.
 
 Note: LLM and embedding provider settings are stored in the database
-and configured via the Settings UI at http://localhost:8001/indexes/ui
+and configured via the Settings UI at http://localhost:8000/
 See: ragtime/core/app_settings.py and indexer/routes.py (GET/PUT /indexes/settings)
 """
 
