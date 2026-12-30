@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
 import secrets
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable, Iterator
 
 from fastapi import APIRouter, HTTPException, Request
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
+from ragtime.core.tool_access import DESKTOP_ALLOWED_TOOL_TYPES
 from ragtime.desktop_connections import Connections
 from ragtime.desktop_folder_grants import GrantIdentityError
 from ragtime.desktop_folders import DesktopFolders
@@ -50,7 +52,8 @@ class EngineeringRead(ReadArguments):
 
 
 class ToolChoice(_Closed):
-    ids: list[str] = Field(max_length=20)
+    ids: list[str] = Field(max_length=64)
+    write_ids: list[str] = Field(default_factory=list, max_length=64)
     mcp_revision: StrictInt | None = None
 
 
@@ -63,7 +66,7 @@ def _git_label(row: dict[str, Any]) -> str:
 
 
 class DesktopTools:
-    def __init__(self, owner: str, folders: DesktopFolders, connections: Connections, profile_root: Path | None = None, *, git_sources: Any = None) -> None:
+    def __init__(self, owner: str, folders: DesktopFolders, connections: Connections, profile_root: Path | None = None, *, git_sources: Any = None, tool_configs_loader: Callable[[], Awaitable[list[Any]]] | None = None, tool_groups_loader: Callable[[], Awaitable[list[Any]]] | None = None) -> None:
         self.owner = owner
         self.folders = folders
         self.git_sources = git_sources
@@ -76,11 +79,62 @@ class DesktopTools:
         self.vault: tuple[str, str] | None = None
         self.vault_user: str | None = None
         self._selected: dict[str, frozenset[str]] = {}
+        self._write_selected: dict[str, frozenset[str]] = {}
+        self._tool_config_revision = 0
+        self._mutating = 0
+        self._configs_need_pruning = False
+        self._tool_configs_loader = tool_configs_loader or self._load_tool_configs
+        self._tool_groups_loader = tool_groups_loader or self._load_tool_groups
         self._revision = 0
         self._chat_revisions: dict[str, int] = {}
         self._session = secrets.token_hex(16)
         self._scope_file = profile_root / "chat-scopes.json" if profile_root else None
         self._scopes: dict[str, str] = json.loads(self._scope_file.read_bytes()) if self._scope_file and self._scope_file.is_file() else {}
+
+    @staticmethod
+    async def _load_tool_configs() -> list[Any]:
+        from ragtime.core.database import _manager
+        if not _manager.is_connected():
+            return []
+        from ragtime.indexer.repository import repository
+        return await repository.list_tool_configs(enabled_only=True)
+
+    @staticmethod
+    async def _load_tool_groups() -> list[Any]:
+        from ragtime.core.database import _manager
+        if not _manager.is_connected():
+            return []
+        from ragtime.indexer.repository import repository
+        return await repository.list_tool_groups()
+
+    async def _enabled_configs(self) -> list[Any]:
+        revision = self._tool_config_revision
+        configs = await self._tool_configs_loader()
+        enabled = [cfg for cfg in configs if cfg.id and getattr(cfg, "enabled", True)
+                   and getattr(cfg.tool_type, "value", cfg.tool_type) in DESKTOP_ALLOWED_TOOL_TYPES]
+        if self._configs_need_pruning and revision == self._tool_config_revision:
+            available = {f"toolconfig:{cfg.id}" for cfg in enabled}
+            writable = {f"toolconfig:{cfg.id}" for cfg in enabled if bool(cfg.allow_write)}
+            for chat, selected in self._selected.items():
+                self._selected[chat] = frozenset(item for item in selected if not item.startswith("toolconfig:") or item in available)
+                self._write_selected[chat] = self._write_selected.get(chat, frozenset()).intersection(writable, self._selected[chat])
+            self._configs_need_pruning = False
+        return enabled
+
+    def bump_tool_configs(self) -> None:
+        self._tool_config_revision += 1
+        self._revision += 1
+        self._configs_need_pruning = True
+
+    @contextlib.contextmanager
+    def mutation_fence(self) -> Iterator[None]:
+        self._mutating += 1
+        self.bump_tool_configs()
+        try:
+            yield
+        finally:
+            self._mutating = max(0, self._mutating - 1)
+            self.bump_tool_configs()
 
     def _scope(self, kind: str) -> str | None:
         identity = self.vault if kind == "pdm" else getattr(self.company, "identity", None)
@@ -108,9 +162,16 @@ class DesktopTools:
 
     def remove_choice(self, item: str) -> None:
         for chat, choices in self._selected.items():
-            if item in choices:
+            if item in choices or item in self._write_selected.get(chat, ()):
                 self._selected[chat] = choices - {item}
-                self._chat_revisions[chat] += 1
+                self._write_selected[chat] = self._write_selected.get(chat, frozenset()) - {item}
+                self._chat_revisions[chat] = self._chat_revisions.get(chat, 0) + 1
+
+    def revoke_write_choice(self, item: str) -> None:
+        for chat, choices in self._write_selected.items():
+            if item in choices:
+                self._write_selected[chat] = choices - {item}
+                self._chat_revisions[chat] = self._chat_revisions.get(chat, 0) + 1
 
     def _bind_scope(self, conversation_id: str, family: str) -> None:
         scope = self._scope(family)
@@ -130,9 +191,11 @@ class DesktopTools:
         snapshot = [
             self._session,
             self._revision,
+            self._tool_config_revision,
             conversation_id,
             self._chat_revisions.get(conversation_id, 0),
             sorted(self._selected.get(conversation_id, ())),
+            sorted(self._write_selected.get(conversation_id, ())),
             self.vault,
             self.document,
             self._scope("company"),
@@ -150,16 +213,18 @@ class DesktopTools:
             self._mcp_snapshot = snapshot
 
     def can_dispatch(self, conversation_id: str, stamp: object) -> bool:
-        return self.can_open(conversation_id) and isinstance(stamp, str) and secrets.compare_digest(stamp, self.queue_stamp(conversation_id))
+        return not self._mutating and self.can_open(conversation_id) and isinstance(stamp, str) and secrets.compare_digest(stamp, self.queue_stamp(conversation_id))
 
     def clear(self) -> None:
         self._revision += 1
         self._chat_revisions.clear()
         self._selected.clear()
+        self._write_selected.clear()
 
-    async def choices(self) -> dict[str, str]:
+    async def choices(self, configs: list[Any] | None = None) -> dict[str, str]:
         self._sync_mcp_grants()
         options = {f"folder:{folder['id']}": f"Folder: {folder['label']}" for folder in await self.folders.list_folders()}
+        options.update({f"toolconfig:{cfg.id}": cfg.name for cfg in (configs if configs is not None else await self._enabled_configs())})
         options.update({f"connection:{row['id']}": row["name"] for row in self.connections.list()})
         if self.git_sources is not None:
             options.update({f"git:{row['id']}": _git_label(row) for row in await self.git_sources.list_for_tools()})
@@ -182,13 +247,14 @@ class DesktopTools:
             for tool in server.tools
         }
 
-    async def select(self, conversation_id: str, ids: list[str], *, mcp_revision: int | None = None) -> None:
+    async def select(self, conversation_id: str, ids: list[str], *, write_ids: list[str] | None = None, mcp_revision: int | None = None) -> None:
         stamp = self.queue_stamp(conversation_id)
         includes_mcp = any(item.startswith("mcp:") for item in ids)
         snapshot = self._mcp_snapshot
         if includes_mcp and (snapshot is None or mcp_revision != snapshot[1]):
             raise McpRevisionChanged("MCP connections changed")
         options = await self.choices()
+        configs = await self._enabled_configs() if write_ids else []
         self._sync_mcp_grants()
         if includes_mcp and (snapshot != self._mcp_snapshot or self._mcp_snapshot is None or mcp_revision != self._mcp_snapshot[1]):
             raise McpRevisionChanged("MCP connections changed")
@@ -196,13 +262,21 @@ class DesktopTools:
             raise ValueError("Unavailable desktop tool")
         if any(item.startswith("company:") for item in ids) and any(not item.startswith("company:") for item in ids):
             raise ValueError("Use company and local tools separately")
+        scope = self._scopes.get(conversation_id, "")
+        if scope.startswith("company:") and any(not item.startswith("company:") for item in ids):
+            raise ValueError("Use a separate chat for local tools")
+        if scope.startswith("pdm:") and any(item.startswith("company:") for item in ids):
+            raise ValueError("Use company and local tools separately")
+        normalized_write_ids = frozenset(write_ids or ())
+        writable = {f"toolconfig:{cfg.id}" for cfg in configs if bool(cfg.allow_write)}
+        if not normalized_write_ids.issubset(set(ids)) or not normalized_write_ids.issubset(writable):
+            raise ValueError("Write access is not enabled for this tool")
         if "pdm:vault" in ids:
             self._bind_scope(conversation_id, "pdm")
         if any(item.startswith("company:") for item in ids):
             self._bind_scope(conversation_id, "company")
-        elif ids and self._scopes.get(conversation_id, "").startswith("company:"):
-            raise ValueError("Use a separate chat for local tools")
         self._selected[conversation_id] = frozenset(ids)
+        self._write_selected[conversation_id] = normalized_write_ids
         self._chat_revisions[conversation_id] = self._chat_revisions.get(conversation_id, 0) + 1
 
     def revoke_vault(self) -> None:
@@ -250,7 +324,90 @@ class DesktopTools:
         options = await self.choices()
         if not self.can_dispatch(conversation_id, stamp):
             return []
-        return [self._tool(conversation_id, item, options[item]) for item in sorted(selected) if item in options]
+        return [self._tool(conversation_id, item, options[item]) for item in sorted(selected) if item in options and not item.startswith("toolconfig:")]
+
+    async def selected_tool_configs_for_chat(self, owner: str, conversation_id: str, expected: str | None = None) -> tuple[list[str], frozenset[str]]:
+        if owner != self.owner or not conversation_id:
+            return [], frozenset()
+        stamp = expected if expected is not None else self.queue_stamp(conversation_id)
+        if not self.can_dispatch(conversation_id, stamp):
+            return [], frozenset()
+        configs = await self._enabled_configs()
+        if not self.can_dispatch(conversation_id, stamp):
+            return [], frozenset()
+        selected = self._selected.get(conversation_id, frozenset())
+        writes = self._write_selected.get(conversation_id, frozenset())
+        ids = sorted(cfg.id for cfg in configs if f"toolconfig:{cfg.id}" in selected)
+        writable = frozenset(cfg.id for cfg in configs if cfg.id in ids and f"toolconfig:{cfg.id}" in writes and bool(cfg.allow_write))
+        return ids, writable
+
+    async def catalog(self, conversation_id: str) -> dict[str, Any]:
+        while True:
+            self._sync_mcp_grants()
+            snapshot = self._mcp_snapshot
+            stamp = self.queue_stamp(conversation_id)
+            configs = await self._enabled_configs()
+            options = await self.choices(configs)
+            groups = await self._tool_groups_loader()
+            folders = await self.folders.list_folders()
+            git_rows = await self.git_sources.list_for_tools() if self.git_sources is not None else []
+            sources = self.sources()
+            self._sync_mcp_grants()
+            if snapshot != self._mcp_snapshot or stamp != self.queue_stamp(conversation_id):
+                continue
+            break
+        selected = self._selected.get(conversation_id, frozenset())
+        writes = self._write_selected.get(conversation_id, frozenset())
+        scope_raw = self._scopes.get(conversation_id, "")
+        scope = "company" if scope_raw.startswith("company:") else "pdm" if scope_raw.startswith("pdm:") else None
+        company_selected = any(item.startswith("company:") for item in selected)
+        local_selected = any(not item.startswith("company:") for item in selected)
+        catalog: list[dict[str, Any]] = []
+
+        def add(item: str, name: str, tool_type: str, group_id: str | None, group_name: str | None, description: str | None = None, allow_write: bool = False) -> None:
+            if item not in options:
+                return
+            company = item.startswith("company:")
+            unavailable = (not company and (scope == "company" or company_selected)) or (company and (scope == "pdm" or local_selected))
+            catalog.append({"id": item, "name": name, "tool_type": tool_type, "description": description,
+                            "group_id": group_id, "group_name": group_name, "allow_write": allow_write,
+                            "available": not unavailable, "disabled_reason": "Use a separate chat" if unavailable else None})
+
+        for cfg in configs:
+            add(f"toolconfig:{cfg.id}", cfg.name, getattr(cfg.tool_type, "value", cfg.tool_type),
+                cfg.group_id, cfg.group_name, cfg.description, bool(cfg.allow_write))
+        for folder in folders:
+            add(f"folder:{folder['id']}", f"Folder: {folder['label']}", "local_folder", "desktop:folders", "Local Folders")
+        for repo in git_rows:
+            add(f"git:{repo['id']}", _git_label(repo), "git_index", "desktop:git", "Git Repositories")
+        for row in self.connections.list():
+            add(f"connection:{row['id']}", row["name"], row.get("kind", ""), "desktop:legacy-connections", "Legacy Connections")
+        for item, kind in (("cad:part", "solidworks"), ("pdm:vault", "solidworks_pdm")):
+            if item in options:
+                add(item, options[item], kind, "desktop:local", "On This Computer")
+        if self.mcp:
+            for server in self.mcp.list():
+                for tool in server.tools:
+                    item = f"mcp:{server.id}:{tool.name}"
+                    if item in options:
+                        add(item, options[item], "mcp", f"mcp:{server.id}", f"MCP: {server.name}")
+        for item, label in options.items():
+            if item.startswith("company:"):
+                add(item, label, "company", "desktop:company", "Company Ragtime")
+        group_ids = {entry["group_id"] for entry in catalog}
+        ordered_groups = [{"id": group.id, "name": group.name} for group in groups if group.id in group_ids]
+        seen = {group["id"] for group in ordered_groups}
+        synthetic_order = {"desktop:folders": 0, "desktop:git": 1, "desktop:local": 2, "desktop:legacy-connections": 4, "desktop:company": 5}
+        for entry in sorted(catalog, key=lambda item: synthetic_order.get(item["group_id"], 2)):
+            group_id = entry["group_id"]
+            if group_id and group_id not in seen:
+                ordered_groups.append({"id": group_id, "name": entry["group_name"]})
+                seen.add(group_id)
+        writable_options = {entry["id"] for entry in catalog if entry["allow_write"]}
+        return {"options": options, "selected": sorted(selected.intersection(options)),
+                "write_ids": sorted(writes.intersection(selected, options, writable_options)),
+                "sources": sources, "mcp_revision": snapshot[1] if snapshot else None,
+                "scope": scope, "catalog": catalog, "groups": ordered_groups}
 
     def _tool(self, conversation_id: str, item: str, label: str) -> StructuredTool:
         family, identifier = item.split(":", 1)
@@ -352,25 +509,14 @@ async def _session(request: Request, conversation_id: str) -> DesktopTools:
 @router.get("/{conversation_id}")
 async def chat_tools(request: Request, conversation_id: str) -> dict:
     tools = await _session(request, conversation_id)
-    while True:
-        tools._sync_mcp_grants()
-        snapshot = tools._mcp_snapshot
-        options = await tools.choices()
-        tools._sync_mcp_grants()
-        if snapshot != tools._mcp_snapshot:
-            continue
-        sources = tools.sources()
-        tools._sync_mcp_grants()
-        if snapshot == tools._mcp_snapshot:
-            return {"options": options, "selected": sorted(tools._selected.get(conversation_id, frozenset()).intersection(options)),
-                    "sources": sources, "mcp_revision": snapshot[1] if snapshot else None}
+    return await tools.catalog(conversation_id)
 
 
 @router.put("/{conversation_id}")
 async def select_chat_tools(request: Request, conversation_id: str, choice: ToolChoice) -> dict:
     tools = await _session(request, conversation_id)
     try:
-        await tools.select(conversation_id, choice.ids, mcp_revision=choice.mcp_revision)
+        await tools.select(conversation_id, choice.ids, write_ids=choice.write_ids, mcp_revision=choice.mcp_revision)
     except McpRevisionChanged as exc:
         raise HTTPException(409, await chat_tools(request, conversation_id)) from exc
     except ValueError as exc:

@@ -2022,6 +2022,30 @@ legend {
   border-color: var(--color-primary-border);
 }
 
+button.tool-type-group-header {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+}
+
+/* The group clips with overflow: hidden, so the focus ring is drawn inside the box. */
+button.tool-type-group-header:focus-visible {
+  outline: 2px solid var(--color-input-focus, var(--color-focus, var(--color-primary)));
+  outline-offset: -2px;
+}
+
+.tool-wizard-indexer-callout {
+  margin-top: var(--space-md);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
 .tool-type-group-header {
   display: flex;
   align-items: center;
@@ -2545,7 +2569,9 @@ legend {
   background:
     radial-gradient(circle at center, rgba(20, 20, 19, 0.1) 1px, transparent 1.3px),
     linear-gradient(145deg, #fffdf7 0%, #f4efe3 100%);
-  background-size: 8px 8px, auto;
+  background-size:
+    8px 8px,
+    auto;
   box-shadow:
     var(--shadow-sm),
     inset 0 0 0 6px rgba(255, 255, 255, 0.55);

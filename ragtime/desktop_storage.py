@@ -742,15 +742,18 @@ class _Cluster:
                 """GRANT SELECT, INSERT, UPDATE, DELETE ON
                    app_settings, conversations, conversation_branches, conversation_visualization_branches,
                    conversation_message_snapshot_links, chat_queued_messages, chat_tasks, desktop_folder_chunks, desktop_folder_indexes,
-                   conversation_tool_selections, conversation_tool_group_selections, conversation_tool_options
+                   conversation_tool_selections, conversation_tool_group_selections, conversation_tool_options,
+                   tool_configs, tool_groups, tool_access_policies, instruction_skills
                    TO ragtime_app"""
             )
-            db.execute("GRANT SELECT, INSERT, UPDATE ON users, user_usage_attempts, tool_configs, tool_access_policies TO ragtime_app")
-            db.execute("GRANT SELECT, INSERT ON content_protection_decisions, tool_groups, instruction_skills TO ragtime_app")
+            db.execute("GRANT SELECT, INSERT, UPDATE ON users, user_usage_attempts TO ragtime_app")
+            db.execute("GRANT SELECT, INSERT ON content_protection_decisions TO ragtime_app")
             db.execute("GRANT SELECT, INSERT, DELETE ON provider_prompt_debug_records TO ragtime_app")
             db.execute("GRANT SELECT, INSERT, DELETE ON desktop_transfer_commits TO ragtime_app")
             db.execute("GRANT UPDATE(finalized) ON desktop_transfer_commits TO ragtime_app")
-            db.execute("GRANT SELECT ON content_protection_config, conversation_members, auth_group_memberships, index_metadata TO ragtime_app")
+            db.execute(
+                "GRANT SELECT ON content_protection_config, conversation_members, auth_group_memberships, index_metadata, native_search_scopes TO ragtime_app"
+            )
             db.execute("GRANT USAGE ON SEQUENCE chat_queued_messages_seq_seq TO ragtime_app")
 
     def verify(self, port: int) -> None:
@@ -769,6 +772,8 @@ class _Cluster:
             db.execute("SELECT id FROM conversations LIMIT 1")
             db.execute("SELECT id FROM users LIMIT 1")
             db.execute("SELECT id FROM app_settings LIMIT 1")
+            db.execute("SELECT id FROM tool_configs LIMIT 1")
+            db.execute("SELECT id FROM tool_groups LIMIT 1")
             db.execute("SELECT metadata, embedding IS NULL FROM desktop_folder_chunks LIMIT 1")
             db.execute("SELECT fingerprint, last_indexed_at, source_revision FROM desktop_folder_indexes LIMIT 1")
 

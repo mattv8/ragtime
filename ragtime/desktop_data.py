@@ -7,21 +7,24 @@ import base64
 import hashlib
 import json
 import os
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import psycopg
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, HTTPException, Request
 from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
+from ragtime.core.encryption import CONNECTION_CONFIG_PASSWORD_FIELDS
 from ragtime.core.profiles import desktop_database_url, desktop_launch
+from ragtime.core.tool_access import DESKTOP_ALLOWED_TOOL_TYPES, validate_desktop_tool_config
 from ragtime.desktop_backup import export_backup, import_backup
 from ragtime.desktop_connection_schema import Connection, read_connection_store
-from ragtime.desktop_history import export_history, history_import, import_history
+from ragtime.desktop_history import _canonical, export_history, history_import, import_history
 from ragtime.desktop_recovery import Publication, TransferRecoveryError, publication
 
 _LEGACY_SETTINGS = (
@@ -44,6 +47,11 @@ _PORTABLE_SETTINGS = (
     *(f"llm_{name}_{part}" for name in _LOCAL_DEFAULTS for part in ("protocol", "host", "port", "base_url")),
 )
 _OLD_PROVIDERS = frozenset(("openai", "anthropic", "ollama", "openai_compatible"))
+_OAUTH_STATE = frozenset({"oauth_session_id", "oauth_access_token", "oauth_refresh_token"})
+_HTTP_SECRET_ROWS = ("request_headers", "token_request_headers", "token_request_fields", "request_body_fields")
+_GROUP_COLUMNS = ("id", "name", "description", "sort_order", "created_at", "updated_at")
+_TOOL_COLUMNS = ("id", "name", "tool_type", "enabled", "description", "connection_config", "max_results", "timeout_max_seconds", "allow_write", "group_id", "sort_order", "created_at", "updated_at")
+_SKILL_COLUMNS = ("id", "tool_config_id", "name", "description", "content", "mode", "enabled", "sort_order", "created_at", "updated_at")
 
 
 def _validate_provider(provider: dict[str, Any], *, extended: bool = False) -> None:
@@ -153,6 +161,138 @@ def unwrap(key: str, field: str) -> str:
     return _fernet(key).decrypt(field[5:].encode("ascii")).decode()
 
 
+def rewrap_encrypted_tree(node: Any, source_key: str, dest_key: str) -> Any:
+    if isinstance(node, dict):
+        return {key: rewrap_encrypted_tree(value, source_key, dest_key) for key, value in node.items()}
+    if isinstance(node, list):
+        return [rewrap_encrypted_tree(value, source_key, dest_key) for value in node]
+    if isinstance(node, str) and node.startswith("enc::"):
+        try:
+            return wrap(dest_key, unwrap(source_key, node))
+        except (InvalidToken, ValueError, TypeError) as exc:
+            raise ValueError("Invalid encrypted credential") from exc
+    return node
+
+
+def _validate_tool_credentials(tool_type: str, config: dict[str, Any]) -> None:
+    def check(value: Any) -> None:
+        if value is not None and not isinstance(value, str):
+            raise ValueError("Invalid tool credential type")
+        if value and not value.startswith("enc::"):
+            raise ValueError("Backup contains an unprotected credential")
+
+    for field in CONNECTION_CONFIG_PASSWORD_FIELDS:
+        if field in config:
+            check(config[field])
+    if tool_type == "http_api":
+        for field in _HTTP_SECRET_ROWS:
+            rows = config.get(field, [])
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise ValueError("Invalid tool credential type")
+            for row in rows:
+                check(row.get("value"))
+
+
+def verify_tool_configs_decryptable(db: psycopg.Connection[DictRow], key: str) -> None:
+    rows = db.execute("SELECT id, tool_type, connection_config FROM tool_configs WHERE tool_type::text <> 'filesystem_indexer'").fetchall()
+    try:
+        for row in rows:
+            _validate_tool_credentials(row["tool_type"], row["connection_config"])
+            rewrap_encrypted_tree(row["connection_config"], key, key)
+    except (InvalidToken, ValueError, TypeError):
+        raise ValueError("Cannot verify saved tool credentials") from None
+
+
+def _strip_oauth_state(tool: dict[str, Any]) -> None:
+    if tool["tool_type"] == "http_api":
+        tool["connection_config"] = {key: value for key, value in tool["connection_config"].items() if key not in _OAUTH_STATE}
+        if tool["connection_config"].get("auth_mode") != "oauth2":
+            tool["connection_config"].pop("oauth_flow", None)
+
+
+def _load_tools(path: Path, source_key: str, dest_key: str) -> dict[str, Any] | None:
+    if path.is_symlink():
+        raise ValueError("Invalid tools archive")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise ValueError("Invalid tools archive")
+    body = json.loads(path.read_bytes())
+    if not isinstance(body, dict) or set(body) != {"version", "groups", "tools", "skills"} or type(body["version"]) is not int or body["version"] != 1:
+        raise ValueError("Invalid tools archive")
+    for name, columns in (("groups", _GROUP_COLUMNS), ("tools", _TOOL_COLUMNS), ("skills", _SKILL_COLUMNS)):
+        rows = body[name]
+        if not isinstance(rows, list):
+            raise ValueError("Invalid tools archive")
+        identifiers = set()
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != set(columns) or not isinstance(row["id"], str) or not row["id"] or row["id"] in identifiers:
+                raise ValueError("Invalid tools archive")
+            identifiers.add(row["id"])
+    return _validate_tools(body, source_key, dest_key)
+
+
+def _validate_tools(body: dict[str, Any], source_key: str, dest_key: str) -> dict[str, Any]:
+    from ragtime.indexer.models import CreateToolGroupRequest, ToolConfig
+    from ragtime.skills.models import CreateInstructionSkill
+    from ragtime.skills.repository import validate_instruction_skills
+
+    for group in body["groups"]:
+        CreateToolGroupRequest.model_validate({key: group[key] for key in ("name", "description", "sort_order")}, strict=True)
+        if not group["name"].strip():
+            raise ValueError("Invalid tool group")
+    group_ids = {row["id"] for row in body["groups"]}
+    tool_ids = {row["id"] for row in body["tools"]}
+    for tool in body["tools"]:
+        config = tool["connection_config"]
+        group_id = tool["group_id"]
+        if not isinstance(tool["tool_type"], str) or tool["tool_type"] not in DESKTOP_ALLOWED_TOOL_TYPES or not isinstance(config, dict):
+            raise ValueError("Invalid tool configuration")
+        if group_id is not None and (not isinstance(group_id, str) or group_id not in group_ids):
+            raise ValueError("Invalid tool configuration")
+        _strip_oauth_state(tool)
+        config = tool["connection_config"]
+        validate_desktop_tool_config(tool["tool_type"], config)
+        _validate_tool_credentials(tool["tool_type"], config)
+        tool["connection_config"] = rewrap_encrypted_tree(config, source_key, dest_key)
+        for field in ("max_results", "timeout_max_seconds", "sort_order"):
+            if type(tool[field]) is not int:
+                raise ValueError("Invalid tool configuration")
+        for field in ("enabled", "allow_write"):
+            if type(tool[field]) is not bool:
+                raise ValueError("Invalid tool configuration")
+        ToolConfig.model_validate(tool)
+    skills_by_tool: dict[str, list[CreateInstructionSkill]] = {tool_id: [] for tool_id in tool_ids}
+    for skill in body["skills"]:
+        if not isinstance(skill["tool_config_id"], str) or skill["tool_config_id"] not in tool_ids or skill["mode"] not in ("always", "on_demand"):
+            raise ValueError("Invalid tool skill")
+        skills_by_tool[skill["tool_config_id"]].append(CreateInstructionSkill.model_validate(
+            {key: skill[key] for key in ("name", "description", "content", "mode", "enabled", "sort_order")}, strict=True
+        ))
+    for skills in skills_by_tool.values():
+        validate_instruction_skills(skills, "tool")
+    return body
+
+
+def _insert_tools(db: psycopg.Connection[DictRow], body: dict[str, Any]) -> None:
+    from psycopg import sql
+
+    for name, table, columns in (("groups", "tool_groups", _GROUP_COLUMNS), ("tools", "tool_configs", _TOOL_COLUMNS), ("skills", "instruction_skills", _SKILL_COLUMNS)):
+        query = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
+            sql.Identifier(table),
+            sql.SQL(", ").join(map(sql.Identifier, columns)),
+            sql.SQL(", ").join(sql.Placeholder() for _ in columns),
+        )
+        for row in body[name]:
+            values = [Jsonb(row[column]) if column == "connection_config" else row[column] for column in columns]
+            db.execute(query, values)
+            if name == "tools":
+                db.execute(
+                    "INSERT INTO tool_access_policies (id, tool_config_id, default_chat_access, default_workspace_access, updated_at) VALUES (%s, %s, 'read_write', 'deny', CURRENT_TIMESTAMP)",
+                    (str(uuid.uuid4()), row["id"]),
+                )
+
+
 def _publish_connections(staged: Path, destination: Path) -> None:
     # Both paths belong to the same private profile. Never overwrite an existing store.
     os.link(staged, destination)
@@ -189,6 +329,10 @@ class BackupService:
             "--table=public.app_settings",
             "--exclude-table-data=public.app_settings",
             "--table=public.users",
+            "--table=public.tool_groups",
+            "--table=public.tool_configs",
+            "--exclude-table-data=public.tool_configs",
+            "--table=public.instruction_skills",
             "--file",
             str(destination),
             env=env,
@@ -211,6 +355,19 @@ class BackupService:
             if not settings:
                 raise ValueError("No local provider settings")
             (data / "provider.json").write_text(json.dumps(settings), encoding="utf-8")
+            cursor = db.execute(f"SELECT {', '.join(_GROUP_COLUMNS)} FROM tool_groups")
+            groups = list(cursor.fetchall()) if hasattr(cursor, "fetchall") else []
+            tool_columns = ", ".join("tool_type::text AS tool_type" if column == "tool_type" else column for column in _TOOL_COLUMNS)
+            cursor = db.execute(f"SELECT {tool_columns} FROM tool_configs WHERE tool_type::text <> 'filesystem_indexer'")
+            tools = list(cursor.fetchall()) if hasattr(cursor, "fetchall") else []
+            cursor = db.execute(
+                f"SELECT {', '.join(_SKILL_COLUMNS)} FROM instruction_skills WHERE tool_config_id IS NOT NULL "
+                "AND tool_config_id IN (SELECT id FROM tool_configs WHERE tool_type::text <> 'filesystem_indexer')"
+            )
+            skills = list(cursor.fetchall()) if hasattr(cursor, "fetchall") else []
+            if groups or tools:
+                body = _validate_tools({"version": 1, "groups": groups, "tools": tools, "skills": skills}, self.key, self.key)
+                (data / "tools.json").write_bytes(_canonical(body))
         connections = self.profile / "connections.json"
         if connections.is_file() and not connections.is_symlink():
             (data / "connections.json").write_bytes(connections.read_bytes())
@@ -227,6 +384,7 @@ class BackupService:
     def _restore_portable_data(self, url: str, data: Path, key: str, batch: Publication) -> int:
         # Never execute SQL supplied by an archive. Restore known data using
         # bound parameters, with a new local owner and newly wrapped secrets.
+        tools = _load_tools(data / "tools.json", key, self.key)
         provider = json.loads((data / "provider.json").read_bytes())
         if not isinstance(provider, dict):
             raise ValueError("Invalid provider settings")
@@ -273,6 +431,9 @@ class BackupService:
                 raise ValueError("No local provider settings")
             if not requires_reverification:
                 _recover_openai(db)
+            if tools is not None:
+                _insert_tools(db, tools)
+                verify_tool_configs_decryptable(db, self.key)
             if records:
                 batch.add(staged, "connections.json", _publish_connections)
         return count

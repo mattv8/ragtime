@@ -8,6 +8,82 @@ from unittest.mock import AsyncMock, patch
 
 
 class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mutation_fence_invalidates_stamps_on_exception(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        tools = DesktopTools("owner", cast(Any, None), cast(Any, None))
+        stamp = tools.queue_stamp("chat")
+        with self.assertRaisesRegex(RuntimeError, "failed"):
+            with tools.mutation_fence():
+                self.assertFalse(tools.can_dispatch("chat", tools.queue_stamp("chat")))
+                with tools.mutation_fence():
+                    self.assertFalse(tools.can_dispatch("chat", stamp))
+                raise RuntimeError("failed")
+        self.assertFalse(tools.can_dispatch("chat", stamp))
+        self.assertTrue(tools.can_dispatch("chat", tools.queue_stamp("chat")))
+
+    async def test_tool_configs_write_grants_and_invalidation(self) -> None:
+        from ragtime.desktop_tools import DesktopTools, ToolChoice
+
+        cfg = SimpleNamespace(id="one", name="DB", tool_type=SimpleNamespace(value="postgres"), enabled=True,
+                              allow_write=True, description="Database", group_id="g", group_name="Group")
+        invalid = SimpleNamespace(id="bad", name="Bad", tool_type=SimpleNamespace(value="influxdb"), enabled=True)
+        configs = [cfg, invalid]
+        tools = DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))),
+                             cast(Any, SimpleNamespace(list=lambda: [])), tool_configs_loader=AsyncMock(return_value=configs))
+        self.assertEqual(await tools.choices(), {"toolconfig:one": "DB"})
+        self.assertEqual(ToolChoice(ids=["toolconfig:one"]).write_ids, [])
+        for writes in (["toolconfig:bad"], ["folder:x"], ["toolconfig:one", "toolconfig:bad"]):
+            with self.assertRaisesRegex(ValueError, "Write access"):
+                await tools.select("chat", ["toolconfig:one"], write_ids=writes)
+        await tools.select("chat", ["toolconfig:one"], write_ids=["toolconfig:one"])
+        self.assertEqual(await tools.for_chat("owner", "chat"), [])
+        self.assertEqual(await tools.selected_tool_configs_for_chat("owner", "chat"), (["one"], frozenset({"one"})))
+        stamp = tools.queue_stamp("chat")
+        await tools.select("chat", ["toolconfig:one"])
+        self.assertFalse(tools.can_dispatch("chat", stamp))
+        await tools.select("chat", ["toolconfig:one"], write_ids=["toolconfig:one"])
+        cfg.allow_write = False
+        self.assertEqual(await tools.selected_tool_configs_for_chat("owner", "chat"), (["one"], frozenset()))
+        with self.assertRaisesRegex(ValueError, "Write access"):
+            await tools.select("chat", ["toolconfig:one"], write_ids=["toolconfig:one"])
+        stamp = tools.queue_stamp("chat")
+        tools.bump_tool_configs()
+        self.assertFalse(tools.can_dispatch("chat", stamp))
+        self.assertEqual((await tools.catalog("chat"))["write_ids"], [])
+        cfg.enabled = False
+        tools.bump_tool_configs()
+        await tools.choices()
+        cfg.enabled = True
+        self.assertEqual(await tools.selected_tool_configs_for_chat("owner", "chat"), ([], frozenset()))
+
+    async def test_company_scope_survives_restart_and_catalog_disables_other_family(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        cfg = SimpleNamespace(id="one", name="DB", tool_type=SimpleNamespace(value="postgres"), enabled=True,
+                              allow_write=False, description=None, group_id="g", group_name="Group")
+        folders = cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[{"id": "f", "label": "Files"}])))
+        connections = cast(Any, SimpleNamespace(list=lambda: []))
+        loader = AsyncMock(return_value=[cfg])
+        company = SimpleNamespace(identity="company", choices=lambda: {"company:search": "Company: Search"})
+        with tempfile.TemporaryDirectory() as directory:
+            tools = DesktopTools("owner", folders, connections, Path(directory), tool_configs_loader=loader)
+            tools.company = company
+            await tools.select("chat", ["company:search"])
+            view = await tools.catalog("chat")
+            entries = {item["id"]: item for item in view["catalog"]}
+            self.assertEqual(view["scope"], "company")
+            self.assertEqual(entries["toolconfig:one"]["disabled_reason"], "Use a separate chat")
+            self.assertTrue(entries["company:search"]["available"])
+            restarted = DesktopTools("owner", folders, connections, Path(directory), tool_configs_loader=loader)
+            restarted.company = company
+            with self.assertRaisesRegex(ValueError, "separate chat"):
+                await restarted.select("chat", ["toolconfig:one"])
+            await restarted.select("local", ["toolconfig:one"])
+            entries = {item["id"]: item for item in (await restarted.catalog("local"))["catalog"]}
+            self.assertFalse(entries["company:search"]["available"])
+            self.assertEqual(entries["company:search"]["disabled_reason"], "Use a separate chat")
+
     async def test_mcp_revision_conflicts_and_local_queue_stamps(self) -> None:
         from fastapi import HTTPException
 
@@ -61,8 +137,8 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
         tools.mcp = mcp
         original = tools.choices
 
-        async def paused_choices():
-            options = await original()
+        async def paused_choices(configs=None):
+            options = await original(configs)
             if not entered.is_set():
                 entered.set()
                 await resume.wait()
@@ -131,8 +207,8 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
         await tools.select("chat", [item], mcp_revision=0)
         original = tools.choices
 
-        async def paused_choices():
-            choices = await original()
+        async def paused_choices(configs=None):
+            choices = await original(configs)
             if not entered.is_set():
                 entered.set()
                 await resume.wait()

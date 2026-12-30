@@ -39,6 +39,12 @@ fn query_allowed(query: &str) -> bool {
             if name == "owner_scope" {
                 return value == "self";
             }
+            if matches!(name, "enabled" | "enabled_only" | "refresh") {
+                return matches!(value, "true" | "false");
+            }
+            if name == "status" {
+                return matches!(value, "pending" | "all");
+            }
             matches!(
                 name,
                 "cursor"
@@ -77,6 +83,55 @@ pub fn admitted(method: &str, path: &str) -> bool {
     };
     let parts: Vec<_> = route.split('/').collect();
     match (method, parts.as_slice()) {
+        ("GET" | "POST", ["", "indexes", "tools"] | ["", "indexes", "tool-groups"]) => true,
+        (
+            "POST",
+            ["", "indexes", "tools", "reorder" | "import" | "test"]
+            | ["", "indexes", "tool-groups", "reorder"],
+        ) => true,
+        ("GET", ["", "indexes", "tools", "heartbeat"] | ["", "indexes", "skills", "summary"]) => {
+            true
+        }
+        (
+            "POST",
+            ["", "indexes", "tools", "postgres" | "mysql" | "mssql", "discover"]
+            | ["", "indexes", "tools", "ssh", "generate-keypair"]
+            | ["", "indexes", "filesystem", "ssh", "browse"]
+            | ["", "indexes", "tools", "http-api", "openapi", "normalize"]
+            | ["", "indexes", "tools", "http-api", "oauth", "discover" | "start" | "poll"],
+        ) => true,
+        ("GET" | "PUT" | "DELETE", ["", "indexes", "tools", id]) => {
+            !matches!(
+                *id,
+                "reorder"
+                    | "import"
+                    | "test"
+                    | "heartbeat"
+                    | "postgres"
+                    | "mysql"
+                    | "mssql"
+                    | "ssh"
+                    | "http-api"
+                    | "health"
+            ) && identifier(id)
+        }
+        ("PUT" | "DELETE", ["", "indexes", "tool-groups", id]) => {
+            *id != "reorder" && identifier(id)
+        }
+        (
+            "POST",
+            ["", "indexes", "tools", id, "toggle" | "export" | "clear-undecryptable-credentials" | "test"],
+        )
+        | ("GET", ["", "indexes", "tools", id, "http-api-edit-config" | "skill-proposals"]) => {
+            identifier(id)
+        }
+        ("GET" | "POST", ["", "indexes", "tools", id, "skills"]) => identifier(id),
+        ("PUT", ["", "indexes", "tools", id, "skills", "order"])
+        | ("POST", ["", "indexes", "tools", id, "skills", "copy"])
+        | ("GET", ["", "indexes", "tools", id, "skills", "builtin"]) => identifier(id),
+        ("PUT" | "DELETE", ["", "indexes", "tools", id, "skills", skill]) => {
+            identifier(id) && identifier(skill) && !matches!(*skill, "order" | "copy" | "builtin")
+        }
         ("GET", ["", "health"] | ["", "auth", "status"] | ["", "desktop", "profile"]) => true,
         ("GET" | "PATCH", ["", "auth", "me"]) => true,
         ("GET" | "PUT", ["", "desktop", "provider"]) => true,
@@ -159,5 +214,74 @@ pub fn admitted(method: &str, path: &str) -> bool {
         ("POST", ["", "desktop", "mcp", "servers", id, "refresh"]) => mcp_server_id(id),
         ("GET" | "PUT", ["", "desktop", "agent-settings"]) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::admitted;
+
+    #[test]
+    fn desktop_tool_and_skill_routes() {
+        let routes = [
+            ("GET", "/indexes/tools"),
+            ("POST", "/indexes/tools"),
+            ("POST", "/indexes/tools/reorder"),
+            ("POST", "/indexes/tools/import"),
+            ("GET", "/indexes/tools/t1"),
+            ("PUT", "/indexes/tools/t1"),
+            ("DELETE", "/indexes/tools/t1"),
+            ("POST", "/indexes/tools/t1/toggle"),
+            ("POST", "/indexes/tools/t1/export"),
+            ("POST", "/indexes/tools/t1/clear-undecryptable-credentials"),
+            ("GET", "/indexes/tool-groups"),
+            ("POST", "/indexes/tool-groups"),
+            ("POST", "/indexes/tool-groups/reorder"),
+            ("PUT", "/indexes/tool-groups/g1"),
+            ("DELETE", "/indexes/tool-groups/g1"),
+            ("POST", "/indexes/tools/test"),
+            ("POST", "/indexes/tools/t1/test"),
+            ("GET", "/indexes/tools/heartbeat"),
+            ("POST", "/indexes/tools/postgres/discover"),
+            ("POST", "/indexes/tools/mysql/discover"),
+            ("POST", "/indexes/tools/mssql/discover"),
+            ("POST", "/indexes/tools/ssh/generate-keypair"),
+            ("POST", "/indexes/filesystem/ssh/browse"),
+            ("POST", "/indexes/tools/http-api/openapi/normalize"),
+            ("GET", "/indexes/tools/t1/http-api-edit-config"),
+            ("POST", "/indexes/tools/http-api/oauth/discover"),
+            ("POST", "/indexes/tools/http-api/oauth/start"),
+            ("POST", "/indexes/tools/http-api/oauth/poll"),
+            ("GET", "/indexes/tools/t1/skills"),
+            ("POST", "/indexes/tools/t1/skills"),
+            ("PUT", "/indexes/tools/t1/skills/order"),
+            ("POST", "/indexes/tools/t1/skills/copy"),
+            ("PUT", "/indexes/tools/t1/skills/s1"),
+            ("DELETE", "/indexes/tools/t1/skills/s1"),
+            ("GET", "/indexes/tools/t1/skills/builtin"),
+            ("GET", "/indexes/skills/summary"),
+            ("GET", "/indexes/tools/t1/skill-proposals?status=pending"),
+            (
+                "GET",
+                "/indexes/tools?enabled=true&enabled_only=true&refresh=false",
+            ),
+        ];
+        for (method, path) in routes {
+            assert!(admitted(method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            ("GET", "/indexes/tools/t1/access"),
+            ("GET", "/indexes/tools/health/events"),
+            ("GET", "/indexes/docker/discover"),
+            ("GET", "/indexes/remote/pairings"),
+            ("GET", "/indexes/mcp-routes/r1/skills"),
+            ("GET", "/indexes/tools?enabled=1"),
+            ("GET", "/indexes/tools?status=other"),
+            ("GET", "/indexes/tools/health"),
+            ("DELETE", "/indexes/tools/t1/skills/order"),
+            ("DELETE", "/indexes/tool-groups/reorder"),
+        ] {
+            assert!(!admitted(method, path), "{method} {path}");
+        }
     }
 }

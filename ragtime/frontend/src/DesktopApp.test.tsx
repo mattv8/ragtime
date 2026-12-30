@@ -68,6 +68,20 @@ vi.mock('@/components/settings/DesktopAiModels', async (importOriginal) => {
     },
   };
 });
+const toolsPanelProps = vi.hoisted(() => vi.fn());
+vi.mock('@/components/ToolsPanel', () => ({
+  ToolsPanel: (props: unknown) => {
+    toolsPanelProps(props);
+    return <div id="tools-connections" />;
+  },
+}));
+const engineeringRenders = vi.hoisted(() => vi.fn());
+vi.mock('@/components/DesktopEngineering', () => ({
+  DesktopEngineering: () => {
+    engineeringRenders();
+    return <div id="desktop-engineering-test" />;
+  },
+}));
 vi.mock('@/components/ChatPanel', () => ({
   ChatPanel: ({
     desktopReconnecting,
@@ -372,6 +386,7 @@ function fixture(
   capabilities: string[] = ['chat'],
   views = ['chat', 'settings'],
   provider: Record<string, unknown> = { configured: false },
+  profileOverrides: Record<string, unknown> = {},
 ) {
   vi.stubGlobal('localStorage', {
     getItem: vi.fn((key: string) => (key === 'desktop-tray' ? tray : null)),
@@ -394,6 +409,7 @@ function fixture(
             toolModes: [],
             notices: [],
             defaults: { themePack: 'modern', webglBackground: false },
+            ...profileOverrides,
           }
         : path === '/desktop/provider'
           ? provider
@@ -401,6 +417,65 @@ function fixture(
     ),
   );
 }
+
+it('shows desktop tools and opens MCP settings from its companion panel', async () => {
+  fixture(null, ['chat', 'mcp'], ['chat', 'tools', 'settings']);
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  expect(document.querySelector('#workbench-tools-route #tools-connections')).toBeTruthy();
+  expect(toolsPanelProps).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      capabilities: expect.objectContaining({
+        allowUserAccessControl: false,
+        liveHealthStream: false,
+      }),
+    }),
+  );
+  expect(document.getElementById('desktop-connections')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Manage MCP servers' }));
+  await waitFor(() => expect(document.getElementById('desktop-mcp-test')).toBeTruthy());
+});
+
+it('omits the MCP companion panel when the MCP capability is not granted', async () => {
+  fixture(null, ['chat'], ['chat', 'tools', 'settings']);
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  expect(document.querySelector('#workbench-tools-route #tools-connections')).toBeTruthy();
+  expect(document.getElementById('desktop-tools-mcp')).toBeNull();
+});
+
+it('renders SolidWorks engineering tools on Windows when SolidWorks is a tool mode', async () => {
+  fixture(null, ['chat'], ['chat', 'tools', 'settings'], undefined, {
+    platform: 'win32',
+    toolModes: ['solidworks'],
+  });
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  await waitFor(() =>
+    expect(document.querySelector('#workbench-tools-route #desktop-engineering-test')).toBeTruthy(),
+  );
+  expect(engineeringRenders).toHaveBeenCalled();
+});
+
+it('announces tool changes from the tools panel to the chat composer', async () => {
+  fixture(null, ['chat'], ['chat', 'tools', 'settings']);
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  const onChanged = vi.fn();
+  window.addEventListener('ragtime-desktop-tools-changed', onChanged);
+  const { onToolsChanged } = toolsPanelProps.mock.lastCall?.[0] as { onToolsChanged: () => void };
+  act(() => onToolsChanged());
+  window.removeEventListener('ragtime-desktop-tools-changed', onChanged);
+  expect(onChanged).toHaveBeenCalledTimes(1);
+});
 
 it('nests the version inside the brand so the topnav keeps its layout', async () => {
   fixture();

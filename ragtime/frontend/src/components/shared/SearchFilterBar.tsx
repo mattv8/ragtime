@@ -135,13 +135,21 @@ function useSearchFilterState(initialState: { input: string; tags: string[] }): 
   };
 }
 
-export function useUrlSearchFilterState(queryParam = 'search'): SearchFilterState {
-  const initialState = useMemo(() => readSearchFilterStateFromUrl(queryParam), [queryParam]);
+export function useUrlSearchFilterState(
+  queryParam = 'search',
+  options?: { persistInUrl?: boolean },
+): SearchFilterState {
+  const persistInUrl = options?.persistInUrl ?? true;
+  const initialState = useMemo(
+    () => (persistInUrl ? readSearchFilterStateFromUrl(queryParam) : { input: '', tags: [] }),
+    [persistInUrl, queryParam],
+  );
   const state = useSearchFilterState(initialState);
 
   useEffect(() => {
+    if (!persistInUrl) return;
     writeSearchFilterStateToUrl(queryParam, state.input, state.tags);
-  }, [queryParam, state.input, state.tags]);
+  }, [persistInUrl, queryParam, state.input, state.tags]);
 
   return state;
 }

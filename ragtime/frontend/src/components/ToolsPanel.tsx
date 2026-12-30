@@ -16,6 +16,7 @@ import type {
   InstructionSkillSummary,
 } from '@/types';
 import { TOOL_TYPE_INFO } from '@/types';
+import { SERVER_TOOLS_CAPABILITIES, type ToolsPanelCapabilities } from '@/types/toolCapabilities';
 import { ToolWizard } from './ToolWizard';
 import { InstructionSkillsDialog } from './InstructionSkillsDialog';
 import { MountSourceWizard } from './MountSourceWizard';
@@ -267,6 +268,9 @@ function getToolSearchText(tool: ToolConfig): string {
 }
 
 interface ToolsPanelProps {
+  capabilities?: ToolsPanelCapabilities;
+  onOpenIndexer?: () => void;
+  onToolsChanged?: () => void;
   onSchemaJobTriggered?: () => void;
   schemaJobs?: SchemaIndexJob[];
   highlightSection?: string | null;
@@ -275,6 +279,9 @@ interface ToolsPanelProps {
 }
 
 export function ToolsPanel({
+  capabilities = SERVER_TOOLS_CAPABILITIES,
+  onOpenIndexer,
+  onToolsChanged,
   onSchemaJobTriggered,
   schemaJobs = [],
   highlightSection,
@@ -400,7 +407,9 @@ export function ToolsPanel({
   const orderLockRef = useRef(false);
   const [orderPending, setOrderPending] = useState(false);
   const handledHighlightRef = useRef<string | null>(null);
-  const toolFilter = useUrlSearchFilterState();
+  const toolFilter = useUrlSearchFilterState('search', {
+    persistInUrl: capabilities.persistFilterInUrl,
+  });
   const toolFilterInputRef = useRef<HTMLInputElement | null>(null);
 
   // Drag-and-drop state
@@ -548,9 +557,11 @@ export function ToolsPanel({
         await Promise.all([
           api.listToolConfigs(),
           api.listToolGroups(),
-          api.listUserspaceMountSources(),
+          capabilities.allowMountSources ? api.listUserspaceMountSources() : Promise.resolve([]),
           api.getSettings().catch(() => null),
-          contentProtectionApi.getConfig().catch(() => null),
+          capabilities.allowContentProtection
+            ? contentProtectionApi.getConfig().catch(() => null)
+            : Promise.resolve(null),
           api.getInstructionSkillSummary().catch(() => null),
         ]);
       // Filter out filesystem_indexer tools - they're shown in the Indexer tab
@@ -568,7 +579,7 @@ export function ToolsPanel({
     } finally {
       setLoading(false);
     }
-  }, [toast]);
+  }, [toast, capabilities.allowMountSources, capabilities.allowContentProtection]);
 
   // Load schema stats for tools with schema indexing enabled
   const loadSchemaStats = useCallback(async (toolList: ToolConfig[]) => {
@@ -673,7 +684,7 @@ export function ToolsPanel({
   // Cached heartbeat snapshot + passive updates. Fresh checks happen in the
   // backend monitor; this panel should not add remote SSH/Docker probe load.
   useEffect(() => {
-    if (loading || tools.length === 0) return;
+    if (!capabilities.liveHealthStream || loading || tools.length === 0) return;
 
     void fetchHeartbeats();
     const source = api.subscribeToolHealthEvents();
@@ -702,7 +713,7 @@ export function ToolsPanel({
     return () => {
       source.close();
     };
-  }, [loading, tools.length, fetchHeartbeats]);
+  }, [capabilities.liveHealthStream, loading, tools.length, fetchHeartbeats]);
 
   const handleAddTool = () => {
     setEditingTool(null);
@@ -782,6 +793,7 @@ export function ToolsPanel({
           password: toolPassword,
           file_content: importFileContent,
         });
+        onToolsChanged?.();
         toast.success(`Imported ${importedTool.name}`);
         await loadTools();
         closeToolPasswordModal(true);
@@ -804,6 +816,7 @@ export function ToolsPanel({
   };
 
   const handleWizardSave = async () => {
+    onToolsChanged?.();
     setShowWizard(false);
     setEditingTool(null);
     await loadTools();
@@ -969,6 +982,7 @@ export function ToolsPanel({
     const response = options
       ? await api.deleteToolConfig(toolId, options)
       : await api.deleteToolConfig(toolId);
+    onToolsChanged?.();
     setTools((current) =>
       current
         .filter((tool) => tool.id !== toolId)
@@ -1020,6 +1034,7 @@ export function ToolsPanel({
   const handleToggleTool = async (toolId: string, enabled: boolean) => {
     try {
       const result = await api.toggleToolConfig(toolId, enabled);
+      onToolsChanged?.();
       patchToolInState(toolId, { enabled: result.enabled });
       const pdmTool = tools.find(
         (tool) => tool.id === toolId && tool.tool_type === 'solidworks_pdm',
@@ -1068,6 +1083,7 @@ export function ToolsPanel({
 
     try {
       const updatedTool = await api.updateToolConfig(toolId, { allow_write: false });
+      onToolsChanged?.();
       replaceToolInState(updatedTool);
       toast.success('Write access disabled');
     } catch (err) {
@@ -1082,12 +1098,13 @@ export function ToolsPanel({
 
     try {
       const updatedTool = await api.updateToolConfig(toolId, { allow_write: true });
+      onToolsChanged?.();
       replaceToolInState(updatedTool);
       toast.success('Write access enabled');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to enable write access');
     }
-  }, [writeConfirmTool, replaceToolInState, toast]);
+  }, [writeConfirmTool, replaceToolInState, toast, onToolsChanged]);
 
   const handleClearUndecryptableCredentials = useCallback(async () => {
     if (!clearConfirmTool) return;
@@ -1096,13 +1113,14 @@ export function ToolsPanel({
 
     try {
       const updatedTool = await api.clearToolUndecryptableCredentials(toolId);
+      onToolsChanged?.();
       replaceToolInState(updatedTool);
       toast.success('Broken tool credentials cleared. Re-enter them to restore the connection.');
       handleEditTool(updatedTool);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to clear broken credentials');
     }
-  }, [clearConfirmTool, handleEditTool, replaceToolInState, toast]);
+  }, [clearConfirmTool, handleEditTool, replaceToolInState, toast, onToolsChanged]);
 
   const handleDuplicateTool = useCallback(
     async (toolId: string) => {
@@ -1121,6 +1139,7 @@ export function ToolsPanel({
           allow_write: tool.allow_write,
           group_id: tool.group_id,
         });
+        onToolsChanged?.();
 
         if (newTool.enabled !== tool.enabled) {
           newTool = await api.updateToolConfig(newTool.id, { enabled: tool.enabled });
@@ -1150,7 +1169,7 @@ export function ToolsPanel({
         await loadTools();
       }
     },
-    [tools, toast, loadTools, copyToolSkillsForDuplicate],
+    [tools, toast, loadTools, copyToolSkillsForDuplicate, onToolsChanged],
   );
 
   const handleTestTool = async (toolId: string) => {
@@ -1217,6 +1236,7 @@ export function ToolsPanel({
   ) => {
     try {
       const updatedTool = await api.updateToolConfig(toolId, updates);
+      onToolsChanged?.();
       replaceToolInState(updatedTool);
       if (updates.name) {
         toast.success('Tool name updated');
@@ -1385,6 +1405,7 @@ export function ToolsPanel({
       }
       // Always the full global order: the API reorders the whole list, never a subset.
       await api.reorderTools({ tool_ids: input.orderedIds });
+      onToolsChanged?.();
       return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to move tool');
@@ -1482,11 +1503,13 @@ export function ToolsPanel({
   const handleSaveGroupDialog = async (value: { name: string; description: string }) => {
     if (groupDialog?.mode === 'edit') {
       const updated = await api.updateToolGroup(groupDialog.group.id, value);
+      onToolsChanged?.();
       setGroups((current) => current.map((group) => (group.id === updated.id ? updated : group)));
       setGroupDialog(null);
       return;
     }
     const created = await api.createToolGroup({ ...value, sort_order: nextGroupSortOrder });
+    onToolsChanged?.();
     // A filter would hide the empty new section, so it is cleared to show the new group.
     if (isToolFiltering) toolFilter.clear();
     setGroups((current) => [...current, created]);
@@ -1520,6 +1543,7 @@ export function ToolsPanel({
     );
     try {
       await api.reorderToolGroups({ group_ids: nextOrder.map((group) => group.id) });
+      onToolsChanged?.();
       setAnnouncement(
         `Group “${moved.name}” moved to position ${nextIndex + 1} of ${nextOrder.length}.`,
       );
@@ -1534,6 +1558,7 @@ export function ToolsPanel({
     const group = deleteGroupTarget;
     if (!group) return;
     await api.deleteToolGroup(group.id);
+    onToolsChanged?.();
     // Focus goes to the next group section that is actually rendered, else the New group button.
     const renderedGroups = visibleSections.flatMap(({ section }) =>
       section.group ? [section.group] : [],
@@ -2019,7 +2044,9 @@ export function ToolsPanel({
         activeSchemaJob={activeSchemaJobsByToolId[tool.id] || null}
         schemaStats={schemaStats[tool.id] || null}
         onInlineUpdate={handleInlineUpdate}
-        classified={cpEnabled && requiredToolIds.has(tool.id)}
+        classified={
+          capabilities.allowContentProtection && cpEnabled && requiredToolIds.has(tool.id)
+        }
         skillCount={instructionSkillSummary.tools[tool.id]}
         onOpenSkills={openSkillsDialog}
         proposalCount={instructionSkillSummary.proposals?.[tool.id] ?? 0}
@@ -2137,6 +2164,8 @@ export function ToolsPanel({
 
         {showWizard ? (
           <ToolWizard
+            capabilities={capabilities}
+            onOpenIndexer={onOpenIndexer}
             key={editingTool?.id ?? 'new'}
             existingTool={editingTool}
             onClose={handleWizardClose}
@@ -2146,20 +2175,22 @@ export function ToolsPanel({
         ) : (
           <>
             <ToastContainer toasts={toasts} onDismiss={toast.dismiss} />
-            <ToolAccessModal
-              open={toolAccessModalTool != null}
-              toolName={toolAccessModalTool?.name ?? ''}
-              policy={toolAccessPolicy}
-              userOptions={toolAccessUserOptions}
-              groupOptions={toolAccessGroupOptions}
-              loading={toolAccessLoading}
-              saving={toolAccessSaving}
-              globalWriteEnabled={toolAccessModalTool?.allow_write ?? true}
-              onChange={(policy) => setToolAccessPolicy(policy)}
-              onSave={handleSaveToolAccess}
-              onContentProtectionModeChange={handleContentProtectionModeChange}
-              onClose={closeToolAccessModal}
-            />
+            {capabilities.allowUserAccessControl && (
+              <ToolAccessModal
+                open={toolAccessModalTool != null}
+                toolName={toolAccessModalTool?.name ?? ''}
+                policy={toolAccessPolicy}
+                userOptions={toolAccessUserOptions}
+                groupOptions={toolAccessGroupOptions}
+                loading={toolAccessLoading}
+                saving={toolAccessSaving}
+                globalWriteEnabled={toolAccessModalTool?.allow_write ?? true}
+                onChange={(policy) => setToolAccessPolicy(policy)}
+                onSave={handleSaveToolAccess}
+                onContentProtectionModeChange={handleContentProtectionModeChange}
+                onClose={closeToolAccessModal}
+              />
+            )}
             {skillsDialogTarget && (
               <InstructionSkillsDialog
                 open={skillsDialogOpen}
@@ -2219,23 +2250,28 @@ export function ToolsPanel({
                           ]),
                       {
                         label: 'Test',
-                        icon: 'play',
+                        icon: 'play' as const,
                         onSelect: () => closeAnd(() => handleTestTool(contextTool.id)),
                         disabled: testingToolId === contextTool.id,
                       },
                       {
                         label: 'Edit',
-                        icon: 'pencil',
+                        icon: 'pencil' as const,
                         onSelect: () => closeAnd(() => handleEditTool(contextTool)),
                       },
-                      {
-                        label: 'Edit Users',
-                        icon: 'shield-check',
-                        onSelect: () => closeAnd(() => void handleOpenToolAccess(contextTool)),
-                      },
+                      ...(capabilities.allowUserAccessControl
+                        ? [
+                            {
+                              label: 'Edit Users',
+                              icon: 'shield-check' as const,
+                              onSelect: () =>
+                                closeAnd(() => void handleOpenToolAccess(contextTool)),
+                            },
+                          ]
+                        : []),
                       {
                         label: 'Skills',
-                        icon: 'book',
+                        icon: 'book' as const,
                         description: (
                           <span data-instruction-skills-menu-description>
                             {describeInstructionSkillCount(
@@ -2288,25 +2324,25 @@ export function ToolsPanel({
                         : []),
                       {
                         label: 'Move to group…',
-                        icon: 'folder',
+                        icon: 'folder' as const,
                         disabled: orderPending,
                         onSelect: () => closeAnd(() => setMoveDialogToolId(contextTool.id)),
                       },
                       {
                         label: 'Move earlier',
-                        icon: 'chevron-up',
+                        icon: 'chevron-up' as const,
                         disabled: orderPending || !canStepTool(contextTool.id, 'earlier'),
                         onSelect: () => closeAnd(() => moveToolOneStep(contextTool.id, 'earlier')),
                       },
                       {
                         label: 'Move later',
-                        icon: 'chevron-down',
+                        icon: 'chevron-down' as const,
                         disabled: orderPending || !canStepTool(contextTool.id, 'later'),
                         onSelect: () => closeAnd(() => moveToolOneStep(contextTool.id, 'later')),
                       },
                       {
                         label: 'Duplicate',
-                        icon: 'copy',
+                        icon: 'copy' as const,
                         onSelect: () => closeAnd(() => void handleDuplicateTool(contextTool.id)),
                       },
                       {
@@ -2319,7 +2355,7 @@ export function ToolsPanel({
                       },
                       {
                         label: 'Delete',
-                        icon: 'trash',
+                        icon: 'trash' as const,
                         onSelect: () =>
                           closeAnd(() => {
                             if (isPairedWindowsTool(contextTool)) {
@@ -2486,274 +2522,280 @@ export function ToolsPanel({
       </div>
 
       {/* Mounts section */}
-      <div className="card" id="tools-mount-sources">
-        <div className="card-header">
-          <h2>Mounts</h2>
-          <AnimatedCreateButton
-            isExpanded={showMountSourceWizard}
-            onClick={() => {
-              if (showMountSourceWizard) {
+      {capabilities.allowMountSources && (
+        <div className="card" id="tools-mount-sources">
+          <div className="card-header">
+            <h2>Mounts</h2>
+            <AnimatedCreateButton
+              isExpanded={showMountSourceWizard}
+              onClick={() => {
+                if (showMountSourceWizard) {
+                  setShowMountSourceWizard(false);
+                  setEditingMountSource(null);
+                } else {
+                  setEditingMountSource(null);
+                  setShowMountSourceWizard(true);
+                }
+              }}
+              label="New Mount Source"
+            />
+          </div>
+
+          {showMountSourceWizard ? (
+            <MountSourceWizard
+              existingSource={editingMountSource}
+              existingNames={mountSources.map((s) => s.name)}
+              onClose={() => {
                 setShowMountSourceWizard(false);
                 setEditingMountSource(null);
-              } else {
-                setEditingMountSource(null);
-                setShowMountSourceWizard(true);
-              }
-            }}
-            label="New Mount Source"
-          />
-        </div>
-
-        {showMountSourceWizard ? (
-          <MountSourceWizard
-            existingSource={editingMountSource}
-            existingNames={mountSources.map((s) => s.name)}
-            onClose={() => {
-              setShowMountSourceWizard(false);
-              setEditingMountSource(null);
-            }}
-            onSaved={handleMountSourceWizardSaved}
-            embedded={true}
-          />
-        ) : (
-          <>
-            <p className="fieldset-help">
-              Define mount sources backed by SSH, filesystem, OneDrive, or Google Drive. Workspaces
-              attach these sources without duplicating connection credentials.
-            </p>
-
-            <div
-              style={{
-                display: 'grid',
-                gap: 12,
-                gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))',
               }}
-            >
-              {mountSources.length > 0 ? (
-                mountSources.map((source) => (
-                  <div
-                    key={source.id}
-                    id={`tools-mount-source-${source.id}`}
-                    className="card mount-source-card"
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 8,
-                      padding: '12px 14px',
-                      opacity: source.enabled ? 1 : 0.6,
-                    }}
-                  >
-                    {(() => {
-                      const sourceUnavailable = source.enabled && source.source_available === false;
-                      const sourceUnavailableReason =
-                        source.source_unavailable_reason ||
-                        'Mount source is currently unavailable.';
-                      const sourceNeedsOAuthReconnect =
-                        source.source_unavailable_kind === 'cloud_auth' &&
-                        isCloudMountSource(source);
-                      return (
-                        <>
-                          <div
-                            style={{
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              alignItems: 'center',
-                              gap: 8,
-                            }}
-                          >
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 8,
-                                flex: 1,
-                                minWidth: 0,
-                              }}
-                            >
-                              <HardDrive size={14} style={{ flexShrink: 0 }} />
-                              <span
-                                style={{
-                                  fontWeight: 500,
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                {source.name}
-                              </span>
-                              <span className="muted" style={{ fontSize: '0.8rem', flexShrink: 0 }}>
-                                {(() => {
-                                  switch (source.source_type) {
-                                    case 'ssh':
-                                      return 'SSH';
-                                    case 'microsoft_drive':
-                                      return 'OneDrive';
-                                    case 'google_drive':
-                                      return 'Google Drive';
-                                    default:
-                                      return source.mount_backend.replace('_', ' ');
-                                  }
-                                })()}
-                              </span>
-                              {sourceUnavailable && (
-                                <span
-                                  className="userspace-status-pill userspace-status-pill-danger"
-                                  style={{ fontSize: 11 }}
-                                  title={sourceUnavailableReason}
-                                >
-                                  Disconnected
-                                </span>
-                              )}
-                              {source.usage_count > 0 && (
-                                <span
-                                  style={{
-                                    fontSize: '0.7rem',
-                                    fontWeight: 600,
-                                    padding: '1px 6px',
-                                    borderRadius: 8,
-                                    background: 'var(--color-accent)',
-                                    color: 'var(--color-bg)',
-                                    flexShrink: 0,
-                                  }}
-                                  title={`Used by ${source.usage_count} workspace${source.usage_count !== 1 ? 's' : ''}`}
-                                >
-                                  {source.usage_count}
-                                </span>
-                              )}
-                            </span>
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 6,
-                                flexShrink: 0,
-                              }}
-                            >
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-sm"
-                                onClick={() => {
-                                  setEditingMountSource(source);
-                                  setShowMountSourceWizard(true);
-                                }}
-                              >
-                                <Pencil size={12} />
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-sm"
-                                onClick={() => void handleDeleteMountSource(source.id)}
-                                disabled={mountSourceDeletingId === source.id}
-                              >
-                                <Trash2 size={12} />
-                              </button>
-                              <label className="toggle-switch" style={{ marginLeft: 2 }}>
-                                <input
-                                  type="checkbox"
-                                  checked={source.enabled}
-                                  onChange={() => void handleToggleMountSourceEnabled(source)}
-                                  disabled={reconnectStartingMountSourceId === source.id}
-                                />
-                                <span className="toggle-slider"></span>
-                              </label>
-                            </span>
-                          </div>
-                          {sourceUnavailable && (
+              onSaved={handleMountSourceWizardSaved}
+              embedded={true}
+            />
+          ) : (
+            <>
+              <p className="fieldset-help">
+                Define mount sources backed by SSH, filesystem, OneDrive, or Google Drive.
+                Workspaces attach these sources without duplicating connection credentials.
+              </p>
+
+              <div
+                style={{
+                  display: 'grid',
+                  gap: 12,
+                  gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))',
+                }}
+              >
+                {mountSources.length > 0 ? (
+                  mountSources.map((source) => (
+                    <div
+                      key={source.id}
+                      id={`tools-mount-source-${source.id}`}
+                      className="card mount-source-card"
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 8,
+                        padding: '12px 14px',
+                        opacity: source.enabled ? 1 : 0.6,
+                      }}
+                    >
+                      {(() => {
+                        const sourceUnavailable =
+                          source.enabled && source.source_available === false;
+                        const sourceUnavailableReason =
+                          source.source_unavailable_reason ||
+                          'Mount source is currently unavailable.';
+                        const sourceNeedsOAuthReconnect =
+                          source.source_unavailable_kind === 'cloud_auth' &&
+                          isCloudMountSource(source);
+                        return (
+                          <>
                             <div
                               style={{
                                 display: 'flex',
-                                alignItems: 'flex-start',
-                                gap: 6,
-                                marginTop: 2,
-                                color: 'var(--color-error, #c0392b)',
-                                fontSize: 12,
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: 8,
                               }}
                             >
-                              <Icon name="alert-circle" size={12} />
-                              <span>
-                                {sourceUnavailableReason}
-                                {sourceNeedsOAuthReconnect && (
-                                  <>
-                                    {' '}
-                                    <a
-                                      href="#"
-                                      onClick={(event) => {
-                                        event.preventDefault();
-                                        void handleStartReconnectMountSource(source);
-                                      }}
-                                      style={{ color: 'inherit', textDecoration: 'underline' }}
-                                    >
-                                      Reconnect OAuth
-                                    </a>
-                                  </>
+                              <span
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 8,
+                                  flex: 1,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <HardDrive size={14} style={{ flexShrink: 0 }} />
+                                <span
+                                  style={{
+                                    fontWeight: 500,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {source.name}
+                                </span>
+                                <span
+                                  className="muted"
+                                  style={{ fontSize: '0.8rem', flexShrink: 0 }}
+                                >
+                                  {(() => {
+                                    switch (source.source_type) {
+                                      case 'ssh':
+                                        return 'SSH';
+                                      case 'microsoft_drive':
+                                        return 'OneDrive';
+                                      case 'google_drive':
+                                        return 'Google Drive';
+                                      default:
+                                        return source.mount_backend.replace('_', ' ');
+                                    }
+                                  })()}
+                                </span>
+                                {sourceUnavailable && (
+                                  <span
+                                    className="userspace-status-pill userspace-status-pill-danger"
+                                    style={{ fontSize: 11 }}
+                                    title={sourceUnavailableReason}
+                                  >
+                                    Disconnected
+                                  </span>
+                                )}
+                                {source.usage_count > 0 && (
+                                  <span
+                                    style={{
+                                      fontSize: '0.7rem',
+                                      fontWeight: 600,
+                                      padding: '1px 6px',
+                                      borderRadius: 8,
+                                      background: 'var(--color-accent)',
+                                      color: 'var(--color-bg)',
+                                      flexShrink: 0,
+                                    }}
+                                    title={`Used by ${source.usage_count} workspace${source.usage_count !== 1 ? 's' : ''}`}
+                                  >
+                                    {source.usage_count}
+                                  </span>
                                 )}
                               </span>
-                            </div>
-                          )}
-                          {source.approved_paths.length > 0 && (
-                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                              {source.approved_paths.map((p) => {
-                                const displayPath = resolveSourceDisplayPath(p, undefined, {
-                                  sourceType: source.source_type,
-                                });
-                                return (
-                                  <code
-                                    key={p}
-                                    style={{
-                                      fontSize: '0.8rem',
-                                      padding: '2px 8px',
-                                      background: 'var(--color-bg-tertiary)',
-                                      borderRadius: 4,
-                                      border: '1px solid var(--color-border)',
-                                    }}
-                                  >
-                                    {displayPath === '/'
-                                      ? '/'
-                                      : displayPath
-                                          .split('/')
-                                          .filter(Boolean)
-                                          .map((seg, i) => (
-                                            <span key={i}>
-                                              <span style={{ opacity: 0.5 }}>/</span>
-                                              {seg}
-                                            </span>
-                                          ))}
-                                  </code>
-                                );
-                              })}
-                            </div>
-                          )}
-                          {isAutoSyncMountSource(source) &&
-                            source.sync_interval_seconds != null && (
-                              <span className="muted" style={{ fontSize: '0.75rem' }}>
-                                Sync interval:{' '}
-                                {formatMountSourceInterval(source.sync_interval_seconds)}
+                              <span
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 6,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => {
+                                    setEditingMountSource(source);
+                                    setShowMountSourceWizard(true);
+                                  }}
+                                >
+                                  <Pencil size={12} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => void handleDeleteMountSource(source.id)}
+                                  disabled={mountSourceDeletingId === source.id}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                                <label className="toggle-switch" style={{ marginLeft: 2 }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={source.enabled}
+                                    onChange={() => void handleToggleMountSourceEnabled(source)}
+                                    disabled={reconnectStartingMountSourceId === source.id}
+                                  />
+                                  <span className="toggle-slider"></span>
+                                </label>
                               </span>
+                            </div>
+                            {sourceUnavailable && (
+                              <div
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'flex-start',
+                                  gap: 6,
+                                  marginTop: 2,
+                                  color: 'var(--color-error, #c0392b)',
+                                  fontSize: 12,
+                                }}
+                              >
+                                <Icon name="alert-circle" size={12} />
+                                <span>
+                                  {sourceUnavailableReason}
+                                  {sourceNeedsOAuthReconnect && (
+                                    <>
+                                      {' '}
+                                      <a
+                                        href="#"
+                                        onClick={(event) => {
+                                          event.preventDefault();
+                                          void handleStartReconnectMountSource(source);
+                                        }}
+                                        style={{ color: 'inherit', textDecoration: 'underline' }}
+                                      >
+                                        Reconnect OAuth
+                                      </a>
+                                    </>
+                                  )}
+                                </span>
+                              </div>
                             )}
-                          {(source.source_type === 'microsoft_drive' ||
-                            source.source_type === 'google_drive') &&
-                            source.account_email && (
-                              <span className="muted" style={{ fontSize: '0.75rem' }}>
-                                Account: {source.account_email}
-                              </span>
+                            {source.approved_paths.length > 0 && (
+                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                {source.approved_paths.map((p) => {
+                                  const displayPath = resolveSourceDisplayPath(p, undefined, {
+                                    sourceType: source.source_type,
+                                  });
+                                  return (
+                                    <code
+                                      key={p}
+                                      style={{
+                                        fontSize: '0.8rem',
+                                        padding: '2px 8px',
+                                        background: 'var(--color-bg-tertiary)',
+                                        borderRadius: 4,
+                                        border: '1px solid var(--color-border)',
+                                      }}
+                                    >
+                                      {displayPath === '/'
+                                        ? '/'
+                                        : displayPath
+                                            .split('/')
+                                            .filter(Boolean)
+                                            .map((seg, i) => (
+                                              <span key={i}>
+                                                <span style={{ opacity: 0.5 }}>/</span>
+                                                {seg}
+                                              </span>
+                                            ))}
+                                    </code>
+                                  );
+                                })}
+                              </div>
                             )}
-                        </>
-                      );
-                    })()}
-                  </div>
-                ))
-              ) : (
-                <p className="muted" style={{ margin: 0 }}>
-                  No mount sources configured yet.
-                </p>
-              )}
-            </div>
-          </>
-        )}
-      </div>
+                            {isAutoSyncMountSource(source) &&
+                              source.sync_interval_seconds != null && (
+                                <span className="muted" style={{ fontSize: '0.75rem' }}>
+                                  Sync interval:{' '}
+                                  {formatMountSourceInterval(source.sync_interval_seconds)}
+                                </span>
+                              )}
+                            {(source.source_type === 'microsoft_drive' ||
+                              source.source_type === 'google_drive') &&
+                              source.account_email && (
+                                <span className="muted" style={{ fontSize: '0.75rem' }}>
+                                  Account: {source.account_email}
+                                </span>
+                              )}
+                          </>
+                        );
+                      })()}
+                    </div>
+                  ))
+                ) : (
+                  <p className="muted" style={{ margin: 0 }}>
+                    No mount sources configured yet.
+                  </p>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Mount Source Disable Confirmation Modal */}
-      {disableConfirmation && (
+      {capabilities.allowMountSources && disableConfirmation && (
         <div className="modal-overlay" onClick={() => setDisableConfirmation(null)}>
           <div className="modal-content" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">

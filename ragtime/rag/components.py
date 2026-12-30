@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -107,7 +108,7 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_SEARCH_RESULTS_K,
     DEFAULT_TOOL_SKILLS_ENABLED,
 )
-from ragtime.core.app_settings import get_app_settings, get_enabled_tool_configs, get_tool_configs
+from ragtime.core.app_settings import get_app_settings, get_enabled_tool_configs, get_tool_configs, invalidate_settings_cache
 from ragtime.core.claude_code import CLAUDE_CODE_COMMAND, get_claude_code_status, resolve_claude_code_command
 from ragtime.core.claude_code_chat import ClaudeCodeChatModel
 from ragtime.core.copilot_api import COPILOT_DEFAULT_BASE_URL, build_copilot_headers
@@ -3886,6 +3887,18 @@ class RAGComponents:
             await self._create_agent()
             logger.info("Refreshed RAG runtime tools without reloading FAISS indexes")
 
+    async def refresh_desktop_tool_configs(self) -> None:
+        from ragtime import desktop_models
+
+        tools = self.desktop_tools
+        with tools.mutation_fence() if tools is not None and hasattr(tools, "mutation_fence") else nullcontext():
+            async with desktop_models.selection_lock:
+                invalidate_settings_cache()
+                self._tool_configs = await get_tool_configs()
+                await self._create_agent()
+                if tools is not None and not hasattr(tools, "mutation_fence") and hasattr(tools, "bump_tool_configs"):
+                    tools.bump_tool_configs()
+
     async def initialize(self):
         """Initialize all RAG components.
 
@@ -5449,7 +5462,7 @@ class RAGComponents:
 
         self._runtime_tools = list(tools)
         self._runtime_tools_ui = (
-            [] if desktop_launch() is not None else [*self._runtime_tools, create_chart_tool, create_datatable_tool, create_html_component_tool]
+            list(self._runtime_tools) if desktop_launch() is not None else [*self._runtime_tools, create_chart_tool, create_datatable_tool, create_html_component_tool]
         )
 
         # Skip agent creation if LLM is not configured
@@ -6762,6 +6775,46 @@ class RAGComponents:
             password = conn_config.get("password", "")
             database = conn_config.get("database", "")
             container = conn_config.get("container", "")
+
+            if not container and (desktop_launch() is not None or shutil.which("psql") is None):
+                from ragtime.core.postgres_probe import execute_postgres_query_psycopg
+
+                tunnel = None
+                try:
+                    connect_host, connect_port = host, port
+                    if ssh_tunnel_config:
+                        tunnel_cfg = ssh_tunnel_config_from_dict(ssh_tunnel_config, default_remote_port=5432)
+                        if not tunnel_cfg:
+                            return "Error: Invalid SSH tunnel configuration"
+                        tunnel = SSHTunnel(tunnel_cfg)
+                        start_task = asyncio.create_task(asyncio.to_thread(tunnel.start))
+                        try:
+                            connect_port = await asyncio.shield(start_task)
+                        except asyncio.CancelledError:
+                            try:
+                                await start_task
+                            except Exception:
+                                logger.warning("Failed to start PostgreSQL SSH tunnel", exc_info=True)
+                            raise
+                        connect_host = "127.0.0.1"
+                    if not connect_host:
+                        return "Error: No connection configured"
+                    output = await execute_postgres_query_psycopg(
+                        connect_host, int(connect_port), user, password, database, query,
+                        allow_write=allow_write, max_results=int(config.get("max_results", 100)),
+                        timeout_seconds=effective_timeout,
+                    )
+                    return sanitize_output(output)
+                except asyncio.TimeoutError:
+                    return f"Error: Query timed out after {effective_timeout}s"
+                except Exception as exc:
+                    return f"Error: {exc}"
+                finally:
+                    if tunnel:
+                        try:
+                            await asyncio.to_thread(tunnel.stop)
+                        except Exception:
+                            logger.warning("Failed to stop PostgreSQL SSH tunnel", exc_info=True)
 
             # SSH tunnel mode uses psycopg2
             if ssh_tunnel_config:
@@ -15034,6 +15087,20 @@ class RAGComponents:
             kwargs.pop("handle_validation_error", None)
             return StructuredTool(**kwargs)
 
+    def _wrap_desktop_tool_with_revocation(self, tool: Any, *, conversation_id: str, stamp: str) -> StructuredTool:
+        async def invoke(*args: Any, **kwargs: Any) -> Any:
+            if not self.desktop_tools or not self.desktop_tools.can_dispatch(conversation_id, stamp):
+                return "Access was revoked."
+            if tool.coroutine:
+                result = await tool.coroutine(*args, **kwargs)
+            else:
+                result = await asyncio.to_thread(tool.func, *args, **kwargs)
+            if not self.desktop_tools or not self.desktop_tools.can_dispatch(conversation_id, stamp):
+                return "Access was revoked."
+            return result
+
+        return tool.model_copy(update={"func": None, "coroutine": invoke})
+
     def get_blocked_config_tool_names(self, allowed_tool_config_ids: list[str]) -> set[str]:
         """Return generated tool names that should be blocked for current request context."""
         if not self._tool_configs:
@@ -16794,9 +16861,39 @@ class RAGComponents:
 
         if desktop_launch() is not None:
             stamp = (current_user_context or {}).get("desktop_grant")
-            runtime_tools = await self.desktop_tools.for_chat(request_user_id, conversation_id or "", stamp) if self.desktop_tools and stamp else []
+            native_tools = await self.desktop_tools.for_chat(request_user_id, conversation_id or "", stamp) if self.desktop_tools and stamp else []
+            selected_cfg_ids, writable_cfg_ids = (
+                await self.desktop_tools.selected_tool_configs_for_chat(request_user_id, conversation_id or "", stamp)
+                if self.desktop_tools and stamp and hasattr(self.desktop_tools, "selected_tool_configs_for_chat")
+                else ([], frozenset())
+            )
+            selected_ids = set(selected_cfg_ids)
+            selected_configs = [cfg for cfg in self._tool_configs or [] if str(cfg.get("id") or "") in selected_ids]
+            selected_names = set().union(*(self._derive_config_tool_names(cfg) for cfg in selected_configs))
+            unselected_names = set().union(*(
+                self._derive_config_tool_names(cfg)
+                for cfg in self._tool_configs or []
+                if str(cfg.get("id") or "") not in selected_ids
+            ))
+            selected_names -= unselected_names
+            selected_config_tools = [tool for tool in self._runtime_tools if getattr(tool, "name", "") in selected_names and getattr(tool, "name", "") not in (blocked_tool_names or set())]
+            for cfg in selected_configs:
+                if cfg.get("allow_write") and str(cfg.get("id") or "") not in writable_cfg_ids:
+                    names = self._derive_config_tool_names(cfg)
+                    existing_names = {getattr(tool, "name", "") for tool in selected_config_tools} & names
+                    selected_config_tools = [tool for tool in selected_config_tools if getattr(tool, "name", "") not in names]
+                    try:
+                        rebuilt = await self.build_tools_from_runtime_config({**cfg, "allow_write": False})
+                        selected_config_tools.extend(tool for tool in rebuilt if getattr(tool, "name", "") in existing_names)
+                    except Exception:
+                        logger.warning("Failed to rebuild desktop read-only tools", exc_info=True)
+            selected_config_tools = [
+                self._wrap_desktop_tool_with_revocation(tool, conversation_id=conversation_id or "", stamp=stamp)
+                for tool in selected_config_tools
+            ]
+            runtime_tools = [*selected_config_tools, *native_tools]
             runtime_tool_source = list(runtime_tools)
-            allowed_tool_config_ids = []
+            allowed_tool_config_ids = list(selected_cfg_ids)
         tool_skill_resolution = await self._resolve_request_tool_skill_bindings(
             runtime_tools=runtime_tools,
             mode=mode,
@@ -16830,6 +16927,10 @@ class RAGComponents:
             if any(getattr(tool, "name", "") == READ_SKILL_TOOL_NAME for tool in runtime_tools):
                 logger.warning("Omitting instruction skill loader because a runtime tool already uses read_skill")
             else:
+                if desktop_launch() is not None:
+                    instruction_skill_loader = self._wrap_desktop_tool_with_revocation(
+                        instruction_skill_loader, conversation_id=conversation_id or "", stamp=stamp
+                    )
                 runtime_tools.append(instruction_skill_loader)
         authenticated_proposer = (
             isinstance(current_user_context, dict)
@@ -16837,7 +16938,7 @@ class RAGComponents:
             and isinstance(current_user_context.get("user_id"), str)
             and bool(current_user_context["user_id"].strip())
         )
-        if authenticated_proposer and instruction_skill_configs and PROPOSE_SKILL_TOOL_NAME not in (blocked_tool_names or set()):
+        if desktop_launch() is None and authenticated_proposer and instruction_skill_configs and PROPOSE_SKILL_TOOL_NAME not in (blocked_tool_names or set()):
             if any(getattr(tool, "name", "") == PROPOSE_SKILL_TOOL_NAME for tool in runtime_tools):
                 logger.warning("Omitting instruction skill proposer because a runtime tool already uses propose_skill")
             else:

@@ -1,4 +1,12 @@
-import { Component, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Component,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
@@ -15,8 +23,8 @@ import {
   providerSubjects,
   type Provider,
 } from '@/desktopProviders';
-import { DesktopConnections } from '@/components/DesktopConnections';
-import { DesktopToolAccess } from '@/components/DesktopToolAccess';
+import { ToolsPanel } from '@/components/ToolsPanel';
+import { createDesktopToolsCapabilities } from '@/types/toolCapabilities';
 import { DesktopData } from '@/components/DesktopData';
 import { DesktopEngineering } from '@/components/DesktopEngineering';
 import { DesktopFolders } from '@/components/DesktopFolders';
@@ -174,6 +182,10 @@ function Workbench({
   const zoomRequest = useRef(0);
   const [settingsRequest, setSettingsRequest] = useState<DesktopSettingsRequest>();
   const recipient = destination && model ? providerNames[destination.provider] : undefined;
+  const desktopToolsCapabilities = useMemo(
+    () => createDesktopToolsCapabilities({ recipient }),
+    [recipient],
+  );
   const [statusOpen, setStatusOpen] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [notice, setNotice] = useState('');
@@ -261,10 +273,8 @@ function Workbench({
   const { refresh } = useAvailableModels();
   const historyKey = `desktop-chat:${owner.id}`;
   const initial = localStorage.getItem(historyKey);
-  const [conversationId, setConversationId] = useState(initial);
   const remember = useCallback(
     (id: string | null) => {
-      setConversationId(id);
       if (id) localStorage.setItem(historyKey, id);
     },
     [historyKey],
@@ -633,6 +643,12 @@ function Workbench({
             <ChatPanel
               key={JSON.stringify(activity?.locked ?? [])}
               desktop
+              desktopRecipient={recipient}
+              onOpenDesktopTools={() => {
+                setVisitedTools(true);
+                setActive('tools');
+              }}
+              onOpenDesktopIndexer={() => setActive('indexer')}
               desktopRouteActive={chatInteractive}
               currentUser={owner}
               personalOnly
@@ -660,16 +676,44 @@ function Workbench({
           {visitedTools && (
             <div
               id="workbench-tools-route"
-              key={activity?.launch_id}
+              key={activity?.launch_id ? `tools:${activity.launch_id}` : 'tools'}
               hidden={active !== 'tools'}
               data-workbench-route-root="tools"
             >
-              <DesktopToolAccess
-                key={conversationId}
-                conversationId={conversationId}
-                recipient={recipient}
+              <ToolsPanel
+                capabilities={desktopToolsCapabilities}
+                currentUser={owner}
+                onOpenIndexer={() => setActive('indexer')}
+                onToolsChanged={() =>
+                  window.dispatchEvent(new Event('ragtime-desktop-tools-changed'))
+                }
               />
-              <DesktopConnections />
+              {profile.capabilities.includes('mcp') && (
+                <section id="desktop-tools-mcp" className="card" data-tools-panel="mcp">
+                  <div className="card-header">
+                    <h2>MCP servers</h2>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        setSettingsVisited(true);
+                        setActive('settings');
+                        setSettingsRequest((previous) => ({
+                          id: 'mcp-servers',
+                          request: (previous?.request ?? 0) + 1,
+                        }));
+                      }}
+                    >
+                      Manage MCP servers
+                    </button>
+                  </div>
+                  <p className="fieldset-help">
+                    Connect external or company MCP servers with OAuth or local commands in
+                    Settings. Enable configured MCP tools per chat using the wrench button in the
+                    chat composer.
+                  </p>
+                </section>
+              )}
               {profile.platform === 'win32' && profile.toolModes.includes('solidworks') && (
                 <DesktopEngineering />
               )}

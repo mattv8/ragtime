@@ -46,6 +46,7 @@ import { defaultScheduleStartMinute, defaultScheduleTimezone } from './ScheduleS
 import { PdmWebhookSettings } from './PdmWebhookSettings';
 import { DirectoryBrowser } from './DirectoryBrowser';
 import { HttpApiConnectionPanel } from './HttpApiConnectionPanel';
+import { SERVER_TOOLS_CAPABILITIES, type ToolsPanelCapabilities } from '@/types/toolCapabilities';
 import { RemoteClientPairingPanel } from './RemoteClientPairingPanel';
 import { SolidWorksHostPanel } from './SolidWorksHostPanel';
 import { SolidWorksOptionsPanel } from './SolidWorksOptionsPanel';
@@ -2231,6 +2232,8 @@ interface ToolWizardProps {
   onClose: () => void;
   onSave: () => void;
   defaultToolType?: ToolType;
+  capabilities?: ToolsPanelCapabilities;
+  onOpenIndexer?: () => void;
   /** When true, renders without card wrapper and header (for embedding in other panels) */
   embedded?: boolean;
   /** When true, creates a filesystem tool without indexing (mount-source-only). Hides analysis, OCR, and advanced indexing UI. */
@@ -2386,6 +2389,8 @@ export function ToolWizard({
   defaultToolType,
   embedded = false,
   mountOnly = false,
+  capabilities = SERVER_TOOLS_CAPABILITIES,
+  onOpenIndexer,
 }: ToolWizardProps) {
   const isEditing = existingTool !== null;
   const progressRef = useRef<HTMLDivElement>(null);
@@ -2393,7 +2398,11 @@ export function ToolWizard({
 
   // Form state - use defaultToolType if provided
   const [toolType, setToolType] = useState<ToolType>(
-    existingTool?.tool_type || defaultToolType || 'ssh_shell',
+    existingTool?.tool_type ||
+      defaultToolType ||
+      (capabilities.allowedToolTypes.includes('ssh_shell')
+        ? 'ssh_shell'
+        : (capabilities.allowedToolTypes[0] ?? 'postgres')),
   );
 
   // Get the appropriate wizard steps based on tool type
@@ -2408,11 +2417,12 @@ export function ToolWizard({
       steps = mountOnly ? FILESYSTEM_MOUNT_ONLY_WIZARD_STEPS : FILESYSTEM_WIZARD_STEPS;
 
     // Skip description step in edit mode (handled inline)
-    if (isEditing) {
-      return steps.filter((step) => step !== 'description');
-    }
-    return steps;
-  }, [toolType, isEditing, mountOnly]);
+    return steps.filter(
+      (step) =>
+        !(isEditing && step === 'description') &&
+        !(!capabilities.allowUserAccessControl && step === 'access'),
+    );
+  }, [toolType, isEditing, mountOnly, capabilities.allowUserAccessControl]);
 
   // Wizard state - skip type selection if defaultToolType is provided
   const skipTypeStep = !isEditing && defaultToolType !== undefined;
@@ -2426,6 +2436,8 @@ export function ToolWizard({
 
   // SQL tools dropdown state
   const [sqlToolsExpanded, setSqlToolsExpanded] = useState(false);
+  // A click pins the group open so the pointer leaving it does not collapse it.
+  const [sqlToolsPinned, setSqlToolsPinned] = useState(false);
   const sqlToolsExpandTimeoutRef = useRef<number | null>(null);
 
   const clearSqlToolsExpandTimeout = useCallback(() => {
@@ -2512,7 +2524,8 @@ export function ToolWizard({
 
   // Connection config state
   const [pgConnectionMode, setPgConnectionMode] = useState<'direct' | 'container'>(
-    existingTool?.tool_type === 'postgres' &&
+    capabilities.allowDockerContainerMode &&
+      existingTool?.tool_type === 'postgres' &&
       (existingTool.connection_config as PostgresConnectionConfig).container
       ? 'container'
       : 'direct',
@@ -2540,7 +2553,8 @@ export function ToolWizard({
 
   // MySQL/MariaDB config state
   const [mysqlConnectionMode, setMysqlConnectionMode] = useState<'direct' | 'container'>(
-    existingTool?.tool_type === 'mysql' &&
+    capabilities.allowDockerContainerMode &&
+      existingTool?.tool_type === 'mysql' &&
       (existingTool.connection_config as MysqlConnectionConfig).container
       ? 'container'
       : 'direct',
@@ -2576,8 +2590,9 @@ export function ToolWizard({
   const [httpApiHydrationError, setHttpApiHydrationError] = useState<string | null>(null);
 
   const [odooConnectionMode, setOdooConnectionMode] = useState<'docker' | 'ssh'>(
-    existingTool?.tool_type === 'odoo_shell' &&
-      (existingTool.connection_config as OdooShellConnectionConfig).mode === 'ssh'
+    !capabilities.allowDockerContainerMode ||
+      (existingTool?.tool_type === 'odoo_shell' &&
+        (existingTool.connection_config as OdooShellConnectionConfig).mode === 'ssh')
       ? 'ssh'
       : 'docker',
   );
@@ -2663,13 +2678,15 @@ export function ToolWizard({
         },
   );
   const [connectionMode, setConnectionMode] = useState<'quick' | 'manual'>(
-    existingTool?.tool_type === 'ssh_shell' ||
-      existingTool?.tool_type === 'windows_shell' ||
-      existingTool?.tool_type === 'solidworks'
-      ? sshConfig.pairing_id
-        ? 'quick'
-        : 'manual'
-      : 'quick',
+    !capabilities.allowQuickPairing
+      ? 'manual'
+      : existingTool?.tool_type === 'ssh_shell' ||
+          existingTool?.tool_type === 'windows_shell' ||
+          existingTool?.tool_type === 'solidworks'
+        ? sshConfig.pairing_id
+          ? 'quick'
+          : 'manual'
+        : 'quick',
   );
   const connectionEvidence = JSON.stringify({ sshConfig, connectionMode });
   const previousConnectionEvidence = useRef(connectionEvidence);
@@ -4128,6 +4145,7 @@ export function ToolWizard({
   }, [createdToolId, existingTool?.id]);
 
   useEffect(() => {
+    if (!capabilities.allowUserAccessControl) return;
     let cancelled = false;
     setAccessLoading(Boolean(existingTool));
 
@@ -4162,7 +4180,7 @@ export function ToolWizard({
     return () => {
       cancelled = true;
     };
-  }, [existingTool]);
+  }, [existingTool, capabilities.allowUserAccessControl]);
 
   // Filesystem analysis handlers
   const handleStartFilesystemAnalysis = async () => {
@@ -4335,10 +4353,12 @@ export function ToolWizard({
         throw new Error('Tool save did not return an id');
       }
 
-      await api.updateToolAccessPolicy(savedToolId, {
-        ...accessPolicy,
-        tool_id: savedToolId,
-      });
+      if (capabilities.allowUserAccessControl) {
+        await api.updateToolAccessPolicy(savedToolId, {
+          ...accessPolicy,
+          tool_id: savedToolId,
+        });
+      }
 
       if (activatingFolder || activateIndex) {
         if (session !== folderSession.current) return;
@@ -4677,7 +4697,9 @@ export function ToolWizard({
 
   const renderTypeSelection = () => {
     const isSqlTool = (type: ToolType) => ['postgres', 'mysql', 'mssql', 'influxdb'].includes(type);
-    const toolEntries = Object.entries(TOOL_TYPE_INFO) as ToolTypeInfoEntry[];
+    const toolEntries = (Object.entries(TOOL_TYPE_INFO) as ToolTypeInfoEntry[]).filter(([type]) =>
+      capabilities.allowedToolTypes.includes(type),
+    );
     const primaryTools = toolEntries.filter(
       ([type]) => type === 'ssh_shell' || type === 'windows_shell',
     );
@@ -4700,7 +4722,15 @@ export function ToolWizard({
     };
     const handleSqlToolsMouseLeave = () => {
       clearSqlToolsExpandTimeout();
-      setSqlToolsExpanded(false);
+      if (!sqlToolsPinned) {
+        setSqlToolsExpanded(false);
+      }
+    };
+    const handleSqlToolsToggle = () => {
+      clearSqlToolsExpandTimeout();
+      const nextPinned = !sqlToolsPinned;
+      setSqlToolsPinned(nextPinned);
+      setSqlToolsExpanded(nextPinned);
     };
     const handleToolTypeSelect = (type: ToolType) => {
       clearSqlToolsExpandTimeout();
@@ -4718,7 +4748,7 @@ export function ToolWizard({
       }
       setToolType(type);
       if (type === 'ssh_shell' || type === 'windows_shell' || type === 'solidworks') {
-        setConnectionMode('quick');
+        setConnectionMode(capabilities.allowQuickPairing ? 'quick' : 'manual');
         setRemotePairingId(null);
         setRemotePairingStatus(null);
         setSshConfig((current) => ({
@@ -4760,13 +4790,20 @@ export function ToolWizard({
             onMouseEnter={handleSqlToolsMouseEnter}
             onMouseLeave={handleSqlToolsMouseLeave}
           >
-            <div className={`tool-type-group-header ${sqlToolSelected ? 'selected' : ''}`}>
+            <button
+              type="button"
+              id="tool-wizard-sql-group-toggle"
+              className={`tool-type-group-header ${sqlToolSelected ? 'selected' : ''}`}
+              aria-expanded={sqlToolsExpanded || sqlToolSelected}
+              onClick={handleSqlToolsToggle}
+            >
               <span className="tool-type-option-icon">
                 <Icon name="database" size={24} />
               </span>
               <span className="tool-type-option-name">SQL Databases</span>
               <span className="tool-type-option-desc">
-                PostgreSQL, MySQL/MariaDB, MSSQL/SQL Server, InfluxDB
+                PostgreSQL, MySQL/MariaDB, MSSQL/SQL Server
+                {capabilities.allowedToolTypes.includes('influxdb') && ', InfluxDB'}
               </span>
               <span className="tool-type-group-chevron">
                 <Icon
@@ -4774,7 +4811,7 @@ export function ToolWizard({
                   size={16}
                 />
               </span>
-            </div>
+            </button>
             {(sqlToolsExpanded || sqlToolSelected) && (
               <div className="tool-type-group-items">
                 {sqlTools.map((entry) => renderToolTypeOption(entry, true))}
@@ -4785,6 +4822,17 @@ export function ToolWizard({
           {/* Non-SQL Tools */}
           {remainingTools.map((entry) => renderToolTypeOption(entry))}
         </div>
+        {!capabilities.allowedToolTypes.includes('filesystem_indexer') && onOpenIndexer && (
+          <div
+            id="tool-wizard-indexer-callout"
+            className="review-section tool-wizard-indexer-callout"
+          >
+            <span>Want to search local files or folders on this computer?</span>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenIndexer}>
+              Open Indexer
+            </button>
+          </div>
+        )}
       </div>
     );
   };
@@ -4794,29 +4842,30 @@ export function ToolWizard({
       <div className="wizard-content">
         <p className="wizard-help">Choose your connection method:</p>
 
-        <div className="connection-tabs">
-          <button
-            type="button"
-            className={`connection-tab ${pgConnectionMode === 'direct' ? 'active' : ''}`}
-            onClick={() => {
-              setPgConnectionMode('direct');
-              setPostgresConfig({ ...postgresConfig, container: '' });
-            }}
-          >
-            Direct Connection
-          </button>
-          <button
-            type="button"
-            className={`connection-tab ${pgConnectionMode === 'container' ? 'active' : ''}`}
-            onClick={() => {
-              setPgConnectionMode('container');
-              setPostgresConfig({ ...postgresConfig, host: '', user: '', password: '' });
-            }}
-          >
-            Docker Container
-          </button>
-        </div>
-
+        {capabilities.allowDockerContainerMode && (
+          <div className="connection-tabs">
+            <button
+              type="button"
+              className={`connection-tab ${pgConnectionMode === 'direct' ? 'active' : ''}`}
+              onClick={() => {
+                setPgConnectionMode('direct');
+                setPostgresConfig({ ...postgresConfig, container: '' });
+              }}
+            >
+              Direct Connection
+            </button>
+            <button
+              type="button"
+              className={`connection-tab ${pgConnectionMode === 'container' ? 'active' : ''}`}
+              onClick={() => {
+                setPgConnectionMode('container');
+                setPostgresConfig({ ...postgresConfig, host: '', user: '', password: '' });
+              }}
+            >
+              Docker Container
+            </button>
+          </div>
+        )}
         {pgConnectionMode === 'direct' ? (
           <div className="connection-panel">
             {/* SSH Tunnel Option - shown first for clear context */}
@@ -5020,68 +5069,70 @@ export function ToolWizard({
         ) : null}
 
         {/* Schema Indexing Section */}
-        <div
-          className="schema-indexing-section"
-          style={{
-            marginTop: '1.5rem',
-            borderTop: '1px solid var(--color-border)',
-            paddingTop: '1rem',
-          }}
-        >
-          <h4 style={{ marginTop: 0, marginBottom: '0.75rem' }}>Schema Indexing</h4>
-          <p className="field-help" style={{ marginBottom: '1rem' }}>
-            Index schema metadata for search. Live SQL access does not grant access to cached
-            results.
-          </p>
-
-          <label
-            className="toggle-container"
-            style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', cursor: 'pointer' }}
+        {capabilities.allowSchemaIndexing && (
+          <div
+            className="schema-indexing-section"
+            style={{
+              marginTop: '1.5rem',
+              borderTop: '1px solid var(--color-border)',
+              paddingTop: '1rem',
+            }}
           >
-            <input
-              type="checkbox"
-              checked={postgresConfig.schema_index_enabled ?? false}
-              disabled={editingSearch}
-              onChange={(e) =>
-                setPostgresConfig({
-                  ...postgresConfig,
-                  schema_index_enabled: e.target.checked,
-                })
-              }
-              style={{ width: 'auto', margin: 0 }}
-            />
-            <span>Enable schema indexing</span>
-          </label>
+            <h4 style={{ marginTop: 0, marginBottom: '0.75rem' }}>Schema Indexing</h4>
+            <p className="field-help" style={{ marginBottom: '1rem' }}>
+              Index schema metadata for search. Live SQL access does not grant access to cached
+              results.
+            </p>
 
-          {postgresConfig.schema_index_enabled && searchField}
-          {postgresConfig.schema_index_enabled && (
-            <ReindexIntervalSelect
-              value={postgresConfig.schema_index_interval_hours ?? 24}
-              onChange={(val) =>
-                setPostgresConfig((prev) => ({
-                  ...prev,
-                  schema_index_interval_hours: val,
-                  schema_index_start_minute:
-                    val > 0
-                      ? (prev.schema_index_start_minute ?? defaultScheduleStartMinute())
-                      : null,
-                  schema_index_timezone:
-                    val > 0 ? (prev.schema_index_timezone ?? defaultScheduleTimezone()) : null,
-                }))
-              }
-              startMinute={postgresConfig.schema_index_start_minute ?? null}
-              timezone={postgresConfig.schema_index_timezone ?? null}
-              onStartMinuteChange={(val) =>
-                setPostgresConfig((prev) => ({ ...prev, schema_index_start_minute: val }))
-              }
-              onTimezoneChange={(val) =>
-                setPostgresConfig((prev) => ({ ...prev, schema_index_timezone: val }))
-              }
-              label="Schema Index Interval"
-              style={{ marginTop: '1rem', marginBottom: '1rem' }}
-            />
-          )}
-        </div>
+            <label
+              className="toggle-container"
+              style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', cursor: 'pointer' }}
+            >
+              <input
+                type="checkbox"
+                checked={postgresConfig.schema_index_enabled ?? false}
+                disabled={editingSearch}
+                onChange={(e) =>
+                  setPostgresConfig({
+                    ...postgresConfig,
+                    schema_index_enabled: e.target.checked,
+                  })
+                }
+                style={{ width: 'auto', margin: 0 }}
+              />
+              <span>Enable schema indexing</span>
+            </label>
+
+            {postgresConfig.schema_index_enabled && searchField}
+            {postgresConfig.schema_index_enabled && (
+              <ReindexIntervalSelect
+                value={postgresConfig.schema_index_interval_hours ?? 24}
+                onChange={(val) =>
+                  setPostgresConfig((prev) => ({
+                    ...prev,
+                    schema_index_interval_hours: val,
+                    schema_index_start_minute:
+                      val > 0
+                        ? (prev.schema_index_start_minute ?? defaultScheduleStartMinute())
+                        : null,
+                    schema_index_timezone:
+                      val > 0 ? (prev.schema_index_timezone ?? defaultScheduleTimezone()) : null,
+                  }))
+                }
+                startMinute={postgresConfig.schema_index_start_minute ?? null}
+                timezone={postgresConfig.schema_index_timezone ?? null}
+                onStartMinuteChange={(val) =>
+                  setPostgresConfig((prev) => ({ ...prev, schema_index_start_minute: val }))
+                }
+                onTimezoneChange={(val) =>
+                  setPostgresConfig((prev) => ({ ...prev, schema_index_timezone: val }))
+                }
+                label="Schema Index Interval"
+                style={{ marginTop: '1rem', marginBottom: '1rem' }}
+              />
+            )}
+          </div>
+        )}
       </div>
     );
   };
@@ -5240,68 +5291,70 @@ export function ToolWizard({
         </div>
 
         {/* Schema Indexing Section */}
-        <div
-          className="schema-indexing-section"
-          style={{
-            marginTop: '1.5rem',
-            borderTop: '1px solid var(--color-border)',
-            paddingTop: '1rem',
-          }}
-        >
-          <h4 style={{ marginTop: 0, marginBottom: '0.75rem' }}>Schema Indexing</h4>
-          <p className="field-help" style={{ marginBottom: '1rem' }}>
-            Index schema metadata for search. Live SQL access does not grant access to cached
-            results.
-          </p>
-
-          <label
-            className="toggle-container"
-            style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', cursor: 'pointer' }}
+        {capabilities.allowSchemaIndexing && (
+          <div
+            className="schema-indexing-section"
+            style={{
+              marginTop: '1.5rem',
+              borderTop: '1px solid var(--color-border)',
+              paddingTop: '1rem',
+            }}
           >
-            <input
-              type="checkbox"
-              checked={mssqlConfig.schema_index_enabled ?? false}
-              disabled={editingSearch}
-              onChange={(e) =>
-                setMssqlConfig({
-                  ...mssqlConfig,
-                  schema_index_enabled: e.target.checked,
-                })
-              }
-              style={{ width: 'auto', margin: 0 }}
-            />
-            <span>Enable schema indexing</span>
-          </label>
+            <h4 style={{ marginTop: 0, marginBottom: '0.75rem' }}>Schema Indexing</h4>
+            <p className="field-help" style={{ marginBottom: '1rem' }}>
+              Index schema metadata for search. Live SQL access does not grant access to cached
+              results.
+            </p>
 
-          {mssqlConfig.schema_index_enabled && searchField}
-          {mssqlConfig.schema_index_enabled && (
-            <ReindexIntervalSelect
-              value={mssqlConfig.schema_index_interval_hours ?? 24}
-              onChange={(val) =>
-                setMssqlConfig((prev) => ({
-                  ...prev,
-                  schema_index_interval_hours: val,
-                  schema_index_start_minute:
-                    val > 0
-                      ? (prev.schema_index_start_minute ?? defaultScheduleStartMinute())
-                      : null,
-                  schema_index_timezone:
-                    val > 0 ? (prev.schema_index_timezone ?? defaultScheduleTimezone()) : null,
-                }))
-              }
-              startMinute={mssqlConfig.schema_index_start_minute ?? null}
-              timezone={mssqlConfig.schema_index_timezone ?? null}
-              onStartMinuteChange={(val) =>
-                setMssqlConfig((prev) => ({ ...prev, schema_index_start_minute: val }))
-              }
-              onTimezoneChange={(val) =>
-                setMssqlConfig((prev) => ({ ...prev, schema_index_timezone: val }))
-              }
-              label="Schema Index Interval"
-              style={{ marginTop: '1rem', marginBottom: '1rem' }}
-            />
-          )}
-        </div>
+            <label
+              className="toggle-container"
+              style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', cursor: 'pointer' }}
+            >
+              <input
+                type="checkbox"
+                checked={mssqlConfig.schema_index_enabled ?? false}
+                disabled={editingSearch}
+                onChange={(e) =>
+                  setMssqlConfig({
+                    ...mssqlConfig,
+                    schema_index_enabled: e.target.checked,
+                  })
+                }
+                style={{ width: 'auto', margin: 0 }}
+              />
+              <span>Enable schema indexing</span>
+            </label>
+
+            {mssqlConfig.schema_index_enabled && searchField}
+            {mssqlConfig.schema_index_enabled && (
+              <ReindexIntervalSelect
+                value={mssqlConfig.schema_index_interval_hours ?? 24}
+                onChange={(val) =>
+                  setMssqlConfig((prev) => ({
+                    ...prev,
+                    schema_index_interval_hours: val,
+                    schema_index_start_minute:
+                      val > 0
+                        ? (prev.schema_index_start_minute ?? defaultScheduleStartMinute())
+                        : null,
+                    schema_index_timezone:
+                      val > 0 ? (prev.schema_index_timezone ?? defaultScheduleTimezone()) : null,
+                  }))
+                }
+                startMinute={mssqlConfig.schema_index_start_minute ?? null}
+                timezone={mssqlConfig.schema_index_timezone ?? null}
+                onStartMinuteChange={(val) =>
+                  setMssqlConfig((prev) => ({ ...prev, schema_index_start_minute: val }))
+                }
+                onTimezoneChange={(val) =>
+                  setMssqlConfig((prev) => ({ ...prev, schema_index_timezone: val }))
+                }
+                label="Schema Index Interval"
+                style={{ marginTop: '1rem', marginBottom: '1rem' }}
+              />
+            )}
+          </div>
+        )}
       </div>
     );
   };
@@ -5311,31 +5364,32 @@ export function ToolWizard({
       <div className="wizard-content">
         <p className="wizard-help">Choose your connection method:</p>
 
-        <div className="connection-tabs">
-          <button
-            type="button"
-            className={`connection-tab ${mysqlConnectionMode === 'direct' ? 'active' : ''}`}
-            onClick={() => {
-              setMysqlConnectionMode('direct');
-              setMysqlConfig({ ...mysqlConfig, container: '' });
-              setMysqlDiscoveredDatabases([]);
-            }}
-          >
-            Direct Connection
-          </button>
-          <button
-            type="button"
-            className={`connection-tab ${mysqlConnectionMode === 'container' ? 'active' : ''}`}
-            onClick={() => {
-              setMysqlConnectionMode('container');
-              setMysqlConfig({ ...mysqlConfig, host: '', user: '', password: '' });
-              setMysqlDiscoveredDatabases([]);
-            }}
-          >
-            Docker Container
-          </button>
-        </div>
-
+        {capabilities.allowDockerContainerMode && (
+          <div className="connection-tabs">
+            <button
+              type="button"
+              className={`connection-tab ${mysqlConnectionMode === 'direct' ? 'active' : ''}`}
+              onClick={() => {
+                setMysqlConnectionMode('direct');
+                setMysqlConfig({ ...mysqlConfig, container: '' });
+                setMysqlDiscoveredDatabases([]);
+              }}
+            >
+              Direct Connection
+            </button>
+            <button
+              type="button"
+              className={`connection-tab ${mysqlConnectionMode === 'container' ? 'active' : ''}`}
+              onClick={() => {
+                setMysqlConnectionMode('container');
+                setMysqlConfig({ ...mysqlConfig, host: '', user: '', password: '' });
+                setMysqlDiscoveredDatabases([]);
+              }}
+            >
+              Docker Container
+            </button>
+          </div>
+        )}
         {mysqlConnectionMode === 'direct' ? (
           <div className="connection-panel">
             {/* SSH Tunnel Option - shown first for clear context */}
@@ -5582,68 +5636,70 @@ export function ToolWizard({
         ) : null}
 
         {/* Schema Indexing Section */}
-        <div
-          className="schema-indexing-section"
-          style={{
-            marginTop: '1.5rem',
-            borderTop: '1px solid var(--color-border)',
-            paddingTop: '1rem',
-          }}
-        >
-          <h4 style={{ marginTop: 0, marginBottom: '0.75rem' }}>Schema Indexing</h4>
-          <p className="field-help" style={{ marginBottom: '1rem' }}>
-            Index schema metadata for search. Live SQL access does not grant access to cached
-            results.
-          </p>
-
-          <label
-            className="toggle-container"
-            style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', cursor: 'pointer' }}
+        {capabilities.allowSchemaIndexing && (
+          <div
+            className="schema-indexing-section"
+            style={{
+              marginTop: '1.5rem',
+              borderTop: '1px solid var(--color-border)',
+              paddingTop: '1rem',
+            }}
           >
-            <input
-              type="checkbox"
-              checked={mysqlConfig.schema_index_enabled ?? false}
-              disabled={editingSearch}
-              onChange={(e) =>
-                setMysqlConfig({
-                  ...mysqlConfig,
-                  schema_index_enabled: e.target.checked,
-                })
-              }
-              style={{ width: 'auto', margin: 0 }}
-            />
-            <span>Enable schema indexing</span>
-          </label>
+            <h4 style={{ marginTop: 0, marginBottom: '0.75rem' }}>Schema Indexing</h4>
+            <p className="field-help" style={{ marginBottom: '1rem' }}>
+              Index schema metadata for search. Live SQL access does not grant access to cached
+              results.
+            </p>
 
-          {mysqlConfig.schema_index_enabled && searchField}
-          {mysqlConfig.schema_index_enabled && (
-            <ReindexIntervalSelect
-              value={mysqlConfig.schema_index_interval_hours ?? 24}
-              onChange={(val) =>
-                setMysqlConfig((prev) => ({
-                  ...prev,
-                  schema_index_interval_hours: val,
-                  schema_index_start_minute:
-                    val > 0
-                      ? (prev.schema_index_start_minute ?? defaultScheduleStartMinute())
-                      : null,
-                  schema_index_timezone:
-                    val > 0 ? (prev.schema_index_timezone ?? defaultScheduleTimezone()) : null,
-                }))
-              }
-              startMinute={mysqlConfig.schema_index_start_minute ?? null}
-              timezone={mysqlConfig.schema_index_timezone ?? null}
-              onStartMinuteChange={(val) =>
-                setMysqlConfig((prev) => ({ ...prev, schema_index_start_minute: val }))
-              }
-              onTimezoneChange={(val) =>
-                setMysqlConfig((prev) => ({ ...prev, schema_index_timezone: val }))
-              }
-              label="Schema Index Interval"
-              style={{ marginTop: '1rem', marginBottom: '1rem' }}
-            />
-          )}
-        </div>
+            <label
+              className="toggle-container"
+              style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', cursor: 'pointer' }}
+            >
+              <input
+                type="checkbox"
+                checked={mysqlConfig.schema_index_enabled ?? false}
+                disabled={editingSearch}
+                onChange={(e) =>
+                  setMysqlConfig({
+                    ...mysqlConfig,
+                    schema_index_enabled: e.target.checked,
+                  })
+                }
+                style={{ width: 'auto', margin: 0 }}
+              />
+              <span>Enable schema indexing</span>
+            </label>
+
+            {mysqlConfig.schema_index_enabled && searchField}
+            {mysqlConfig.schema_index_enabled && (
+              <ReindexIntervalSelect
+                value={mysqlConfig.schema_index_interval_hours ?? 24}
+                onChange={(val) =>
+                  setMysqlConfig((prev) => ({
+                    ...prev,
+                    schema_index_interval_hours: val,
+                    schema_index_start_minute:
+                      val > 0
+                        ? (prev.schema_index_start_minute ?? defaultScheduleStartMinute())
+                        : null,
+                    schema_index_timezone:
+                      val > 0 ? (prev.schema_index_timezone ?? defaultScheduleTimezone()) : null,
+                  }))
+                }
+                startMinute={mysqlConfig.schema_index_start_minute ?? null}
+                timezone={mysqlConfig.schema_index_timezone ?? null}
+                onStartMinuteChange={(val) =>
+                  setMysqlConfig((prev) => ({ ...prev, schema_index_start_minute: val }))
+                }
+                onTimezoneChange={(val) =>
+                  setMysqlConfig((prev) => ({ ...prev, schema_index_timezone: val }))
+                }
+                label="Schema Index Interval"
+                style={{ marginTop: '1rem', marginBottom: '1rem' }}
+              />
+            )}
+          </div>
+        )}
       </div>
     );
   };
@@ -6590,26 +6646,31 @@ export function ToolWizard({
   const renderOdooConnection = () => {
     return (
       <div className="wizard-content">
-        <p className="wizard-help">Connect to an Odoo instance via Docker container or SSH.</p>
+        <p className="wizard-help">
+          {capabilities.allowDockerContainerMode
+            ? 'Connect to an Odoo instance via Docker container or SSH.'
+            : 'Connect to an Odoo instance via SSH.'}
+        </p>
 
         {/* Connection mode tabs */}
-        <div className="connection-tabs">
-          <button
-            type="button"
-            className={`connection-tab ${odooConnectionMode === 'docker' ? 'active' : ''}`}
-            onClick={() => setOdooConnectionMode('docker')}
-          >
-            Docker Container
-          </button>
-          <button
-            type="button"
-            className={`connection-tab ${odooConnectionMode === 'ssh' ? 'active' : ''}`}
-            onClick={() => setOdooConnectionMode('ssh')}
-          >
-            SSH Shell
-          </button>
-        </div>
-
+        {capabilities.allowDockerContainerMode && (
+          <div className="connection-tabs">
+            <button
+              type="button"
+              className={`connection-tab ${odooConnectionMode === 'docker' ? 'active' : ''}`}
+              onClick={() => setOdooConnectionMode('docker')}
+            >
+              Docker Container
+            </button>
+            <button
+              type="button"
+              className={`connection-tab ${odooConnectionMode === 'ssh' ? 'active' : ''}`}
+              onClick={() => setOdooConnectionMode('ssh')}
+            >
+              SSH Shell
+            </button>
+          </div>
+        )}
         {odooConnectionMode === 'docker' ? (
           <div className="connection-panel">
             <RemoteDockerSSHPanel
@@ -6843,26 +6904,27 @@ export function ToolWizard({
             : 'Connect to the Windows machine that has SolidWorks installed with your own SSH details. The next step installs the SolidWorks agent, a small Ragtime program, for that account.'
           : 'Connect to a remote server via SSH to run shell commands.'}
       </p>
-      <div className="connection-tabs" role="group" aria-label="Connection method">
-        <button
-          type="button"
-          className={`connection-tab ${connectionMode === 'quick' ? 'active' : ''}`}
-          aria-pressed={connectionMode === 'quick'}
-          onClick={() => setConnectionMode('quick')}
-        >
-          Quick Connect
-        </button>
-        <button
-          type="button"
-          className={`connection-tab ${connectionMode === 'manual' ? 'active' : ''}`}
-          aria-pressed={connectionMode === 'manual'}
-          onClick={() => setConnectionMode('manual')}
-        >
-          Manual (SSH)
-        </button>
-      </div>
-
-      {connectionMode === 'quick' ? (
+      {capabilities.allowQuickPairing && (
+        <div className="connection-tabs" role="group" aria-label="Connection method">
+          <button
+            type="button"
+            className={`connection-tab ${connectionMode === 'quick' ? 'active' : ''}`}
+            aria-pressed={connectionMode === 'quick'}
+            onClick={() => setConnectionMode('quick')}
+          >
+            Quick Connect
+          </button>
+          <button
+            type="button"
+            className={`connection-tab ${connectionMode === 'manual' ? 'active' : ''}`}
+            aria-pressed={connectionMode === 'manual'}
+            onClick={() => setConnectionMode('manual')}
+          >
+            Manual (SSH)
+          </button>
+        </div>
+      )}
+      {capabilities.allowQuickPairing && connectionMode === 'quick' ? (
         <RemoteClientPairingPanel
           toolType={toolType as 'ssh_shell' | 'windows_shell' | 'solidworks'}
           pairingId={remotePairingId}
@@ -7536,6 +7598,7 @@ export function ToolWizard({
         onChange={setHttpApiConfig}
         toolId={existingTool?.tool_type === 'http_api' ? existingTool.id : undefined}
         configuredSecretFields={getHttpApiConfiguredSecretFields()}
+        allowOAuthRedirect={capabilities.allowHttpOAuthRedirect}
         onTestConnection={handleTestConnection}
         testDisabled={!validateHttpApiAuthentication()}
         testStatus={
@@ -8047,15 +8110,26 @@ export function ToolWizard({
           </ul>
         </div>
 
-        <div className="review-section">
-          <h4>Access</h4>
-          <ul>
-            <li>Chat: {formatAccessSummary('chat', accessPolicy.default_chat_access)}</li>
-            <li>
-              Workspace: {formatAccessSummary('workspace', accessPolicy.default_workspace_access)}
-            </li>
-          </ul>
-        </div>
+        {capabilities.allowUserAccessControl ? (
+          <div className="review-section">
+            <h4>Access</h4>
+            <ul>
+              <li>Chat: {formatAccessSummary('chat', accessPolicy.default_chat_access)}</li>
+              <li>
+                Workspace: {formatAccessSummary('workspace', accessPolicy.default_workspace_access)}
+              </li>
+            </ul>
+          </div>
+        ) : (
+          <div id="tool-wizard-desktop-privacy" className="review-section">
+            <h4>Local Privacy</h4>
+            <p>
+              Credentials are encrypted on this computer. Tool inputs and results are sent to{' '}
+              <strong>{capabilities.privacyRecipientLabel || 'your selected AI model'}</strong> only
+              in chats where you enable this tool.
+            </p>
+          </div>
+        )}
       </div>
     );
   };

@@ -174,7 +174,12 @@ function CadPanel({ initial }: { initial: string | null }) {
   }
   const artifact = result.artifact;
   return (
-    <section id="desktop-cad" aria-labelledby="desktop-cad-title">
+    <section
+      id="desktop-cad"
+      className="card"
+      data-tools-panel="cad"
+      aria-labelledby="desktop-cad-title"
+    >
       <h2 id="desktop-cad-title">SolidWorks CAD</h2>
       {retryButton ??
         (!part ? (
@@ -377,7 +382,12 @@ function PdmPanel({ initial }: { initial: Vault | null }) {
   }
 
   return (
-    <section id="desktop-pdm" aria-labelledby="desktop-pdm-title">
+    <section
+      id="desktop-pdm"
+      className="card"
+      data-tools-panel="pdm"
+      aria-labelledby="desktop-pdm-title"
+    >
       <h2 id="desktop-pdm-title">SolidWorks PDM</h2>
       {retryButton ??
         (!selection ? (

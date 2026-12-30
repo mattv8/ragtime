@@ -1,4 +1,12 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { useState, type ReactElement, type ReactNode } from 'react';
 import userEvent from '@testing-library/user-event';
 // @ts-expect-error Vitest runs in Node, but the frontend tsconfig omits Node types.
@@ -20,6 +28,8 @@ import type {
   WorkspaceChatStateResponse,
 } from '@/types';
 import { api as client, ApiError } from '@/api/client';
+import * as clientModule from '@/api/client';
+import { useDesktopChatTools } from '@/hooks/useDesktopChatTools';
 import { invoke } from '@tauri-apps/api/core';
 import { desktopEventSource, desktopFetch, isDesktop } from '@/api/desktopTransport';
 import { AvailableModelsProvider } from '@/contexts/AvailableModelsContext';
@@ -1497,6 +1507,114 @@ describe('ChatPanel branch navigation', () => {
 function renderChatPanel(ui: ReactElement) {
   return render(<AvailableModelsProvider>{ui}</AvailableModelsProvider>);
 }
+
+it('places desktop tools beside the expand button and opens management actions', async () => {
+  const conversation = makeConversation('desktop-tools', 'Reply');
+  apiMock.listConversationSummaries.mockResolvedValue([]);
+  apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(conversation));
+  apiMock.getConversationMessageWindow.mockResolvedValue(makeWindow(conversation));
+  const fetchTools = vi.spyOn(clientModule, 'apiFetch').mockResolvedValue(
+    Response.json({
+      options: { 'folder:one': 'Local folder' },
+      selected: [],
+    }),
+  );
+  const openTools = vi.fn();
+  const openFolders = vi.fn();
+  const { container } = renderChatPanel(
+    <ChatPanel
+      currentUser={currentUser}
+      desktop
+      personalOnly
+      desktopRecipient="Local model"
+      initialConversationId={conversation.id}
+      onOpenDesktopTools={openTools}
+      onOpenDesktopIndexer={openFolders}
+    />,
+  );
+  try {
+    await waitFor(() =>
+      expect(fetchTools).toHaveBeenCalledWith('/desktop/tools/desktop-tools', expect.anything()),
+    );
+    const expand = container.querySelector('.chat-composer-expand-btn');
+    const picker = expand?.nextElementSibling?.querySelector('button');
+    expect(picker?.querySelector('.lucide-wrench')).toBeTruthy();
+    expect(container.querySelector('#chat-composer-tools-trigger')).toBe(picker);
+    expect(picker?.textContent).toBe('');
+    expect(container.querySelector('.chat-header-actions .lucide-wrench')).toBeNull();
+    fireEvent.click(picker!);
+    expect(await screen.findByText('Local model')).toBeTruthy();
+    expect(screen.getByText('Local folder')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Manage tools' }));
+    fireEvent.click(picker!);
+    fireEvent.click(await screen.findByRole('button', { name: 'Manage folders' }));
+    expect(openTools).toHaveBeenCalledOnce();
+    expect(openFolders).toHaveBeenCalledOnce();
+  } finally {
+    fetchTools.mockRestore();
+  }
+});
+
+it('saves desktop selections and write grants and refreshes an MCP conflict', async () => {
+  const catalog = [
+    { id: 'toolconfig:one', name: 'Database', tool_type: 'postgres', allow_write: true },
+    { id: 'mcp:server:tool', name: 'Remote', tool_type: 'mcp', group_id: 'remote' },
+  ];
+  const initial = {
+    catalog,
+    groups: [{ id: 'remote', name: 'Remote' }],
+    selected: [],
+    write_ids: [],
+    mcp_revision: 1,
+  };
+  const fetchTools = vi
+    .spyOn(clientModule, 'apiFetch')
+    .mockResolvedValueOnce(Response.json(initial))
+    .mockResolvedValueOnce(Response.json({ ...initial, selected: ['toolconfig:one'] }))
+    .mockResolvedValueOnce(
+      Response.json({ ...initial, selected: ['toolconfig:one'], write_ids: ['toolconfig:one'] }),
+    )
+    .mockResolvedValueOnce(
+      Response.json(
+        { detail: { ...initial, selected: ['toolconfig:one'], mcp_revision: 2 } },
+        { status: 409 },
+      ),
+    );
+  try {
+    const { result } = renderHook(() => useDesktopChatTools('chat/id'));
+    await waitFor(() => expect(result.current.availableTools).toHaveLength(2));
+    act(() =>
+      result.current.handleSelectionChange({
+        mode: 'custom',
+        toolIds: ['toolconfig:one'],
+        toolGroupIds: [],
+      }),
+    );
+    await waitFor(() => expect(result.current.selectedToolIds.has('toolconfig:one')).toBe(true));
+    act(() => result.current.getToolMenuItems(catalog[0])[0].onChange());
+    await waitFor(() => expect(result.current.writableToolIds.has('toolconfig:one')).toBe(true));
+    act(() =>
+      result.current.handleSelectionChange({
+        mode: 'custom',
+        toolIds: ['toolconfig:one'],
+        toolGroupIds: ['remote'],
+      }),
+    );
+    await waitFor(() =>
+      expect(result.current.error).toBe('Available MCP tools changed. Review and choose again.'),
+    );
+    const [, options] = fetchTools.mock.calls[3];
+    expect(JSON.parse(String(options?.body))).toEqual({
+      ids: ['toolconfig:one', 'mcp:server:tool'],
+      write_ids: ['toolconfig:one'],
+      mcp_revision: 1,
+    });
+    expect(result.current.writableToolIds.size).toBe(0);
+    expect(fetchTools.mock.calls[0][0]).toBe('/desktop/tools/chat%2Fid');
+  } finally {
+    fetchTools.mockRestore();
+  }
+});
 
 function StandaloneShareHarness({
   embedded = false,

@@ -21,7 +21,7 @@ from ragtime.core.encryption import encryption_key_mismatch_detected
 from ragtime.core.generation_policy import generation_context
 from ragtime.core.model_providers import LLM_PROVIDER_NAMES
 from ragtime.core.profiles import PROFILE_VERSION, LaunchContext, desktop_database_url, desktop_launch
-from ragtime.core.security import get_current_user, get_current_user_optional
+from ragtime.core.security import get_current_user, get_current_user_optional, require_admin
 from ragtime.desktop_agent_settings import router as agent_settings_router
 from ragtime.desktop_claude_auth import DesktopClaudeAuth
 from ragtime.desktop_claude_auth import router as claude_auth_router
@@ -49,6 +49,7 @@ from ragtime.indexer.chat_attachments import cleanup_expired_chat_attachments
 from ragtime.indexer.repository import repository
 from ragtime.indexer.routes import router as indexer_router
 from ragtime.rag import rag
+from ragtime.skills.routes import router as instruction_skills_router
 from ragtime.tools.ragtime_connection import CompanyConnection
 
 if TYPE_CHECKING:
@@ -97,6 +98,53 @@ _CHAT_ROUTES = frozenset(
         ("GET", "/indexes/tasks/{task_id}"),
         ("GET", "/indexes/tasks/{task_id}/stream"),
         ("POST", "/indexes/tasks/{task_id}/cancel"),
+    }
+)
+
+_TOOL_ROUTES = frozenset(
+    {
+        ("GET", "/indexes/tools"),
+        ("POST", "/indexes/tools"),
+        ("POST", "/indexes/tools/reorder"),
+        ("GET", "/indexes/tools/{tool_id}"),
+        ("PUT", "/indexes/tools/{tool_id}"),
+        ("DELETE", "/indexes/tools/{tool_id}"),
+        ("POST", "/indexes/tools/{tool_id}/toggle"),
+        ("POST", "/indexes/tools/import"),
+        ("POST", "/indexes/tools/{tool_id}/export"),
+        ("POST", "/indexes/tools/{tool_id}/clear-undecryptable-credentials"),
+        ("GET", "/indexes/tool-groups"),
+        ("POST", "/indexes/tool-groups"),
+        ("POST", "/indexes/tool-groups/reorder"),
+        ("PUT", "/indexes/tool-groups/{group_id}"),
+        ("DELETE", "/indexes/tool-groups/{group_id}"),
+        ("POST", "/indexes/tools/test"),
+        ("POST", "/indexes/tools/{tool_id}/test"),
+        ("GET", "/indexes/tools/heartbeat"),
+        ("POST", "/indexes/tools/postgres/discover"),
+        ("POST", "/indexes/tools/mysql/discover"),
+        ("POST", "/indexes/tools/mssql/discover"),
+        ("POST", "/indexes/tools/ssh/generate-keypair"),
+        ("POST", "/indexes/filesystem/ssh/browse"),
+        ("POST", "/indexes/tools/http-api/openapi/normalize"),
+        ("GET", "/indexes/tools/{tool_id}/http-api-edit-config"),
+        ("POST", "/indexes/tools/http-api/oauth/discover"),
+        ("POST", "/indexes/tools/http-api/oauth/start"),
+        ("POST", "/indexes/tools/http-api/oauth/poll"),
+    }
+)
+
+_SKILL_ROUTES = frozenset(
+    {
+        ("GET", "/indexes/tools/{tool_id}/skill-proposals"),
+        ("GET", "/indexes/tools/{tool_id}/skills"),
+        ("POST", "/indexes/tools/{tool_id}/skills"),
+        ("PUT", "/indexes/tools/{tool_id}/skills/order"),
+        ("POST", "/indexes/tools/{tool_id}/skills/copy"),
+        ("PUT", "/indexes/tools/{tool_id}/skills/{skill_id}"),
+        ("DELETE", "/indexes/tools/{tool_id}/skills/{skill_id}"),
+        ("GET", "/indexes/tools/{tool_id}/skills/builtin"),
+        ("GET", "/indexes/skills/summary"),
     }
 )
 
@@ -158,6 +206,9 @@ def _validate_attachments(profile: Path, owner: str) -> None:
 async def _validate_candidate(app: FastAPI, context: LaunchContext) -> None:
     state = app.state
     await state.folders.list_folders()
+    await repository.list_tool_configs()
+    if encryption_key_mismatch_detected():
+        raise ValueError("Cannot verify saved tool credentials")
     await asyncio.to_thread(_validate_attachments, context.profile_root, state.desktop_owner.id)
     db = await get_db()
     await db.query_raw("SELECT id, title, jsonb_array_length(messages) FROM conversations ORDER BY updated_at DESC LIMIT 1")
@@ -275,19 +326,26 @@ def _owner_view(owner: User) -> dict[str, str | bool | None]:
     }
 
 
-def _attach_shared_chat(app: FastAPI) -> None:
+def _admitted_router(source: APIRouter, expected: frozenset[tuple[str, str]], name: str) -> APIRouter:
+    """Copy only the expected routes. Route objects keep the source router's dependencies, such as require_admin."""
     admitted = APIRouter()
     found: set[tuple[str, str]] = set()
-    for route in indexer_router.routes:
+    for route in source.routes:
         if not isinstance(route, APIRoute):
             continue
         operations = {(method, route.path) for method in route.methods or ()}
-        if operations and operations <= _CHAT_ROUTES:
+        if operations and operations <= expected:
             found.update(operations)
             admitted.routes.append(route)
-    if found != _CHAT_ROUTES:
-        raise RuntimeError("The desktop chat route contract has changed")
-    app.include_router(admitted)
+    if found != expected:
+        raise RuntimeError(f"The desktop {name} route contract has changed")
+    return admitted
+
+
+def _attach_admitted_routes(app: FastAPI) -> None:
+    app.include_router(_admitted_router(indexer_router, _CHAT_ROUTES, "chat"))
+    app.include_router(_admitted_router(indexer_router, _TOOL_ROUTES, "tool"))
+    app.include_router(_admitted_router(instruction_skills_router, _SKILL_ROUTES, "skill"))
 
 
 def create_desktop_app(
@@ -321,6 +379,7 @@ def create_desktop_app(
     app.add_middleware(DesktopTransport, port=port, token=context.launch_token)
     app.dependency_overrides[get_current_user] = _owner
     app.dependency_overrides[get_current_user_optional] = _owner
+    app.dependency_overrides[require_admin] = _owner
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, _error: RequestValidationError) -> JSONResponse:
@@ -429,7 +488,7 @@ def create_desktop_app(
         request.app.state.desktop_owner = owner
         return _owner_view(owner)
 
-    _attach_shared_chat(app)
+    _attach_admitted_routes(app)
     app.include_router(provider_router)
     # Claude's fixed-path routes come first: the generic device router matches any /{provider} segment.
     app.include_router(claude_auth_router)

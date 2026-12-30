@@ -2764,14 +2764,14 @@ export const api = {
    * Generate a new SSH keypair
    */
   async generateSSHKeypair(comment?: string, passphrase?: string): Promise<SSHKeyPairResponse> {
-    const params = new URLSearchParams();
-    if (comment) params.set('comment', comment);
-    if (passphrase) params.set('passphrase', passphrase);
-    const queryString = params.toString();
-    const url = queryString
-      ? `${API_BASE}/tools/ssh/generate-keypair?${queryString}`
-      : `${API_BASE}/tools/ssh/generate-keypair`;
-    const response = await apiFetch(url, { method: 'POST' });
+    const response = await apiFetch(`${API_BASE}/tools/ssh/generate-keypair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(comment ? { comment } : {}),
+        ...(passphrase ? { passphrase } : {}),
+      }),
+    });
     return handleResponse<SSHKeyPairResponse>(response);
   },
 

@@ -286,6 +286,16 @@
   border-radius: var(--workbench-surface-radius);
 }
 
+/* Tools-tab companion panels (Company, CAD, PDM) match #tools-connections in Modern.
+   The #desktop-engineering variant outranks its own section rule. */
+[data-theme-pack='modern'] [data-tools-panel],
+[data-theme-pack='modern'] #desktop-engineering [data-tools-panel] {
+  background: var(--color-panel);
+  box-shadow: none;
+  border: var(--workbench-container-border);
+  border-radius: var(--workbench-surface-radius);
+}
+
 [data-theme-pack='modern'] .users-panel,
 [data-theme-pack='modern'] .tools-panel,
 [data-theme-pack='modern'] #workbench-settings-route > .card {

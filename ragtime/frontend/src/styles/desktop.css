@@ -255,11 +255,10 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
   min-height: 32px;
 }
 
-#desktop-chat-access label {
+#workbench-tools-route {
   display: flex;
-  align-items: center;
-  gap: var(--space-sm);
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: var(--workbench-section-gap, var(--space-lg));
 }
 
 #desktop-workbench :focus-visible {

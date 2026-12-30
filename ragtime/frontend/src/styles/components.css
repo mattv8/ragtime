@@ -1493,6 +1493,38 @@ textarea:focus {
   min-width: 0;
 }
 
+.userspace-tool-dropdown-subtitle,
+.userspace-tool-dropdown-footer {
+  background: var(--color-widget, var(--color-surface));
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-xs) var(--space-sm);
+  box-shadow: var(--shadow-lg);
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+}
+
+.userspace-tool-dropdown-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
+}
+
+.userspace-tool-dropdown-error {
+  display: flex;
+  gap: var(--space-xs);
+  margin-top: var(--space-xs);
+  color: var(--color-error);
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.userspace-tool-item-check-label {
+  display: contents;
+}
+
 .userspace-tool-title-actions {
   display: inline-flex;
   align-items: center;
@@ -3063,8 +3095,12 @@ textarea:focus {
 
 /* Brief highlight when navigated to from the database history panel. */
 @keyframes userspace-snapshot-target-pulse {
-  0%   { background: var(--color-primary-soft); }
-  100% { background: transparent; }
+  0% {
+    background: var(--color-primary-soft);
+  }
+  100% {
+    background: transparent;
+  }
 }
 
 .userspace-snapshot-row-group--targeted {

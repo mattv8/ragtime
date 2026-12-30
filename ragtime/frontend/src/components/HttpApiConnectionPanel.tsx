@@ -37,6 +37,7 @@ interface HttpApiConnectionPanelProps {
   testDisabled?: boolean;
   toolId?: string;
   onOAuthConnected?: (sessionId: string) => void;
+  allowOAuthRedirect?: boolean;
 }
 
 type UrlFieldKey = 'base_url' | 'documentation_url';
@@ -200,6 +201,7 @@ export function HttpApiConnectionPanel({
   testDisabled = false,
   toolId,
   onOAuthConnected,
+  allowOAuthRedirect = true,
 }: HttpApiConnectionPanelProps) {
   const [urlErrors, setUrlErrors] = useState<Partial<Record<UrlFieldKey, string>>>({});
   const [legacyOptionsUnlocked, setLegacyOptionsUnlocked] = useState(() =>
@@ -1223,6 +1225,7 @@ export function HttpApiConnectionPanel({
               configuredSecretFields={configuredSecretFields}
               onChange={handleOAuthChange}
               onConnected={(sessionId) => onOAuthConnected?.(sessionId)}
+              allowOAuthRedirect={allowOAuthRedirect}
             />
           )}
 

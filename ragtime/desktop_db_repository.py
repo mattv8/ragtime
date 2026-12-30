@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from enum import Enum
@@ -75,7 +75,7 @@ _OPERATIONS: dict[type[models.Record], set[str]] = {
     models.ToolConfig: {"create", "find_unique", "find_many", "update", "delete"},
     models.ToolGroup: {"create", "find_unique", "find_many", "update", "delete"},
     models.ToolAccessPolicy: {"find_unique", "upsert"},
-    models.InstructionSkill: {"find_many", "create"},
+    models.InstructionSkill: {"find_many", "create", "create_many", "update", "delete"},
     models.ConversationToolSelection: {"find_many", "create", "delete_many"},
     models.ConversationToolGroupSelection: {"find_many", "create", "delete_many"},
     models.ConversationToolOption: {"find_many", "create", "delete_many"},
@@ -281,6 +281,16 @@ class Repository(Generic[_Row]):
         sql = self._insert(self._insert_fields(data), values)
         rows = await self._rows("create", f"{sql} RETURNING {self._projection(include)}", values)
         return rows[0]
+
+    async def create_many(self, *, data: Sequence[Mapping[str, Any]]) -> int:
+        async with self._operation("create_many") as db:
+            count = 0
+            for item in data:
+                values: list[Any] = []
+                sql = self._insert(self._insert_fields(item), values)
+                _, affected = await db.execute(sql, tuple(values))
+                count += affected
+            return count
 
     async def upsert(self, *, where: _Fields, data: _Fields) -> _Row:
         key = self._unique(where)

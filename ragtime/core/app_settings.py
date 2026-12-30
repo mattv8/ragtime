@@ -269,9 +269,6 @@ class SettingsCache:
 
     async def get_enabled_tool_configs(self) -> List[dict]:
         """Get enabled tool configurations from database without health filtering."""
-        if desktop_launch() is not None:
-            # Local grants belong to the selected chat, never to the server catalog.
-            return []
         if self._enabled_tool_configs is not None:
             return self._enabled_tool_configs
 
@@ -849,9 +846,12 @@ class SettingsCache:
 
         try:
             enabled_tool_configs = await self.get_enabled_tool_configs()
-            from ragtime.indexer.tool_health import tool_health_monitor
+            if desktop_launch() is not None:
+                self._tool_configs = list(enabled_tool_configs)
+            else:
+                from ragtime.indexer.tool_health import tool_health_monitor
 
-            self._tool_configs = tool_health_monitor.filter_healthy_tool_config_dicts(enabled_tool_configs)
+                self._tool_configs = tool_health_monitor.filter_healthy_tool_config_dicts(enabled_tool_configs)
             unavailable_count = len(enabled_tool_configs) - len(self._tool_configs)
             if unavailable_count > 0:
                 logger.info(

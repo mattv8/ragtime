@@ -172,8 +172,10 @@ def history_import(url: str, batch: Publication, archive: Path, *, require_empty
     imported: set[str] = set()
     with psycopg.Connection[DictRow].connect(url, row_factory=dict_row) as db:
         if require_empty:
-            db.execute("LOCK TABLE conversations, app_settings IN SHARE ROW EXCLUSIVE MODE")
+            db.execute("LOCK TABLE conversations, app_settings, tool_configs, tool_groups IN SHARE ROW EXCLUSIVE MODE")
             if db.execute("SELECT 1 FROM conversations WHERE messages <> '[]'::jsonb OR active_task_id IS NOT NULL LIMIT 1").fetchone():
+                raise ValueError("Restore into a new profile only")
+            if db.execute("SELECT 1 FROM tool_configs LIMIT 1").fetchone() or db.execute("SELECT 1 FROM tool_groups LIMIT 1").fetchone():
                 raise ValueError("Restore into a new profile only")
             if db.execute(
                 """SELECT 1 FROM app_settings WHERE default_chat_model IS NOT NULL

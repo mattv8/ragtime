@@ -123,6 +123,7 @@ import type {
   ConversationWindowMetadata,
 } from '@/types';
 import { useConversationWindow } from '@/hooks/useConversationWindow';
+import { useDesktopChatTools } from '@/hooks/useDesktopChatTools';
 import {
   clearDesktopScroll,
   desktopScrollKey,
@@ -10505,6 +10506,9 @@ function desktopProviderError(error: unknown): DesktopProviderError {
 
 interface ChatPanelProps {
   desktop?: boolean;
+  desktopRecipient?: string;
+  onOpenDesktopTools?: () => void;
+  onOpenDesktopIndexer?: () => void;
   desktopRouteActive?: boolean;
   currentUser: User;
   desktopLaunchId?: string;
@@ -10575,6 +10579,9 @@ interface ChatPanelProps {
 
 export function ChatPanel({
   desktop = false,
+  desktopRecipient,
+  onOpenDesktopTools,
+  onOpenDesktopIndexer,
   desktopRouteActive = true,
   currentUser,
   desktopLaunchId,
@@ -11050,6 +11057,7 @@ export function ChatPanel({
   // Tool configuration is metadata-only. Do not fetch an entire transcript just
   // to make the selected conversation's controls usable.
   const conversationForTools = activeConversation ?? activeConversationMetadata;
+  const desktopChatTools = useDesktopChatTools(desktop ? (conversationForTools?.id ?? null) : null);
   const persistedUserMessageEntries = useMemo<ChatMessageNavigationEntry[]>(() => {
     if (!activeConversationMetadata) return [];
     const hasPendingTailUserMessage =
@@ -20368,7 +20376,7 @@ export function ChatPanel({
                     title="Manage conversation members"
                   />
                 )}
-                {canUseConversationTools && (
+                {!desktop && canUseConversationTools && (
                   <ToolSelectorDropdown
                     availableTools={effectiveAvailableTools}
                     selectedToolIds={resolvedEffectiveToolIdSet}
@@ -21731,7 +21739,7 @@ export function ChatPanel({
                         showPreviews={false}
                         disabled={isReadOnly || hasQueuedCompactionMessageForActiveConversation}
                       />
-                      {showInlineToolSelector && (
+                      {!desktop && showInlineToolSelector && (
                         <ToolSelectorDropdown
                           availableTools={effectiveAvailableTools}
                           selectedToolIds={resolvedEffectiveToolIdSet}
@@ -21778,6 +21786,88 @@ export function ChatPanel({
                           <Maximize2 size={16} />
                         )}
                       </button>
+                      {desktop && (
+                        <ToolSelectorDropdown
+                          triggerId="chat-composer-tools-trigger"
+                          routeActive={desktopRouteActive}
+                          triggerIcon="wrench"
+                          openDirection="up"
+                          hideBulkToggle
+                          title={
+                            !conversationForTools
+                              ? 'Tools for this chat — send a message to start a chat first'
+                              : isStreaming
+                                ? 'Tools for this chat — wait for reply to finish'
+                                : desktopReconnecting
+                                  ? 'Tools for this chat — reconnecting'
+                                  : desktopChatTools.error
+                                    ? 'Tools for this chat — could not load tools'
+                                    : 'Tools for this chat'
+                          }
+                          availableTools={desktopChatTools.availableTools}
+                          selectedToolIds={desktopChatTools.selectedToolIds}
+                          toolSelectionMode="custom"
+                          onSelectionChange={desktopChatTools.handleSelectionChange}
+                          toolGroups={desktopChatTools.toolGroups}
+                          disabled={
+                            !conversationForTools ||
+                            isReadOnly ||
+                            isStreaming ||
+                            desktopReconnecting
+                          }
+                          saving={desktopChatTools.saving}
+                          showToolCalls={showToolCalls}
+                          onToggleToolCalls={setShowToolCalls}
+                          getToolMenuItems={desktopChatTools.getToolMenuItems}
+                          getToolStatusBadge={desktopChatTools.getToolStatusBadge}
+                          emptyMessage="No tools available yet. Add a tool connection or index a local folder."
+                          subtitle={
+                            <>
+                              <span>
+                                Inputs &amp; results go to{' '}
+                                <strong>{desktopRecipient || 'the chosen model'}</strong>. Reset on
+                                quit.
+                              </span>
+                              {desktopChatTools.error && (
+                                <div role="alert" className="userspace-tool-dropdown-error">
+                                  <span>{desktopChatTools.error}</span>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={desktopChatTools.retry}
+                                  >
+                                    Retry
+                                  </button>
+                                </div>
+                              )}
+                            </>
+                          }
+                          footer={
+                            onOpenDesktopTools || onOpenDesktopIndexer ? (
+                              <>
+                                {onOpenDesktopTools && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={onOpenDesktopTools}
+                                  >
+                                    Manage tools
+                                  </button>
+                                )}
+                                {onOpenDesktopIndexer && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    onClick={onOpenDesktopIndexer}
+                                  >
+                                    Manage folders
+                                  </button>
+                                )}
+                              </>
+                            ) : undefined
+                          }
+                        />
+                      )}
                     </div>
                     <div
                       key={`right:${floatingSession.key}`}

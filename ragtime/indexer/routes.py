@@ -5,9 +5,11 @@ Indexer API routes.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import copy
 import functools
+import hashlib
 import importlib
 import io
 import json
@@ -21,7 +23,6 @@ import shlex
 import shutil
 import socket
 import subprocess
-import tempfile
 import threading
 import time
 import types
@@ -195,6 +196,7 @@ from ragtime.core.openai_compatible import (
 )
 from ragtime.core.openrouter_credits import get_openrouter_credit_status
 from ragtime.core.performance import timed_operation, track_operation
+from ragtime.core.postgres_probe import discover_postgres_databases_psycopg, test_postgres_connection_psycopg
 from ragtime.core.profiles import desktop_launch
 from ragtime.core.provider_device_flow import (
     DeviceFlowError,
@@ -225,8 +227,9 @@ from ragtime.core.ssh import (
     ssh_tunnel_config_from_dict,
     test_ssh_connection,
 )
+from ragtime.core.ssh_keygen import generate_ed25519_keypair
 from ragtime.core.tokenization import count_tokens
-from ragtime.core.tool_access import ensure_tool_access_policy, filter_tool_ids_by_access
+from ragtime.core.tool_access import ensure_tool_access_policy, filter_tool_ids_by_access, validate_desktop_tool_config
 from ragtime.core.tool_timeouts import http_tool_call, resolve_http_tool_timeout
 from ragtime.core.type_coercion import coerce_int_metadata, coerce_positive_int_metadata
 from ragtime.core.usage_accounting import (
@@ -469,6 +472,29 @@ def notify_tools_changed() -> None:
     notify_server_tools_changed()
 
 
+async def _refresh_tools_after_mutation() -> None:
+    if desktop_launch() is not None:
+        await rag.refresh_desktop_tool_configs()
+    else:
+        await rag.initialize()
+
+def _fence_desktop_mutation(function):
+    @functools.wraps(function)
+    async def fenced(*args, **kwargs):
+        tools = getattr(rag, "desktop_tools", None)
+        with tools.mutation_fence() if desktop_launch() is not None and tools is not None else contextlib.nullcontext():
+            return await function(*args, **kwargs)
+    return fenced
+
+
+def _validate_desktop_config(tool_type: Any, connection_config: dict[str, Any]) -> None:
+    if desktop_launch() is not None:
+        try:
+            validate_desktop_tool_config(tool_type, connection_config)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 TOOL_CONFIG_INT_FIELDS = [
     "port",
     "ssh_tunnel_port",
@@ -664,6 +690,7 @@ def _sanitize_http_api_error_message(exc: Exception, *, fallback: str) -> str:
 GITHUB_COPILOT_CLIENT_ID = os.getenv("GITHUB_COPILOT_CLIENT_ID", "Iv1.b507a08c87ecfe98")
 GITHUB_MODELS_CATALOG_URL = "https://models.github.ai/catalog/models"
 MODELS_DEV_API_URL = "https://models.dev/api.json"
+
 # In-memory pending OAuth device requests (request_id -> request state)
 _copilot_device_requests: dict[str, dict[str, Any]] = {}
 _openai_codex_device_requests: dict[str, dict[str, Any]] = {}
@@ -2671,7 +2698,7 @@ class SSHKeyPairResponse(BaseModel):
 
     private_key: str
     public_key: str
-    fingerprint: str
+    fingerprint: str = ""
 
 
 class ToolTestResponse(BaseModel):
@@ -2858,6 +2885,7 @@ class HttpApiOAuthDiscoverRequest(BaseModel):
 class HttpApiOAuthStartRequest(BaseModel):
     connection_config: dict[str, Any] = Field(description="Unsaved HTTP API connection configuration")
     tool_id: Optional[str] = Field(default=None, description="Existing tool being reconnected")
+    oauth_flow: Optional[str] = None
 
 
 class HttpApiOAuthPollRequest(BaseModel):
@@ -2955,6 +2983,8 @@ async def start_http_api_oauth(
             if existing is None or existing.tool_type != ToolType.HTTP_API:
                 raise HTTPException(status_code=404, detail="Tool configuration not found")
             config_data = _merge_http_api_connection_config(existing.connection_config or {}, config_data)
+        if desktop_launch() is not None and (request.oauth_flow or config_data.get("oauth_flow") or "device_code") != "device_code":
+            raise HTTPException(status_code=422, detail="Browser redirect OAuth flow is unavailable on Desktop")
         config = HttpApiConnectionConfig(**config_data)
         callback_url = _http_api_oauth_callback_url(http_request)
         result = await http_api_oauth_manager.start(str(_user.id), config, callback_url)
@@ -3057,9 +3087,11 @@ async def _update_filesystem_draft(tool: ToolConfig, updates: dict[str, Any]) ->
 
 
 @router.post("/tools", response_model=ToolConfig, tags=["Tools"])
+@_fence_desktop_mutation
 async def create_tool_config(request: CreateToolConfigRequest, _user: User = Depends(require_admin)):
     """Create a new tool configuration. Admin only."""
     connection_config = _sanitize_tool_connection_int_fields(request.connection_config)
+    _validate_desktop_config(request.tool_type, connection_config)
     if _search_source(request.tool_type):
         _sanitize_new_search_settings(connection_config)
     oauth_session_id: Optional[str] = None
@@ -3125,7 +3157,7 @@ async def create_tool_config(request: CreateToolConfigRequest, _user: User = Dep
 
     # Reinitialize RAG agent to make the new tool available immediately
     invalidate_settings_cache()
-    await rag.initialize()
+    await _refresh_tools_after_mutation()
 
     # Notify MCP clients that tools have changed
     notify_tools_changed()
@@ -3189,7 +3221,7 @@ async def check_tool_heartbeats(refresh: bool = Query(default=False), _user: Use
     clients do not pile up remote SSH/Docker probes. Pass refresh=true for an
     explicit admin-triggered check.
     """
-    statuses_source = (await tool_health_monitor.check_once()).statuses if refresh else tool_health_monitor.get_statuses()
+    statuses_source = (await tool_health_monitor.check_once()).statuses if refresh and desktop_launch() is None else tool_health_monitor.get_statuses()
     statuses = {
         tool_id: HeartbeatStatus(
             tool_id=status.tool_id,
@@ -3288,6 +3320,7 @@ def _reserve_faiss_folders(*names: str | None) -> Iterator[None]:
 
 
 @router.put("/tools/{tool_id}", response_model=ToolConfig, tags=["Tools"])
+@_fence_desktop_mutation
 async def update_tool_config(tool_id: str, request: UpdateToolConfigRequest, _user: User = Depends(require_admin)):
     """Update an existing tool configuration. Admin only.
 
@@ -3308,6 +3341,11 @@ async def update_tool_config(tool_id: str, request: UpdateToolConfigRequest, _us
     original_config = await repository.get_tool_config(tool_id)
     if original_config is None:
         raise HTTPException(status_code=404, detail="Tool configuration not found")
+
+    _validate_desktop_config(
+        original_config.tool_type,
+        {**(original_config.connection_config or {}), **(updates.get("connection_config") or {})},
+    )
 
     if _is_filesystem_draft(original_config):
         return await _update_filesystem_draft(original_config, updates)
@@ -3452,6 +3490,12 @@ async def update_tool_config(tool_id: str, request: UpdateToolConfigRequest, _us
         if config is None:
             raise HTTPException(status_code=404, detail="Tool configuration not found")
 
+    if desktop_launch() is not None and getattr(rag, "desktop_tools", None) is not None:
+        if not config.enabled:
+            rag.desktop_tools.remove_choice(f"toolconfig:{tool_id}")
+        elif not config.allow_write:
+            rag.desktop_tools.revoke_write_choice(f"toolconfig:{tool_id}")
+
     if oauth_session_id:
         await http_api_oauth_manager.consume(str(_user.id), oauth_session_id)
 
@@ -3460,7 +3504,7 @@ async def update_tool_config(tool_id: str, request: UpdateToolConfigRequest, _us
     notify_tools_changed()
 
     # Reinitialize RAG agent to pick up the tool changes
-    await rag.initialize()
+    await _refresh_tools_after_mutation()
 
     # Auto-trigger schema indexing when it is newly enabled on supported tools
     try:
@@ -3482,6 +3526,7 @@ async def update_tool_config(tool_id: str, request: UpdateToolConfigRequest, _us
 
 
 @router.delete("/tools/{tool_id}", tags=["Tools"])
+@_fence_desktop_mutation
 async def delete_tool_config(
     tool_id: str,
     request: Request,
@@ -3502,6 +3547,16 @@ async def delete_tool_config(
     tool = await repository.get_tool_config(tool_id)
     if tool is None:
         raise HTTPException(status_code=404, detail="Tool configuration not found")
+
+    if desktop_launch() is not None:
+        if not await repository.delete_tool_config(tool_id):
+            raise HTTPException(status_code=404, detail="Tool configuration not found")
+        if getattr(rag, "desktop_tools", None) is not None:
+            rag.desktop_tools.remove_choice(f"toolconfig:{tool_id}")
+        invalidate_settings_cache()
+        await _refresh_tools_after_mutation()
+        notify_tools_changed()
+        return {"message": "Tool configuration deleted"}
 
     try:
         cleanup_mode = validate_cleanup_request(ssh_cleanup, confirm_machine_wide)
@@ -3619,7 +3674,7 @@ async def delete_tool_config(
 
     # Reinitialize RAG agent to remove the deleted tool
     invalidate_settings_cache()
-    await rag.initialize()
+    await _refresh_tools_after_mutation()
 
     # Notify MCP clients that tools have changed
     notify_tools_changed()
@@ -3631,19 +3686,24 @@ async def delete_tool_config(
 
 
 @router.post("/tools/{tool_id}/toggle", tags=["Tools"])
+@_fence_desktop_mutation
 async def toggle_tool_config(tool_id: str, enabled: bool, _user: User = Depends(require_admin)):
     """Toggle a tool's enabled status. Admin only."""
     if enabled:
         tool = await repository.get_tool_config(tool_id)
         if tool:
+            _validate_desktop_config(tool.tool_type, tool.connection_config)
             _require_saved_filesystem_tool(tool)
     config = await repository.update_tool_config(tool_id, {"enabled": enabled})
     if config is None:
         raise HTTPException(status_code=404, detail="Tool configuration not found")
 
+    if desktop_launch() is not None and not config.enabled and getattr(rag, "desktop_tools", None) is not None:
+        rag.desktop_tools.remove_choice(f"toolconfig:{tool_id}")
+
     # Invalidate cache and reinitialize RAG agent to pick up the change
     invalidate_settings_cache()
-    await rag.initialize()
+    await _refresh_tools_after_mutation()
 
     # Notify MCP clients that tools have changed
     notify_tools_changed()
@@ -3815,6 +3875,7 @@ def _prepare_imported_filesystem_config(imported_name: str, connection_config: d
 
 
 @router.post("/tools/import", response_model=ToolConfig)
+@_fence_desktop_mutation
 async def import_tool_config(
     request: ToolImportRequest,
     _user: User = Depends(require_admin),
@@ -3879,6 +3940,7 @@ async def import_tool_config(
         raise HTTPException(status_code=400, detail="Invalid connection_config: expected JSON object")
 
     connection_config = _sanitize_tool_connection_int_fields(payload.get("connection_config") or {})
+    _validate_desktop_config(tool_type, connection_config)
     if tool_type == ToolType.HTTP_API:
         connection_config = _parse_http_api_connection_config(connection_config)
     elif tool_type == ToolType.SOLIDWORKS:
@@ -3957,7 +4019,7 @@ async def import_tool_config(
 
     invalidate_settings_cache()
     notify_tools_changed()
-    await rag.initialize()
+    await _refresh_tools_after_mutation()
 
     return result
 
@@ -4021,6 +4083,7 @@ async def export_tool_config(
 
 
 @router.post("/tools/{tool_id}/clear-undecryptable-credentials", response_model=ToolConfig, tags=["Tools"])
+@_fence_desktop_mutation
 async def clear_tool_undecryptable_credentials(tool_id: str, _user: User = Depends(require_admin)) -> ToolConfig:
     """Clear only undecryptable credential fields for a single tool config.
 
@@ -4036,7 +4099,7 @@ async def clear_tool_undecryptable_credentials(tool_id: str, _user: User = Depen
     await recheck_encryption_key_health()
     invalidate_settings_cache()
     notify_tools_changed()
-    await rag.initialize()
+    await _refresh_tools_after_mutation()
 
     return config
 
@@ -4049,6 +4112,7 @@ async def test_tool_connection(request: ToolTestRequest, _user: User = Depends(r
     """
     tool_type = request.tool_type
     config = request.connection_config
+    _validate_desktop_config(tool_type, _sanitize_tool_connection_int_fields(config))
 
     if tool_type == ToolType.POSTGRES:
         return await _test_postgres_connection(config)
@@ -4198,6 +4262,15 @@ async def discover_postgres_databases(request: PostgresDiscoverRequest, _user: U
             connect_host = "127.0.0.1"
             connect_port = tunnel.local_port
             logger.info(f"SSH tunnel established for PostgreSQL discovery: localhost:{connect_port}")
+
+        if desktop_launch() is not None or shutil.which("psql") is None:
+            rows = await discover_postgres_databases_psycopg(connect_host, int(connect_port), request.user, request.password)
+            options = [DatabaseDiscoverOption(name=name, accessible=can_connect) for name, can_connect in rows]
+            return PostgresDiscoverResponse(
+                success=True,
+                databases=[option.name for option in options if option.accessible],
+                database_options=options,
+            )
 
         # Connect to 'postgres' system database to list all databases
         cmd = [
@@ -4973,7 +5046,7 @@ async def discover_pdm_schema(request: PdmDiscoverRequest, _user: User = Depends
 
 
 @router.post("/tools/ssh/generate-keypair", response_model=SSHKeyPairResponse, tags=["Tools"])
-async def generate_ssh_keypair(comment: str = "ragtime", passphrase: str = "", _user: User = Depends(require_admin)):
+async def generate_ssh_keypair(comment: str = "ragtime", passphrase: Optional[str] = None, body: Optional[dict[str, Any]] = Body(default=None), _user: User = Depends(require_admin)):
     """
     Generate a new SSH keypair for use with remote connections. Admin only.
     Returns private key, public key, and fingerprint.
@@ -4985,60 +5058,15 @@ async def generate_ssh_keypair(comment: str = "ragtime", passphrase: str = "", _
         passphrase: Optional passphrase to encrypt the private key
     """
 
-    def _generate_keypair() -> tuple[str, str, str]:
-        """Generate keypair in thread to avoid blocking event loop."""
-        with tempfile.TemporaryDirectory() as tmpdir:
-            key_path = os.path.join(tmpdir, "id_rsa")
-
-            # Generate RSA keypair using ssh-keygen
-            process = subprocess.run(
-                [
-                    "ssh-keygen",
-                    "-t",
-                    "rsa",
-                    "-b",
-                    "4096",
-                    "-f",
-                    key_path,
-                    "-N",
-                    passphrase,
-                    "-C",
-                    comment,
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=30,
-            )
-
-            if process.returncode != 0:
-                raise RuntimeError(f"Failed to generate keypair: {process.stderr}")
-
-            # Read the generated keys
-            with open(key_path, "r", encoding="utf-8") as f:
-                private_key = f.read()
-            with open(f"{key_path}.pub", "r", encoding="utf-8") as f:
-                public_key = f.read().strip()
-
-            # Get fingerprint
-            fp_process = subprocess.run(
-                ["ssh-keygen", "-lf", key_path],
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=10,
-            )
-            fingerprint = fp_process.stdout.strip() if fp_process.returncode == 0 else "unknown"
-
-            return private_key, public_key, fingerprint
-
     try:
-        # Run keypair generation in thread to avoid blocking event loop
-        private_key, public_key, fingerprint = await asyncio.to_thread(_generate_keypair)
-        return SSHKeyPairResponse(private_key=private_key, public_key=public_key, fingerprint=fingerprint)
-
-    except subprocess.TimeoutExpired as e:
-        raise HTTPException(status_code=500, detail="Key generation timed out") from e
+        if isinstance(body, dict):
+            comment = body.get("comment", comment)
+            passphrase = body.get("passphrase", passphrase)
+        safe_comment = " ".join(comment.split())
+        private_key, public_key = generate_ed25519_keypair(safe_comment, passphrase or "")
+        digest = hashlib.sha256(base64.b64decode(public_key.split()[1])).digest()
+        fingerprint = "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+        return SSHKeyPairResponse(private_key=private_key, public_key=public_key.strip(), fingerprint=fingerprint)
     except Exception as e:
         logger.exception("Failed to generate SSH keypair")
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -5087,6 +5115,7 @@ async def test_saved_tool_connection(tool_id: str, _user: User = Depends(require
         raise HTTPException(status_code=404, detail="Tool configuration not found")
 
     # Test the connection
+    _validate_desktop_config(config.tool_type, config.connection_config)
     if config.tool_type == ToolType.SOLIDWORKS:
         result = await _test_solidworks_connection(config.model_dump())
     else:
@@ -5806,6 +5835,24 @@ async def _test_postgres_connection(config: dict) -> ToolTestResponse:
     ssh_tunnel_enabled = config.get("ssh_tunnel_enabled", False)
 
     try:
+        if not container and (desktop_launch() is not None or shutil.which("psql") is None):
+            tunnel = None
+            try:
+                connect_host, connect_port = host, port
+                if ssh_tunnel_enabled:
+                    tunnel_config = ssh_tunnel_config_from_dict(config, default_remote_port=5432)
+                    if not tunnel_config:
+                        return ToolTestResponse(success=False, message="Invalid SSH tunnel configuration")
+                    tunnel = SSHTunnel(tunnel_config)
+                    connect_port = tunnel.start()
+                    connect_host = "127.0.0.1"
+                elif not host:
+                    return ToolTestResponse(success=False, message="Either host, container, or SSH tunnel must be specified")
+                version = await test_postgres_connection_psycopg(connect_host, int(connect_port), user, password, database)
+                return ToolTestResponse(success=True, message=f"Connected successfully ({version.split(',')[0]})")
+            finally:
+                if tunnel:
+                    tunnel.stop()
         if container:
             # Docker container test. Container mode takes precedence over any
             # stale SSH tunnel flags left in the config.
@@ -18277,69 +18324,63 @@ async def update_conversation_tools(
     user: User = Depends(get_current_user),
 ):
     """Update conversation tool selections (owner/editor only)"""
-    db = Prisma()
-    await db.connect()
-    try:
-        # Check if user can edit
-        conversation = await db.conversation.find_unique(where={"id": conversation_id}, include={"members": True})
-        if not conversation:
-            raise HTTPException(status_code=404, detail="Conversation not found")
-        _assert_conversation_mutable(conversation)
+    db = await get_db()
+    conversation = await db.conversation.find_unique(where={"id": conversation_id}, include={"members": True})
+    if not conversation:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    _assert_conversation_mutable(conversation)
 
-        workspace_id = getattr(conversation, "workspaceId", None)
-        if workspace_id:
-            await _assert_workspace_access(workspace_id, user, _workspace_chat_required_role(workspace_id))
-        else:
-            members = conversation.members or []
-            user_member = next((m for m in members if m.userId == user.id), None)
-            if user.role != "admin" and ((not user_member or user_member.role == "viewer") and conversation.userId != user.id):
-                raise HTTPException(status_code=403, detail="Only owner/editor can manage tools")
+    workspace_id = getattr(conversation, "workspaceId", None)
+    if workspace_id:
+        await _assert_workspace_access(workspace_id, user, _workspace_chat_required_role(workspace_id))
+    else:
+        members = conversation.members or []
+        user_member = next((m for m in members if m.userId == user.id), None)
+        if user.role != "admin" and ((not user_member or user_member.role == "viewer") and conversation.userId != user.id):
+            raise HTTPException(status_code=403, detail="Only owner/editor can manage tools")
 
-        tool_config_ids = request.get("tool_config_ids", [])
-        tool_group_ids = request.get("tool_group_ids", [])
-        tool_selection_mode = str(request.get("tool_selection_mode", "custom") or "custom").strip()
-        if tool_selection_mode not in {"default_all", "custom"}:
-            raise HTTPException(status_code=400, detail="tool_selection_mode must be 'default_all' or 'custom'")
-        has_builtin_update = "disabled_builtin_tool_ids" in request
-        disabled_builtin_tool_ids = _normalize_disabled_builtin_tool_ids(request.get("disabled_builtin_tool_ids", []))
-        has_subagents_enabled_update = "subagents_enabled" in request
-        subagents_enabled = bool(request.get("subagents_enabled", True))
-        has_tool_options_update = "tool_options" in request
-        normalized_tool_options = normalize_conversation_tool_options(request.get("tool_options"))
-        workspace = None
-        if workspace_id:
-            workspace = await userspace_service.enforce_workspace_role(
-                workspace_id,
-                user.id,
-                _workspace_chat_required_role(workspace_id),
-                is_admin=user.role == "admin",
-            )
-        visible_tool_config_ids, visible_tool_group_ids, effective_visible_tool_ids = await _resolve_acl_visible_tool_selection(
-            tool_selection_mode=tool_selection_mode,
-            selected_tool_ids=[str(tool_id or "").strip() for tool_id in tool_config_ids],
-            selected_tool_group_ids=[str(group_id or "").strip() for group_id in tool_group_ids],
-            user=user,
-            workspace=workspace,
+    tool_config_ids = request.get("tool_config_ids", [])
+    tool_group_ids = request.get("tool_group_ids", [])
+    tool_selection_mode = str(request.get("tool_selection_mode", "custom") or "custom").strip()
+    if tool_selection_mode not in {"default_all", "custom"}:
+        raise HTTPException(status_code=400, detail="tool_selection_mode must be 'default_all' or 'custom'")
+    has_builtin_update = "disabled_builtin_tool_ids" in request
+    disabled_builtin_tool_ids = _normalize_disabled_builtin_tool_ids(request.get("disabled_builtin_tool_ids", []))
+    has_subagents_enabled_update = "subagents_enabled" in request
+    subagents_enabled = bool(request.get("subagents_enabled", True))
+    has_tool_options_update = "tool_options" in request
+    normalized_tool_options = normalize_conversation_tool_options(request.get("tool_options"))
+    workspace = None
+    if workspace_id:
+        workspace = await userspace_service.enforce_workspace_role(
+            workspace_id,
+            user.id,
+            _workspace_chat_required_role(workspace_id),
+            is_admin=user.role == "admin",
         )
-        visible_tool_id_set = set(effective_visible_tool_ids)
-        normalized_tool_options = {tool_id: options for tool_id, options in normalized_tool_options.items() if tool_id in visible_tool_id_set}
+    visible_tool_config_ids, visible_tool_group_ids, effective_visible_tool_ids = await _resolve_acl_visible_tool_selection(
+        tool_selection_mode=tool_selection_mode,
+        selected_tool_ids=[str(tool_id or "").strip() for tool_id in tool_config_ids],
+        selected_tool_group_ids=[str(group_id or "").strip() for group_id in tool_group_ids],
+        user=user,
+        workspace=workspace,
+    )
+    visible_tool_id_set = set(effective_visible_tool_ids)
+    normalized_tool_options = {tool_id: options for tool_id, options in normalized_tool_options.items() if tool_id in visible_tool_id_set}
 
-        # Delete existing selections
-        await db.conversationtoolselection.delete_many(where={"conversationId": conversation_id})
-
-        # Add new selections
+    async with db.tx() as tx:
+        await tx.conversationtoolselection.delete_many(where={"conversationId": conversation_id})
         for tool_id in visible_tool_config_ids:
-            await db.conversationtoolselection.create(data={"conversationId": conversation_id, "toolConfigId": tool_id})
+            await tx.conversationtoolselection.create(data={"conversationId": conversation_id, "toolConfigId": tool_id})
 
-        # Update group selections
-        await db.conversationtoolgroupselection.delete_many(where={"conversationId": conversation_id})
+        await tx.conversationtoolgroupselection.delete_many(where={"conversationId": conversation_id})
         for group_id in visible_tool_group_ids:
-            await db.conversationtoolgroupselection.create(data={"conversationId": conversation_id, "toolGroupId": group_id})
+            await tx.conversationtoolgroupselection.create(data={"conversationId": conversation_id, "toolGroupId": group_id})
 
         if has_tool_options_update:
-            await db.conversationtooloption.delete_many(where={"conversationId": conversation_id})
+            await tx.conversationtooloption.delete_many(where={"conversationId": conversation_id})
             for tool_id, options in normalized_tool_options.items():
-                await db.conversationtooloption.create(
+                await tx.conversationtooloption.create(
                     data={
                         "conversationId": conversation_id,
                         "toolConfigId": tool_id,
@@ -18350,19 +18391,17 @@ async def update_conversation_tools(
         conversation_update_data: dict[str, Any] = {"toolSelectionMode": tool_selection_mode}
         if has_subagents_enabled_update:
             conversation_update_data["subagentsEnabled"] = subagents_enabled
-        await db.conversation.update(
+        await tx.conversation.update(
             where={"id": conversation_id},
             data=conversation_update_data,  # type: ignore[arg-type]
         )
         if has_builtin_update:
-            await db.conversation.update(
+            await tx.conversation.update(
                 where={"id": conversation_id},
                 data={"disabledBuiltinToolIds": Json(disabled_builtin_tool_ids)},
             )
 
-        return {"success": True}
-    finally:
-        await db.disconnect()
+    return {"success": True}
 
 
 # =============================================================================
