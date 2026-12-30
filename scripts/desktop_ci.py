@@ -153,7 +153,7 @@ def check_host_tests(report: Path, folder: Path, framework: str) -> None:
 def print_scope() -> None:
     # Consume git diff -z directly; newlines in a path must not become runner outputs.
     names = set(sys.stdin.buffer.read().split(b"\0")) - {b""}
-    docs_only = names and names <= {b"README.md", b"CONTRIBUTING.md", b"REMOTE_CLIENT.md"}
+    docs_only = names and names <= {b"README.md", b"CONTRIBUTING.md"}
     print("required=false" if docs_only else "required=true")
 
 

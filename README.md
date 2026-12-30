@@ -537,7 +537,7 @@ Configure tools in the Ragtime web UI before connecting MCP clients. Enabled too
 4. Fill in connection details (hostnames, credentials, database names, paths) for each tool.
 5. Use the built-in test button to verify each tool connection.
 
-For Linux, macOS, or Windows shell access, see [Connect a remote machine](REMOTE_CLIENT.md) for quick pairing, manual SSH, HTTPS tunnels, and offline setup.
+For Linux, macOS, or Windows shell access, add an **SSH Shell** or **Windows Remote** tool and use **Quick Connect** (direct SSH, outbound HTTPS tunnel, or offline installer) or a manual SSH configuration.
 
 For SolidWorks on a Windows machine, see [SolidWorks](#solidworks).
 
@@ -593,7 +593,7 @@ A **SolidWorks** tool lets AI agents read SolidWorks models on a Windows machine
 
 - A 64-bit Windows machine with SolidWorks 2022 or later. The SolidWorks agent targets .NET Framework 4.8.
 - The Windows account that uses SolidWorks, signed in to a desktop session. A disconnected Remote Desktop session is enough; a signed-out account is not.
-- SSH access to that account, through **Quick Connect** ([Connect a remote machine](REMOTE_CLIENT.md)) or a manual SSH connection.
+- SSH access to that account, through **Quick Connect** or a manual SSH connection.
 - For PDM vault access: a **SolidWorks PDM** tool that indexes the vault database (see [Creating Indexes](#creating-indexes)), and on the machine the SOLIDWORKS PDM client with a local view of that vault. The SolidWorks agent uses the view's automatic login for that Windows account; Ragtime stores no PDM user credentials.
 
 #### Set up the SolidWorks tool
@@ -700,7 +700,7 @@ Scripts are not sandboxed: they run as the Windows account, with its file, netwo
 | **Installer missing** | This Ragtime image has no SolidWorks agent package. Update or rebuild Ragtime with the package (see [dotnet/README.md](dotnet/README.md)). |
 | **Waiting for desktop session** | The agent is installed, but the account has no desktop session. Sign in to the machine as that account. Ragtime checks again every 10 seconds for about five minutes; after that, choose **Check again**. |
 | **Not running** | The account is signed in, but the agent did not answer. Choose **Reinstall agent** to register and start its logon task again. The agent log is `%LOCALAPPDATA%\RagtimeSolidWorks\logs\host.log` on the machine (the file keeps its old name). |
-| **Unreachable** | Ragtime cannot reach the machine over SSH. See [Connect a remote machine](REMOTE_CLIENT.md#troubleshooting). |
+| **Unreachable** | Ragtime cannot reach the machine over SSH. Verify the target SSH port and account, confirm direct connectivity or that the outbound HTTPS tunnel service is running, and re-pair if the host key changed. |
 | **Automatic update failed** (agent panel); **Agent update failed** badge on the tool card | The last update did not finish, and the previous agent was restored. Ragtime retries later; choose **Update agent** to try now. |
 
 ### Preview DNS Setup (Reverse Proxy Deployments)
