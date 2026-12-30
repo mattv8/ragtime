@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import ipaddress
+import ntpath
 import os
 import secrets
 import signal
@@ -241,6 +242,25 @@ def _profile_clusters(profile: Path) -> set[tuple[int, int]]:
     return identities
 
 
+def _initdb_environment(private: Path) -> dict[str, str] | None:
+    if sys.platform != "win32":
+        return None
+    # Windows initdb runs postgres through UCRT _popen(), which requires COMSPEC
+    # even when the native supervisor cleared the service environment to SystemRoot.
+    env = dict(os.environ)
+    system_root = next((value.strip() for key, value in env.items() if key.upper() == "SYSTEMROOT" and value.strip()), "")
+    if system_root:
+        for key in [key for key in env if key.upper() == "COMSPEC"]:
+            del env[key]
+        env["COMSPEC"] = ntpath.join(system_root, "System32", "cmd.exe")
+    for name in ("TEMP", "TMP"):
+        if not any(key.upper() == name and value.strip() for key, value in env.items()):
+            for key in [key for key in env if key.upper() == name]:
+                del env[key]
+            env[name] = str(private)
+    return env
+
+
 @dataclass
 class _Cluster:
     directory: Path
@@ -288,6 +308,7 @@ class _Cluster:
                 f"--pwfile={password_file}",
                 "--encoding=UTF8",
                 "--locale=C",
+                env=_initdb_environment(Path(private)),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,

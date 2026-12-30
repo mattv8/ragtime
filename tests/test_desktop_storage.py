@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from ragtime import desktop_migrations
@@ -301,6 +301,51 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(child.poll(), 0)
             helper.kill.assert_called_once()
             child.kill.assert_not_called()
+
+    async def test_windows_initdb_receives_canonical_comspec_and_private_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            cluster = storage._Cluster(base / "postgres", base, "x" * 32)
+            fake_process = Mock(returncode=0, wait=AsyncMock(return_value=0))
+
+            with (
+                patch.object(storage.sys, "platform", "win32"),
+                patch.dict(os.environ, {"SystemRoot": r"C:\Windows", "RAGTIME_DESKTOP_VERSION": "0.1.0"}, clear=True),
+                patch.object(storage.asyncio, "create_subprocess_exec", AsyncMock(return_value=fake_process)) as spawn,
+            ):
+                await cluster.initialize()
+            assert spawn.await_args is not None
+            args, kwargs = spawn.await_args
+            self.assertTrue(args[0].endswith("initdb.exe"))
+            env = kwargs["env"]
+            self.assertEqual(env["COMSPEC"], r"C:\Windows\System32\cmd.exe")
+            self.assertEqual(env["TEMP"], env["TMP"])
+            self.assertEqual(Path(env["TEMP"]).parent, base)
+
+            with (
+                patch.object(storage.sys, "platform", "win32"),
+                patch.dict(
+                    os.environ,
+                    {"SYSTEMROOT": "C:\\Windows\\", "ComSpec": r"C:\Other\cmd.exe;", "TEMP": r"D:\work\tmp", "TMP": r"D:\work\tmp"},
+                    clear=True,
+                ),
+                patch.object(storage.asyncio, "create_subprocess_exec", AsyncMock(return_value=fake_process)) as spawn,
+            ):
+                await cluster.initialize()
+            assert spawn.await_args is not None
+            env = spawn.await_args.kwargs["env"]
+            self.assertNotIn("ComSpec", env)
+            self.assertEqual(env["COMSPEC"], r"C:\Windows\System32\cmd.exe")
+            self.assertEqual(env["TEMP"], r"D:\work\tmp")
+            self.assertEqual(env["TMP"], r"D:\work\tmp")
+
+            with (
+                patch.object(storage.sys, "platform", "linux"),
+                patch.object(storage.asyncio, "create_subprocess_exec", AsyncMock(return_value=fake_process)) as spawn,
+            ):
+                await cluster.initialize()
+            assert spawn.await_args is not None
+            self.assertIsNone(spawn.await_args.kwargs["env"])
 
     async def test_unreadable_live_backend_is_waited_for_only_at_stop(self) -> None:
         import time

@@ -147,7 +147,7 @@ import ctypes, os, sys
 from ragtime import desktop_embeddings
 assert "onnxruntime" not in sys.modules
 runtime = desktop_embeddings._load_runtime()
-read = ctypes.cdll.msvcrt.getenv if sys.platform == "win32" else ctypes.CDLL(None).getenv
+read = ctypes.cdll.ucrtbase.getenv if sys.platform == "win32" else ctypes.CDLL(None).getenv
 read.restype, read.argtypes = ctypes.c_char_p, [ctypes.c_char_p]
 print(read(b"ORT_DISABLE_TELEMETRY").decode(), os.environ["ORT_DISABLE_TELEMETRY"], runtime.ort.__name__)
 """
