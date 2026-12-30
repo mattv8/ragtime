@@ -668,11 +668,7 @@ export function ChatPage({
         shareLinkType === 'anonymous' ? link.anonymous_share_url || link.share_url : link.share_url;
     }
     try {
-      // Force the preview to load through the current browser origin so that in
-      // dev (Vite at :8001) we get hot-reload instead of falling back to the
-      // backend port (:8000) that the server-minted share URL points to. The
-      // public share path itself (e.g. /<owner>/<slug> or /shared/<token>) is
-      // identical between the dev proxy and the production server.
+      // Open the share path on the current browser origin for local preview.
       const minted = new URL(targetUrl, window.location.origin);
       const previewUrl = new URL(
         `${minted.pathname}${minted.search}${minted.hash}`,
