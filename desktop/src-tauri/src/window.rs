@@ -17,11 +17,15 @@ pub fn create<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .iter()
         .find(|w| w.label == "main")
         .ok_or(tauri::Error::WindowNotFound)?;
-    let window = WebviewWindowBuilder::from_config(app, config)?
+    let builder = WebviewWindowBuilder::from_config(app, config)?
         .on_navigation(bundled)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-        .visible(false)
-        .build()?;
+        .visible(false);
+    #[cfg(target_os = "macos")]
+    let builder = builder.traffic_light_position(tauri::LogicalPosition::new(14., 19.));
+    #[cfg(windows)]
+    let builder = builder.shadow(true);
+    let window = builder.build()?;
     if let Some(saved) = load(app).filter(|saved| saved.visible(app)) {
         if window.set_position(saved.position).is_ok() {
             let _ = window.set_size(saved.inner);
@@ -41,6 +45,83 @@ fn bundled(url: &Url) -> bool {
     };
     let page = url.as_str().split('#').next().unwrap_or_default();
     matches!(page.strip_prefix(root), Some("" | "index.html"))
+}
+
+fn chrome_caller_allowed(label: &str, url: &Url) -> bool {
+    label == "main" && bundled(url)
+}
+
+fn transition_chrome(
+    decorated: bool,
+    inner: Option<PhysicalSize<u32>>,
+    set_decorations: impl Fn(bool) -> Result<(), ()>,
+    is_decorated: impl Fn() -> Result<bool, ()>,
+    resize: impl Fn(PhysicalSize<u32>) -> Result<(), ()>,
+) -> Result<(), String> {
+    if !decorated {
+        return Ok(());
+    }
+    let result = (|| {
+        set_decorations(false)?;
+        if is_decorated()? {
+            return Err(());
+        }
+        if let Some(size) = inner {
+            resize(size)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        if set_decorations(true).is_err() || is_decorated() != Ok(true) {
+            return Err("Could not restore native window frame".into());
+        }
+        return Err("Window chrome unavailable".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn desktop_enable_window_chrome(window: tauri::WebviewWindow) -> Result<(), String> {
+    const ERROR: &str = "Window chrome unavailable";
+    if !cfg!(windows) {
+        return Err(ERROR.into());
+    }
+    let url = window.url().map_err(|_| ERROR)?;
+    if !chrome_caller_allowed(window.label(), &url) {
+        return Err(ERROR.into());
+    }
+    let decorated = window.is_decorated().map_err(|_| ERROR)?;
+    if !decorated {
+        return Ok(());
+    }
+    let inner = if window.is_minimized().map_err(|_| ERROR)?
+        || window.is_maximized().map_err(|_| ERROR)?
+        || window.is_fullscreen().map_err(|_| ERROR)?
+    {
+        None
+    } else {
+        Some(window.inner_size().map_err(|_| ERROR)?)
+    };
+    transition_chrome(
+        decorated,
+        inner,
+        |value| window.set_decorations(value).map_err(|_| ()),
+        || window.is_decorated().map_err(|_| ()),
+        |size| {
+            if window.is_minimized().map_err(|_| ())?
+                || window.is_maximized().map_err(|_| ())?
+                || window.is_fullscreen().map_err(|_| ())?
+            {
+                return Ok(());
+            }
+            window.set_size(size).map_err(|_| ())?;
+            if window.inner_size().map_err(|_| ())? == size {
+                Ok(())
+            } else {
+                Err(())
+            }
+        },
+    )
 }
 
 fn external(raw: &str) -> Option<Url> {
@@ -202,6 +283,98 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chrome_transition_preserves_normal_size_and_rolls_back_failures() {
+        use std::cell::{Cell, RefCell};
+        let calls = RefCell::new(Vec::new());
+        let decorated = Cell::new(true);
+        let result = transition_chrome(
+            true,
+            Some(PhysicalSize::new(800, 600)),
+            |value| {
+                calls
+                    .borrow_mut()
+                    .push(if value { "restore" } else { "remove" });
+                decorated.set(value);
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("readback");
+                Ok(decorated.get())
+            },
+            |_| {
+                calls.borrow_mut().push("resize");
+                Err(())
+            },
+        );
+        assert_eq!(result.unwrap_err(), "Window chrome unavailable");
+        assert!(decorated.get());
+        assert_eq!(
+            *calls.borrow(),
+            ["remove", "readback", "resize", "restore", "readback"]
+        );
+    }
+
+    #[test]
+    fn chrome_transition_skips_repeat_and_special_window_resize() {
+        use std::cell::Cell;
+        let changes = Cell::new(0);
+        let resizes = Cell::new(0);
+        let set = |_| {
+            changes.set(changes.get() + 1);
+            Ok(())
+        };
+        let resize = |_| {
+            resizes.set(resizes.get() + 1);
+            Ok(())
+        };
+        assert!(transition_chrome(
+            false,
+            Some(PhysicalSize::new(800, 600)),
+            set,
+            || Ok(false),
+            resize
+        )
+        .is_ok());
+        assert_eq!(changes.get(), 0);
+        assert!(transition_chrome(true, None, set, || Ok(false), resize).is_ok());
+        assert_eq!(changes.get(), 1);
+        assert_eq!(resizes.get(), 0);
+    }
+
+    #[test]
+    fn chrome_transition_restores_the_captured_normal_inner_size() {
+        use std::cell::Cell;
+        let resized = Cell::new(None);
+        let size = PhysicalSize::new(800, 600);
+        assert!(transition_chrome(
+            true,
+            Some(size),
+            |_| Ok(()),
+            || Ok(false),
+            |actual| {
+                resized.set(Some(actual));
+                Ok(())
+            }
+        )
+        .is_ok());
+        assert_eq!(resized.get(), Some(size));
+    }
+
+    #[test]
+    fn window_chrome_requires_main_bundled_entry_point() {
+        let root = if cfg!(windows) {
+            "http://tauri.localhost/"
+        } else {
+            "tauri://localhost/"
+        };
+        let bundled_url = Url::parse(&format!("{root}index.html#chat")).unwrap();
+        let external_url = Url::parse("https://example.org/").unwrap();
+        assert!(chrome_caller_allowed("main", &bundled_url));
+        assert!(!chrome_caller_allowed("other", &bundled_url));
+        assert!(!chrome_caller_allowed("main", &external_url));
+    }
+
+    #[test]
     fn navigation_only_loads_bundled_entry_points_and_fragments() {
         let root = if cfg!(windows) {
             "http://tauri.localhost/"
@@ -251,6 +424,38 @@ mod tests {
         ] {
             assert!(external(target).is_none(), "{target}");
         }
+    }
+
+    #[test]
+    fn compact_minimum_from_shipped_config_validates_compact_geometry() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let main = config["app"]["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|window| window["label"] == "main")
+            .unwrap();
+        let minimum = PhysicalSize::new(
+            u32::try_from(main["minWidth"].as_u64().unwrap()).unwrap(),
+            u32::try_from(main["minHeight"].as_u64().unwrap()).unwrap(),
+        );
+        assert_eq!(minimum, PhysicalSize::new(400, 480));
+        let area = PhysicalRect {
+            position: PhysicalPosition::new(0, 0),
+            size: PhysicalSize::new(1440, 900),
+        };
+        let compact = Geometry {
+            position: PhysicalPosition::new(100, 40),
+            inner: minimum,
+            outer: PhysicalSize::new(400, 510),
+        };
+        assert!(compact.fits(&area, minimum));
+        assert!(!Geometry {
+            inner: PhysicalSize::new(399, 480),
+            ..compact
+        }
+        .fits(&area, minimum));
     }
 
     #[test]

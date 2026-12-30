@@ -2566,6 +2566,9 @@ textarea.chat-header-title-input {
   position: relative;
   z-index: 800;
 }
+.chat-input-area:has(> :where(.chat-composer-card)) {
+  padding-block: 0 env(safe-area-inset-bottom, 0px);
+}
 /* Content-driven auto-resize: smooth grow, fast shrink */
 .chat-input-area.auto-resizing {
   transition:
@@ -2672,9 +2675,38 @@ textarea.chat-header-title-input {
     border-color 0.2s,
     box-shadow 0.2s;
 }
-.chat-input-wrapper:focus-within {
+.chat-input-wrapper:has(.chat-rich-input:focus) {
   border-color: var(--color-primary);
   box-shadow: 0 0 0 3px var(--color-primary-light);
+}
+
+@media (forced-colors: active) {
+  .chat-input-wrapper:has(.chat-rich-input:focus) {
+    outline: 2px solid Highlight;
+  }
+}
+
+@media (max-width: 768px) {
+  .chat-panel-desktop {
+    position: relative;
+  }
+
+  .chat-panel-desktop .chat-sidebar {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: min(280px, 85%);
+    min-width: 0;
+    z-index: calc(var(--z-modal) - 1);
+    background: var(--color-bg-secondary);
+  }
+
+  #chat-mobile-sidebar-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: calc(var(--z-modal) - 2);
+    border: 0;
+    background: rgb(0 0 0 / 40%);
+  }
 }
 /* The field is the scroll container; the rich composer fills it and carries the
    padding that clears the attach (left) and tool/send (right) controls. */
@@ -5968,7 +6000,7 @@ button.tool-call-userspace-write-path-link:hover {
 }
 
 .chat-archive-modal-overlay {
-  z-index: 1000;
+  z-index: var(--z-modal);
 }
 .chat-archive-modal {
   width: min(640px, 92vw);

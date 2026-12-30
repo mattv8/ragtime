@@ -3,13 +3,106 @@ body:has(#desktop-workbench, #desktop-start-screen) {
   overflow: hidden;
 }
 
+#desktop-shell {
+  --desktop-titlebar-height: 35px;
+}
+
+#desktop-shell[data-custom-chrome='false'] {
+  --desktop-titlebar-height: 0px;
+}
+
+#desktop-titlebar {
+  position: fixed;
+  z-index: calc(var(--z-tooltip) + 1);
+  inset: 0 0 auto;
+  height: var(--desktop-titlebar-height);
+  display: flex;
+  background: var(--color-workbench, var(--color-bg-primary));
+}
+
+#desktop-drag-region {
+  flex: 1;
+}
+
+#desktop-shell[data-platform='macos']:not([data-native-fullscreen='true']) #desktop-drag-region {
+  margin-left: var(--desktop-native-inset, 80px);
+}
+
+#desktop-window-controls {
+  display: flex;
+}
+
+#desktop-window-controls button {
+  width: var(--desktop-caption-button-width, 46px);
+  border: 0;
+  color: var(--color-text-primary);
+  background: transparent;
+  font-size: 16px;
+}
+
+#desktop-window-controls button:hover {
+  background: var(--color-bg-secondary);
+}
+
+#desktop-window-controls button:focus-visible {
+  outline: 2px solid var(--color-input-focus);
+  outline-offset: -3px;
+}
+
+#desktop-window-controls button:last-child:hover {
+  color: white;
+  background: #c42b1c;
+}
+
 #desktop-workbench {
   height: 100dvh;
 }
 
+#desktop-workbench #workbench-topnav {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+[data-theme-pack='modern'] #desktop-workbench #workbench-topnav {
+  width: calc(100% + 2 * var(--workbench-padding));
+  margin-inline: calc(-1 * var(--workbench-padding));
+}
+
+#desktop-shell[data-custom-chrome='true'] #workbench-topnav {
+  position: relative;
+  z-index: calc(var(--z-tooltip) + 2);
+  flex: 0 0 var(--desktop-titlebar-height);
+  min-height: var(--desktop-titlebar-height);
+  height: var(--desktop-titlebar-height);
+  box-sizing: border-box;
+  pointer-events: none;
+  background: transparent;
+}
+
+body:has([role='dialog'][aria-modal='true']) #desktop-shell #workbench-topnav {
+  z-index: calc(var(--z-modal) - 1);
+}
+
+#desktop-shell[data-custom-chrome='true'] #workbench-topnav-links,
+#desktop-shell[data-custom-chrome='true'] #desktop-view-switcher,
+#desktop-shell[data-custom-chrome='true'] .topnav-actions {
+  pointer-events: auto;
+}
+
+#desktop-shell[data-platform='macos']:not([data-native-fullscreen='true']) #workbench-topnav {
+  padding-left: var(--desktop-native-inset, 80px);
+}
+
+#desktop-shell[data-platform='windows'][data-custom-chrome='true'] #workbench-topnav {
+  padding-right: calc(3 * var(--desktop-caption-button-width, 46px));
+}
+
 #desktop-start-screen {
   box-sizing: border-box;
-  height: 100dvh;
+  height: calc(100dvh - var(--desktop-titlebar-height));
+  margin-top: var(--desktop-titlebar-height);
   overflow-y: auto;
   padding: var(--space-md);
   display: grid;
@@ -17,6 +110,14 @@ body:has(#desktop-workbench, #desktop-start-screen) {
   gap: var(--space-md);
   text-align: center;
   background: var(--color-workbench, var(--color-bg-primary));
+}
+
+#desktop-workbench .chat-page-container.chat-page-fullscreen {
+  top: var(--desktop-titlebar-height);
+}
+
+#desktop-view-switcher {
+  display: none;
 }
 
 #desktop-start-progress,
@@ -54,6 +155,11 @@ body:has(#desktop-workbench, #desktop-start-screen) {
 
 #desktop-skip-message:focus-visible {
   transform: none;
+  z-index: calc(var(--z-tooltip) + 3);
+}
+
+#desktop-shell[data-platform='macos']:not([data-native-fullscreen='true']) #desktop-skip-message {
+  left: calc(var(--desktop-native-inset, 80px) + var(--space-xs));
 }
 
 #desktop-workbench [hidden] {
@@ -129,9 +235,72 @@ body:has(#desktop-workbench, #desktop-start-screen) {
   outline-offset: 2px;
 }
 
+#desktop-workbench #chat-workbench-composer .chat-rich-input[role='textbox']:focus-visible {
+  outline: none;
+}
+
 @media (max-width: 768px) {
+  #desktop-workbench #desktop-content:has(> #workbench-chat-route:not([hidden])) {
+    max-width: none;
+  }
+
+  #desktop-workbench #chat-workbench-panel {
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  #desktop-workbench #chat-workbench-composer {
+    padding: var(--space-xs);
+  }
+
+  #desktop-workbench
+    #workbench-shell-stack:has(> #desktop-content > #workbench-chat-route:not([hidden])) {
+    padding-inline: 0;
+  }
+
+  #desktop-workbench #chat-workbench-header,
+  #desktop-workbench #chat-workbench-main {
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  #desktop-workbench #chat-workbench-main .chat-messages {
+    padding-inline: var(--space-sm);
+  }
+
   #desktop-workbench #chat-main {
     isolation: isolate;
+    gap: 0;
+  }
+
+  [data-theme-pack='modern']
+    #desktop-workbench
+    #workbench-shell-stack:has(> #desktop-content > #workbench-chat-route:not([hidden]))
+    > #workbench-topnav {
+    width: 100%;
+    margin-inline: 0;
+  }
+
+  #desktop-workbench #chat-workbench-header .chat-header-info,
+  #desktop-workbench #chat-workbench-header .chat-header-title-row {
+    min-width: 0;
+  }
+
+  #desktop-workbench #chat-workbench-header .chat-header-info {
+    flex: 1 1 auto;
+  }
+
+  #desktop-workbench #chat-workbench-header .chat-header-title-row h2 {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  #desktop-workbench #chat-workbench-header .chat-header-actions {
+    flex: 0 0 auto;
   }
 
   #desktop-workbench #chat-workbench-header .chat-header-info {
@@ -147,11 +316,10 @@ body:has(#desktop-workbench, #desktop-start-screen) {
   }
 
   #desktop-workbench #chat-workbench-sidebar {
-    top: max(44px, var(--workbench-titlebar-height, 44px));
+    top: 0;
     bottom: 0;
     min-width: 0;
     height: auto;
-    z-index: var(--z-dropdown, 100);
     overflow: auto;
     background: var(--color-bg-secondary);
   }
@@ -165,7 +333,14 @@ body:has(#desktop-workbench, #desktop-start-screen) {
 
   #desktop-workbench .topnav-actions {
     order: 3;
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  #desktop-workbench #desktop-status-chip {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   #desktop-workbench #workbench-topnav {
@@ -194,6 +369,57 @@ body:has(#desktop-workbench, #desktop-start-screen) {
   }
 }
 
+@media (max-width: 480px) {
+  #desktop-workbench .chat-new-chat-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  #desktop-workbench .chat-new-chat-btn {
+    padding-inline: var(--space-xs);
+  }
+
+  #desktop-workbench .chat-context-usage-unknown {
+    font-size: 0;
+  }
+
+  #desktop-workbench .chat-context-usage-unknown::after {
+    content: '?';
+    font-size: var(--text-sm);
+  }
+
+  #desktop-workbench #workbench-topnav-links {
+    display: none;
+  }
+
+  #desktop-view-switcher {
+    display: block;
+    appearance: auto;
+    -webkit-appearance: menulist;
+    background-image: none;
+    min-width: 0;
+    max-width: 50%;
+    flex: 1 1 0;
+    box-sizing: border-box;
+    min-height: 0;
+    height: 28px;
+    max-height: 35px;
+    padding-block: 0;
+    padding-inline: var(--space-sm) 1.75rem;
+  }
+}
+
+@media (max-width: 560px) {
+  #desktop-status-chip {
+    padding-inline: var(--space-xs);
+    white-space: nowrap;
+  }
+}
+
 @media (max-height: 460px) {
   #desktop-workbench #workbench-topnav,
   #desktop-workbench #desktop-notice-slot {
@@ -207,15 +433,6 @@ body:has(#desktop-workbench, #desktop-start-screen) {
     min-height: 28px;
     height: 28px;
     padding: 0 var(--space-sm);
-  }
-
-  #desktop-workbench #chat-workbench-composer {
-    flex: 0 0 84px;
-    min-height: 0 !important;
-    max-height: 84px;
-    height: 84px !important;
-    padding: var(--space-xs);
-    overflow: auto;
   }
 
   #desktop-workbench .chat-composer-card {
@@ -238,7 +455,6 @@ body:has(#desktop-workbench, #desktop-start-screen) {
   #desktop-workbench #chat-workbench-composer .chat-input-field {
     padding: var(--space-xs) var(--space-sm);
     min-height: 32px;
-    max-height: 36px;
   }
 
   #desktop-workbench #chat-workbench-composer .chat-composer-send-mode-select,
@@ -266,7 +482,6 @@ body:has(#desktop-workbench, #desktop-start-screen) {
   #desktop-workbench .chat-input-field,
   #desktop-workbench .chat-input-field [contenteditable] {
     min-height: 24px;
-    max-height: 10dvh;
     overflow-y: auto;
   }
 

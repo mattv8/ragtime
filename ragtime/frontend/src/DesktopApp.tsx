@@ -1,5 +1,6 @@
 import { Component, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { api, apiFetch } from '@/api/client';
 import { beginDesktopActivation, bindDesktopLaunch } from '@/api/desktopTransport';
 import { parseProfile, type DesktopView, type ProfileView } from '@/api/profile';
@@ -19,6 +20,8 @@ import { DesktopCompany, DesktopToolAccess } from '@/components/DesktopToolAcces
 import { DesktopFolders } from '@/components/DesktopFolders';
 import { DesktopModelSetup, type ProviderDestination } from '@/components/DesktopModelSetup';
 import { DesktopSupport } from '@/components/DesktopSupport';
+import { DesktopWindowControls } from '@/components/DesktopWindowControls';
+import { desktopPlatform } from '@/desktopWindow';
 import { AvailableModelsProvider, useAvailableModels } from '@/contexts/AvailableModelsContext';
 import {
   getStoredColorMode,
@@ -219,7 +222,15 @@ function Workbench({
         const change = event.key === '-' ? -0.1 : 0.1;
         const scale = event.key === '0' ? 1 : Math.max(0.8, Math.min(2, zoom.current + change));
         zoom.current = scale;
-        void invoke('desktop_zoom', { scale }).catch(() => setNotice('Zoom is unavailable.'));
+        void invoke('desktop_zoom', { scale })
+          .then(() => {
+            document.documentElement.style.setProperty('--desktop-native-inset', `${80 / scale}px`);
+            document.documentElement.style.setProperty(
+              '--desktop-caption-button-width',
+              `${46 / scale}px`,
+            );
+          })
+          .catch(() => setNotice('Zoom is unavailable.'));
         return;
       }
       if (event.key === ',') {
@@ -293,17 +304,19 @@ function Workbench({
                 : model
                   ? 'Ready'
                   : 'No model';
+  const workbenchVisible = lifecycle.state === 'ready' || lifecycle.state === 'error';
+  const workbenchInert = reconnecting || !!activity?.pending;
+  const chatRouteActive = active === 'chat';
+  const chatInteractive = chatRouteActive && workbenchVisible && !workbenchInert;
   return (
     <div
       id="desktop-workbench"
-      style={
-        lifecycle.state !== 'ready' && lifecycle.state !== 'error' ? { display: 'none' } : undefined
-      }
+      style={workbenchVisible ? undefined : { display: 'none' }}
       data-workbench-shell="authenticated"
       className="app-shell app-shell-locked"
       aria-busy={activity?.pending}
       ref={(node) => {
-        if (node) node.inert = reconnecting || !!activity?.pending;
+        if (node) node.inert = workbenchInert;
       }}
     >
       <button
@@ -324,6 +337,23 @@ function Workbench({
       <div id="workbench-shell-stack">
         <nav id="workbench-topnav" className="topnav" aria-label="Ragtime" hidden={fullscreen}>
           <span className="topnav-brand">Ragtime</span>
+          <select
+            id="desktop-view-switcher"
+            aria-label="Current view"
+            value={active}
+            onChange={(event) => {
+              const view = event.target.value as DesktopView;
+              setStatusOpen(false);
+              if (view === 'tools') setVisitedTools(true);
+              setActive(view);
+            }}
+          >
+            {profile.views.map((view) => (
+              <option key={view} value={view}>
+                {labels[view]}
+              </option>
+            ))}
+          </select>
           <div id="workbench-topnav-links" className="topnav-links">
             {profile.views.map((view) => (
               <button
@@ -420,12 +450,14 @@ function Workbench({
         <div className="container" id="desktop-content">
           <div
             id="workbench-chat-route"
-            hidden={active !== 'chat'}
+            hidden={!chatRouteActive}
             data-workbench-route-root="chat"
             className={`chat-page-container${fullscreen ? ' chat-page-fullscreen' : ''}`}
           >
             <ChatPanel
               key={JSON.stringify(activity?.locked ?? [])}
+              desktop
+              desktopRouteActive={chatInteractive}
               currentUser={owner}
               personalOnly
               desktopReconnecting={reconnecting}
@@ -552,6 +584,68 @@ function Workbench({
   );
 }
 
+export function DesktopApp() {
+  const [platform] = useState(desktopPlatform);
+  const [nativeFullscreen, setNativeFullscreen] = useState(false);
+  const [windowsChrome, setWindowsChrome] = useState(false);
+  const chromeActivation = useRef<Promise<void> | undefined>(undefined);
+  useEffect(() => {
+    if (platform !== 'windows') return;
+    let active = true;
+    chromeActivation.current ??= invoke<void>('desktop_enable_window_chrome');
+    void chromeActivation.current
+      .then(() => {
+        if (active) setWindowsChrome(true);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [platform]);
+  useEffect(() => {
+    if (platform === 'linux') return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    const window = getCurrentWindow();
+    const update = () => {
+      void window
+        .isFullscreen()
+        .then((fullscreen) => {
+          if (active) setNativeFullscreen(fullscreen);
+        })
+        .catch(() => {});
+    };
+    update();
+    void window
+      .onResized(update)
+      .then((dispose) => {
+        if (active) unlisten = dispose;
+        else dispose();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [platform]);
+  return (
+    <div
+      id="desktop-shell"
+      data-platform={platform}
+      data-native-fullscreen={nativeFullscreen}
+      data-custom-chrome={platform === 'macos' || windowsChrome}
+    >
+      {(platform === 'macos' || windowsChrome) && (
+        <div id="desktop-titlebar">
+          <div id="desktop-drag-region" data-tauri-drag-region aria-hidden="true" />
+          {platform === 'windows' && <DesktopWindowControls />}
+        </div>
+      )}
+      <DesktopAppContent />
+    </div>
+  );
+}
+
 class WorkbenchBoundary extends Component<
   { children: ReactNode; onFailure: () => void },
   { failed: boolean }
@@ -570,7 +664,7 @@ class WorkbenchBoundary extends Component<
 
 type Paint = { id: string; finish: (accepted: boolean) => void };
 
-export function DesktopApp() {
+function DesktopAppContent() {
   const [session, setSession] = useState<Session | null>(null);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);

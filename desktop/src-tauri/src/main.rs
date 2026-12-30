@@ -1624,6 +1624,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             desktop_status,
             window::desktop_open_link,
+            window::desktop_enable_window_chrome,
             desktop_close,
             recovery::desktop_ui_ready,
             recovery::desktop_start_failed,

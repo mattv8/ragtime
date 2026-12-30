@@ -1747,7 +1747,7 @@ function readStoredChatLayout(cookieName: string): StoredChatLayout | null {
   try {
     const parsed = JSON.parse(raw) as Partial<StoredChatLayout>;
     const inputAreaHeight =
-      typeof parsed.inputAreaHeight === 'number' ? parsed.inputAreaHeight : 96;
+      typeof parsed.inputAreaHeight === 'number' ? parsed.inputAreaHeight : 72;
     return {
       showSidebar: parsed.showSidebar ?? true,
       sidebarWidth: typeof parsed.sidebarWidth === 'number' ? parsed.sidebarWidth : 280,
@@ -10504,6 +10504,8 @@ function desktopProviderError(error: unknown): DesktopProviderError {
 }
 
 interface ChatPanelProps {
+  desktop?: boolean;
+  desktopRouteActive?: boolean;
   currentUser: User;
   desktopLaunchId?: string;
   desktopReconnecting?: boolean;
@@ -10572,6 +10574,8 @@ interface ChatPanelProps {
 }
 
 export function ChatPanel({
+  desktop = false,
+  desktopRouteActive = true,
   currentUser,
   desktopLaunchId,
   desktopReconnecting = false,
@@ -10646,8 +10650,8 @@ export function ChatPanel({
     sendBlockRef.current = sendBlockReason;
     providerCallback.current = onDesktopProviderError;
   }, [sendBlockReason, onDesktopProviderError]);
-  const MIN_INPUT_AREA_HEIGHT = 96;
-  const INPUT_AREA_COLLAPSE_THRESHOLD = 80;
+  const MIN_INPUT_AREA_HEIGHT = 72;
+  const INPUT_AREA_COLLAPSE_THRESHOLD = 56;
   const AUTO_COMPACTION_KEEP_RECENT_PAIRS = 4;
   const AUTO_COMPACTION_COMPLETION_WINDOW_MS = 60_000;
   const chatLayoutCookieName = getChatLayoutCookieName(currentUser.id);
@@ -10731,6 +10735,17 @@ export function ChatPanel({
   const denialErrorTokenRef = useRef(0);
   const activeDenialErrorRef = useRef<PendingDenialIdentity | null>(null);
   const [showSidebar, setShowSidebar] = useState(!embedded);
+  const [compactDesktop, setCompactDesktop] = useState(
+    () => desktop && window.matchMedia('(max-width: 768px)').matches,
+  );
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const drawerRef = useRef<HTMLDivElement>(null);
+  const sidebarToggleRef = useRef<HTMLButtonElement>(null);
+  const visibleSidebar = compactDesktop ? drawerOpen : showSidebar;
+  const dismissDrawer = () => {
+    setDrawerOpen(false);
+    sidebarToggleRef.current?.focus();
+  };
   const [sidebarWidth, setSidebarWidth] = useState(280);
   const [inputAreaHeight, setInputAreaHeight] = useState(MIN_INPUT_AREA_HEIGHT);
   const [isInputAreaCollapsed, setIsInputAreaCollapsed] = useState(false);
@@ -11758,6 +11773,12 @@ export function ChatPanel({
   const [workspaceArchiveLoaded, setWorkspaceArchiveLoaded] = useState(false);
   const [workspaceArchiveLoading, setWorkspaceArchiveLoading] = useState(false);
   const [showArchiveModal, setShowArchiveModal] = useState(false);
+  const archiveRestoreFocusRef = useRef<HTMLElement | null>(null);
+  const closeArchiveModal = () => {
+    setShowArchiveModal(false);
+    archiveRestoreFocusRef.current?.focus();
+    archiveRestoreFocusRef.current = null;
+  };
   const [archiveSearchQuery, setArchiveSearchQuery] = useState('');
   const isAdmin = !personalOnly && currentUser.role === 'admin';
   const isReadOnly =
@@ -12841,6 +12862,11 @@ export function ChatPanel({
     const mediaQuery = window.matchMedia('(max-width: 768px)');
 
     const collapseOnMobile = (matches: boolean) => {
+      if (desktop) {
+        setCompactDesktop(matches);
+        setDrawerOpen(false);
+        return;
+      }
       if (matches) {
         setShowSidebar(false);
       }
@@ -12859,7 +12885,49 @@ export function ChatPanel({
 
     mediaQuery.addListener(listener);
     return () => mediaQuery.removeListener(listener);
-  }, [embedded]);
+  }, [desktop, embedded]);
+
+  useLayoutEffect(() => {
+    if (!desktopRouteActive) {
+      setDrawerOpen(false);
+      return;
+    }
+    if (!compactDesktop || !drawerOpen) return;
+    drawerRef.current?.focus();
+    const handleDrawerKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setDrawerOpen(false);
+        sidebarToggleRef.current?.focus();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const drawer = drawerRef.current;
+      if (!drawer) return;
+      const focusable = Array.from(
+        drawer.querySelectorAll<HTMLElement>(
+          'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((element) => {
+        const style = getComputedStyle(element);
+        return element.tabIndex >= 0 && style.display !== 'none' && style.visibility !== 'hidden';
+      });
+      const index = focusable.indexOf(document.activeElement as HTMLElement);
+      if (!focusable.length) {
+        event.preventDefault();
+        drawer.focus();
+      } else if (event.shiftKey && index <= 0) {
+        event.preventDefault();
+        focusable[focusable.length - 1].focus();
+      } else if (!event.shiftKey && (index === -1 || index === focusable.length - 1)) {
+        event.preventDefault();
+        focusable[0].focus();
+      }
+    };
+    document.addEventListener('keydown', handleDrawerKeyDown);
+    return () => document.removeEventListener('keydown', handleDrawerKeyDown);
+  }, [compactDesktop, desktopRouteActive, drawerOpen]);
 
   useEffect(() => {
     if (skipNextLayoutPersistRef.current) {
@@ -16535,7 +16603,10 @@ export function ChatPanel({
   ): Promise<Conversation | null> => {
     if (!workspaceId) {
       if (deletedConversationIdsRef.current.has(conversation.id)) return null;
-      if (!embedded && window.matchMedia('(max-width: 768px)').matches) setShowSidebar(false);
+      if (!embedded && window.matchMedia('(max-width: 768px)').matches) {
+        if (desktop) dismissDrawer();
+        else setShowSidebar(false);
+      }
       clearActiveStreamingUi();
       shouldAutoScrollRef.current = true;
       setActiveConversation((current) => (current?.id === conversation.id ? current : null));
@@ -16555,7 +16626,8 @@ export function ChatPanel({
         typeof window !== 'undefined' &&
         window.matchMedia('(max-width: 768px)').matches
       ) {
-        setShowSidebar(false);
+        if (desktop) dismissDrawer();
+        else setShowSidebar(false);
       }
       shouldAutoScrollRef.current = true;
       if (isSwitchingConversation) {
@@ -19573,13 +19645,26 @@ export function ChatPanel({
   return (
     <div
       id="chat-workbench-panel"
-      className={`chat-panel ${embedded ? 'chat-panel-embedded' : ''}${showWorkspaceConversationSelect ? ' chat-panel-workspace' : ''}${isFullscreen ? ' chat-panel-fullscreen' : ''}`}
+      className={`chat-panel ${embedded ? 'chat-panel-embedded' : ''}${desktop ? ' chat-panel-desktop' : ''}${showWorkspaceConversationSelect ? ' chat-panel-workspace' : ''}${isFullscreen ? ' chat-panel-fullscreen' : ''}`}
       style={panelStyle}
     >
       {!desktopReconnecting && <ModelArtifactModalHost />}
       {/* Conversations Sidebar */}
-      {!embedded && showSidebar && (
-        <div id="chat-workbench-sidebar" className="chat-sidebar open">
+      {compactDesktop && drawerOpen && (
+        <button
+          id="chat-mobile-sidebar-scrim"
+          type="button"
+          aria-label="Close chat sidebar"
+          onClick={dismissDrawer}
+        />
+      )}
+      {!embedded && visibleSidebar && (
+        <div
+          id="chat-workbench-sidebar"
+          className="chat-sidebar open"
+          ref={drawerRef}
+          tabIndex={compactDesktop ? -1 : undefined}
+        >
           {!workspaceId && !isStandaloneSidebarLoading && (
             <div className="chat-conversation-search chat-search-with-branches">
               <input
@@ -19840,7 +19925,7 @@ export function ChatPanel({
                 return filteredConversations.map(renderItem);
               })()
             )}
-            {!personalOnly && !embedded && showSidebar && !workspaceId ? (
+            {!personalOnly && !embedded && visibleSidebar && !workspaceId ? (
               <ReceivedConversationShares
                 currentUserId={currentUser.id}
                 searchQuery={deferredConversationSearchQuery}
@@ -19854,6 +19939,12 @@ export function ChatPanel({
                 type="button"
                 className="chat-show-older-btn"
                 onClick={() => {
+                  archiveRestoreFocusRef.current = compactDesktop
+                    ? sidebarToggleRef.current
+                    : document.activeElement instanceof HTMLElement
+                      ? document.activeElement
+                      : null;
+                  if (compactDesktop) setDrawerOpen(false);
                   setShowArchiveModal(true);
                   setArchiveSearchQuery('');
                   if (!archiveLoaded && !archiveLoading) void loadArchivedConversations();
@@ -19874,7 +19965,7 @@ export function ChatPanel({
         </div>
       )}
 
-      {!embedded && (
+      {!embedded && !compactDesktop && (
         <ResizeHandle
           direction="horizontal"
           className="resize-handle resize-handle-horizontal chat-resize-handle"
@@ -19934,17 +20025,26 @@ export function ChatPanel({
                 {!embedded && (
                   <button
                     id="chat-mobile-sidebar-toggle"
+                    ref={sidebarToggleRef}
                     className="btn btn-secondary btn-sm btn-icon"
-                    onClick={() => setShowSidebar((prev) => !prev)}
-                    title={showSidebar ? 'Close chat sidebar' : 'Open chat sidebar'}
-                    aria-label={showSidebar ? 'Close chat sidebar' : 'Open chat sidebar'}
+                    onClick={() =>
+                      compactDesktop
+                        ? drawerOpen
+                          ? dismissDrawer()
+                          : setDrawerOpen(true)
+                        : setShowSidebar((prev) => !prev)
+                    }
+                    aria-expanded={visibleSidebar}
+                    aria-controls="chat-workbench-sidebar"
+                    title={visibleSidebar ? 'Close chat sidebar' : 'Open chat sidebar'}
+                    aria-label={visibleSidebar ? 'Close chat sidebar' : 'Open chat sidebar'}
                     style={{ marginRight: '8px' }}
                   >
                     <ThemeChromeIcon
                       fallback={
-                        showSidebar ? <ChevronLeft size={14} /> : <ChevronRight size={14} />
+                        visibleSidebar ? <ChevronLeft size={14} /> : <ChevronRight size={14} />
                       }
-                      codicon={showSidebar ? 'layout-sidebar-left-off' : 'layout-sidebar-left'}
+                      codicon={visibleSidebar ? 'layout-sidebar-left-off' : 'layout-sidebar-left'}
                       size={14}
                     />
                   </button>
@@ -22398,8 +22498,11 @@ export function ChatPanel({
       {showArchiveModal && !embedded && !workspaceId && (
         <div
           className="modal-overlay chat-archive-modal-overlay"
-          onClick={() => setShowArchiveModal(false)}
-          onKeyDown={(e) => e.key === 'Escape' && setShowArchiveModal(false)}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Older conversations"
+          onClick={closeArchiveModal}
+          onKeyDown={(e) => e.key === 'Escape' && closeArchiveModal()}
         >
           <div className="modal chat-archive-modal" onClick={(e) => e.stopPropagation()}>
             <div className="chat-archive-modal-toolbar">
@@ -22441,7 +22544,7 @@ export function ChatPanel({
                   </button>
                   <button
                     className="modal-close"
-                    onClick={() => setShowArchiveModal(false)}
+                    onClick={closeArchiveModal}
                     title="Close"
                     aria-label="Close"
                   >
@@ -22495,7 +22598,7 @@ export function ChatPanel({
                           searchQuery: trimmed,
                           branchSearchMatch: archiveBranchSearchMatches[conv.id],
                           onClickOverride: async () => {
-                            setShowArchiveModal(false);
+                            closeArchiveModal();
                             // Pull the older chat into the visible list so the
                             // chat panel can render it immediately without a
                             // refetch loop.

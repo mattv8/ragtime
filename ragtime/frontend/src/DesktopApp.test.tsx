@@ -3,8 +3,21 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { api, apiFetch } from '@/api/client';
 import { DesktopApp } from './DesktopApp';
+import { StrictMode } from 'react';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: () => true }));
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => ({
+    minimize: minimizeWindow,
+    toggleMaximize: maximizeWindow,
+    isFullscreen: async () => false,
+    onResized: async () => () => {},
+  }),
+}));
+const { minimizeWindow, maximizeWindow } = vi.hoisted(() => ({
+  minimizeWindow: vi.fn().mockResolvedValue(undefined),
+  maximizeWindow: vi.fn().mockResolvedValue(undefined),
+}));
 vi.mock('@/api/client', () => ({ api: { getCurrentUser: vi.fn() }, apiFetch: vi.fn() }));
 vi.mock('@/auth/sessionLifecycle', () => ({
   sessionLifecycle: { adoptSession: vi.fn(), capture: vi.fn() },
@@ -16,14 +29,20 @@ vi.mock('@/contexts/AvailableModelsContext', () => ({
 vi.mock('@/components/ChatPanel', () => ({
   ChatPanel: ({
     desktopReconnecting,
+    desktopRouteActive,
     modelSetup,
     onDesktopProviderError,
   }: {
     desktopReconnecting: boolean;
+    desktopRouteActive?: boolean;
     modelSetup?: React.ReactNode;
     onDesktopProviderError: (kind: string) => void;
   }) => (
-    <section id="chat-workbench-panel" aria-busy={desktopReconnecting}>
+    <section
+      id="chat-workbench-panel"
+      aria-busy={desktopReconnecting}
+      data-route-active={String(desktopRouteActive)}
+    >
       <input aria-label="Draft" />
       <a href="https://manual.example/help">Help</a>
       {modelSetup}
@@ -42,6 +61,60 @@ const status = {
   platform: 'macos',
   activity: { ...grant, mode: 'ordinary', pending: false },
 };
+
+it('keeps Windows window controls usable during startup', async () => {
+  fixture();
+  vi.stubGlobal('navigator', { ...navigator, userAgent: 'Windows NT 10.0' });
+  let enable!: () => void;
+  const enabling = new Promise<void>((resolve) => {
+    enable = resolve;
+  });
+  native.mockImplementation((name) =>
+    name === 'desktop_enable_window_chrome' ? enabling : new Promise(() => {}),
+  );
+  render(
+    <StrictMode>
+      <DesktopApp />
+    </StrictMode>,
+  );
+  expect(screen.queryByRole('button', { name: 'Minimize' })).toBeNull();
+  await act(async () => enable());
+  expect(
+    native.mock.calls.filter(([name]) => name === 'desktop_enable_window_chrome'),
+  ).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button', { name: 'Minimize' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Maximize or restore' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+  expect(minimizeWindow).toHaveBeenCalled();
+  expect(maximizeWindow).toHaveBeenCalled();
+  expect(native).toHaveBeenCalledWith('desktop_close');
+});
+
+it('keeps the native Windows frame when custom chrome activation fails', async () => {
+  fixture();
+  vi.stubGlobal('navigator', { ...navigator, userAgent: 'Windows NT 10.0' });
+  native.mockImplementation((name) =>
+    name === 'desktop_enable_window_chrome'
+      ? Promise.reject(new Error('unavailable'))
+      : new Promise(() => {}),
+  );
+  render(<DesktopApp />);
+  await waitFor(() => expect(native).toHaveBeenCalledWith('desktop_enable_window_chrome'));
+  expect(screen.queryByRole('button', { name: 'Minimize' })).toBeNull();
+  expect(document.getElementById('desktop-shell')?.getAttribute('data-custom-chrome')).toBe(
+    'false',
+  );
+});
+
+it('switches the active view using the compact view selector', async () => {
+  fixture();
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  fireEvent.change(screen.getByLabelText('Current view'), { target: { value: 'settings' } });
+  expect(document.getElementById('workbench-chat-route')?.hasAttribute('hidden')).toBe(true);
+  expect(document.getElementById('workbench-settings-route')).toBeTruthy();
+});
 
 function fixture(tray: string | null = null) {
   vi.stubGlobal('localStorage', {
@@ -194,6 +267,34 @@ it('keeps an unsaved draft through closing, failed restart and explicit retry', 
   expect(screen.getByRole('textbox')).toBe(draft);
   expect(draft.value).toBe('Unsent and not persisted');
   expect(native.mock.calls.filter(([command]) => command === 'desktop_retry')).toHaveLength(1);
+});
+
+it('withdraws chat drawer capability while the workbench settles and restores it after', async () => {
+  fixture();
+  vi.useFakeTimers();
+  let reply: unknown = status;
+  native.mockImplementation(async (command) => (command === 'desktop_status' ? reply : undefined));
+  await act(async () => {
+    render(<DesktopApp />);
+  });
+  const panel = document.getElementById('chat-workbench-panel') as HTMLElement;
+  expect(panel.dataset.routeActive).toBe('true');
+  const draft = screen.getByLabelText('Draft') as HTMLInputElement;
+  fireEvent.change(draft, { target: { value: 'Still unsent while settling' } });
+  reply = { state: 'settling', step: 'service' };
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(4000);
+  });
+  expect(document.getElementById('desktop-workbench')?.style.display).toBe('none');
+  expect(panel.dataset.routeActive).toBe('false');
+  expect(draft.value).toBe('Still unsent while settling');
+  reply = status;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(4000);
+  });
+  expect(panel.dataset.routeActive).toBe('true');
+  expect(screen.getByLabelText('Draft')).toBe(draft);
+  expect(draft.value).toBe('Still unsent while settling');
 });
 
 it('detects a replacement that completed between polls and discards the prior owner', async () => {

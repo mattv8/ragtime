@@ -7450,6 +7450,138 @@ function pastePlainText(editor: HTMLElement, text: string) {
 }
 
 describe('ChatPanel resize and mobile sidebar integration', () => {
+  it('releases the desktop drawer focus trap when chat becomes inactive', async () => {
+    window.matchMedia = vi.fn().mockImplementation(() => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const conversation = makeConversation('inactive-drawer', 'Assistant reply', {
+      workspace_id: 'ws-1',
+      active_task_id: null,
+    });
+    const app = (active: boolean) => (
+      <AvailableModelsProvider>
+        <div hidden={!active}>
+          <ChatPanel
+            currentUser={currentUser}
+            workspaceId="ws-1"
+            workspaceChatState={{ ...makeWorkspaceChatState(conversation), active_task: null }}
+            workspaceAvailableTools={[]}
+            workspaceSelectedToolIds={[]}
+            desktop
+            desktopRouteActive={active}
+          />
+        </div>
+        <div hidden={active}>
+          <button>Settings first</button>
+          <button>Settings second</button>
+        </div>
+      </AvailableModelsProvider>
+    );
+    const view = render(app(true));
+    const toggle = await screen.findByRole('button', { name: 'Open chat sidebar' });
+    fireEvent.click(toggle);
+    expect(document.activeElement?.closest('#chat-workbench-sidebar')).toBeTruthy();
+    view.rerender(app(false));
+    expect(document.activeElement).not.toBe(toggle);
+    const first = screen.getByRole('button', { name: 'Settings first' });
+    first.focus();
+    await userEvent.setup().tab();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Settings second' }));
+    view.rerender(app(true));
+    expect(screen.getByRole('button', { name: 'Open chat sidebar' })).toBeTruthy();
+  });
+  it('restores focus when dismissing the compact desktop history drawer', async () => {
+    window.matchMedia = vi.fn().mockImplementation(() => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const conversation = makeConversation('desktop-drawer', 'Assistant reply', {
+      workspace_id: 'ws-1',
+      active_task_id: null,
+    });
+    renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        workspaceId="ws-1"
+        workspaceChatState={{ ...makeWorkspaceChatState(conversation), active_task: null }}
+        workspaceAvailableTools={[]}
+        workspaceSelectedToolIds={[]}
+        desktop
+      />,
+    );
+    const toggle = await screen.findByRole('button', { name: 'Open chat sidebar' });
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement?.closest('#chat-workbench-sidebar')).toBeTruthy();
+    await userEvent.setup().tab({ shift: true });
+    expect(document.activeElement?.closest('#chat-workbench-sidebar')).toBeTruthy();
+    await userEvent.setup().tab();
+    expect(document.activeElement?.closest('#chat-workbench-sidebar')).toBeTruthy();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(toggle);
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(toggle);
+    fireEvent.click(toggle);
+    fireEvent.click(document.getElementById('chat-mobile-sidebar-scrim')!);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(toggle);
+  });
+  it('closes the desktop drawer before opening the archive and restores focus on close', async () => {
+    window.matchMedia = vi.fn().mockImplementation(() => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const chat = makeConversation('desktop-archive', 'Prior answer');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
+    renderChatPanel(<ChatPanel currentUser={currentUser} initialConversationId={chat.id} desktop />);
+    const toggle = await screen.findByRole('button', { name: 'Open chat sidebar' });
+    fireEvent.click(toggle);
+    fireEvent.click(await screen.findByRole('button', { name: 'Show Older' }));
+    const search = await screen.findByLabelText('Search older conversations');
+    expect(document.getElementById('chat-mobile-sidebar-scrim')).toBeNull();
+    expect(document.activeElement).toBe(search);
+    fireEvent.keyDown(search, { key: 'Escape' });
+    expect(document.activeElement).toBe(toggle);
+  });
+  it('preserves the wide sidebar preference across a compact drawer round trip', async () => {
+    let mediaChange: (event: { matches: boolean }) => void = () => {};
+    window.matchMedia = vi.fn().mockImplementation(() => ({
+      matches: false,
+      addEventListener: (_name: string, listener: typeof mediaChange) => {
+        mediaChange = listener;
+      },
+      removeEventListener: vi.fn(),
+    }));
+    const conversation = makeConversation('drawer-roundtrip', 'Assistant reply', {
+      workspace_id: 'ws-1',
+      active_task_id: null,
+    });
+    renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        workspaceId="ws-1"
+        workspaceChatState={{ ...makeWorkspaceChatState(conversation), active_task: null }}
+        workspaceAvailableTools={[]}
+        workspaceSelectedToolIds={[]}
+        desktop
+      />,
+    );
+    await screen.findByLabelText('Message');
+    expect(document.getElementById('chat-workbench-sidebar')).toBeTruthy();
+    act(() => mediaChange({ matches: true }));
+    expect(document.getElementById('chat-workbench-sidebar')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Open chat sidebar' }));
+    fireEvent.click(document.getElementById('chat-mobile-sidebar-scrim')!);
+    act(() => mediaChange({ matches: false }));
+    expect(document.getElementById('chat-workbench-sidebar')).toBeTruthy();
+  });
   it('retains a measurable desktop composer when a suspended draft changes between observer frames', async () => {
     const chat = makeConversation('measurement-rebind', 'Prior answer');
     apiMock.listConversationSummaries.mockResolvedValue([]);

@@ -255,8 +255,14 @@ describe('Chat workbench surface contract', () => {
     expect(css).toMatch(
       /\[data-theme-pack='modern'\]\s+\.chat-panel-embedded\s+\.chat-header-actions\s+:is\([\s\S]*?\.model-selector-trigger\)\s*\{[\s\S]*?background:\s*var\(--chat-embedded-control-surface\);/,
     );
-    expect(css).toMatch(
-      /\[data-theme-pack='modern'\]\s+\.chat-panel-embedded\s+\.chat-input-wrapper:focus-within\s*\{[\s\S]*border-color:\s*var\(--color-focus\);/,
+    const editorFocus = '.chat-input-wrapper:has(.chat-rich-input:focus)';
+    expect(getRuleBody(read(chatCssPath), editorFocus)).toMatch(/border-color:\s*var\(--color-primary\)/);
+    expect(
+      getRuleBody(css, `[data-theme-pack='modern'] .chat-panel-embedded ${editorFocus}`),
+    ).toMatch(/border-color:\s*var\(--color-focus\)/);
+    expect(css).not.toMatch(/\.chat-panel-embedded\s+\.chat-input-wrapper:focus-within/);
+    expect(read(chatCssPath)).toMatch(
+      /@media \(forced-colors: active\)\s*\{\s*\.chat-input-wrapper:has\(\.chat-rich-input:focus\)\s*\{\s*outline:\s*2px solid Highlight;/,
     );
   });
 
