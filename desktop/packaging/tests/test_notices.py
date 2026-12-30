@@ -225,6 +225,8 @@ class PinnedDataTests(unittest.TestCase):
     def test_every_wheel_entry_is_locked_and_reviewed(self):
         locks = {path.stem: set(re.findall(r"^([\w.-]+==[^\s;]+)", path.read_text(), re.MULTILINE)) for path in notices.DATA.with_name("locks").glob("*.txt")}
         self.assertEqual(len(locks), 3)
+        for overlay in notices.DATA.with_name("locks").glob("cuda/*.txt"):
+            locks[overlay.stem].add(overlay.read_text().split()[0])
         for key, entry in json.loads(notices.DATA.read_bytes())["python"].items():
             with self.subTest(key):
                 locked = {target for target, pins in locks.items() if key.replace("@", "==") in pins}

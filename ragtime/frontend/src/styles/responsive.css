@@ -60,7 +60,12 @@
 
   .index-job-warning-badge,
   .index-job-result .link-btn,
-  .index-job-details .modal-close {
+  .index-job-details .modal-close,
+  #workspace-code-indexes-modal :is(button, select, .chat-toggle-control),
+  #desktop-folder-grants :is(button, select, .toggle-container),
+  #settings-local-embedding-status button,
+  [data-search-mode] :is(select, button),
+  [data-search-rebuild] button {
     min-width: 44px;
     min-height: 44px;
   }

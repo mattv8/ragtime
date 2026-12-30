@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import cast
@@ -67,9 +68,14 @@ def test_job_config_round_trip_preserves_every_config_field() -> None:
     config = complete_config()
     job = IndexJob(id="job-1", name=config.name, config=config, source_type="git")
     index_job = SimpleNamespace(create=mock.AsyncMock())
-    database = SimpleNamespace(indexjob=index_job)
+    database = SimpleNamespace(indexjob=index_job, indexmetadata=mock.AsyncMock())
+    database.tx = lambda: nullcontext(database)
 
-    with mock.patch.object(repository, "_get_db", new=mock.AsyncMock(return_value=database)):
+    with (
+        mock.patch.object(repository, "_get_db", new=mock.AsyncMock(return_value=database)),
+        mock.patch("ragtime.search.ownership.lock_index_names"),
+        mock.patch("ragtime.search.ownership.check_index_owner"),
+    ):
         asyncio.run(repository.create_job(job))
 
     stored_config = index_job.create.await_args.kwargs["data"]["config"]["create"]

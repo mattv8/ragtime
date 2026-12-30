@@ -7,12 +7,13 @@ IndexerService (upload/git) and FilesystemIndexerService (local/SMB/NFS).
 
 import fnmatch
 import hashlib
+import json
 import os
 import re
 import tarfile
 import zipfile
 from pathlib import Path
-from typing import List, Literal, Optional, Tuple
+from typing import Any, List, Literal, Optional, Tuple
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from ragtime.core.file_constants import (
@@ -23,8 +24,90 @@ from ragtime.core.file_constants import (
 )
 from ragtime.core.git_auth import git_auth_pair
 from ragtime.core.logging import get_logger
+from ragtime.search.contracts import SearchGeneration, SearchPolicy
+from ragtime.search.extraction import is_excluded_path
+from ragtime.search.policy import compatible, resolve_policy
+from ragtime.search.storage import SearchStore
 
 logger = get_logger(__name__)
+
+
+def estimated_file_dimension(settings: Any) -> int | None:
+    """Estimates run before admission, so never discover a model or read its assets."""
+    if settings.search_mode == "text":
+        return None
+    if settings.embedding_provider == "builtin":
+        from ragtime.search.local import BUILTIN_DIMENSION
+
+        return BUILTIN_DIMENSION
+    from ragtime.indexer.memory_utils import get_embedding_dimension  # inline-import: keep; parser-only imports must not load Ollama or the HTTP catalog.
+
+    tracked = settings.embedding_dimension if settings.embedding_config_hash == settings.get_embedding_config_hash() else None
+    return settings.embedding_dimensions or get_embedding_dimension(settings.embedding_model, {}, tracked_dim=tracked)
+
+
+async def file_search_policy(
+    settings: Any,
+    config: Any,
+    active: SearchGeneration | None,
+    *,
+    existing: bool,
+    adopt: bool,
+) -> SearchPolicy | None:
+    """Preserve the serving identity across scheduled and ordinary full refreshes."""
+    dimension = None
+    if adopt or (not existing and not active):
+        mode = config.search_mode or settings.search_mode
+        if mode == "hybrid" and settings.embedding_provider != "builtin":
+            from ragtime.indexer.vector_utils import get_external_embedding_dimension
+
+            dimension = await get_external_embedding_dimension(settings, search_mode=mode)
+    backend = config.vector_store_type.value
+    policy = resolve_policy(
+        settings,
+        backend=backend,
+        active=active,
+        existing=existing,
+        rebuild=adopt,
+        search_mode=config.search_mode,
+        dimension=dimension,
+    )
+    if policy and policy.backend != backend:
+        raise ValueError("Changing the vector backend requires an explicit search rebuild")
+    if policy is None:
+        if settings.search_mode == "text" or settings.embedding_provider == "builtin" or settings.has_embedding_config_changed():
+            raise ValueError("Restore the previous embedding settings or explicitly rebuild this legacy index")
+    elif policy.provider not in ("", "builtin") and settings.search_mode != "text" and not compatible(policy, settings, dimension=dimension):
+        raise ValueError("Restore the indexed embedding configuration or explicitly rebuild this index")
+    return policy
+
+
+def needs_vector_backend(policy: SearchPolicy, semantic_available: bool) -> bool:
+    """Builtin pgvector embeddings are owned by the shared record writer."""
+    return semantic_available and policy.mode == "hybrid" and (policy.backend == "faiss" or policy.provider != "builtin")
+
+
+async def pending_file_embeddings(store: SearchStore, active: SearchGeneration, semantic_available: bool) -> bool:
+    if not semantic_available or active.policy.provider != "builtin" or active.policy.backend != "pgvector":
+        return False
+    return bool(await store.missing_embeddings(active, limit=1))
+
+
+async def promote_file_vectors(tx: Any, name: str, staging: str, removed: set[str], *, rebuild: bool) -> None:
+    """Move only replaced paths into the legacy external pgvector table in the publication transaction."""
+    await tx.execute_raw(
+        """
+        DELETE FROM filesystem_embeddings WHERE index_name = $1 AND
+            ($2 OR file_path IN (SELECT file_path FROM filesystem_embeddings WHERE index_name = $3)
+                OR file_path IN (SELECT jsonb_array_elements_text($4::jsonb)))
+        """,
+        name,
+        rebuild,
+        staging,
+        json.dumps(sorted(removed)),
+    )
+    await tx.execute_raw("UPDATE filesystem_embeddings SET index_name = $1 WHERE index_name = $2", name, staging)
+
 
 # ==============================================================================
 # Hardcoded exclude patterns - directories that should never be indexed
@@ -460,6 +543,7 @@ def collect_files_recursive(
     max_file_size_bytes: int = 10 * 1024 * 1024,
     follow_symlinks: bool = False,
     ocr_enabled: bool = False,
+    strict: bool = False,
 ) -> List[Tuple[Path, int]]:
     """
     Recursively collect files matching the given patterns.
@@ -478,14 +562,19 @@ def collect_files_recursive(
     """
     results: List[Tuple[Path, int]] = []
 
-    for dirpath, dirnames, filenames in os.walk(base_path, followlinks=follow_symlinks):
+    def scan_error(error: OSError) -> None:
+        if strict:
+            raise error
+
+    for dirpath, dirnames, filenames in os.walk(base_path, followlinks=follow_symlinks, onerror=scan_error):
         current_dir = Path(dirpath)
         if not follow_symlinks:
             dirnames[:] = [dirname for dirname in dirnames if not (current_dir / dirname).is_symlink()]
         dirnames[:] = [
             dirname
             for dirname in dirnames
-            if not is_excluded_directory(
+            if not is_excluded_path((current_dir / dirname).relative_to(base_path).as_posix())
+            and not is_excluded_directory(
                 current_dir / dirname,
                 base_path,
                 exclude_patterns,
@@ -494,15 +583,20 @@ def collect_files_recursive(
 
         for filename in filenames:
             if len(results) >= max_files:
+                if strict:
+                    raise ValueError("Refusing to publish an incomplete file scan")
                 logger.warning(f"Reached max file limit ({max_files})")
                 return results
 
             file_path = current_dir / filename
-
-            if not file_path.is_file():
+            if is_excluded_path(file_path.relative_to(base_path).as_posix()):
                 continue
 
             if not follow_symlinks and file_path.is_symlink():
+                continue
+            if not file_path.is_file():
+                if strict:
+                    file_path.stat()
                 continue
 
             if is_excluded_by_patterns(
@@ -518,6 +612,8 @@ def collect_files_recursive(
                 if size == 0 or size > max_file_size_bytes:
                     continue
             except OSError:
+                if strict:
+                    raise
                 continue
 
             matches_include = get_matching_file_pattern(file_path, base_path, include_patterns) is not None
@@ -525,6 +621,7 @@ def collect_files_recursive(
                 file_path,
                 matches_include_pattern=matches_include,
                 ocr_enabled=ocr_enabled,
+                raise_on_error=strict,
             ):
                 continue
 

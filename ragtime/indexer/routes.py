@@ -34,7 +34,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, Literal, Optional, cast
+from typing import TYPE_CHECKING, Annotated, Any, AsyncIterator, Awaitable, Callable, Coroutine, Dict, List, Literal, Optional, cast
 from urllib.parse import urlsplit
 
 import anyio
@@ -239,7 +239,6 @@ from ragtime.core.userspace_preview_sandbox import (
     USERSPACE_PREVIEW_SANDBOX_DEFAULT_FLAGS,
     USERSPACE_PREVIEW_SANDBOX_FLAG_OPTIONS,
 )
-from ragtime.core.validation import require_valid_embedding_provider
 from ragtime.core.vision_models import list_provider_vision_models, list_vision_models
 from ragtime.core.visualization_tools import HTML_COMPONENT_TOOL_NAME, VisualizationToolType, visualization_tool_name_for_type
 from ragtime.desktop_db_types import Json, WorkspaceRole
@@ -372,6 +371,7 @@ from ragtime.indexer.models import (
     RetryVisualizationRequest,
     RetryVisualizationResponse,
     SchemaIndexJobResponse,
+    SearchMode,
     SendMessageRequest,
     SharedConversationResponse,
     SolidworksConnectionConfig,
@@ -402,11 +402,14 @@ from ragtime.indexer.models import (
 from ragtime.indexer.mount_health_monitor import mount_health_monitor
 from ragtime.indexer.pdm_service import pdm_indexer
 from ragtime.indexer.repository import (
+    FILESYSTEM_ANALYSIS_DRAFT,
     ConversationBranchMutationError,
     ConversationWindowStaleError,
     _estimate_conversation_tokens,
     _resolve_default_conversation_model,
+    public_index_config_snapshot,
     repository,
+    schema_or_pdm_index_source,
 )
 from ragtime.indexer.resource_governor import resource_governor
 from ragtime.indexer.schema_service import SCHEMA_INDEXER_CAPABLE_TYPES, schema_indexer
@@ -416,7 +419,7 @@ from ragtime.indexer.tool_runtime_fields import with_runtime_fields
 from ragtime.indexer.tool_selection import intersect_tool_ids, require_valid_tool_selection_mode, resolve_effective_tool_ids
 from ragtime.indexer.utils import safe_tool_name
 from ragtime.indexer.vector_backends import FAISS_INDEX_BASE_PATH, get_faiss_backend
-from ragtime.indexer.vector_utils import count_faiss_docstore_stats, ensure_pgvector_extension
+from ragtime.indexer.vector_utils import count_faiss_docstore_stats
 from ragtime.indexer.visualization_retry import (
     VisualizationRetryContext,
     retry_visualization_with_repair,
@@ -425,6 +428,11 @@ from ragtime.indexer.workspace_state import build_workspace_chat_state, summary_
 from ragtime.rag import rag
 from ragtime.remote_client.removal import execute_windows_cleanup, is_windows_pairing_tool, validate_cleanup_request
 from ragtime.remote_client.repository import remote_pairing_repository
+from ragtime.search import local as local_embeddings
+from ragtime.search import ownership
+from ragtime.search.contracts import SearchScope
+from ragtime.search.job_intent import JobIntentError
+from ragtime.search.storage import SearchStore
 from ragtime.skills import repository as instruction_skill_repository
 from ragtime.skills.models import CreateInstructionSkill
 from ragtime.solidworks.linking import MAX_LINKED_PDM_TOOLS, links_of
@@ -844,8 +852,14 @@ async def _get_or_build_available_models(
 
 @router.get("", response_model=List[IndexInfo])
 async def list_indexes(_user: User = Depends(require_admin)):
-    """List all available FAISS indexes. Admin only."""
-    return await indexer.list_indexes()
+    """List document indexes and their published search modes. Admin only."""
+    indexes = await indexer.list_indexes()
+    if indexes:
+        store = SearchStore(await get_db())
+        for index in indexes:
+            active = await store.active(SearchScope(index.source_type, index.name))
+            index.search_mode = cast(SearchMode, active.policy.mode) if active else None
+    return indexes
 
 
 @router.get("/resources", response_model=IndexResourceStatus)
@@ -872,6 +886,8 @@ async def analyze_repository(
     """
     try:
         return await indexer.analyze_git_repository(request)
+    except ownership.IndexOwnershipError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
@@ -896,6 +912,7 @@ async def analyze_upload(
     chunk_size: int = Form(default=1000, ge=100, le=4000),
     chunk_overlap: int = Form(default=200, ge=0, le=1000),
     max_file_size_kb: int = Form(default=500, ge=10, le=10000),
+    search_mode: Annotated[SearchMode | None, Form()] = None,
     ocr_mode: str = Form(
         default="disabled",
         description="OCR mode: 'disabled', 'tesseract', 'vision', or legacy 'ollama'",
@@ -939,6 +956,7 @@ async def analyze_upload(
         parsed_exclude_patterns = [p.strip() for p in exclude_patterns.split(",") if p.strip()]
 
         return await indexer.analyze_upload(
+            search_mode=search_mode,
             file=file.file,
             filename=file.filename,
             file_patterns=parsed_file_patterns,
@@ -1183,8 +1201,10 @@ async def upload_and_index(
         default="faiss",
         description="Vector store backend: 'faiss' (in-memory, default) or 'pgvector' (PostgreSQL)",
     ),
+    search_mode: Annotated[SearchMode | None, Form()] = None,
+    adopt_search_settings: Annotated[bool, Form()] = False,
     _user: User = Depends(require_admin),
-    _: None = Depends(require_valid_embedding_provider),
+    _: None = Query(default=None, include_in_schema=False),
 ):
     """
     Upload an archive file and create a vector index from it. Admin only.
@@ -1193,6 +1213,8 @@ async def upload_and_index(
     The archive should contain source code files. Large codebases are supported.
     Processing happens in the background - check /jobs/{id} for status.
     """
+    if adopt_search_settings and search_mode is None:
+        raise HTTPException(status_code=422, detail="Adopting search settings requires search_mode")
     if not file.filename:
         raise HTTPException(status_code=400, detail="Filename is required")
 
@@ -1220,12 +1242,16 @@ async def upload_and_index(
         ocr_provider=OcrProvider(ocr_provider) if ocr_provider else None,
         ocr_vision_model=ocr_vision_model,
         vector_store_type=VectorStoreType(vector_store_type),
+        search_mode=search_mode,
+        adopt_search_settings=adopt_search_settings,
     )
 
     try:
         await _validate_vision_ocr_target(config)
         job = await indexer.create_index_from_upload(file.file, file.filename, config)
         return _job_to_response(job, include_vector_store_type=True)
+    except ownership.IndexOwnershipError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except OcrTargetError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
@@ -1237,7 +1263,7 @@ async def upload_and_index(
 async def index_from_git(
     request: CreateIndexRequest,
     _user: User = Depends(require_admin),
-    _: None = Depends(require_valid_embedding_provider),
+    _: None = Query(default=None, include_in_schema=False),
 ):
     """
     Create a vector index from a git repository. Admin only.
@@ -1250,6 +1276,10 @@ async def index_from_git(
 
     config = request.config or IndexConfig(name=request.name)
     config.name = request.name  # Ensure name is set
+    if request.search_mode is not None:
+        config.search_mode = request.search_mode
+    if config.adopt_search_settings:
+        raise HTTPException(status_code=422, detail="Use the reindex endpoint to adopt search settings")
 
     try:
         await _validate_vision_ocr_target(config)
@@ -1260,6 +1290,8 @@ async def index_from_git(
             git_token=request.git_token,
         )
         return _job_to_response(job, include_vector_store_type=True)
+    except ownership.IndexOwnershipError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except OcrTargetError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
@@ -1270,6 +1302,8 @@ async def index_from_git(
 class ReindexGitRequest(BaseModel):
     """Request to re-index from git (pull latest changes)."""
 
+    search_mode: SearchMode | None = None
+    adopt_search_settings: bool = False
     git_token: Optional[str] = Field(
         default=None,
         description="GitHub/GitLab Personal Access Token for private repos (uses stored token if not provided)",
@@ -1281,7 +1315,7 @@ async def reindex_from_git(
     name: str,
     request: ReindexGitRequest = Body(default=ReindexGitRequest()),
     _user: User = Depends(require_admin),
-    _: None = Depends(require_valid_embedding_provider),
+    _: None = Query(default=None, include_in_schema=False),
 ):
     """
     Re-index an existing git-based index by pulling latest changes. Admin only.
@@ -1291,6 +1325,8 @@ async def reindex_from_git(
     Only works for indexes created from git repos.
     For private repos, uses the stored token unless a new one is provided.
     """
+    if request.adopt_search_settings != (request.search_mode is not None):
+        raise HTTPException(status_code=422, detail="A mode change requires both search_mode and adopt_search_settings")
     # Get existing index metadata
     metadata = await repository.get_index_metadata(name)
     if not metadata:
@@ -1328,9 +1364,13 @@ async def reindex_from_git(
     if ocr_mode_str == "disabled" and config_data.get("enable_ocr", False):
         ocr_mode_str = "tesseract"  # Legacy compatibility
 
+    backend = getattr(metadata, "vectorStoreType", None)
     config = IndexConfig(
         name=name,
         description=metadata.description or "",
+        search_mode=request.search_mode or config_data.get("search_mode"),
+        adopt_search_settings=request.adopt_search_settings,
+        vector_store_type=VectorStoreType(backend if isinstance(backend, str) else config_data.get("vector_store_type", "faiss")),
         file_patterns=config_data.get("file_patterns", ["**/*"]),
         exclude_patterns=config_data.get("exclude_patterns", ["**/test/**", "**/tests/**", "**/__pycache__/**"]),
         chunk_size=config_data.get("chunk_size", 1000),
@@ -1355,6 +1395,8 @@ async def reindex_from_git(
             git_token=git_token,
         )
         return _job_to_response(job)
+    except ownership.IndexOwnershipError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except OcrTargetError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
@@ -1376,7 +1418,7 @@ async def retry_failed_job(
     job_id: str,
     request: RetryJobRequest = Body(default=RetryJobRequest()),
     _user: User = Depends(require_admin),
-    _: None = Depends(require_valid_embedding_provider),
+    _: None = Query(default=None, include_in_schema=False),
 ):
     """
     Retry a failed or stuck indexing job. Admin only.
@@ -1419,6 +1461,8 @@ async def retry_failed_job(
                 git_token=git_token,
             )
             return _job_to_response(new_job)
+        except ownership.IndexOwnershipError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except (OcrTargetError, ValueError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except Exception as e:
@@ -1431,6 +1475,8 @@ async def retry_failed_job(
             await _validate_vision_ocr_target(config)
             new_job = await indexer.retry_upload_job(failed_job)
             return _job_to_response(new_job)
+        except ownership.IndexOwnershipError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         except Exception as e:
@@ -1446,8 +1492,22 @@ async def retry_failed_job(
 @router.delete("/{name}")
 async def delete_index(name: str, _user: User = Depends(require_admin)):
     """Delete an index by name. Admin only."""
+    if await repository.get_active_job_for_index(name):
+        raise HTTPException(status_code=409, detail="Cannot delete an index with a queued or running job.")
     # Delete files and metadata
-    if await indexer.delete_index(name):
+    try:
+        deleted = await indexer.delete_index(name)
+        if not deleted:
+            metadata = await repository.get_index_metadata(name)
+            if metadata is not None and metadata.sourceType == "unknown":
+                deleted = await repository.delete_index_metadata(name)
+                if deleted and name not in (".", "..") and Path(name).name == name:
+                    await indexer._remove_index_directory(indexer.index_base_path / name)
+            if not deleted and await ownership.index_owner(await get_db(), name):
+                raise HTTPException(status_code=409, detail="The name belongs to another index.")
+    except ownership.IndexOwnershipError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if deleted:
         # Remove from memory
         rag.unload_index(name)
 
@@ -1648,12 +1708,11 @@ async def update_index_config(
 
     # Merge with existing config snapshot
     existing_snapshot = getattr(metadata, "configSnapshot", None)
-    existing_config: dict[str, Any] = dict(existing_snapshot) if isinstance(existing_snapshot, dict) else {}
+    existing_config: dict[str, Any] = copy.deepcopy(existing_snapshot) if isinstance(existing_snapshot, dict) else {}
     if str(existing_config.get("ocr_mode") or "").strip().lower() == "ollama":
         existing_config["ocr_mode"] = OcrMode.VISION.value
         if "ocr_provider" not in existing_config:
             existing_config["ocr_provider"] = OcrProvider.OLLAMA.value
-    new_config = {}
     clear_git_token = "git_token" in request.model_fields_set and not (request.git_token or "").strip()
     replacement_token = request.git_token.strip() if request.git_token and request.git_token.strip() else None
 
@@ -1671,59 +1730,47 @@ async def update_index_config(
         and (getattr(metadata, "chunkCount", 0) or 0) == 0
         and await repository.count_jobs(name) == 0
     ):
-        await repository.delete_index_metadata(name)
+        try:
+            await repository.delete_index_metadata(name)
+        except ownership.IndexOwnershipError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {
             "message": f"Cleared analyze-only git metadata for '{name}'",
             "git_branch": getattr(metadata, "gitBranch", None),
-            "config_snapshot": existing_config,
+            "config_snapshot": public_index_config_snapshot(existing_config),
         }
 
-    # Copy existing values
-    for key in [
-        "file_patterns",
-        "exclude_patterns",
-        "chunk_size",
-        "chunk_overlap",
-        "max_file_size_kb",
-        "ocr_mode",
-        "ocr_provider",
-        "ocr_vision_model",
-        "git_clone_timeout_minutes",
-        "git_history_depth",
-        "reindex_interval_hours",
-        "reindex_start_minute",
-        "reindex_timezone",
-    ]:
-        if key in existing_config:
-            new_config[key] = existing_config[key]
-
-    # Apply updates
+    # Apply editable updates while preserving server-owned provenance keys
+    snapshot_updates: dict[str, Any] = {}
     if request.file_patterns is not None:
-        new_config["file_patterns"] = request.file_patterns
+        snapshot_updates["file_patterns"] = request.file_patterns
     if request.exclude_patterns is not None:
-        new_config["exclude_patterns"] = request.exclude_patterns
+        snapshot_updates["exclude_patterns"] = request.exclude_patterns
     if request.chunk_size is not None:
-        new_config["chunk_size"] = request.chunk_size
+        snapshot_updates["chunk_size"] = request.chunk_size
     if request.chunk_overlap is not None:
-        new_config["chunk_overlap"] = request.chunk_overlap
+        snapshot_updates["chunk_overlap"] = request.chunk_overlap
     if request.max_file_size_kb is not None:
-        new_config["max_file_size_kb"] = request.max_file_size_kb
+        snapshot_updates["max_file_size_kb"] = request.max_file_size_kb
     if request.ocr_mode is not None:
-        new_config["ocr_mode"] = request.ocr_mode
+        snapshot_updates["ocr_mode"] = request.ocr_mode
     if "ocr_provider" in request.model_fields_set:
-        new_config["ocr_provider"] = normalize_provider_name(request.ocr_provider) if request.ocr_provider else None
+        snapshot_updates["ocr_provider"] = normalize_provider_name(request.ocr_provider) if request.ocr_provider else None
     if "ocr_vision_model" in request.model_fields_set:
-        new_config["ocr_vision_model"] = request.ocr_vision_model or None
+        snapshot_updates["ocr_vision_model"] = request.ocr_vision_model or None
     if request.git_clone_timeout_minutes is not None:
-        new_config["git_clone_timeout_minutes"] = request.git_clone_timeout_minutes
+        snapshot_updates["git_clone_timeout_minutes"] = request.git_clone_timeout_minutes
     if request.git_history_depth is not None:
-        new_config["git_history_depth"] = request.git_history_depth
+        snapshot_updates["git_history_depth"] = request.git_history_depth
     if request.reindex_interval_hours is not None:
-        new_config["reindex_interval_hours"] = request.reindex_interval_hours
+        snapshot_updates["reindex_interval_hours"] = request.reindex_interval_hours
     if "reindex_start_minute" in request.model_fields_set:
-        new_config["reindex_start_minute"] = request.reindex_start_minute
+        snapshot_updates["reindex_start_minute"] = request.reindex_start_minute
     if "reindex_timezone" in request.model_fields_set:
-        new_config["reindex_timezone"] = request.reindex_timezone
+        snapshot_updates["reindex_timezone"] = request.reindex_timezone
+
+    new_config = copy.deepcopy(existing_config)
+    new_config.update(snapshot_updates)
 
     if str(new_config.get("ocr_mode") or "").strip().lower() == OcrMode.VISION.value:
         try:
@@ -1731,20 +1778,24 @@ async def update_index_config(
         except OcrTargetError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    success = await repository.update_index_config(
-        name=name,
-        git_branch=request.git_branch,
-        config_snapshot=new_config if new_config else None,
-        git_token=replacement_token,
-        clear_git_token=clear_git_token,
-    )
+    snapshot_changed = bool(snapshot_updates) or new_config != (existing_snapshot if isinstance(existing_snapshot, dict) else {})
+    try:
+        success = await repository.update_index_config(
+            name=name,
+            git_branch=request.git_branch,
+            config_snapshot=new_config if snapshot_changed else None,
+            git_token=replacement_token,
+            clear_git_token=clear_git_token,
+        )
+    except ownership.IndexOwnershipError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not success:
         raise HTTPException(status_code=500, detail="Failed to update config")
 
     return {
         "message": f"Config updated for '{name}'",
         "git_branch": request.git_branch or getattr(metadata, "gitBranch", None),
-        "config_snapshot": new_config,
+        "config_snapshot": public_index_config_snapshot(new_config),
     }
 
 
@@ -1828,32 +1879,11 @@ async def rename_index(
             detail=f"An index named '{new_name}' already exists",
         )
 
-    # Rename the FAISS directory on disk first
-    old_path = indexer.index_base_path / name
-    new_path = indexer.index_base_path / new_name
-
-    if old_path.exists():
-        try:
-            await asyncio.to_thread(shutil.move, str(old_path), str(new_path))
-            logger.info(f"Renamed index directory: {old_path} -> {new_path}")
-        except Exception as e:
-            logger.exception(f"Failed to rename index directory: {e}")
-            raise HTTPException(
-                status_code=500,
-                detail=f"Failed to rename index directory: {e}",
-            ) from e
-    else:
-        logger.warning(f"Index directory not found: {old_path}")
-
-    # Now rename in database (pass the original user input as display_name)
-    success = await repository.rename_index(name, new_name, display_name=raw_name)
+    try:
+        success = await repository.rename_index(name, new_name, display_name=raw_name, index_root=indexer.index_base_path, owner_id=metadata.id)
+    except ownership.IndexOwnershipError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not success:
-        # Try to rollback the directory rename
-        if new_path.exists():
-            try:
-                await asyncio.to_thread(shutil.move, str(new_path), str(old_path))
-            except Exception:
-                logger.error("Failed to rollback directory rename")
         raise HTTPException(status_code=500, detail="Failed to rename index in database")
 
     # Invalidate caches so MCP and RAG pick up the new name
@@ -2265,35 +2295,10 @@ async def import_faiss_index(
             raise HTTPException(status_code=400, detail="Unsafe or malformed FAISS artifact") from exc
         size_bytes = await asyncio.to_thread(get_directory_size_bytes, staging_path)
 
-        # Only a validated staged artifact may replace a current index.
-        if existing_meta is not None or target_path.exists():
-            try:
-                rag.unload_index(safe_name)
-            except Exception as unload_err:
-                logger.warning(f"Failed to unload existing index '{safe_name}' before import: {unload_err}")
-        backup_path = indexer.index_base_path / f".{safe_name}.import-backup-{uuid.uuid4().hex}"
-
-        def _publish_staged_index() -> None:
-            if target_path.exists():
-                os.replace(target_path, backup_path)
-            try:
-                os.replace(staging_path, target_path)
-            except BaseException:
-                if backup_path.exists() and not target_path.exists():
-                    os.replace(backup_path, target_path)
-                raise
-            if backup_path.exists():
-                shutil.rmtree(backup_path)
-
-        await asyncio.to_thread(_publish_staged_index)
-
         # Pull restored values from metadata.json (overridable by form fields)
         description_value = description if description is not None else metadata_payload.get("description", "") or ""
         display_name_value = metadata_payload.get("display_name")
-        source_type = metadata_payload.get("source_type") or "upload"
-        # Imports cannot re-create a git clone, so force non-git source_type
-        if source_type == "git" and not metadata_payload.get("source"):
-            source_type = "upload"
+        source_type = "git" if metadata_payload.get("source_type") == "git" and metadata_payload.get("source") else "upload"
         source_value = metadata_payload.get("source")
         git_branch_value = metadata_payload.get("git_branch") if source_type == "git" else None
         config_snapshot = metadata_payload.get("config_snapshot")
@@ -2311,19 +2316,59 @@ async def import_faiss_index(
                 "ocr_vision_model": metadata_payload.get("ocr_vision_model"),
             }
 
-        await repository.upsert_index_metadata(
-            name=safe_name,
-            path=str(target_path),
-            document_count=doc_count,
-            chunk_count=chunk_count,
-            size_bytes=size_bytes,
-            source_type=source_type,
-            source=source_value,
-            config_snapshot=config_snapshot,
-            description=description_value,
-            git_branch=git_branch_value,
-            display_name=display_name_value,
-        )
+        backup_path = indexer.index_base_path / f".{safe_name}.import-backup-{uuid.uuid4().hex}"
+        published = False
+        try:
+            async with (await get_db()).tx() as tx:
+                await ownership.lock_index_names(tx, safe_name, getattr(existing_meta, "displayName", None) or safe_name, display_name_value or safe_name)
+                current = await tx.indexmetadata.find_unique(where={"name": safe_name})
+                if (current.id if current else None) != (existing_meta.id if existing_meta else None):
+                    raise ownership.IndexOwnershipError("The destination changed during import.")
+                if target_path.is_symlink() or get_faiss_backend()._artifact_root(safe_name).exists():
+                    raise ownership.IndexOwnershipError("The destination belongs to another storage owner.")
+                if current:
+                    await ownership.check_index_owner(tx, safe_name, current.sourceType, owner_id=current.id, require_idle=True)
+                    if (
+                        not overwrite
+                        or current.sourceType not in ("git", "upload")
+                        or current.vectorStoreType != "faiss"
+                        or await SearchStore(tx).active(SearchScope(current.sourceType, safe_name))
+                        or await tx.filesystemembedding.find_first(where={"indexName": safe_name})
+                    ):
+                        raise ownership.IndexOwnershipError("Only legacy FAISS documents can be replaced by import.")
+                    await ownership.retire_index_grants(tx, safe_name)
+                    await tx.indexmetadata.delete(where={"name": safe_name})
+                elif target_path.exists():
+                    raise ownership.IndexOwnershipError("Cannot verify ownership of the existing files.")
+                await ownership.reserve_index_name(tx, safe_name)
+                if display_name_value and safe_tool_name(display_name_value) != safe_name:
+                    await ownership.reserve_index_name(tx, safe_tool_name(display_name_value))
+                await repository.upsert_index_metadata(
+                    name=safe_name,
+                    path=str(target_path),
+                    document_count=doc_count,
+                    chunk_count=chunk_count,
+                    size_bytes=size_bytes,
+                    source_type=source_type,
+                    source=source_value,
+                    config_snapshot=config_snapshot,
+                    description=description_value,
+                    git_branch=git_branch_value,
+                    display_name=display_name_value,
+                    tx=tx,
+                )
+                if target_path.exists():
+                    os.replace(target_path, backup_path)
+                os.replace(staging_path, target_path)
+                published = True
+        except BaseException:
+            if published:
+                os.replace(target_path, staging_path)
+            if backup_path.exists():
+                os.replace(backup_path, target_path)
+            raise
+        if existing_meta is not None:
+            rag.unload_index(safe_name)
 
         # Hot-load into the running RAG components so it is searchable immediately.
         # Disk persistence succeeded above even if the in-memory load cannot.
@@ -2364,6 +2409,8 @@ async def import_faiss_index(
             loaded=loaded,
             load_error=load_error,
         )
+    except ownership.IndexOwnershipError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     finally:
         # Best-effort cleanup of the upload tmp dir
         try:
@@ -2443,11 +2490,7 @@ class UpdateSettingsResponse(BaseModel):
 
 @router.put("/settings", response_model=UpdateSettingsResponse, tags=["Settings"])
 async def update_settings(request: UpdateSettingsRequest, _user: User = Depends(require_admin)):
-    """Update application settings. Admin only.
-
-    Returns a warning if the embedding provider or model was changed and
-    existing filesystem indexes will need a full re-index.
-    """
+    """Update application settings. Search defaults apply only to new indexes."""
     updates = request.model_dump(exclude_unset=True)
 
     if updates.get("default_ocr_provider"):
@@ -2521,27 +2564,16 @@ async def update_settings(request: UpdateSettingsRequest, _user: User = Depends(
             detail=("GitHub authentication must use exactly one mode: PAT or OAuth. Clear one credential set before saving."),
         )
 
-    # Check if embedding config is changing
-    old_config_hash = current_settings.get_embedding_config_hash()
-
     result = await repository.update_settings(updates)
 
-    # Check if embedding config changed
-    new_config_hash = result.get_embedding_config_hash()
     embedding_warning = None
+    if (
+        result.search_mode == "hybrid"
+        and result.has_embedding_config_changed()
+        and current_settings.get_embedding_config_hash() != result.get_embedding_config_hash()
+    ):
+        embedding_warning = "Existing indexes keep their search settings. Rebuild an index explicitly to adopt the new defaults."
 
-    if old_config_hash != new_config_hash and result.embedding_config_hash is not None:
-        # Config changed and there are existing embeddings
-        if result.embedding_config_hash != new_config_hash:
-            embedding_warning = (
-                f"Embedding configuration changed from '{result.embedding_config_hash}' "
-                f"to '{new_config_hash}'. Existing filesystem indexes are incompatible "
-                "with the new configuration. You must perform a full re-index of all "
-                "filesystem indexes for search to work correctly."
-            )
-            logger.warning(embedding_warning)
-
-    # Invalidate cache and reinitialize RAG agent to pick up LLM/embedding changes
     invalidate_settings_cache()
     resource_setting_fields = {
         "indexing_memory_budget_mb",
@@ -2549,10 +2581,18 @@ async def update_settings(request: UpdateSettingsRequest, _user: User = Depends(
         "chunking_max_batch_size",
         "sequential_index_loading",
     }
+    search_defaults = {"search_mode", "embedding_provider", "embedding_model", "embedding_dimensions"}
+    indexing_fields = resource_setting_fields | search_defaults | ocr_setting_fields | {"ocr_concurrency_limit", "openrouter_api_key"}
     if set(updates).issubset(resource_setting_fields):
         # Policy changes wake future admissions without replacing active pools
         # or reloading current indexes.
         _apply_runtime_setting_hooks(result.model_dump())
+    elif search_defaults.intersection(updates) and all(
+        key in indexing_fields or key.startswith(("ollama_", "llama_cpp_", "lmstudio_", "omlx_", "openai_compatible_")) for key in updates
+    ):
+        # Refresh cached policy without warming providers or reloading existing indexes.
+        _apply_runtime_setting_hooks(result.model_dump())
+        await rag.refresh_tools()
     else:
         await rag.initialize()
 
@@ -2585,36 +2625,37 @@ async def recheck_mount_health(_user: User = Depends(require_admin)) -> MountHea
 
 @router.get("/settings/embedding-status", response_model=EmbeddingStatus, tags=["Settings"])
 async def get_embedding_status(_user: User = Depends(require_admin)):
-    """
-    Get embedding configuration status.
+    """Read local runtime state without starting an embedding provider."""
+    return await _embedding_status(await repository.get_settings())
 
-    Returns information about the current embedding provider/model and whether
-    it's compatible with existing filesystem indexes.
-    """
-    settings = await repository.get_settings()
 
-    current_hash = settings.get_embedding_config_hash()
-    has_mismatch = settings.has_embedding_config_changed()
-    requires_reindex = has_mismatch and settings.embedding_config_hash is not None
+@router.post("/settings/embedding-status/retry", response_model=EmbeddingStatus, tags=["Settings"])
+async def retry_embedding_status(_user: User = Depends(require_admin)):
+    """Warm up the built-in model only when enabled in saved settings."""
+    return await _embedding_status(await repository.get_settings(), retry=True)
 
-    if requires_reindex:
-        message = (
-            f"Embedding configuration mismatch: indexes use '{settings.embedding_config_hash}' but current config is '{current_hash}'. Full re-index required."
-        )
-    elif settings.embedding_config_hash is None:
-        message = "No filesystem indexes exist yet. First index will set the embedding configuration."
-    else:
-        message = f"Embedding configuration matches existing indexes ({current_hash})."
 
+async def _embedding_status(settings: AppSettings, *, retry: bool = False) -> EmbeddingStatus:
+    runtime: dict[str, Any] = {"state": "disabled"}
+    builtin = settings.embedding_provider == local_embeddings.BUILTIN_PROVIDER
+    if settings.search_mode == "hybrid" and builtin:
+        try:
+            runtime = await local_embeddings.retry_builtin_embeddings() if retry else local_embeddings.builtin_embedding_status()
+        except Exception:
+            runtime = {"state": "unavailable", "message": "The built-in embedding model is unavailable."}
+
+    has_mismatch = settings.search_mode == "hybrid" and settings.has_embedding_config_changed()
     return EmbeddingStatus(
         current_provider=settings.embedding_provider,
-        current_model=settings.embedding_model,
-        current_config_hash=current_hash,
+        current_model=local_embeddings.BUILTIN_MODEL if builtin else settings.embedding_model,
+        current_config_hash=settings.get_embedding_config_hash(),
         stored_config_hash=settings.embedding_config_hash,
         stored_dimension=settings.embedding_dimension,
         has_mismatch=has_mismatch,
-        requires_reindex=requires_reindex,
-        message=message,
+        requires_reindex=has_mismatch,
+        state=runtime["state"],
+        device=runtime.get("device"),
+        message=runtime.get("message"),
     )
 
 
@@ -2681,11 +2722,67 @@ async def normalize_http_api_openapi(
     return HttpApiOpenApiNormalizeResponse(openapi_catalog=catalog, **metadata)
 
 
+def _search_source(tool_type: ToolType) -> str | None:
+    if tool_type.value in SCHEMA_INDEXER_CAPABLE_TYPES:
+        return "schema"
+    if tool_type == ToolType.FILESYSTEM_INDEXER:
+        return "filesystem"
+    if tool_type == ToolType.SOLIDWORKS_PDM:
+        return "pdm"
+    return None
+
+
+async def _with_published_search_mode(tool: ToolConfig) -> ToolConfig:
+    source = _search_source(tool.tool_type)
+    if not source or not tool.id:
+        return tool
+    active = await SearchStore(await get_db()).active(SearchScope(source, tool.id))
+    if not active:
+        return tool
+    return tool.model_copy(update={"connection_config": {**tool.connection_config, "search_mode": active.policy.mode}})
+
+
+def _sanitize_new_search_settings(config: dict[str, Any]) -> None:
+    config.pop("adopt_search_settings", None)
+    if config.get("search_mode") not in (None, "hybrid", "text"):
+        raise HTTPException(status_code=422, detail="Invalid search_mode")
+
+
+async def _preserve_tool_search_settings(tool: ToolConfig, updates: dict[str, Any]) -> None:
+    source = _search_source(tool.tool_type)
+    if not source:
+        return
+    incoming = updates["connection_config"]
+    _sanitize_new_search_settings(incoming)
+    saved = tool.connection_config
+    first_schema = (
+        source == "schema"
+        and incoming.get("schema_index_enabled")
+        and not saved.get("schema_index_enabled")
+        and not saved.get("last_schema_indexed_at")
+        and not saved.get("schema_hash")
+    )
+    activating_draft = (
+        source == "filesystem" and updates.get("enabled") is True and not tool.enabled and not saved.get("last_indexed_at") and saved.get("index_name")
+    )
+    if (first_schema or activating_draft) and tool.id and incoming.get("search_mode"):
+        db = await get_db()
+        active = await SearchStore(db).active(SearchScope(source, tool.id))
+        if active:
+            incoming["search_mode"] = active.policy.mode
+            return
+        if first_schema or not await db.filesystemfilemetadata.find_first(where={"indexName": saved["index_name"]}):
+            return
+    incoming.pop("search_mode", None)
+    if "search_mode" in saved:
+        incoming["search_mode"] = saved["search_mode"]
+
+
 @router.get("/tools", response_model=List[ToolConfig], tags=["Tools"])
 async def list_tool_configs(enabled_only: bool = False, _user: User = Depends(require_admin)):
     """List all tool configurations. Admin only."""
     tools = await repository.list_tool_configs()
-    return [with_runtime_fields(_with_pdm_link(tool, tools)) for tool in tools if not enabled_only or tool.enabled]
+    return [with_runtime_fields(_with_pdm_link(await _with_published_search_mode(tool), tools)) for tool in tools if not enabled_only or tool.enabled]
 
 
 # =========================================================================
@@ -2903,10 +3000,66 @@ async def http_api_oauth_callback(
     return HTMLResponse(content=body, headers=headers)
 
 
+def _is_filesystem_draft(tool: ToolConfig) -> bool:
+    return tool.tool_type == ToolType.FILESYSTEM_INDEXER and tool.connection_config.get(FILESYSTEM_ANALYSIS_DRAFT) is True
+
+
+def _require_saved_filesystem_tool(tool: ToolConfig) -> None:
+    if _is_filesystem_draft(tool):
+        raise HTTPException(status_code=409, detail="Save the filesystem tool before managing its index.")
+
+
+async def _check_filesystem_draft_names(names: set[str], tool_id: str | None) -> None:
+    if not all(names):
+        raise HTTPException(status_code=422, detail="A filesystem index name must contain letters or numbers.")
+    db = await get_db()
+    # list_tool_configs also performs FAISS health updates; analysis must be read-only.
+    rows = await db.query_raw("SELECT id, name, connection_config->>'index_name' AS index_name FROM tool_configs WHERE tool_type = 'filesystem_indexer'")
+    claimed = {safe_tool_name(row[key]) for row in rows if row["id"] != tool_id for key in ("name", "index_name")}
+    backend = get_faiss_backend()
+    for name in names:
+        if (
+            name in claimed
+            or backend._get_index_path(name).exists()
+            or backend._artifact_root(name).exists()
+            or await repository.get_index_metadata(name)
+            or await repository.get_active_job_for_index(name)
+            or await db.filesystemfilemetadata.find_first(where={"indexName": name})
+            or await db.filesystemembedding.find_first(where={"indexName": name})
+        ):
+            raise HTTPException(status_code=409, detail=f"An index named '{name}' already exists")
+
+
+async def _update_filesystem_draft(tool: ToolConfig, updates: dict[str, Any]) -> ToolConfig:
+    if not tool.id:
+        raise HTTPException(status_code=404, detail="Tool configuration not found")
+    name = safe_tool_name(updates.get("name") or tool.name)
+    incoming = updates.get("connection_config") or {}
+    _sanitize_new_search_settings(incoming)
+    previous = tool.connection_config.get("index_name")
+    index_name = safe_tool_name(incoming.get("index_name") or (name if updates.get("name") else previous) or name)
+    activating = updates.get("enabled") is True
+    incoming.update({"index_name": index_name, FILESYSTEM_ANALYSIS_DRAFT: not activating})
+    updates["connection_config"] = incoming
+    with _reserve_faiss_folders(previous, name, index_name):
+        await _check_filesystem_draft_names({name, index_name}, tool.id)
+        # A draft has no index to move. Never rename rows or artifacts by its old name.
+        saved = await repository.save_filesystem_tool(tool, updates)
+    if saved is None:
+        raise HTTPException(status_code=404, detail="Tool configuration not found")
+    invalidate_settings_cache()
+    if activating:
+        notify_tools_changed()
+        await rag.refresh_tools()
+    return saved
+
+
 @router.post("/tools", response_model=ToolConfig, tags=["Tools"])
 async def create_tool_config(request: CreateToolConfigRequest, _user: User = Depends(require_admin)):
     """Create a new tool configuration. Admin only."""
     connection_config = _sanitize_tool_connection_int_fields(request.connection_config)
+    if _search_source(request.tool_type):
+        _sanitize_new_search_settings(connection_config)
     oauth_session_id: Optional[str] = None
     if request.tool_type == ToolType.HTTP_API:
         connection_config, oauth_session_id = await _merge_http_api_oauth_session(
@@ -2924,13 +3077,16 @@ async def create_tool_config(request: CreateToolConfigRequest, _user: User = Dep
 
     # For filesystem indexers, ensure index_name is sanitized for safe filesystem/DB usage
     if request.tool_type == ToolType.FILESYSTEM_INDEXER:
+        connection_config.pop(FILESYSTEM_ANALYSIS_DRAFT, None)
+        if not request.enabled and request.skip_indexing:
+            connection_config[FILESYSTEM_ANALYSIS_DRAFT] = True
         # Sanitize the index_name to prevent issues with spaces/special chars
         raw_index_name = connection_config.get("index_name", request.name)
         sanitized_index_name = safe_tool_name(raw_index_name or request.name)
         connection_config["index_name"] = sanitized_index_name
 
         vector_store = connection_config.get("vector_store_type", "pgvector")
-        if vector_store == "faiss":
+        if vector_store == "faiss" and not connection_config.get(FILESYSTEM_ANALYSIS_DRAFT):
             # Check if a document index with this name already exists
             from ragtime.indexer.vector_backends import FAISS_INDEX_BASE_PATH
 
@@ -2952,9 +3108,15 @@ async def create_tool_config(request: CreateToolConfigRequest, _user: User = Dep
         allow_write=request.allow_write,
         group_id=request.group_id,
     )
-    result = await repository.create_tool_config(config)
+    with _reserve_faiss_folders(connection_config.get("index_name") if config.tool_type == ToolType.FILESYSTEM_INDEXER else None):
+        if _is_filesystem_draft(config):
+            await _check_filesystem_draft_names({safe_tool_name(config.name), connection_config["index_name"]}, None)
+        result = await repository.create_tool_config(config)
     if result.id:
         await ensure_tool_access_policy(result.id)
+    if _is_filesystem_draft(config):
+        invalidate_settings_cache()
+        return result
 
     if oauth_session_id:
         await http_api_oauth_manager.consume(str(_user.id), oauth_session_id)
@@ -3111,7 +3273,7 @@ async def get_tool_config(tool_id: str, _user: User = Depends(require_admin)):
         raise HTTPException(status_code=404, detail="Tool configuration not found")
     if config.tool_type == ToolType.SOLIDWORKS:
         config = _with_pdm_link(config, await repository.list_tool_configs())
-    return with_runtime_fields(config)
+    return with_runtime_fields(await _with_published_search_mode(config))
 
 
 @contextlib.contextmanager
@@ -3119,7 +3281,7 @@ def _reserve_faiss_folders(*names: str | None) -> Iterator[None]:
     try:
         with reserve_folder_names(*names):
             yield
-    except FolderBusyError as exc:
+    except (FolderBusyError, ownership.IndexOwnershipError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -3144,6 +3306,30 @@ async def update_tool_config(tool_id: str, request: UpdateToolConfigRequest, _us
     original_config = await repository.get_tool_config(tool_id)
     if original_config is None:
         raise HTTPException(status_code=404, detail="Tool configuration not found")
+
+    if _is_filesystem_draft(original_config):
+        return await _update_filesystem_draft(original_config, updates)
+    if isinstance(updates.get("connection_config"), dict):
+        if original_config.tool_type == ToolType.FILESYSTEM_INDEXER:
+            updates["connection_config"].pop(FILESYSTEM_ANALYSIS_DRAFT, None)
+        await _preserve_tool_search_settings(original_config, updates)
+        if (
+            original_config.tool_type == ToolType.FILESYSTEM_INDEXER
+            and original_config.connection_config.get(FILESYSTEM_ANALYSIS_DRAFT) is False
+            and original_config.enabled
+            and updates.get("enabled") is True
+        ):
+            # A lost Save response can leave the wizard replaying activation.
+            # Never let an old request reassign a tool that now owns an index.
+            incoming = updates["connection_config"]
+            if "index_name" in incoming:
+                incoming["index_name"] = safe_tool_name(incoming["index_name"])
+                if incoming["index_name"] != original_config.connection_config.get("index_name"):
+                    raise HTTPException(status_code=409, detail="The filesystem index name has changed. Reopen the tool before saving.")
+            if all(original_config.connection_config.get(key) == value for key, value in incoming.items()) and all(
+                getattr(original_config, key) == value for key, value in updates.items() if key != "connection_config"
+            ):
+                return original_config
 
     if original_config.tool_type == ToolType.HTTP_API and isinstance(updates.get("connection_config"), dict):
         updates["connection_config"] = _merge_http_api_connection_config(
@@ -3226,53 +3412,34 @@ async def update_tool_config(tool_id: str, request: UpdateToolConfigRequest, _us
         if not links_changed:
             updates["connection_config"].pop("pdm_links", None)
 
-    # Check if name is being changed - if so, use rename_tool_config for consistency
-    if "name" in updates and updates["name"] is not None:
+    config: Optional[ToolConfig]
+    if original_config.tool_type == ToolType.FILESYSTEM_INDEXER and ("name" in updates or "index_name" in (updates.get("connection_config") or {})):
+        old_index_name = original_config.connection_config.get("index_name")
+        new_index_name = safe_tool_name((updates.get("connection_config") or {}).get("index_name") or updates.get("name") or old_index_name)
+        with _reserve_faiss_folders(old_index_name, new_index_name):
+            if new_index_name != old_index_name:
+                backend = get_faiss_backend()
+                if backend._get_index_path(new_index_name).exists() or backend._artifact_root(new_index_name).exists():
+                    raise HTTPException(status_code=409, detail="An index already owns the destination files.")
+            config = await repository.save_filesystem_tool(original_config, updates)
+            if old_index_name and old_index_name != new_index_name:
+                rag.rename_index(old_index_name, new_index_name)
+    elif "name" in updates and updates["name"] is not None:
         new_name = updates.pop("name")
         if new_name != original_config.name:
-            # For filesystem_indexer with FAISS, get the old index name before rename
-            old_index_name = None
-            new_index_name = None
-            connection_config = original_config.connection_config or {}
-            if original_config.tool_type == ToolType.FILESYSTEM_INDEXER and connection_config.get("vector_store_type") == VectorStoreType.FAISS:
-                old_index_name = connection_config.get("index_name")
-                new_index_name = safe_tool_name(new_name)
-
-            with _reserve_faiss_folders(old_index_name, new_index_name):
-                # Check for name conflicts with existing indexes
-                if new_index_name is not None and new_index_name != old_index_name:
-                    faiss_backend = get_faiss_backend()
-                    if faiss_backend._get_index_path(new_index_name).exists() or faiss_backend._artifact_root(new_index_name).exists():
-                        raise HTTPException(
-                            status_code=409,
-                            detail=f"An index named '{new_index_name}' already exists",
-                        )
-
-                # Use rename_tool_config for comprehensive name updates
+            try:
                 config, update_counts = await repository.rename_tool_config(tool_id, new_name)
+            except ownership.IndexOwnershipError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if config is None:
+                raise HTTPException(status_code=500, detail="Failed to rename tool configuration")
+            total_updates = sum(update_counts.values())
+            if total_updates > 0:
+                logger.info(f"Tool rename updated {total_updates} embedding records: {update_counts}")
+            if updates:
+                config = await repository.update_tool_config(tool_id, updates)
                 if config is None:
-                    raise HTTPException(status_code=500, detail="Failed to rename tool configuration")
-
-                if old_index_name and new_index_name and old_index_name != new_index_name:
-                    success = await get_faiss_backend().rename_index(old_index_name, new_index_name)
-                    if success:
-                        # Also update RAG's index tracking
-                        rag.rename_index(old_index_name, new_index_name)
-                    else:
-                        logger.warning(f"FAISS index rename failed: {old_index_name} -> {new_index_name}")
-                    if isinstance(updates.get("connection_config"), dict):
-                        updates["connection_config"]["index_name"] = new_index_name
-
-                # Log any embedding updates
-                total_updates = sum(update_counts.values())
-                if total_updates > 0:
-                    logger.info(f"Tool rename updated {total_updates} embedding records: {update_counts}")
-
-                # Apply any remaining updates
-                if updates:
-                    config = await repository.update_tool_config(tool_id, updates)
-                    if config is None:
-                        raise HTTPException(status_code=404, detail="Tool configuration not found")
+                    raise HTTPException(status_code=404, detail="Tool configuration not found")
         else:
             # Name unchanged, just apply other updates
             config = await repository.update_tool_config(tool_id, updates)
@@ -3298,24 +3465,14 @@ async def update_tool_config(tool_id: str, request: UpdateToolConfigRequest, _us
         prev_enabled = bool((original_config.connection_config or {}).get("schema_index_enabled", False))
         new_enabled = bool((config.connection_config or {}).get("schema_index_enabled", False))
         if config.tool_type.value in SCHEMA_INDEXER_CAPABLE_TYPES and new_enabled and not prev_enabled:
-            # Ensure pgvector is available; log instead of failing the update
-            if await ensure_pgvector_extension(logger_override=logger):
-                await schema_indexer.trigger_index(
-                    tool_config_id=tool_id,
-                    tool_type=config.tool_type.value,
-                    connection_config=config.connection_config or {},
-                    full_reindex=True,
-                    tool_name=safe_tool_name(config.name) or None,
-                )
-                logger.info(
-                    "Auto-triggered schema indexing after enabling on tool %s",
-                    tool_id,
-                )
-            else:
-                logger.warning(
-                    "pgvector extension unavailable; skipping auto schema index for tool %s",
-                    tool_id,
-                )
+            await schema_indexer.trigger_index(
+                tool_config_id=tool_id,
+                tool_type=config.tool_type.value,
+                connection_config=config.connection_config or {},
+                full_reindex=True,
+                tool_name=safe_tool_name(config.name) or None,
+            )
+            logger.info("Auto-triggered schema indexing after enabling on tool %s", tool_id)
     except Exception:
         logger.exception("Failed to auto-trigger schema indexing after update")
 
@@ -3373,39 +3530,63 @@ async def delete_tool_config(
     if tool.tool_type == "odoo_shell" and tool.connection_config:
         docker_network = tool.connection_config.get("docker_network")
 
-    # Cleanup embeddings BEFORE deleting tool config (while we still have the config)
-    if tool.tool_type in SCHEMA_INDEXER_CAPABLE_TYPES:
-        try:
-            success, msg = await schema_indexer.delete_index(tool_id, tool_name)
-            if success:
-                logger.info(f"Cleaned up schema embeddings for tool {tool_id}: {msg}")
-        except Exception as e:
-            logger.warning(f"Failed to cleanup schema embeddings for tool {tool_id}: {e}")
-
-    elif tool.tool_type == "solidworks_pdm":
-        try:
-            success, msg = await pdm_indexer.delete_index(tool_id)
-            if success:
-                logger.info(f"Cleaned up PDM embeddings for tool {tool_id}: {msg}")
-        except Exception as e:
-            logger.warning(f"Failed to cleanup PDM embeddings for tool {tool_id}: {e}")
-
-    index_name = connection_config.get("index_name") if tool.tool_type == ToolType.FILESYSTEM_INDEXER else None
+    indexed_source = schema_or_pdm_index_source(tool.tool_type)
+    index_name = connection_config.get("index_name") if tool.tool_type == ToolType.FILESYSTEM_INDEXER and not _is_filesystem_draft(tool) else None
     vector_store_type_str = connection_config.get("vector_store_type")
     # An unspecified backend makes delete_index clean up both stores.
     with _reserve_faiss_folders(index_name if not vector_store_type_str or vector_store_type_str == VectorStoreType.FAISS else None):
-        if index_name:
-            try:
-                vector_store_type = VectorStoreType(vector_store_type_str) if vector_store_type_str else None
-                deleted = await filesystem_indexer.delete_index(index_name, vector_store_type=vector_store_type)
-                logger.info(f"Cleaned up {deleted} filesystem embeddings for tool {tool_id}")
-            except FolderBusyError:
-                raise
-            except Exception as e:
-                logger.warning(f"Failed to cleanup filesystem embeddings for tool {tool_id}: {e}")
-
-        # Delete the tool (cascade deletes jobs)
-        success = await repository.delete_tool_config(tool_id)
+        if tool.tool_type == ToolType.FILESYSTEM_INDEXER:
+            vector_store_type = VectorStoreType(vector_store_type_str) if index_name and vector_store_type_str else None
+            async with repository.filesystem_write(tool) as tx:
+                if index_name:
+                    await filesystem_indexer.delete_index(
+                        index_name,
+                        vector_store_type=vector_store_type,
+                        tool_config_id=tool_id,
+                        tx=tx,
+                        delete_files=False,
+                    )
+                await ownership.retire_index_grants(tx, connection_config["index_name"], safe_tool_name(tool.name))
+                if not await repository.delete_tool_config(tool_id, tx=tx):
+                    raise HTTPException(status_code=409, detail="The filesystem tool changed during deletion.")
+            if index_name:
+                try:
+                    await filesystem_indexer.delete_index_files(index_name, vector_store_type=vector_store_type)
+                except OSError as exc:
+                    logger.warning("Failed to delete FAISS files for tool %s (%s): %s", tool_id, index_name, exc)
+            success = True
+        elif indexed_source is not None:
+            prefix, source = indexed_source
+            slug_index_name = f"{prefix}_{tool_name}" if tool_name else None
+            id_index_name = f"{prefix}_{tool_id}"
+            index_names = sorted({n for n in (slug_index_name, id_index_name) if n})
+            check_name = slug_index_name or id_index_name
+            async with (await get_db()).tx(timeout=timedelta(seconds=60)) as tx:
+                await ownership.lock_index_names(tx, *index_names)
+                current = await tx.toolconfig.find_unique(where={"id": tool_id})
+                if current is None:
+                    success = False
+                else:
+                    if safe_tool_name(current.name) != tool_name:
+                        raise ownership.IndexOwnershipError("The tool changed during deletion.")
+                    await ownership.check_index_owner(tx, check_name, source, owner_id=tool_id, require_idle=True)
+                    await ownership.retire_index_grants(tx, *index_names)
+                    await SearchStore(tx).delete(SearchScope(source, tool_id))
+                    if source == "schema":
+                        for idx_name in index_names:
+                            await tx.execute_raw("DELETE FROM schema_embeddings WHERE index_name = $1", idx_name)
+                        await tx.schemaindexjob.delete_many(where={"toolConfigId": tool_id})
+                    else:
+                        for idx_name in index_names:
+                            await tx.execute_raw("DELETE FROM pdm_embeddings WHERE index_name = $1", idx_name)
+                            await tx.execute_raw("DELETE FROM pdm_document_metadata WHERE index_name = $1", idx_name)
+                            await tx.execute_raw("DELETE FROM pdm_document_state WHERE index_name = $1", idx_name)
+                        await tx.pdmindexjob.delete_many(where={"toolConfigId": tool_id})
+                    if not await repository.delete_tool_config(tool_id, tx=tx):
+                        raise HTTPException(status_code=409, detail="The tool changed during deletion.")
+                    success = True
+        else:
+            success = await repository.delete_tool_config(tool_id)
         if not success:
             if cleanup is not None:
                 raise HTTPException(status_code=404, detail={"message": "Tool configuration not found", "cleanup": cleanup.as_dict()})
@@ -3450,6 +3631,10 @@ async def delete_tool_config(
 @router.post("/tools/{tool_id}/toggle", tags=["Tools"])
 async def toggle_tool_config(tool_id: str, enabled: bool, _user: User = Depends(require_admin)):
     """Toggle a tool's enabled status. Admin only."""
+    if enabled:
+        tool = await repository.get_tool_config(tool_id)
+        if tool:
+            _require_saved_filesystem_tool(tool)
     config = await repository.update_tool_config(tool_id, {"enabled": enabled})
     if config is None:
         raise HTTPException(status_code=404, detail="Tool configuration not found")
@@ -3610,6 +3795,7 @@ async def _maybe_disable_imported_tool(config: ToolConfig) -> ToolConfig:
 def _prepare_imported_filesystem_config(imported_name: str, connection_config: dict[str, Any]) -> dict[str, Any]:
     """Prepare filesystem-indexer config with a safe, import-specific index name."""
     prepared = dict(connection_config)
+    prepared.pop(FILESYSTEM_ANALYSIS_DRAFT, None)
     sanitized_index_name = safe_tool_name(imported_name)
     prepared["index_name"] = sanitized_index_name
 
@@ -3742,7 +3928,8 @@ async def import_tool_config(
     except (TypeError, ValueError, ValidationError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid imported tool config: {exc}") from exc
 
-    result = await repository.create_tool_config(config)
+    with _reserve_faiss_folders(connection_config.get("index_name") if tool_type == ToolType.FILESYSTEM_INDEXER else None):
+        result = await repository.create_tool_config(config)
     if imported_instruction_skills:
         try:
             if not result.id:
@@ -7801,7 +7988,7 @@ async def trigger_filesystem_index(
     tool_id: str,
     request: TriggerFilesystemIndexRequest = Body(default=TriggerFilesystemIndexRequest()),
     _user: User = Depends(require_admin),
-    _: None = Depends(require_valid_embedding_provider),
+    _: None = Query(default=None, include_in_schema=False),
 ):
     """
     Trigger filesystem indexing for a tool. Admin only.
@@ -7822,6 +8009,7 @@ async def trigger_filesystem_index(
             detail=f"Tool type must be 'filesystem_indexer', got '{tool_config.tool_type.value}'",
         )
 
+    _require_saved_filesystem_tool(tool_config)
     # Parse connection config
     try:
         fs_config = FilesystemConnectionConfig(**tool_config.connection_config)
@@ -7833,19 +8021,17 @@ async def trigger_filesystem_index(
     except OcrTargetError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # Validate pgvector is available
-    if not await filesystem_indexer.ensure_pgvector_extension():
-        raise HTTPException(
-            status_code=503,
-            detail="pgvector extension not available. Please install it: CREATE EXTENSION IF NOT EXISTS vector;",
-        )
-
     # Start indexing
-    job = await filesystem_indexer.trigger_index(
-        tool_config_id=tool_id,
-        config=fs_config,
-        full_reindex=request.full_reindex,
-    )
+    try:
+        job = await filesystem_indexer.trigger_index(
+            tool_config_id=tool_id,
+            config=fs_config,
+            full_reindex=request.full_reindex,
+            search_mode=request.search_mode,
+            adopt_search_settings=request.adopt_search_settings,
+        )
+    except (JobIntentError, ownership.IndexOwnershipError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return FilesystemIndexJobResponse(
         id=job.id,
@@ -7933,9 +8119,10 @@ async def cancel_filesystem_index_job(tool_id: str, job_id: str, _user: User = D
 )
 async def retry_filesystem_index_job(tool_id: str, job_id: str, _user: User = Depends(require_admin)):
     """
-    Retry a failed or cancelled filesystem indexing job. Admin only.
+    Retry a failed or cancelled filesystem job with its original action. Admin only.
 
-    Creates a new job using the same tool configuration.
+    Older or stale jobs need a manual refresh or a deliberate full rebuild.
+    External embeddings may incur provider charges.
     """
     # Verify tool exists
     tool_config = await repository.get_tool_config(tool_id)
@@ -7948,6 +8135,12 @@ async def retry_filesystem_index_job(tool_id: str, job_id: str, _user: User = De
             detail=f"Tool type must be 'filesystem_indexer', got '{tool_config.tool_type.value}'",
         )
 
+    _require_saved_filesystem_tool(tool_config)
+    original = await filesystem_indexer.get_job(job_id)
+    if original is None or original.tool_config_id != tool_id:
+        raise HTTPException(status_code=404, detail="Job not found for this tool")
+    if original.status not in ("failed", "cancelled"):
+        raise HTTPException(status_code=400, detail="Cannot retry job (not failed/cancelled)")
     try:
         fs_config = FilesystemConnectionConfig(**tool_config.connection_config)
         resolve_ocr_target(await repository.get_settings(), fs_config)
@@ -7955,7 +8148,10 @@ async def retry_filesystem_index_job(tool_id: str, job_id: str, _user: User = De
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # Retry the job
-    new_job = await filesystem_indexer.retry_job(job_id)
+    try:
+        new_job = await filesystem_indexer.retry_job(job_id)
+    except (JobIntentError, ownership.IndexOwnershipError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not new_job:
         raise HTTPException(
             status_code=400,
@@ -8034,6 +8230,7 @@ async def delete_filesystem_index(tool_id: str, _user: User = Depends(require_ad
             detail=f"Tool type must be 'filesystem_indexer', got '{tool_config.tool_type.value}'",
         )
 
+    _require_saved_filesystem_tool(tool_config)
     # Parse connection config for index name
     try:
         fs_config = FilesystemConnectionConfig(**tool_config.connection_config)
@@ -8041,7 +8238,7 @@ async def delete_filesystem_index(tool_id: str, _user: User = Depends(require_ad
         raise HTTPException(status_code=400, detail=f"Invalid filesystem configuration: {str(e)}") from e
 
     with _reserve_faiss_folders(fs_config.index_name if fs_config.vector_store_type == VectorStoreType.FAISS else None):
-        deleted_count = await filesystem_indexer.delete_index(fs_config.index_name, vector_store_type=fs_config.vector_store_type)
+        deleted_count = await filesystem_indexer.delete_index(fs_config.index_name, vector_store_type=fs_config.vector_store_type, tool_config_id=tool_id)
     return {
         "success": True,
         "message": f"Deleted {deleted_count} embeddings from index '{fs_config.index_name}'",
@@ -8070,7 +8267,7 @@ async def run_garbage_collection(_user: User = Depends(require_admin)):
 
     This runs automatically at startup, but can also be triggered manually.
     """
-    gc_results = await repository.cleanup_orphaned_embeddings()
+    gc_results = await repository.cleanup_orphaned_embeddings(preserve_staging=True)
     gc_total = sum(gc_results.values())
     return {
         "success": True,
@@ -18512,7 +18709,6 @@ async def trigger_schema_index(
     tool_id: str,
     request: TriggerSchemaIndexRequest = Body(default=TriggerSchemaIndexRequest()),
     _user: User = Depends(require_admin),
-    _: None = Depends(require_valid_embedding_provider),
 ):
     """
     Trigger schema indexing for a SQL database tool. Admin only.
@@ -18543,21 +18739,19 @@ async def trigger_schema_index(
             detail="Schema indexing is not enabled for this tool. Enable it in the tool configuration.",
         )
 
-    # Validate pgvector is available
-    if not await ensure_pgvector_extension(logger_override=logger):
-        raise HTTPException(
-            status_code=503,
-            detail="pgvector extension not available. Please install it: CREATE EXTENSION IF NOT EXISTS vector;",
-        )
-
     # Start indexing
-    job = await schema_indexer.trigger_index(
-        tool_config_id=tool_id,
-        tool_type=tool_config.tool_type.value,
-        connection_config=conn_config,
-        full_reindex=request.full_reindex,
-        tool_name=safe_tool_name(tool_config.name) or None,
-    )
+    try:
+        job = await schema_indexer.trigger_index(
+            tool_config_id=tool_id,
+            tool_type=tool_config.tool_type.value,
+            connection_config=conn_config,
+            full_reindex=request.full_reindex,
+            search_mode=request.search_mode,
+            adopt_search_settings=request.adopt_search_settings,
+            tool_name=safe_tool_name(tool_config.name) or None,
+        )
+    except (JobIntentError, ownership.IndexOwnershipError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return schema_indexer.job_to_response(job)
 
@@ -18613,7 +18807,10 @@ async def cancel_schema_index_job(tool_id: str, job_id: str, _user: User = Depen
 )
 async def delete_schema_index(tool_id: str, _user: User = Depends(require_admin)):
     """Delete all schema embeddings for a tool. Admin only."""
-    success, message = await schema_indexer.delete_index(tool_id)
+    tool = await repository.get_tool_config(tool_id)
+    if tool is None or tool.tool_type.value not in SCHEMA_INDEXER_CAPABLE_TYPES:
+        raise HTTPException(status_code=404, detail="Schema tool configuration not found")
+    success, message = await schema_indexer.delete_index(tool_id, safe_tool_name(tool.name))
     if not success:
         raise HTTPException(status_code=500, detail=message)
 
@@ -18738,12 +18935,12 @@ async def retry_schema_index_job(
     tool_id: str,
     job_id: str,
     _user: User = Depends(require_admin),
-    _: None = Depends(require_valid_embedding_provider),
 ):
     """
-    Retry a failed or cancelled schema indexing job. Admin only.
+    Retry a failed or cancelled schema job with its original action. Admin only.
 
-    Creates a new job with a full reindex.
+    Older or stale jobs need a manual refresh or a deliberate full rebuild.
+    External embeddings may incur provider charges.
     """
     # Verify job belongs to tool
     existing_job = await schema_indexer.get_job_status(job_id)
@@ -18753,7 +18950,10 @@ async def retry_schema_index_job(
         raise HTTPException(status_code=404, detail="Job not found for this tool")
 
     # Retry the job
-    new_job = await schema_indexer.retry_job(job_id)
+    try:
+        new_job = await schema_indexer.retry_job(job_id)
+    except (JobIntentError, ownership.IndexOwnershipError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not new_job:
         raise HTTPException(status_code=400, detail="Cannot retry job (not failed/cancelled)")
 
@@ -18774,7 +18974,6 @@ async def trigger_pdm_index(
     tool_id: str,
     request: TriggerPdmIndexRequest = Body(default=TriggerPdmIndexRequest()),
     _user: User = Depends(require_admin),
-    _: None = Depends(require_valid_embedding_provider),
 ):
     """
     Trigger PDM metadata indexing for a SolidWorks PDM tool. Admin only.
@@ -18796,20 +18995,18 @@ async def trigger_pdm_index(
             detail=f"PDM indexing is only available for solidworks_pdm tools, got '{tool_config.tool_type.value}'",
         )
 
-    # Validate pgvector is available
-    if not await ensure_pgvector_extension(logger_override=logger):
-        raise HTTPException(
-            status_code=503,
-            detail="pgvector extension not available. Please install it: CREATE EXTENSION IF NOT EXISTS vector;",
-        )
-
     # Start indexing
-    job = await pdm_indexer.trigger_index(
-        tool_config_id=tool_id,
-        connection_config=tool_config.connection_config or {},
-        full_reindex=request.full_reindex,
-        tool_name=safe_tool_name(tool_config.name) or None,
-    )
+    try:
+        job = await pdm_indexer.trigger_index(
+            tool_config_id=tool_id,
+            connection_config=tool_config.connection_config or {},
+            full_reindex=request.full_reindex,
+            search_mode=request.search_mode,
+            adopt_search_settings=request.adopt_search_settings,
+            tool_name=safe_tool_name(tool_config.name) or None,
+        )
+    except (JobIntentError, ownership.IndexOwnershipError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return PdmIndexJobResponse(
         id=job.id,
@@ -18948,12 +19145,13 @@ async def retry_pdm_index_job(
     tool_id: str,
     job_id: str,
     _user: User = Depends(require_admin),
-    _: None = Depends(require_valid_embedding_provider),
 ):
     """
-    Retry a failed or cancelled PDM indexing job. Admin only.
+    Retry a failed or cancelled PDM job with its original action. Admin only.
 
-    Creates a new job with a full reindex.
+    Older or stale jobs need a manual refresh or a deliberate full rebuild.
+    A full rebuild removes deleted vault IDs. External embeddings may incur
+    provider charges.
     """
     # Verify job belongs to tool
     existing_job = await pdm_indexer.get_job_status(job_id)
@@ -18963,7 +19161,10 @@ async def retry_pdm_index_job(
         raise HTTPException(status_code=404, detail="Job not found for this tool")
 
     # Retry the job
-    new_job = await pdm_indexer.retry_job(job_id)
+    try:
+        new_job = await pdm_indexer.retry_job(job_id)
+    except (JobIntentError, ownership.IndexOwnershipError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not new_job:
         raise HTTPException(status_code=400, detail="Cannot retry job (not failed/cancelled)")
 

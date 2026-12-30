@@ -215,8 +215,9 @@ model AppSettings {
   openrouterManagementApiKey          String? @map("openrouter_management_api_key")
 
   // Embedding Configuration (for FAISS indexing)
-  embeddingProvider   String  @default("ollama") @map("embedding_provider") // "ollama", "openai", "llama_cpp", "lmstudio", or "omlx"
-  embeddingModel      String  @default("nomic-embed-text") @map("embedding_model")
+  searchMode          String  @default("hybrid") @map("search_mode")
+  embeddingProvider   String  @default("builtin") @map("embedding_provider")
+  embeddingModel      String  @default("bge-small-en-v1.5") @map("embedding_model")
   embeddingDimensions Int?    @map("embedding_dimensions") // Target dims for OpenAI text-embedding-3-* (MRL)
   // Ollama connection settings (separate fields for UI)
   ollamaProtocol      String  @default("http") @map("ollama_protocol") // "http" or "https"
@@ -401,6 +402,51 @@ model AppSettings {
   updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
 
   @@map("app_settings")
+}
+
+/// Policy and generation switch together under a per-scope row lock.
+model NativeSearchScope {
+  id                BigInt             @id @default(autoincrement())
+  source            String
+  indexId           String             @map("index_id")
+  generation        String?
+  policy            Json?
+  pendingGeneration String?            @map("pending_generation")
+  pendingPolicy     Json?              @map("pending_policy")
+  rebuild           Boolean            @default(false)
+  files             NativeSearchFile[]
+
+  @@unique([source, indexId])
+  @@map("native_search_scopes")
+}
+
+model NativeSearchFile {
+  id      BigInt               @id @default(autoincrement())
+  scopeId BigInt               @map("scope_id")
+  scope   NativeSearchScope    @relation(fields: [scopeId], references: [id], onDelete: Cascade)
+  path    String
+  staged  Boolean
+  removed Boolean              @default(false)
+  records NativeSearchRecord[]
+
+  @@unique([scopeId, staged, path])
+  @@map("native_search_files")
+}
+
+/// The migration manages tsvectors, GIN indexes and the nullable vector(384).
+model NativeSearchRecord {
+  fileId      BigInt           @map("file_id")
+  file        NativeSearchFile @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  ordinal     Int
+  content     String
+  startLine   Int?             @map("start_line")
+  endLine     Int?             @map("end_line")
+  identifiers String[]
+  exactTerms  String[]         @map("exact_terms")
+  metadata    Json
+
+  @@id([fileId, ordinal])
+  @@map("native_search_records")
 }
 
 /// Singleton revisioned document; JSON keeps policy updates atomic.
@@ -876,6 +922,7 @@ model FilesystemIndexJob {
   id           String     @id @default(uuid())
   toolConfigId String     @map("tool_config_id")
   toolConfig   ToolConfig @relation(fields: [toolConfigId], references: [id], onDelete: Cascade)
+  searchIntent Json?      @map("search_intent")
 
   status    FilesystemIndexStatus @default(pending)
   indexName String                @map("index_name")
@@ -950,6 +997,7 @@ enum SchemaIndexStatus {
 model SchemaIndexJob {
   id           String @id @default(uuid())
   toolConfigId String @map("tool_config_id")
+  searchIntent Json?  @map("search_intent")
 
   status    SchemaIndexStatus @default(pending)
   indexName String            @map("index_name")
@@ -1007,6 +1055,7 @@ enum PdmIndexStatus {
 model PdmIndexJob {
   id           String @id @default(uuid())
   toolConfigId String @map("tool_config_id")
+  searchIntent Json?  @map("search_intent")
 
   status      PdmIndexStatus @default(pending)
   indexName   String         @map("index_name")

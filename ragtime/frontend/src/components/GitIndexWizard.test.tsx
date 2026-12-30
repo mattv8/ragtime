@@ -13,6 +13,7 @@ import { GitIndexWizard } from './GitIndexWizard';
 
 const apiMock = vi.hoisted(() => ({
   getSettings: vi.fn(),
+  listJobs: vi.fn(),
   checkRepoVisibility: vi.fn(),
   fetchBranches: vi.fn(),
   analyzeRepository: vi.fn(),
@@ -187,7 +188,10 @@ async function completeAnalysis() {
 }
 
 beforeEach(() => {
-  apiMock.getSettings.mockResolvedValue({ settings: {} });
+  apiMock.getSettings.mockResolvedValue({
+    settings: { search_mode: 'hybrid', embedding_provider: 'builtin' },
+  });
+  apiMock.listJobs.mockResolvedValue([]);
   apiMock.checkRepoVisibility.mockResolvedValue({
     visibility: 'public',
     has_stored_token: false,
@@ -229,6 +233,110 @@ afterEach(() => {
 });
 
 describe('GitIndexWizard', () => {
+  it('does not show raw provider diagnostics after a queued rebuild fails', async () => {
+    apiMock.getJob.mockResolvedValue({
+      ...startingJob,
+      status: 'failed',
+      phase: 'failed',
+      error_message: 'raw provider diagnostic',
+    });
+    render(<GitIndexWizard editIndex={existingGitIndex} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change search settings' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Rebuild index' }));
+    await screen.findByText('Indexing failed');
+    expect(screen.queryByText(/raw provider diagnostic/)).toBeNull();
+  });
+
+  it('blocks creation until defaults resolve or text is explicitly chosen', async () => {
+    const settings = deferred<unknown>();
+    apiMock.getSettings.mockReturnValueOnce(settings.promise);
+    render(<GitIndexWizard />);
+    await completeAnalysis();
+    const start = screen.getByRole('button', { name: 'Start Indexing' }) as HTMLButtonElement;
+    const mode = screen.getByLabelText('Search mode') as HTMLSelectElement;
+    expect(mode.value).toBe('');
+    expect(start.disabled).toBe(true);
+    fireEvent.change(mode, { target: { value: 'text' } });
+    expect(start.disabled).toBe(false);
+    await act(async () =>
+      settings.resolve({ settings: { search_mode: 'hybrid', embedding_provider: 'openai' } }),
+    );
+    expect(mode.value).toBe('text');
+    fireEvent.click(start);
+    expect(apiMock.indexFromGit.mock.calls[0][0].config.search_mode).toBe('text');
+  });
+
+  it('guards Pull, Save and rebuild when this repository already has a job', async () => {
+    apiMock.listJobs.mockResolvedValueOnce([startingJob]);
+    render(<GitIndexWizard editIndex={existingGitIndex} />);
+    await waitFor(() => expect(apiMock.getJob).toHaveBeenCalledWith(startingJob.id));
+    for (const name of ['Pull now', 'Save Configuration', 'Change search settings']) {
+      expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+    }
+  });
+
+  it('blocks competing edits and avoids retrying an unconfirmed rebuild', async () => {
+    apiMock.reindexFromGit.mockRejectedValueOnce(new Error('raw provider diagnostic'));
+    render(<GitIndexWizard editIndex={existingGitIndex} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change search settings' }));
+    const pull = screen.getByRole('button', { name: 'Pull now' }) as HTMLButtonElement;
+    expect(pull.disabled).toBe(true);
+    expect(
+      (screen.getByRole('button', { name: 'Save Configuration' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Rebuild index' }));
+    await screen.findByText(/check indexing jobs/i);
+    expect(screen.queryByText(/raw provider diagnostic/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Rebuild index' })).toBeNull();
+    expect(pull.disabled).toBe(true);
+    expect(apiMock.reindexFromGit).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a rejected conversion retryable without reporting a queued job', async () => {
+    apiMock.reindexFromGit.mockRejectedValueOnce(
+      Object.assign(new Error('not queued'), { status: 422 }),
+    );
+    render(<GitIndexWizard editIndex={existingGitIndex} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change search settings' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Rebuild index' }));
+    await screen.findByRole('alert');
+    expect(screen.queryByText(/not queued/)).toBeNull();
+    const retry = screen.getByRole('button', { name: 'Rebuild index' }) as HTMLButtonElement;
+    expect(retry.disabled).toBe(false);
+    fireEvent.click(retry);
+    await waitFor(() => expect(apiMock.reindexFromGit).toHaveBeenCalledTimes(2));
+  });
+
+  it('only converts an existing Git index on deliberate rebuild', async () => {
+    render(<GitIndexWizard editIndex={{ ...existingGitIndex, search_mode: 'hybrid' }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Change search settings' }));
+    fireEvent.change(screen.getByLabelText('Search mode'), { target: { value: 'text' } });
+    expect(apiMock.reindexFromGit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Rebuild index' }));
+    expect(apiMock.reindexFromGit).toHaveBeenCalledWith('repo', undefined, 'text');
+    expect(apiMock.updateIndexConfig).not.toHaveBeenCalled();
+  });
+
+  it('submits a text-only Git index without exposing vector controls', async () => {
+    apiMock.getSettings.mockResolvedValue({ settings: { search_mode: 'text' } });
+    render(<GitIndexWizard />);
+    await completeAnalysis();
+    expect((screen.getByLabelText('Search mode') as HTMLSelectElement).value).toBe('text');
+    expect(screen.queryByLabelText('Vector Store')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Start Indexing' }));
+    await waitFor(() => expect(apiMock.indexFromGit).toHaveBeenCalledTimes(1));
+    expect(apiMock.indexFromGit.mock.calls[0][0].config.search_mode).toBe('text');
+  });
+
+  it('preserves an existing text index even when the new default is hybrid', async () => {
+    apiMock.getSettings.mockResolvedValue({ settings: { search_mode: 'hybrid' } });
+    render(<GitIndexWizard editIndex={{ ...existingGitIndex, search_mode: 'text' }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Save Configuration' }));
+    await waitFor(() => expect(apiMock.updateIndexConfig).toHaveBeenCalledTimes(1));
+    expect(apiMock.updateIndexConfig.mock.calls[0][1].search_mode).toBeUndefined();
+    expect(screen.queryByLabelText('Vector Store')).toBeNull();
+  });
+
   it('keeps stored-token recovery controls in edit mode and requires a checked replacement token', async () => {
     const user = userEvent.setup();
     apiMock.checkRepoVisibility.mockResolvedValue({

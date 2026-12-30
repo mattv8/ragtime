@@ -5,9 +5,16 @@ import {
 } from '@/api/desktopTransport';
 import { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/api/client';
+import type { SearchMode } from '@/types';
+import { SearchModeField } from './SearchModeField';
 import '@/styles/desktop-folders.css';
 
-interface Folder {
+interface FolderOptions {
+  search_mode: SearchMode;
+  include_code: boolean;
+}
+
+interface Folder extends FolderOptions {
   id: string;
   label: string;
   state: string;
@@ -27,6 +34,50 @@ interface Match {
 
 const base = '/desktop/folders';
 const pollInterval = 1000;
+
+function FolderSearchOptions({
+  folder,
+  options,
+  disabled,
+  onChange,
+}: {
+  folder?: Folder;
+  options: FolderOptions;
+  disabled: boolean;
+  onChange: (options: FolderOptions) => void;
+}) {
+  const suffix = folder ? ` for ${folder.label}` : '';
+  const changed =
+    folder &&
+    (options.search_mode !== (folder.search_mode ?? 'text') ||
+      options.include_code !== (folder.include_code ?? false));
+  return (
+    <div data-folder-options={folder?.id ?? 'new'}>
+      <SearchModeField
+        id={`desktop-search-mode-${folder?.id ?? 'new'}`}
+        label={`Search mode${suffix}`}
+        mode={options.search_mode}
+        provider="builtin"
+        disabled={disabled}
+        onChange={(search_mode) => onChange({ ...options, search_mode })}
+      />
+      <label
+        className="toggle-container"
+        style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-sm)' }}
+      >
+        <input
+          type="checkbox"
+          style={{ width: 'auto', margin: 0 }}
+          checked={options.include_code}
+          disabled={disabled}
+          onChange={(event) => onChange({ ...options, include_code: event.target.checked })}
+        />
+        Include code files{suffix}
+      </label>
+      {changed && <p role="status">Scan to rebuild this local index with the new settings.</p>}
+    </div>
+  );
+}
 
 async function folderRequest(path: string, options?: RequestInit) {
   const response = await apiFetch(base + path, options);
@@ -188,6 +239,11 @@ function FolderSearch({ folders, resetKey }: { folders: Folder[]; resetKey: stri
 
 export function DesktopFolders() {
   const [folders, setFolders] = useState<Folder[]>();
+  const [newOptions, setNewOptions] = useState<FolderOptions>({
+    search_mode: 'hybrid',
+    include_code: false,
+  });
+  const [edits, setEdits] = useState<Record<string, FolderOptions>>({});
   const [revision, setRevision] = useState(0);
   const [listFailed, setListFailed] = useState(false);
   const [actionError, setActionError] = useState('');
@@ -316,9 +372,28 @@ export function DesktopFolders() {
           setFolders((current) => current?.filter((item) => item.id !== folder.id));
           setConfirmId('');
           requestAnimationFrame(() => addButton.current?.focus());
+        } else if (action === 'scan' && edits[folder.id]) {
+          const options = edits[folder.id];
+          const changes = {
+            ...(options.search_mode !== folder.search_mode && { search_mode: options.search_mode }),
+            ...(options.include_code !== folder.include_code && {
+              include_code: options.include_code,
+            }),
+          };
+          await folderRequest(`${path}/scan`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(changes),
+          });
         } else {
           await folderRequest(`${path}/${action}`, { method: 'POST' });
         }
+        if (action !== 'cancel')
+          setEdits((current) => {
+            const next = { ...current };
+            delete next[folder.id];
+            return next;
+          });
         return true;
       },
       `Could not ${action === 'cancel' ? 'cancel the scan for' : action} ${folder.label}. Try again.`,
@@ -338,7 +413,10 @@ export function DesktopFolders() {
               void runAction(async () => {
                 const stopTrackingFocus = trackPickerFocus(addButton.current);
                 try {
-                  const chosen = await invoke<boolean>('desktop_pick_folder');
+                  const chosen = await invoke<boolean>('desktop_pick_folder', {
+                    searchMode: newOptions.search_mode,
+                    includeCode: newOptions.include_code,
+                  });
                   if (chosen) setSelectionRevision((value) => value + 1);
                   return chosen;
                 } finally {
@@ -352,6 +430,7 @@ export function DesktopFolders() {
           </button>
         </header>
         <p>Ragtime reads only folders you choose. Indexing and search stay on this computer.</p>
+        <FolderSearchOptions options={newOptions} disabled={busy} onChange={setNewOptions} />
         {actionError && <p role="alert">{actionError}</p>}
         <p role="status" id="desktop-folder-action-status">
           {actionStatus}
@@ -403,45 +482,63 @@ export function DesktopFolders() {
                           {folder.skipped} skipped
                         </p>
                         {folder.error && <p role="alert">{folder.error}</p>}
+                        <FolderSearchOptions
+                          folder={folder}
+                          disabled={busy || scanning}
+                          options={
+                            edits[folder.id] ?? {
+                              search_mode: folder.search_mode ?? 'text',
+                              include_code: folder.include_code ?? false,
+                            }
+                          }
+                          onChange={(options) =>
+                            setEdits((current) => ({ ...current, [folder.id]: options }))
+                          }
+                        />
                       </>
                     )}
                   </div>
-                  {reselect ? (
-                    <button
-                      id={`desktop-folder-action-${folder.id}`}
-                      className="btn btn-sm"
-                      disabled={busy}
-                      aria-label={`Select again: ${folder.label}`}
-                      aria-describedby={errorId}
-                      onClick={() => void selectAgain(folder)}
-                    >
-                      Select again
-                    </button>
-                  ) : (
-                    <button
-                      id={`desktop-folder-action-${folder.id}`}
-                      className="btn btn-sm"
-                      disabled={busy}
-                      aria-label={`${scanning ? 'Cancel scan for' : 'Scan'} ${folder.label}`}
-                      onClick={() => changeFolder(folder, scanning ? 'cancel' : 'scan')}
-                    >
-                      {scanning ? 'Cancel scan' : 'Scan'}
-                    </button>
-                  )}
-                  <button
-                    id={removeId}
-                    className="btn btn-sm"
-                    disabled={busy}
-                    aria-label={`Remove ${folder.label}`}
-                    aria-expanded={confirmId === folder.id}
-                    onClick={() => {
-                      setActionError('');
-                      setActionStatus('');
-                      setConfirmId(confirmId === folder.id ? '' : folder.id);
-                    }}
+                  <div
+                    data-folder-actions={folder.id}
+                    style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-sm)' }}
                   >
-                    Remove
-                  </button>
+                    {reselect ? (
+                      <button
+                        id={`desktop-folder-action-${folder.id}`}
+                        className="btn btn-sm"
+                        disabled={busy}
+                        aria-label={`Select again: ${folder.label}`}
+                        aria-describedby={errorId}
+                        onClick={() => void selectAgain(folder)}
+                      >
+                        Select again
+                      </button>
+                    ) : (
+                      <button
+                        id={`desktop-folder-action-${folder.id}`}
+                        className="btn btn-sm"
+                        disabled={busy}
+                        aria-label={`${scanning ? 'Cancel scan for' : 'Scan'} ${folder.label}`}
+                        onClick={() => changeFolder(folder, scanning ? 'cancel' : 'scan')}
+                      >
+                        {scanning ? 'Cancel scan' : 'Scan'}
+                      </button>
+                    )}
+                    <button
+                      id={removeId}
+                      className="btn btn-sm"
+                      disabled={busy}
+                      aria-label={`Remove ${folder.label}`}
+                      aria-expanded={confirmId === folder.id}
+                      onClick={() => {
+                        setActionError('');
+                        setActionStatus('');
+                        setConfirmId(confirmId === folder.id ? '' : folder.id);
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
                   {confirmId === folder.id && (
                     <div
                       data-folder-confirm={folder.id}

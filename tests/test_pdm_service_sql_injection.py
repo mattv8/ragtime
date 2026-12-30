@@ -57,6 +57,8 @@ class _FakeDb:
 
     async def query_raw(self, query: str, *params: Any) -> list[dict[str, Any]]:
         self.query_raw_calls.append((query, *params))
+        if "native_search_scopes" in query:
+            return []
         return [{"count": 0}]
 
 
@@ -332,8 +334,13 @@ class PdmServiceSqlInjectionTests(unittest.IsolatedAsyncioTestCase):
                 return self.embed_documents(_texts)
 
         class _FakeSettings:
+            search_mode = "hybrid"
+            embedding_provider = "openai"
             embedding_dimension = 3
             embedding_config_hash = "config-hash"
+
+            def model_dump(self) -> dict:
+                return {"embedding_provider": self.embedding_provider}
 
             def get_embedding_config_hash(self) -> str:
                 return "config-hash"
@@ -349,6 +356,7 @@ class PdmServiceSqlInjectionTests(unittest.IsolatedAsyncioTestCase):
         processed_docs: list[list[int]] = []
         job = mock.Mock(
             id="job-1",
+            tool_config_id="batch",
             index_name="pdm_batch_test",
             status=None,
             started_at=None,
@@ -363,11 +371,15 @@ class PdmServiceSqlInjectionTests(unittest.IsolatedAsyncioTestCase):
             error_message=None,
         )
 
-        async def _record_process_batch(_job: Any, documents: list[Any], _embeddings: Any, _role_map: Any = None, _variable_map: Any = None) -> None:
+        async def _record_process_batch(_job: Any, documents: list[Any], _embeddings: Any, **_kwargs: Any) -> None:
             processed_docs.append([doc.document_id for doc in documents])
 
         with (
             mock.patch("ragtime.indexer.pdm_service.get_db", return_value=fake_db),
+            mock.patch("ragtime.indexer.pdm_service.SearchStore.active", return_value=None),
+            mock.patch("ragtime.indexer.pdm_service._legacy_index_name", return_value="pdm_batch_test"),
+            mock.patch.object(fake_db, "tx", create=True, return_value=mock.MagicMock()),
+            mock.patch("ragtime.indexer.pdm_service._promote_snapshot"),
             mock.patch.object(service, "_ensure_pgvector", mock.AsyncMock(return_value=True)),
             mock.patch("ragtime.core.app_settings.get_app_settings", mock.AsyncMock(return_value={})),
             mock.patch(

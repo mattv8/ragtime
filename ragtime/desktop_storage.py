@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import ContextManager, Literal, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, ContextManager, Literal, ParamSpec, TypeVar
 from urllib.parse import quote, urlencode
 
 import psutil
@@ -46,6 +46,9 @@ from ragtime.desktop_generations import (
 from ragtime.desktop_generations import _load as _generation
 from ragtime.desktop_migrations import DesktopMigrationError, apply_desktop_migrations
 from ragtime.desktop_recovery import carry_interrupted_transfer, check_transfer_workspace, recover_transfer
+
+if TYPE_CHECKING:
+    import psycopg
 
 PG_MAJOR = "18"
 # Readiness only. A late copy still gets a launch; shell EOF overrides this floor.
@@ -109,6 +112,28 @@ def _migration_checksums(payload: Path) -> dict[str, str]:
     if not files or not (migrations / "migration_lock.toml").is_file():
         raise DesktopMigrationError("No migration history in this package")
     return {path.parent.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+
+
+def ensure_folder_schema(db: psycopg.Connection) -> None:
+    """Upgrade only the private folder index, retaining legacy vectors and citations."""
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS desktop_folder_chunks (
+            grant_id text NOT NULL, path text NOT NULL, ordinal integer NOT NULL,
+            fingerprint text NOT NULL, source_hash text NOT NULL,
+            content text NOT NULL, embedding vector(384),
+            PRIMARY KEY (grant_id, path, ordinal)
+        )"""
+    )
+    db.execute(
+        """ALTER TABLE desktop_folder_chunks
+           ALTER COLUMN embedding DROP NOT NULL,
+           ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}'::jsonb"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS desktop_folder_indexes (
+            grant_id text PRIMARY KEY, fingerprint text NOT NULL
+        )"""
+    )
 
 
 def _certificate(directory: Path) -> Path:
@@ -602,16 +627,7 @@ class _Cluster:
                 raise DesktopMigrationError("The installed database failed migration verification")
 
         with psycopg.connect(self.url(port, _OWNER)) as db:
-            # Local grants use a separate embedding space. Never change or clear
-            # server-compatible filesystem vectors to switch model dimensions.
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS desktop_folder_chunks (
-                    grant_id text NOT NULL, path text NOT NULL, ordinal integer NOT NULL,
-                    fingerprint text NOT NULL, source_hash text NOT NULL,
-                    content text NOT NULL, embedding vector(384) NOT NULL,
-                    PRIMARY KEY (grant_id, path, ordinal)
-                )"""
-            )
+            ensure_folder_schema(db)
             db.execute("CREATE TABLE IF NOT EXISTS desktop_transfer_commits (id text PRIMARY KEY)")
             db.execute("ALTER TABLE desktop_transfer_commits ADD COLUMN IF NOT EXISTS finalized boolean NOT NULL DEFAULT false")
             db.execute("GRANT USAGE ON SCHEMA public TO ragtime_app")
@@ -620,7 +636,7 @@ class _Cluster:
             db.execute(
                 """GRANT SELECT, INSERT, UPDATE, DELETE ON
                    app_settings, conversations, conversation_branches, conversation_visualization_branches,
-                   conversation_message_snapshot_links, chat_queued_messages, chat_tasks, desktop_folder_chunks,
+                   conversation_message_snapshot_links, chat_queued_messages, chat_tasks, desktop_folder_chunks, desktop_folder_indexes,
                    conversation_tool_selections, conversation_tool_group_selections, conversation_tool_options
                    TO ragtime_app"""
             )
@@ -638,17 +654,18 @@ class _Cluster:
         with psycopg.connect(self.url(port, _RUNTIME)) as db:
             row = db.execute(
                 """SELECT current_user, current_setting('server_version_num')::integer / 10000,
-                          '[1,2,3]'::vector <-> '[4,6,3]'::vector,
+                          to_regoperator('<->(vector,vector)') IS NOT NULL,
                           has_database_privilege(current_user, current_database(), 'CREATE'),
                           has_schema_privilege(current_user, 'public', 'CREATE'),
                           pg_is_in_recovery()"""
             ).fetchone()
-            if row != (_RUNTIME, int(PG_MAJOR), 5.0, False, False, False):
+            if row != (_RUNTIME, int(PG_MAJOR), True, False, False, False):
                 raise DesktopMigrationError("Desktop storage verification failed")
             db.execute("SELECT id FROM conversations LIMIT 1")
             db.execute("SELECT id FROM users LIMIT 1")
             db.execute("SELECT id FROM app_settings LIMIT 1")
-            db.execute("SELECT embedding FROM desktop_folder_chunks LIMIT 1")
+            db.execute("SELECT metadata, embedding IS NULL FROM desktop_folder_chunks LIMIT 1")
+            db.execute("SELECT fingerprint FROM desktop_folder_indexes LIMIT 1")
 
 
 @dataclass

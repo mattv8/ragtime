@@ -14,6 +14,7 @@ import shutil
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, suppress
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -62,6 +63,29 @@ logger = get_logger(__name__)
 FAISS_INDEX_BASE_PATH = Path(settings.index_data_path)
 STALE_FILESYSTEM_ARTIFACT_SECONDS = 24 * 60 * 60
 REPLACE_FILE_TIMEOUT_MS = 5 * 60 * 1000
+_DELETED_DIR_PREFIX = ".deleted-"
+_MAX_CLEANUP_ENTRIES = 100
+
+
+def _rename_aside(path: Path, target: Path) -> None:
+    """Atomically move a directory under a dot-prefixed sibling before removal."""
+    path.rename(target)
+    with suppress(OSError):
+        _fsync_directory(path.parent)
+
+
+def _reap_deleted_dirs(root: Path, removed: int) -> int:
+    """Reap non-symlink dot-prefixed deletion leftovers without exceeding the cap."""
+    if not root.is_dir() or removed >= _MAX_CLEANUP_ENTRIES:
+        return removed
+    with suppress(OSError):
+        for entry in root.iterdir():
+            if removed >= _MAX_CLEANUP_ENTRIES:
+                break
+            if entry.name.startswith(_DELETED_DIR_PREFIX) and not entry.is_symlink() and entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+    return removed
 
 
 def _first_metadata_value(metadata: Any, keys: tuple[str, ...]) -> str:
@@ -560,30 +584,33 @@ class FaissBackend(VectorStoreBackend):
         return snapshot.store
 
     def _cleanup_stale_filesystem_artifacts(self) -> None:
-        """Bound cleanup to old interrupted private builds without touching active work."""
+        """Bound cleanup to deletion leftovers and old interrupted private builds."""
+        removed = _reap_deleted_dirs(FAISS_INDEX_BASE_PATH, 0)
         artifacts = self._filesystem_artifacts_path()
         if not artifacts.is_dir():
             return
-        removed = 0
+        removed = _reap_deleted_dirs(artifacts, removed)
         stale_before = time.time() - STALE_FILESYSTEM_ARTIFACT_SECONDS
         staging_artifact_prefix = self._sanitize_index_name(FILESYSTEM_STAGING_PREFIX)
-        for stage_root in artifacts.iterdir():
-            if removed >= 100:
-                break
-            if (
-                stage_root.name.startswith(staging_artifact_prefix)
-                and stage_root.is_dir()
-                and not stage_root.is_symlink()
-                and stage_root.stat().st_mtime < stale_before
-            ):
-                shutil.rmtree(stage_root, ignore_errors=True)
-                removed += 1
-        for building in artifacts.glob("*/.generations/.*.building"):
-            if removed >= 100:
-                break
-            if building.is_dir() and not building.is_symlink() and building.stat().st_mtime < stale_before:
-                shutil.rmtree(building, ignore_errors=True)
-                removed += 1
+        with suppress(OSError):
+            for stage_root in artifacts.iterdir():
+                if removed >= _MAX_CLEANUP_ENTRIES:
+                    break
+                if (
+                    stage_root.name.startswith(staging_artifact_prefix)
+                    and stage_root.is_dir()
+                    and not stage_root.is_symlink()
+                    and stage_root.stat().st_mtime < stale_before
+                ):
+                    shutil.rmtree(stage_root, ignore_errors=True)
+                    removed += 1
+        with suppress(OSError):
+            for building in artifacts.glob("*/.generations/.*.building"):
+                if removed >= _MAX_CLEANUP_ENTRIES:
+                    break
+                if building.is_dir() and not building.is_symlink() and building.stat().st_mtime < stale_before:
+                    shutil.rmtree(building, ignore_errors=True)
+                    removed += 1
 
     def _staging_spool(self, index_name: str) -> IndexingSpool:
         spool = self._staging_spools.get(index_name)
@@ -844,6 +871,31 @@ class FaissBackend(VectorStoreBackend):
         with reserve_folder_names(index_name):
             return await self._delete_index(index_name)
 
+    async def _hide_index_directory(self, path: Path, label: str) -> Path | None:
+        """Move a live directory to a unique hidden sibling before recursive removal."""
+        if path.is_symlink():
+            logger.warning("Skipping symlink %s directory: %s", label, path)
+            return None
+        if not path.exists():
+            logger.debug("%s path does not exist, nothing to delete: %s", label, path)
+            return None
+        target = path.parent / f"{_DELETED_DIR_PREFIX}{uuid.uuid4().hex}"
+        try:
+            await finish_folder_io(asyncio.to_thread(_rename_aside, path, target))
+            return target
+        except OSError as exc:
+            logger.warning("Failed to rename %s directory %s before removal: %s", label, path, exc)
+            return path
+
+    async def _remove_hidden_directory(self, original: Path, target: Path, label: str) -> bool:
+        try:
+            await finish_folder_io(asyncio.to_thread(shutil.rmtree, target))
+            logger.info("Deleted %s directory from disk: %s", label, target)
+            return True
+        except OSError as exc:
+            logger.warning("Failed to delete %s directory %s: %s", label, target, exc)
+            return target != original
+
     async def _delete_index(self, index_name: str) -> int:
         if self._is_filesystem_staging(index_name):
             return await self._discard_filesystem_staging(index_name)
@@ -863,24 +915,20 @@ class FaissBackend(VectorStoreBackend):
 
         self._staged_indexes.pop(index_name, None)
 
-        # Delete from disk
-        index_path = self._get_index_path(index_name)
-        if index_path.exists():
-            try:
-                await finish_folder_io(asyncio.to_thread(shutil.rmtree, index_path))
-                logger.info(f"Deleted FAISS filesystem index from disk: {index_path}")
-                # Count disk deletion as at least 1 to signal success to caller
-                if deleted == 0:
-                    deleted = 1
-            except Exception as e:
-                logger.error(f"Failed to delete FAISS index directory {index_path}: {e}")
-        else:
-            logger.debug(f"FAISS index path does not exist, nothing to delete: {index_path}")
+        # Hide every live directory before removing any of them so a failed or
+        # interrupted rmtree can never leave a discoverable index behind.
+        pending_removals: list[tuple[Path, Path, str]] = []
+        for path, label in (
+            (self._get_index_path(index_name), "FAISS index"),
+            (self._artifact_root(index_name), "FAISS artifact"),
+        ):
+            target = await self._hide_index_directory(path, label)
+            if target is not None:
+                pending_removals.append((path, target, label))
 
-        artifact_root = self._artifact_root(index_name)
-        if artifact_root.exists():
-            await finish_folder_io(asyncio.to_thread(shutil.rmtree, artifact_root))
-            deleted = max(deleted, 1)
+        for original, target, label in pending_removals:
+            if await self._remove_hidden_directory(original, target, label):
+                deleted = max(deleted, 1)
 
         return deleted
 
@@ -1120,43 +1168,67 @@ class FaissBackend(VectorStoreBackend):
         del self._pending[index_name]
 
     async def publish_staged_index(
-        self, staging_index_name: str, index_name: str, *, replacement: FAISS | None = None, files: dict[str, FilesystemFileMetadata] | None = None
+        self,
+        staging_index_name: str,
+        index_name: str,
+        *,
+        replacement: FAISS | None = None,
+        files: dict[str, FilesystemFileMetadata] | None = None,
+        before_promote: Callable[[Any], Awaitable[None]] | None = None,
+        before_commit: Callable[[Any], Awaitable[None]] | None = None,
     ) -> None:
         """Promote a completed private FAISS generation without exposing it to search."""
         # After the cancellation cutoff the pointer, transaction exit and hot
         # swap must finish together, even if the parent task is cancelled.
-        await finish_folder_io(self._publish_generation(staging_index_name, index_name, replacement, files))
+        await finish_folder_io(self._publish_generation(staging_index_name, index_name, replacement, files, before_promote, before_commit))
 
     async def _publish_generation(
-        self, staging_index_name: str, index_name: str, replacement: FAISS | None, files: dict[str, FilesystemFileMetadata] | None
+        self,
+        staging_index_name: str,
+        index_name: str,
+        replacement: FAISS | None,
+        files: dict[str, FilesystemFileMetadata] | None,
+        before_promote: Callable[[Any], Awaitable[None]] | None,
+        before_commit: Callable[[Any], Awaitable[None]] | None,
     ) -> None:
         generation = self._staged_indexes.get(staging_index_name)
         if generation is None or not generation.is_dir():
             raise RuntimeError(f"Staged FAISS index does not exist: {staging_index_name}")
         artifact_root = self._artifact_root(index_name)
         manifest = artifact_root / "current.json"
-        previous_manifest = manifest.read_bytes() if manifest.is_file() else None
         if staging_index_name in self._folder_stages and (files is None or replacement is None):
             raise RuntimeError("Cannot publish an unverified FAISS folder generation")
-        # Once moved, only a confirmed pointer rollback permits removal. The
-        # job's generic staging cleanup must never own a possible serving path.
-        generation = await finish_folder_io(asyncio.to_thread(self._move_staged_generation, artifact_root, generation))
-        self._staged_indexes.pop(staging_index_name, None)
 
-        def publish() -> None:
-            self._write_serving_generation(artifact_root, generation)
-
+        previous_manifest = None
+        moved = False
         committing = False
+        publishing_records = False
         prior = None
         try:
             db = await get_db()
-            if files is not None:
+            if files is not None and before_promote is None:
                 prior = inventory_fingerprint(await folder_inventory(db, index_name))
             async with db.tx(max_wait=10000, timeout=60000) as tx:
-                await finish_folder_io(faiss_search_coordinator.run(index_name, publish))
+                if before_promote is not None:
+                    await before_promote(tx)
+                    if files is not None:
+                        prior = inventory_fingerprint(await folder_inventory(tx, index_name))
+                previous_manifest = manifest.read_bytes() if manifest.is_file() else None
+                # Once moved, only a confirmed pointer rollback permits removal. The
+                # job's generic staging cleanup must never own a possible serving path.
+                generation = await finish_folder_io(asyncio.to_thread(self._move_staged_generation, artifact_root, generation))
+                self._staged_indexes.pop(staging_index_name, None)
+                moved = True
+                await finish_folder_io(faiss_search_coordinator.run(index_name, self._write_serving_generation, artifact_root, generation))
                 await _promote_staged_file_metadata(tx, staging_index_name, index_name, files)
+                if before_commit is not None:
+                    publishing_records = True
+                    await before_commit(tx)
+                    publishing_records = False
                 committing = True
         except BaseException as failure:
+            if not moved:
+                raise
             committed = False
             if committing and files is not None:
                 try:
@@ -1180,7 +1252,7 @@ class FaissBackend(VectorStoreBackend):
                         "FAISS publication rollback could not be confirmed. Generations retained; recover the pointer and matching metadata before retrying."
                     ) from rollback
                 await finish_folder_io(asyncio.to_thread(shutil.rmtree, generation, ignore_errors=True))
-                if files is not None and isinstance(failure, Exception):
+                if files is not None and not publishing_records and isinstance(failure, Exception):
                     raise RuntimeError(
                         "FAISS generation or metadata promotion failed. Previous pointer restored; check database and disk before retrying."
                     ) from failure
@@ -1217,6 +1289,22 @@ class FaissBackend(VectorStoreBackend):
             deleted = 1
         return deleted
 
+    async def _verify_legacy_folder(self, index_name: str) -> None:
+        """Require a live folder tool and committed metadata before serving legacy files."""
+        db = await get_db()
+        tools = await db.toolconfig.find_many(where={"enabled": True})
+        has_tool = any(
+            str(getattr(getattr(tool, "toolType", None), "value", getattr(tool, "toolType", ""))) == "filesystem_indexer"
+            and isinstance(config := getattr(tool, "connectionConfig", None), dict)
+            and config.get("index_name") == index_name
+            and config.get("vector_store_type") == VectorStoreType.FAISS
+            for tool in tools
+        )
+        if not has_tool:
+            raise FolderMismatch("Legacy FAISS folder has no matching enabled folder tool")
+        if not await folder_inventory(db, index_name):
+            raise FolderMismatch("Legacy FAISS folder has no committed file metadata")
+
     async def load_index(self, index_name: str, embeddings_model: Any, *, app_settings: dict | None = None) -> bool:
         """Load a FAISS index from disk into memory."""
         previous = self._loaded_indexes.get(index_name)
@@ -1249,7 +1337,8 @@ class FaissBackend(VectorStoreBackend):
                 snapshot = await FolderSnapshot.load(index_path, embeddings_model, index_name, identity, committed, None)
                 faiss_db = snapshot.store
             elif app_settings is not None:
-                # Existing legacy indexes remain readable but are never reused for refresh.
+                # Existing legacy indexes remain readable only while their tool and metadata still exist.
+                await self._verify_legacy_folder(index_name)
                 request = resource_governor.estimate_request(
                     job_id=f"faiss-load:{index_name}",
                     stage="index_loading",
@@ -1297,12 +1386,12 @@ class FaissBackend(VectorStoreBackend):
         for path in FAISS_INDEX_BASE_PATH.iterdir():
             if path.name.startswith(".") or path.name.startswith(FILESYSTEM_STAGING_PREFIX) or ".previous-" in path.name:
                 continue
-            if path.is_dir() and (path / "index.faiss").exists():
+            if not path.is_symlink() and path.is_dir() and (path / "index.faiss").exists():
                 indexes.append(path.name)
         artifacts = FAISS_INDEX_BASE_PATH / ".filesystem-artifacts"
         if artifacts.is_dir():
             for artifact_root in artifacts.iterdir():
-                if not artifact_root.is_dir() or artifact_root.name == "spools":
+                if artifact_root.is_symlink() or not artifact_root.is_dir() or artifact_root.name.startswith(".") or artifact_root.name == "spools":
                     continue
                 manifest = artifact_root / "current.json"
                 try:

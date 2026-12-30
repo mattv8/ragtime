@@ -17,6 +17,7 @@ from ragtime.core.file_constants import (
     UNPARSEABLE_BINARY_EXTENSIONS,
 )
 from ragtime.core.logging import get_logger
+from ragtime.core.model_providers import EMBEDDING_PROVIDER_NAMES, LOCAL_EMBEDDING_PROVIDER_NAMES
 
 logger = get_logger(__name__)
 
@@ -356,15 +357,18 @@ def _get_heuristic_exclusions(ext_stats: dict[str, dict]) -> list[str]:
 async def get_smart_exclusion_suggestions(
     ext_stats: dict[str, dict],
     repo_name: str = "repository",
+    *,
+    search_mode: str | None = None,
 ) -> tuple[list[str], bool]:
     """
     Get intelligent exclusion suggestions for the given file extension statistics.
 
-    Attempts to use LLM for smart analysis, falls back to heuristics.
+    Use local suggestions unless the analysis explicitly requests external hybrid search.
 
     Args:
         ext_stats: Dict mapping extension to stats dict with file_count, total_size, estimated_chunks
         repo_name: Name of the repository for context
+        search_mode: Mode supplied by the analysis request, never inferred from a draft or defaults.
 
     Returns:
         Tuple of (list of exclusion patterns, whether LLM was used)
@@ -372,8 +376,21 @@ async def get_smart_exclusion_suggestions(
     if not ext_stats:
         return [], False
 
-    # Get settings to check for LLM API keys
+    if search_mode != "hybrid":
+        return _get_heuristic_exclusions(ext_stats), False
+
     settings = await get_app_settings()
+    provider = settings.get("embedding_provider")
+    model = settings.get("embedding_model")
+    if (
+        settings.get("search_mode") != "hybrid"
+        or provider == "builtin"
+        or provider not in EMBEDDING_PROVIDER_NAMES
+        or provider in LOCAL_EMBEDDING_PROVIDER_NAMES
+        or not isinstance(model, str)
+        or not model.strip()
+    ):
+        return _get_heuristic_exclusions(ext_stats), False
 
     llm_provider = settings.get("llm_provider", "")
     openai_key = settings.get("openai_api_key", "")

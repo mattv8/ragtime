@@ -82,13 +82,35 @@ def embedding_config_hash(settings: dict) -> str:
 def embedding_model_key(config_hash: str, embeddings: Any) -> str:
     """Include the actual provider endpoint without writing it into the generation."""
     actual = [getattr(embeddings, key, None) for key in ("provider", "model", "endpoint")]
+    if actual[0] == "builtin":
+        fingerprint = embeddings.fingerprint
+        settings_key = f"builtin:{embeddings.model}:{embeddings.dimension}"
+        if not fingerprint or config_hash not in (settings_key, fingerprint):
+            raise FolderMismatch("Built-in embedding pack does not match the folder generation")
+        config_hash = fingerprint
     return hashlib.sha256(json.dumps([config_hash, *actual]).encode()).hexdigest()
 
 
-async def embed_folder_query(query: str, settings: dict, embeddings: Any) -> tuple[list[float], str]:
+QueryEmbeddingCache = dict[tuple[str, str], asyncio.Task[list[float]]]
+
+
+async def embed_folder_query(query: str, settings: dict, embeddings: Any, *, cache: QueryEmbeddingCache | None = None) -> tuple[list[float], str]:
     """Freeze the actual provider identity before yielding to the embedding call."""
-    key = embedding_model_key(embedding_config_hash(settings), embeddings)
-    return await embeddings.aembed_query(query), key
+    if settings.get("search_mode") == "text":
+        raise FolderMismatch("Text search does not use embeddings")
+    if getattr(embeddings, "provider", None) == "builtin":
+        # Native folders retain their selected pack even when the global provider changes.
+        config_hash = embedding_config_hash({"embedding_provider": "builtin"})
+        key = await asyncio.to_thread(embedding_model_key, config_hash, embeddings)
+    else:
+        key = embedding_model_key(embedding_config_hash(settings), embeddings)
+    if cache is None:
+        return await embeddings.aembed_query(query), key
+    # Mixed native/legacy searches share one request, including failures, only
+    # when the actual endpoint and verified model identity are the same.
+    if (query, key) not in cache:
+        cache[query, key] = asyncio.create_task(embeddings.aembed_query(query))
+    return await cache[query, key], key
 
 
 @dataclass(frozen=True)
@@ -164,10 +186,12 @@ class FolderSnapshot:
         # A private copy remains an extra resident index until its last vector
         # has been spooled. Startup and final validation only need a load lease.
         async with AsyncExitStack() as local:
-            await (lifetime or local).enter_async_context(resource_governor.acquire(request))
+            lease = await (lifetime or local).enter_async_context(resource_governor.acquire(request))
             snapshot = await finish_folder_io(
                 faiss_search_coordinator.run(index_name, cls._read, path, embeddings, index_name, identity, files, dimensions, new_generation)
             )
+            if lifetime is not None:
+                await lease.release_cpu()
             cls.models[snapshot.store] = identity.model
             return snapshot
 

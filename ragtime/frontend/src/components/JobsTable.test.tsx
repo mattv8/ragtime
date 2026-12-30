@@ -1,8 +1,9 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { JobsTable } from './JobsTable';
+import { api } from '@/api';
 import type { IndexJob, PdmIndexJob } from '@/types';
 import { indexProgress } from '@/utils/solidworksPdmAccess';
 
@@ -28,6 +29,7 @@ vi.mock('@/hooks/useIndexResourceStatus', () => ({
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
 });
 
 describe('JobsTable', () => {
@@ -246,5 +248,43 @@ describe('JobsTable', () => {
       expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Indexing Jobs' })),
     );
     expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('keeps retry guidance visible until the next confirmed retry', async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.retryPdmJob)
+      .mockRejectedValueOnce(new Error('Choose a full rebuild.'))
+      .mockResolvedValueOnce({} as PdmIndexJob);
+    const job: PdmIndexJob = {
+      id: 'pdm-failed',
+      tool_config_id: 'pdm',
+      status: 'failed',
+      index_name: 'Vault',
+      progress_percent: 0,
+      total_documents: 0,
+      processed_documents: 0,
+      skipped_documents: 0,
+      total_chunks: 0,
+      processed_chunks: 0,
+      error_message: null,
+      cancel_requested: false,
+      created_at: '2026-07-15T12:00:00Z',
+      started_at: null,
+      completed_at: null,
+    };
+    render(<JobsTable jobs={[]} pdmJobs={[job]} loading={false} error={null} />);
+    const confirmRetry = async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Confirm' })));
+    };
+
+    await confirmRetry();
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(screen.getByText('Choose a full rebuild.')).toBeTruthy();
+    expect(api.retryPdmJob).toHaveBeenCalledTimes(1);
+
+    await confirmRetry();
+    expect(screen.queryByText('Choose a full rebuild.')).toBeNull();
+    expect(api.retryPdmJob).toHaveBeenCalledTimes(2);
   });
 });

@@ -31,7 +31,7 @@ psutil>=5.9.0,<6.0.0
 psycopg[binary,pool]>=3.3,<3.4
 # Newest release without the telemetry client that Linux builds contain since 1.29.
 onnxruntime==1.28.0
-tokenizers>=0.22,<0.23
+tokenizers==0.22.2
 cryptography
 pymysql>=1.1,<2
 pymssql==2.5.0

@@ -1,5 +1,6 @@
 import json
 import unittest
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock
@@ -334,11 +335,15 @@ class SolidworksIndexerWiringTests(unittest.IsolatedAsyncioTestCase):
     async def test_deleting_pdm_does_not_update_solidworks(self):
         pdm = ToolConfig(id="pdm", name="vault", tool_type=ToolType.SOLIDWORKS_PDM, connection_config={})
         update = AsyncMock()
+        tx = AsyncMock()
+        tx.toolconfig.find_unique.return_value = SimpleNamespace(id="pdm", name="vault")
+        tx.query_raw.return_value = [{"kind": "owner", "source": "pdm", "owner_id": "pdm", "name": "pdm_vault", "job_id": None}]
+        db = mock.Mock(tx=mock.Mock(side_effect=lambda **_kwargs: nullcontext(tx)))
         with (
+            mock.patch.object(routes, "get_db", AsyncMock(return_value=db)),
             mock.patch.object(routes.repository, "get_tool_config", AsyncMock(return_value=pdm)),
             mock.patch.object(routes.repository, "update_tool_config", update),
             mock.patch.object(routes.repository, "delete_tool_config", AsyncMock(return_value=True)),
-            mock.patch.object(routes.pdm_indexer, "delete_index", AsyncMock(return_value=(True, "ok"))),
             mock.patch.object(routes.rag, "initialize", AsyncMock()),
             mock.patch.object(routes, "invalidate_settings_cache", lambda: None),
             mock.patch.object(routes, "notify_tools_changed", lambda: None),

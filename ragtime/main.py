@@ -18,7 +18,7 @@ import signal
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Optional, cast
 from urllib.parse import quote, urlencode
@@ -123,6 +123,7 @@ from ragtime.rag import rag
 from ragtime.remote_client import router as remote_client_router
 from ragtime.remote_client.relay import relay_manager
 from ragtime.remote_client.repository import remote_pairing_repository
+from ragtime.search.local import close_builtin_embeddings
 from ragtime.skills.routes import router as instruction_skills_router
 from ragtime.solidworks.artifact_routes import router as solidworks_artifact_router
 from ragtime.solidworks.artifacts import cleanup_expired_artifacts
@@ -285,9 +286,28 @@ def _validate_ssl_certificates() -> None:
 _io_thread_pool: ThreadPoolExecutor | None = None
 
 
+async def _start_indexing(cleanup: AsyncExitStack) -> None:
+    """Register shutdown in reverse dependency order before any job can start."""
+    await resource_governor.start()
+    cleanup.push_async_callback(resource_governor.stop)
+    cleanup.push_async_callback(close_builtin_embeddings)
+    cleanup.push_async_callback(filesystem_indexer.shutdown)
+    cleanup.push_async_callback(schema_indexer.shutdown)
+    cleanup.push_async_callback(pdm_indexer.shutdown)
+    cleanup.push_async_callback(indexer.shutdown)
+    await rag.initialize()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Async lifespan handler for startup/shutdown."""
+    """Drain indexing even when initialization or serving raises."""
+    async with AsyncExitStack() as cleanup:
+        async with _running_services(cleanup):
+            yield
+
+
+@asynccontextmanager
+async def _running_services(cleanup: AsyncExitStack):
     global _io_thread_pool
 
     logger.info(f"Starting RAG API v{__version__}")
@@ -297,6 +317,7 @@ async def lifespan(app: FastAPI):
     cpu_count = os.cpu_count() or 4
     max_io_workers = min(64, cpu_count * 4)  # 4 threads per core, max 64
     _io_thread_pool = ThreadPoolExecutor(max_workers=max_io_workers, thread_name_prefix="ragtime-io-")
+    cleanup.callback(_io_thread_pool.shutdown, wait=False)
     # Set as the default executor for asyncio.to_thread() calls
     loop = asyncio.get_event_loop()
     loop.set_default_executor(_io_thread_pool)
@@ -307,6 +328,8 @@ async def lifespan(app: FastAPI):
 
     # Connect to database
     await connect_db()
+    cleanup.push_async_callback(disconnect_db)
+    cleanup.push_async_callback(close_runtime_manager_client)
     await get_sqlite_backup_queue_service().start()
 
     # Seed tool health from persisted test results BEFORE any reader consults
@@ -323,8 +346,9 @@ async def lifespan(app: FastAPI):
     # Initialize RAG components
     # Resource admission must be live before RAG schedules FAISS loads or
     # interrupted indexing jobs resume.
-    await resource_governor.start()
-    await rag.initialize()
+    cleanup.callback(shutdown_process_pool, wait=False, cancel_futures=True, terminate_workers=True)
+    cleanup.callback(faiss_search_coordinator.shutdown)
+    await _start_indexing(cleanup)
 
     # Recover any interrupted indexing jobs (survives hot-reloads)
     recovered = await indexer.recover_interrupted_jobs()
@@ -379,8 +403,11 @@ async def lifespan(app: FastAPI):
     get_sqlite_history_service().start()
     userspace_runtime_service.schedule_runtime_bridge_refresh_watch()
     await workspace_code_index_service.start()
+    cleanup.push_async_callback(workspace_code_index_service.stop)
     await git_webhook_service.start()
+    cleanup.push_async_callback(git_webhook_service.stop)
     await pdm_automation_service.start()
+    cleanup.push_async_callback(pdm_automation_service.stop)
     try:
         await remote_pairing_repository.gc_drafts()
     except Exception:
@@ -414,13 +441,10 @@ async def lifespan(app: FastAPI):
             pass
 
     # Cleanup - cancel the startup Git policy reconciliation task
-    await pdm_automation_service.stop()
     await host_updater.stop()
     if not await host_activity.drain(10):
         logger.warning("Timed out waiting for SolidWorks host activity to drain")
     await relay_manager.stop()
-    await git_webhook_service.stop()
-    await workspace_code_index_service.stop()
     await userspace_service.shutdown_git_drift_reconciliation()
     await userspace_service.shutdown_workspace_mount_watch()
     await userspace_service.shutdown_workspace_scm_watch()
@@ -436,35 +460,6 @@ async def lifespan(app: FastAPI):
     await background_task_service.stop()
     await server_backup_service.shutdown()
 
-    # Stop document indexing tasks before tearing down their chunking pools.
-    await indexer.shutdown()
-
-    faiss_search_coordinator.shutdown()
-
-    # Shutdown chunking process pool without waiting on CPU-bound workers; hot
-    # reload/shutdown must not leave the API socket open but unserved.
-    shutdown_process_pool(wait=False, cancel_futures=True, terminate_workers=True)
-
-    # Shutdown I/O thread pool
-    if _io_thread_pool is not None:
-        _io_thread_pool.shutdown(wait=False)
-        logger.info("I/O thread pool shut down")
-
-    # Stop PDM indexer tasks
-    await pdm_indexer.shutdown()
-
-    # Stop schema indexer (schema_indexer imported above)
-    await schema_indexer.shutdown()
-
-    # Stop filesystem indexer tasks (filesystem_indexer imported above)
-    await filesystem_indexer.shutdown()
-
-    # All indexing/loading consumers and their pools have stopped before the
-    # governor cancels outstanding admissions and its sampling task.
-    await resource_governor.stop()
-
-    await close_runtime_manager_client()
-    await disconnect_db()
     logger.info("Shutting down RAG API")
 
 

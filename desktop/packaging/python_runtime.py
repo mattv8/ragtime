@@ -7,8 +7,20 @@ import tempfile
 from pathlib import Path
 
 _TARGETS = {"macos-arm64", "windows-x64", "linux-x64"}
+CUDA_TARGETS = {"windows-x64", "linux-x64"}
+LOCKS = Path(__file__).resolve().parent / "locks"
 _LAUNCHERS = {"bin", "Scripts"}
 _EXCLUDED = {"frontend", "docs", "fixtures", "tests", "assets", "__pycache__"}
+
+
+def select_runtime(payload: Path, target: str, runtime: str) -> None:
+    """Bind the optional CUDA wheel to the sealed payload; CPU is the default everywhere."""
+    if target not in _TARGETS or runtime not in {"cpu", "cuda"}:
+        raise ValueError("Unknown desktop search runtime")
+    if runtime == "cuda":
+        if target not in CUDA_TARGETS:
+            raise ValueError("No CUDA runtime for this target")
+        shutil.copyfile(LOCKS / "cuda" / f"{target}.txt", payload / "cuda.txt")
 
 
 def _copy_ragtime(source: Path, destination: Path) -> None:
@@ -78,7 +90,7 @@ def _validate_runtime(site: Path) -> None:
             raise RuntimeError("Unexpected pilot database dependency in the desktop runtime")
 
 
-def install_python_runtime(python_root: Path, target: str, repo_root: Path) -> Path:
+def install_python_runtime(python_root: Path, target: str, repo_root: Path, *, lock: Path | None = None) -> Path:
     """Install the locked maintained-driver graph and return the bundled executable."""
     if target not in _TARGETS:
         raise ValueError(f"Unknown Python target: {target}")
@@ -90,7 +102,7 @@ def install_python_runtime(python_root: Path, target: str, repo_root: Path) -> P
         raise FileNotFoundError(python)
     if not python.resolve().is_relative_to(root) or site.resolve() != site or not site.is_dir():
         raise ValueError("Invalid standalone Python layout")
-    lock = Path(__file__).resolve().parent / "locks" / f"{target}.txt"
+    lock = lock or LOCKS / f"{target}.txt"
     with tempfile.TemporaryDirectory(prefix="ragtime-wheels-") as directory:
         home = Path(directory)
         subprocess.run(

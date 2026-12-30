@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -794,6 +795,8 @@ class ToolConfigRepositoryTests(unittest.IsolatedAsyncioTestCase):
             return tool
 
         db = mock.AsyncMock()
+        db.tx = mock.Mock(side_effect=lambda **_kwargs: nullcontext(db))
+        db.query_raw.return_value = []
         db.toolconfig.create = fake_create
 
         config = ToolConfig(

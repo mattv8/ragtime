@@ -156,7 +156,6 @@ from ragtime.core.ollama import (
     get_model_context_length,
     get_model_details,
     has_capability,
-    warmup_embedding_model,
     warmup_model,
 )
 from ragtime.core.openai_codex_auth import OPENAI_CODEX_DEFAULT_BASE_URL, ensure_openai_codex_token_fresh
@@ -246,15 +245,17 @@ from ragtime.indexer.export_service import (
     live_table_source,
     table_source,
 )
+from ragtime.indexer.faiss_refresh import embedding_config_hash
 from ragtime.indexer.faiss_serialization import safe_load_faiss
 from ragtime.indexer.memory_utils import estimate_index_memory
-from ragtime.indexer.pdm_service import pdm_indexer, search_pdm_index
+from ragtime.indexer.pdm_service import pdm_indexer as pdm_indexer
+from ragtime.indexer.pdm_service import search_pdm_index
 from ragtime.indexer.repository import repository
-from ragtime.indexer.schema_service import schema_indexer, search_schema_index
+from ragtime.indexer.schema_service import search_schema_index
 from ragtime.indexer.tool_presentation import normalize_tool_presentation
 from ragtime.indexer.tool_selection import resolve_effective_tool_ids
 from ragtime.indexer.vector_backends import FaissBackend, get_faiss_backend
-from ragtime.indexer.vector_utils import get_embeddings_model
+from ragtime.indexer.vector_utils import get_embeddings_model, public_index_name
 from ragtime.rag.prompts import (
     BASE_CHAT_SYSTEM_PROMPT,
     BASE_USERSPACE_SYSTEM_PROMPT,
@@ -292,6 +293,7 @@ from ragtime.rag.tool_skills import (
     resolve_tool_skill_bindings,
 )
 from ragtime.rag.userspace_window_validator import find_cross_origin_window_access
+from ragtime.search.contracts import SearchScope
 from ragtime.skills.chat_tool import build_propose_skill_tool, build_read_skill_tool
 from ragtime.skills.contract import PROPOSE_SKILL_TOOL_NAME, READ_SKILL_TOOL_NAME, SKILL_OWNER_TOOL, build_skill_uri
 from ragtime.skills.proposals import ProposalCatalog, SkillProposer
@@ -361,6 +363,26 @@ class _RecoveryRequestScope:
 
 
 _recovery_request_scope: ContextVar[_RecoveryRequestScope | None] = ContextVar("content_protection_recovery_request_scope", default=None)
+_search_grant: ContextVar[Callable[[str], Awaitable[bool]] | None] = ContextVar("search_grant", default=None)
+
+
+def tool_search_access(config: dict, source: str, permits: Callable[[str, str], bool] | None = None) -> Callable[[SearchScope], Awaitable[bool]]:
+    tool_id = str(config.get("id") or "")
+
+    async def authorized(scope: SearchScope) -> bool:
+        if not tool_id or scope.source != source or scope.index_id != tool_id:
+            return False
+        if permits and not permits(source, tool_id):
+            return False
+        live = await repository.get_tool_config(tool_id)
+        if not live or not live.enabled or live.tool_type != config.get("tool_type") or live.name != config.get("name"):
+            return False
+        if source == "schema" and not live.connection_config.get("schema_index_enabled"):
+            return False
+        grant = _search_grant.get()
+        return await grant(tool_id) if grant else True
+
+    return authorized
 
 
 class _GenerationPolicyGateCallback(AsyncCallbackHandler):
@@ -734,6 +756,7 @@ def build_knowledge_search_payload(
     message: str,
     indexes_attempted: list[dict[str, Any]] | None = None,
     duration_ms: float | None = None,
+    warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble the structured JSON envelope emitted by knowledge search tools.
 
@@ -787,6 +810,8 @@ def build_knowledge_search_payload(
     }
     if duration_ms is not None:
         payload["duration_ms"] = float(duration_ms)
+    if warnings:
+        payload["warnings"] = warnings
     return payload
 
 
@@ -3264,12 +3289,11 @@ class RAGComponents:
         self._ollama_warmup_task = asyncio.create_task(self._warmup_ollama_models())
 
     async def _warmup_ollama_models(self) -> None:
-        """Warm LLM/embedding Ollama models with bounded timeout and no raises."""
+        """Warm the Ollama LLM without probing search providers."""
         if not self._app_settings:
             return
 
         llm_provider = self._app_settings.get("llm_provider", "openai").lower()
-        embedding_provider = self._app_settings.get("embedding_provider", "ollama").lower()
 
         tasks: list[Any] = []
 
@@ -3283,17 +3307,6 @@ class RAGComponents:
                 warmup_model(
                     llm_model,
                     llm_base_url,
-                    timeout_seconds=DEFAULT_WARMUP_TIMEOUT_SECONDS,
-                )
-            )
-
-        if embedding_provider == "ollama":
-            embedding_model = self._app_settings.get("embedding_model", "nomic-embed-text")
-            embedding_base_url = self._app_settings.get("ollama_base_url", "http://localhost:11434")
-            tasks.append(
-                warmup_embedding_model(
-                    embedding_model,
-                    embedding_base_url,
                     timeout_seconds=DEFAULT_WARMUP_TIMEOUT_SECONDS,
                 )
             )
@@ -3337,7 +3350,7 @@ class RAGComponents:
             "sequential_loading": (self._app_settings.get("sequential_index_loading", False) if self._app_settings else False),
         }
 
-    def unload_index(self, name: str) -> bool:
+    def unload_index(self, name: str, *, remove_metadata: bool = True) -> bool:
         """Remove an index from memory.
 
         Args:
@@ -3347,6 +3360,9 @@ class RAGComponents:
             True if the index was unloaded, False if not found
         """
         unloaded = False
+        if remove_metadata and self._index_metadata:
+            unloaded = any(row["name"] == name for row in self._index_metadata)
+            self._index_metadata = [row for row in self._index_metadata if row["name"] != name]
         if name in self.retrievers:
             del self.retrievers[name]
             logger.info(f"Unloaded index '{name}' from retrievers")
@@ -3372,11 +3388,15 @@ class RAGComponents:
         Returns:
             True if the index was renamed, False if not found
         """
-        if old_name not in self.retrievers:
+        metadata = next((row for row in self._index_metadata or [] if row["name"] == old_name), None)
+        if metadata:
+            metadata["name"] = new_name
+        if old_name not in self.retrievers and metadata is None:
             return False
 
         # Move retriever to new key
-        self.retrievers[new_name] = self.retrievers.pop(old_name)
+        if old_name in self.retrievers:
+            self.retrievers[new_name] = self.retrievers.pop(old_name)
         logger.info(f"Renamed index '{old_name}' to '{new_name}' in retrievers")
 
         # Also move faiss_dbs
@@ -3496,14 +3516,6 @@ class RAGComponents:
             self._index_metadata = await self._load_index_metadata()
             self._refresh_system_prompts()
 
-            if self._embedding_model is None:
-                self._embedding_model = await self._get_embedding_model()
-
-            if self._embedding_model is None:
-                logger.warning(f"Cannot hot-load FAISS index '{index_name}': no embedding model available")
-                await self._create_agent()
-                return False
-
             metadata = next(
                 (idx for idx in self._index_metadata or [] if idx.get("name") == index_name),
                 None,
@@ -3516,7 +3528,18 @@ class RAGComponents:
 
             if not metadata.get("enabled", True) or metadata.get("chunk_count", 0) <= 0:
                 logger.info(f"Skipping hot-load for FAISS index '{index_name}': disabled or empty")
-                self.unload_index(index_name)
+                self.unload_index(index_name, remove_metadata=not metadata.get("enabled", True))
+                await self._create_agent()
+                return False
+
+            if metadata not in self._faiss_metadata():
+                self.unload_index(index_name, remove_metadata=False)
+                await self._create_agent()
+                return False
+            if self._embedding_model is None:
+                self._embedding_model = await self._get_embedding_model()
+            if self._embedding_model is None:
+                logger.warning(f"Cannot hot-load FAISS index '{index_name}': no embedding model available")
                 await self._create_agent()
                 return False
 
@@ -3542,16 +3565,7 @@ class RAGComponents:
                 "error": None,
             }
 
-            current_embedding_dim = None
-            try:
-                test_embedding = await self._embedding_model.aembed_query("test")
-                current_embedding_dim = len(test_embedding)
-            except EmbeddingOperationError as e:
-                current_embedding_dim = self._app_settings.get("embedding_dimension")
-                logger.warning(f"Could not probe embedding dimension before hot-loading '{index_name}': {e}. Using tracked dimension: {current_embedding_dim}")
-            except Exception as e:
-                current_embedding_dim = self._app_settings.get("embedding_dimension")
-                logger.warning(f"Could not probe embedding dimension before hot-loading '{index_name}': {e}. Using tracked dimension: {current_embedding_dim}")
+            current_embedding_dim = self._legacy_embedding_dimension(metadata)
 
             try:
                 start = time.time()
@@ -3578,7 +3592,7 @@ class RAGComponents:
                     self._index_details[index_name]["error"] = mismatch_msg
                     self._index_details[index_name]["embedding_dimension"] = embedding_dim
                     error_details = self._index_details[index_name].copy()
-                    self.unload_index(index_name)
+                    self.unload_index(index_name, remove_metadata=False)
                     self._index_details[index_name] = error_details
                     await self._create_agent()
                     return False
@@ -3694,8 +3708,7 @@ class RAGComponents:
         if not desktop:
             await self._init_llm()
 
-        # Load embedding model (needed for FAISS loading)
-        self._embedding_model = None if desktop else await self._get_embedding_model()
+        self._embedding_model = None
 
         # Create the agent with tools (without FAISS retrievers for now)
         # This allows non-indexed queries to work immediately
@@ -3731,8 +3744,14 @@ class RAGComponents:
         the API. Supports both parallel loading (faster, higher peak RAM) and
         sequential loading (slower, lower peak RAM - loads smallest first).
         """
+        if not self._faiss_metadata():
+            folders = self._faiss_folders()
+            if not folders or folders.isdisjoint(await asyncio.to_thread(FaissBackend.list_disk_indexes)):
+                self._indexes_ready = True
+                return
         if not self._embedding_model:
-            logger.warning("No embedding model available for FAISS loading")
+            self._embedding_model = await self._get_embedding_model()
+        if not self._embedding_model:
             self._indexes_ready = True
             return
 
@@ -3803,8 +3822,8 @@ class RAGComponents:
             if self._index_metadata:
                 document_index_names = {idx.get("name") for idx in self._index_metadata if idx.get("name")}
 
-            # Filesystem indexes are those not in document index metadata
-            disk_indexes = [name for name in all_disk_indexes if name not in document_index_names]
+            folders = self._faiss_folders()
+            disk_indexes = [name for name in all_disk_indexes if name in folders and name not in document_index_names]
 
             if not disk_indexes:
                 logger.debug("No FAISS filesystem indexes to load")
@@ -4451,6 +4470,8 @@ class RAGComponents:
     async def _get_embedding_model(self) -> Optional[Any]:
         """Get embedding model based on database settings."""
         assert self._app_settings is not None  # Set by initialize()
+        if self._app_settings.get("search_mode") == "text":
+            return None
         return await get_embeddings_model(self._app_settings, return_none_on_error=True)
 
     def _build_embedding_configuration_error(self) -> EmbeddingOperationError:
@@ -4612,6 +4633,47 @@ class RAGComponents:
 
         return results, errors
 
+    def _legacy_embedding_dimension(self, metadata: dict[str, Any]) -> int | None:
+        """Native vectors use their active generation, never the global legacy tracking row."""
+        settings = self._app_settings or {}
+        if metadata.get("search_mode") or settings.get("embedding_provider") == "builtin":
+            return None
+        if configured := settings.get("embedding_dimensions"):
+            return int(configured)
+        if settings.get("embedding_config_hash") and settings["embedding_config_hash"] == embedding_config_hash(settings):
+            return settings.get("embedding_dimension")
+        return None
+
+    def _faiss_folders(self) -> set[str]:
+        if (self._app_settings or {}).get("search_mode") == "text":
+            return set()
+        return {
+            folder["index_name"]
+            for config in self._tool_configs or []
+            if config.get("tool_type") == "filesystem_indexer"
+            and config.get("enabled", True)
+            and (folder := config.get("connection_config"))
+            and folder.get("vector_store_type") == "faiss"
+            and folder.get("search_mode") != "text"
+            and folder.get("semantic_available", True)
+            and public_index_name(folder.get("index_name", ""))
+        }
+
+    def _faiss_metadata(self) -> list[dict]:
+        if (self._app_settings or {}).get("search_mode") == "text":
+            return []
+        return [
+            idx
+            for idx in self._index_metadata or []
+            if idx.get("enabled", True)
+            and idx.get("chunk_count", 0) > 0
+            and idx.get("source_type") != "unknown"
+            and idx.get("vector_store_type", "faiss") == "faiss"
+            and idx.get("search_mode") != "text"
+            and idx.get("semantic_available", True)
+            and public_index_name(idx["name"])
+        ]
+
     async def _load_faiss_indexes_parallel(self, embedding_model):
         """Load FAISS indexes in parallel using asyncio.to_thread.
 
@@ -4623,7 +4685,7 @@ class RAGComponents:
             logger.info("No index metadata available for parallel loading")
             return
 
-        enabled_indexes = [idx for idx in self._index_metadata if idx.get("enabled", True) and idx.get("chunk_count", 0) > 0]
+        enabled_indexes = self._faiss_metadata()
 
         if not enabled_indexes:
             logger.info("No enabled indexes to load")
@@ -4631,21 +4693,6 @@ class RAGComponents:
 
         self._indexes_total = len(enabled_indexes)
         self._indexes_loaded = 0
-
-        # Get current embedding dimension by probing the embedding model
-        # This is more reliable than tracked app_settings when provider changes
-        current_embedding_dim = None
-        try:
-            test_embedding = await embedding_model.aembed_query("test")
-            current_embedding_dim = len(test_embedding)
-            logger.info(f"Detected embedding dimension: {current_embedding_dim} (will check indexes for mismatch)")
-        except EmbeddingOperationError as e:
-            current_embedding_dim = (self._app_settings or {}).get("embedding_dimension")
-            logger.warning(f"Could not probe embedding dimension: {e}. Using tracked dimension: {current_embedding_dim}")
-        except Exception as e:
-            # Fall back to tracked dimension if probe fails
-            current_embedding_dim = (self._app_settings or {}).get("embedding_dimension")
-            logger.warning(f"Could not probe embedding dimension: {e}. Using tracked dimension: {current_embedding_dim}")
 
         # Initialize index details for all indexes
         for idx in enabled_indexes:
@@ -4707,6 +4754,7 @@ class RAGComponents:
                 embedding_dim = db.index.d if hasattr(db, "index") else None
 
                 # Check for dimension mismatch before creating retriever
+                current_embedding_dim = self._legacy_embedding_dimension(idx)
                 if current_embedding_dim and embedding_dim and embedding_dim != current_embedding_dim:
                     mismatch_msg = (
                         f"Embedding dimension mismatch: index has {embedding_dim} dims, "
@@ -4785,7 +4833,7 @@ class RAGComponents:
             logger.info("No index metadata available for sequential loading")
             return
 
-        enabled_indexes = [idx for idx in self._index_metadata if idx.get("enabled", True) and idx.get("chunk_count", 0) > 0]
+        enabled_indexes = self._faiss_metadata()
 
         if not enabled_indexes:
             logger.info("No enabled indexes to load")
@@ -4798,21 +4846,6 @@ class RAGComponents:
         self._indexes_loaded = 0
         app_settings = self._app_settings or {}
         search_k = app_settings.get("search_results_k", DEFAULT_SEARCH_RESULTS_K)
-
-        # Get current embedding dimension by probing the embedding model
-        # This is more reliable than tracked app_settings when provider changes
-        current_embedding_dim = None
-        try:
-            test_embedding = await embedding_model.aembed_query("test")
-            current_embedding_dim = len(test_embedding)
-            logger.info(f"Detected embedding dimension: {current_embedding_dim} (will check indexes for mismatch)")
-        except EmbeddingOperationError as e:
-            current_embedding_dim = app_settings.get("embedding_dimension")
-            logger.warning(f"Could not probe embedding dimension: {e}. Using tracked dimension: {current_embedding_dim}")
-        except Exception as e:
-            # Fall back to tracked dimension if probe fails
-            current_embedding_dim = app_settings.get("embedding_dimension")
-            logger.warning(f"Could not probe embedding dimension: {e}. Using tracked dimension: {current_embedding_dim}")
 
         # Initialize index details for all indexes
         for idx in enabled_indexes:
@@ -4874,6 +4907,7 @@ class RAGComponents:
                 embedding_dim = db.index.d if hasattr(db, "index") else None
 
                 # Check for dimension mismatch before creating retriever
+                current_embedding_dim = self._legacy_embedding_dimension(idx)
                 if current_embedding_dim and embedding_dim and embedding_dim != current_embedding_dim:
                     mismatch_msg = (
                         f"Embedding dimension mismatch: index has {embedding_dim} dims, "
@@ -4936,6 +4970,11 @@ class RAGComponents:
             metadata_list = await repository.list_index_metadata()
             return [
                 {
+                    "id": m.id,
+                    "vector_store_type": m.vectorStoreType,
+                    "search_mode": snapshot.get("search_mode"),
+                    "semantic_available": snapshot.get("semantic_available", True),
+                    "config_snapshot": {"git_history_depth": snapshot.get("git_history_depth", 0)},
                     "name": m.name,
                     "path": m.path,
                     "description": getattr(m, "description", ""),
@@ -4950,6 +4989,7 @@ class RAGComponents:
                     "peak_memory_bytes": getattr(m, "peakMemoryBytes", None),
                 }
                 for m in metadata_list
+                for snapshot in [getattr(m, "configSnapshot", None) or {}]
             ]
         except Exception as e:
             logger.warning(f"Failed to load index metadata: {e}")
@@ -4966,13 +5006,12 @@ class RAGComponents:
         self._request_prompt_cache.clear()
         tools = []
 
-        # Add knowledge search tool(s) if we have FAISS retrievers
-        if self.retrievers:
+        if self.document_indexes():
             aggregate_search = self._app_settings.get("aggregate_search", True)
             if aggregate_search:
                 # Single aggregated search_knowledge tool
                 tools.append(self._create_knowledge_search_tool())
-                logger.info(f"Added search_knowledge tool for {len(self.retrievers)} index(es)")
+                logger.info("Added search_knowledge tool")
             else:
                 # Separate search_<index_name> tools for each index
                 knowledge_tools = self._create_per_index_search_tools()
@@ -5271,8 +5310,7 @@ class RAGComponents:
         """
         tools = []
 
-        # Add knowledge search tool if we have FAISS retrievers (unless skipped)
-        if self.retrievers and not skip_knowledge_tool:
+        if not skip_knowledge_tool and self.document_indexes():
             tools.append(self._create_knowledge_search_tool())
             # Also add file access tools
             tools.extend(self._create_file_access_tools())
@@ -5317,13 +5355,6 @@ class RAGComponents:
         if not schema_index_enabled:
             return None
 
-        # Check if there are any schema embeddings for this tool
-        embedding_count = await schema_indexer.get_embedding_count(tool_id, tool_name)
-        if embedding_count == 0:
-            logger.debug(f"Schema indexing enabled but no embeddings found for {tool_name}")
-            # Still create the tool - it will just return "no results" until indexed
-            # This is better than no tool at all
-
         # Use tool_name (safe name) for index lookup - matches how trigger_index creates it
         index_name = f"schema_{tool_name}"
         description = config.get("description", "")
@@ -5338,6 +5369,8 @@ class RAGComponents:
             result = await search_schema_index(
                 query=query,
                 index_name=index_name,
+                tool_config_id=tool_id,
+                reauthorize=tool_search_access(config, "schema"),
                 max_results=5,
             )
             return result
@@ -5515,6 +5548,103 @@ class RAGComponents:
             args_schema=HttpApiCatalogSearchInput,
         )
 
+    def document_indexes(self, selected: list[str] | None = None) -> dict[str, dict]:
+        """Snapshot advertised identities, including text indexes with no FAISS handle."""
+        return {
+            name: dict(row)
+            for row in self._index_metadata or []
+            if (name := row.get("name"))
+            and public_index_name(name)
+            and row.get("enabled", False)
+            and (selected is None or name in selected)
+            and (row.get("source_type") in {"upload", "git", "unknown"} or ("source_type" not in row and name in self.faiss_dbs))
+        }
+
+    async def search_document_indexes(
+        self,
+        query: str,
+        *,
+        advertised: dict[str, dict],
+        index_name: str,
+        tool_name: str,
+        k: int,
+        max_chars_per_result: int,
+        mode: str,
+        selected: Callable[[], list[str] | None] = lambda: None,
+    ) -> str | None:
+        """Return None only for legacy in-memory stores without persisted source metadata."""
+        targets = {name: row for name, row in advertised.items() if not index_name or index_name == name}
+        dbs = {name: self.faiss_dbs[name] for name in targets if name in self.faiss_dbs}
+
+        def current(name: str) -> bool:
+            row = targets.get(name)
+            live = self.document_indexes(selected()).get(name)
+            return bool(
+                row
+                and live
+                and all(row.get(key) == live.get(key) for key in ("id", "source_type", "vector_store_type", "search_mode", "semantic_available"))
+                and self.faiss_dbs.get(name) is dbs.get(name)
+            )
+
+        async def reauthorize(scope: SearchScope) -> bool:
+            return current(scope.index_id) and targets[scope.index_id].get("source_type") == scope.source
+
+        rows = [row for name, row in targets.items() if current(name)]
+        if not advertised or (rows and len(rows) == len(targets) and all("source_type" not in row for row in rows) and mode != "text"):
+            return None
+
+        started_at = time.monotonic()
+        metadata = [row for row in rows if "source_type" in row]
+        entries: list[dict] = []
+        errors: list[dict] = []
+        if metadata:
+            from ragtime.search.retrieval.server import search_documents
+
+            entries, errors = await search_documents(
+                query,
+                metadata=metadata,
+                dbs={
+                    row["name"]: dbs[row["name"]]
+                    for row in metadata
+                    if row["name"] in dbs
+                    and row.get("source_type") != "unknown"
+                    and row.get("vector_store_type", "faiss") == "faiss"
+                    and row.get("search_mode") != "text"
+                    and row.get("semantic_available", True)
+                },
+                reauthorize=reauthorize,
+                limit=k,
+                max_chars_per_result=max_chars_per_result,
+                mode=mode,
+            )
+            entries = [entry for entry in entries if current(entry["index_name"])]
+            errors = [error for error in errors if current(error["index_name"])]
+
+        warnings = [item for item in errors if item.get("warning")]
+        errors = [item for item in errors if not item.get("warning")]
+        status = "completed" if entries else "error" if errors else "no_results" if metadata else "no_indexes"
+        return serialize_knowledge_search_payload(
+            build_knowledge_search_payload(
+                tool_name=tool_name,
+                status=status,
+                ok=status in {"completed", "no_results"},
+                query=query,
+                index_name=index_name or None,
+                k=k,
+                max_chars_per_result=max_chars_per_result,
+                entries=entries,
+                errors=errors,
+                warnings=warnings,
+                message={
+                    "completed": f"Found {len(entries)} relevant documents.",
+                    "error": "Knowledge search failed.",
+                    "no_results": "No relevant documents found.",
+                    "no_indexes": "No knowledge indexes available.",
+                }[status],
+                duration_ms=(time.monotonic() - started_at) * 1000,
+            )
+        )
+
     def _create_knowledge_search_tool(self) -> StructuredTool:
         """Create a tool for on-demand FAISS knowledge search.
 
@@ -5526,7 +5656,8 @@ class RAGComponents:
         - max_chars_per_result: How much content to show per result (default 500, 0=unlimited)
         """
         # Build index_name description with available indexes
-        index_names = list(self.retrievers.keys())
+        advertised = self.document_indexes()
+        index_names = list(advertised)
         index_name_desc = "Optional: specific index to search (leave empty to search all indexes)"
         if index_names:
             index_name_desc += f". Available indexes: {', '.join(index_names)}"
@@ -5537,6 +5668,7 @@ class RAGComponents:
         mmr_lambda = self._app_settings.get("search_mmr_lambda", 0.5) if self._app_settings else 0.5
 
         class KnowledgeSearchInput(BaseModel):
+            mode: Literal["text", "hybrid", "semantic"] = Field(default="hybrid", description="Text, hybrid or semantic-only search.")
             query: str = Field(
                 description="Search query describing what you want to find in the indexed content (code, documentation, business records, paperwork, manuals, or any other ingested material)."
             )
@@ -5562,6 +5694,7 @@ class RAGComponents:
             index_name: str = "",
             k: int = default_k,
             max_chars_per_result: int = 500,
+            mode: str = "hybrid",
         ) -> str:
             """Search indexed knowledge sources (code, documentation, business records, paperwork, or any other ingested content) for relevant information."""
             k, max_chars_per_result = clamp_search_parameters(k, max_chars_per_result)
@@ -5570,11 +5703,18 @@ class RAGComponents:
             logger.debug(f"search_knowledge called with query='{query[:50]}...', index_name='{index_name}', k={k}, max_chars={max_chars_per_result}")
             logger.debug(f"Available FAISS dbs: {list(self.faiss_dbs.keys())}")
 
-            # Determine which indexes to search
-            if index_name and index_name in self.faiss_dbs:
-                dbs_to_search = {index_name: self.faiss_dbs[index_name]}
-            else:
-                dbs_to_search = self.faiss_dbs
+            native = await self.search_document_indexes(
+                query,
+                advertised=advertised,
+                index_name=index_name,
+                tool_name=KNOWLEDGE_SEARCH_TOOL_ID,
+                k=k,
+                max_chars_per_result=max_chars_per_result,
+                mode=mode,
+            )
+            if native is not None:
+                return native
+            dbs_to_search = {name: db for name, db in self.faiss_dbs.items() if name in advertised and (not index_name or name == index_name)}
 
             if not dbs_to_search:
                 # Check if indexes are still loading
@@ -5676,7 +5816,6 @@ class RAGComponents:
             return serialize_knowledge_search_payload(payload)
 
         # Build description with available indexes
-        index_names = list(self.retrievers.keys())
         description = (
             "Search indexed knowledge sources for relevant information. "
             "Indexes may contain source code, technical documentation, business records, paperwork, "
@@ -5693,16 +5832,18 @@ class RAGComponents:
             index_name: str = "",
             k: int = default_k,
             max_chars_per_result: int = 500,
+            mode: str = "hybrid",
         ) -> str:
-            return await search_knowledge(query, index_name, k, max_chars_per_result)
+            return await search_knowledge(query, index_name, k, max_chars_per_result, mode)
 
         def _search_knowledge_sync(
             query: str,
             index_name: str = "",
             k: int = default_k,
             max_chars_per_result: int = 500,
+            mode: str = "hybrid",
         ) -> str:
-            return run_async_tool_sync(lambda: search_knowledge(query, index_name, k, max_chars_per_result))
+            return run_async_tool_sync(lambda: search_knowledge(query, index_name, k, max_chars_per_result, mode))
 
         return StructuredTool(
             func=_search_knowledge_sync,
@@ -5722,7 +5863,7 @@ class RAGComponents:
         These complement the search tools by allowing direct file access
         when the AI knows which file it needs.
         """
-        index_names = list(self.retrievers.keys())
+        index_names = [name for name in self.document_indexes() if name in self.retrievers]
         if not index_names:
             return []
 
@@ -5743,6 +5884,8 @@ class RAGComponents:
             target_indexes = [index_name] if index_name else index_names
 
             for idx_name in target_indexes:
+                if idx_name not in index_names or idx_name not in self.document_indexes():
+                    continue
                 faiss_db = self.faiss_dbs.get(idx_name)
 
                 if not faiss_db:
@@ -5830,6 +5973,8 @@ class RAGComponents:
             target_indexes = [index_name] if index_name else index_names
 
             for idx_name in target_indexes:
+                if idx_name not in index_names or idx_name not in self.document_indexes():
+                    continue
                 faiss_db = self.faiss_dbs.get(idx_name)
                 if not faiss_db:
                     continue
@@ -5898,6 +6043,20 @@ class RAGComponents:
 
         return tools
 
+    def git_search_access(
+        self, advertised: dict[str, dict], selected: Callable[[], list[str] | None] = lambda: None
+    ) -> Callable[[SearchScope], Awaitable[bool]]:
+        async def authorized(scope: SearchScope) -> bool:
+            name = scope.index_id
+            row = advertised.get(name)
+            if scope.source != "git" or not row or row.get("source_type") != "git":
+                return False
+            live = await repository.get_index_metadata(name)
+            current = self.document_indexes(selected()).get(name)
+            return bool(live and live.enabled and live.sourceType == "git" and current and current.get("id") == live.id == row.get("id"))
+
+        return authorized
+
     async def _create_git_history_tools(self) -> List[Any]:
         """Create git history search tool(s) for git-based indexes.
 
@@ -5923,9 +6082,13 @@ class RAGComponents:
                         repos.append((index_dir.name, git_repo))
             return repos
 
+        advertised = self.document_indexes()
+        authorized = self.git_search_access(advertised)
         disk_repos = await asyncio.to_thread(_discover_git_repos)
 
         for repo_name, git_repo in disk_repos:
+            if advertised.get(repo_name, {}).get("source_type") != "git":
+                continue
             # Get metadata including config_snapshot to check git_history_depth
             description = ""
             git_history_depth = 0  # Default to full history
@@ -5962,12 +6125,12 @@ class RAGComponents:
         if aggregate_search:
             # Single tool for all git repos - include available repos in description
             repo_names = [name for name, _, _ in git_repos]
-            tools.append(create_aggregate_git_history_tool(repo_names))
+            tools.append(create_aggregate_git_history_tool(repo_names, reauthorize=authorized))
             logger.info(f"Added search_git_history tool for {len(git_repos)} repo(s): {repo_names}")
         else:
             # Separate tool per repo
             for name, repo_path, description in git_repos:
-                tool = create_per_index_git_history_tool(name, repo_path, description)
+                tool = create_per_index_git_history_tool(name, repo_path, description, reauthorize=authorized)
                 tools.append(tool)
             logger.info(f"Added {len(tools)} per-index git history search tools")
 
@@ -5997,7 +6160,8 @@ class RAGComponents:
                 index_weights[name] = idx.get("search_weight", 1.0)
                 index_descriptions[name] = idx.get("description", "")
 
-        for index_name, db in self.faiss_dbs.items():
+        advertised = self.document_indexes()
+        for index_name in advertised:
             # Create a closure to capture the current index_name and db
             def make_search_func(
                 idx_name: str,
@@ -6010,6 +6174,7 @@ class RAGComponents:
                     query: str,
                     k: int = default_k_,
                     max_chars_per_result: int = 500,
+                    mode: str = "hybrid",
                 ) -> str:
                     """Search this specific index for relevant information."""
                     k, max_chars_per_result = clamp_search_parameters(
@@ -6019,6 +6184,17 @@ class RAGComponents:
 
                     logger.debug(f"search_{idx_name} called with query='{query[:50]}...', k={k}, max_chars={max_chars_per_result}")
 
+                    native = await self.search_document_indexes(
+                        query,
+                        advertised=advertised,
+                        index_name=idx_name,
+                        tool_name=f"search_{idx_name}",
+                        k=k,
+                        max_chars_per_result=max_chars_per_result,
+                        mode=mode,
+                    )
+                    if native is not None:
+                        return native
                     started_at = time.monotonic()
                     results, errors = await self._search_faiss_databases(
                         query=query,
@@ -6084,6 +6260,7 @@ class RAGComponents:
 
             # Create input schema for this tool with k and max_chars_per_result
             class IndexSearchInput(BaseModel):
+                mode: Literal["text", "hybrid", "semantic"] = Field(default="hybrid", description="Text, hybrid or semantic-only search.")
                 query: str = Field(
                     description="Search query describing what to find in this index (which may contain code, documentation, business records, paperwork, or any other ingested content)."
                 )
@@ -6119,23 +6296,25 @@ class RAGComponents:
             safe_name = index_name.replace("-", "_").replace(" ", "_").lower()
             tool_name = f"search_{safe_name}"
 
-            _sync_func = make_search_func(index_name, db, use_mmr, mmr_lambda, default_k)
+            _sync_func = make_search_func(index_name, self.faiss_dbs.get(index_name), use_mmr, mmr_lambda, default_k)
 
             async def _async_search_index(
                 query: str,
                 k: int = default_k,
                 max_chars_per_result: int = 500,
+                mode: str = "hybrid",
                 _fn=_sync_func,
             ) -> str:
-                return await _fn(query, k, max_chars_per_result)
+                return await _fn(query, k, max_chars_per_result, mode)
 
             def _sync_search_index(
                 query: str,
                 k: int = default_k,
                 max_chars_per_result: int = 500,
+                mode: str = "hybrid",
                 _fn=_sync_func,
             ) -> str:
-                return run_async_tool_sync(lambda: _fn(query, k, max_chars_per_result))
+                return run_async_tool_sync(lambda: _fn(query, k, max_chars_per_result, mode))
 
             tool = StructuredTool(
                 func=_sync_search_index,
@@ -7045,16 +7224,17 @@ class RAGComponents:
             args_schema=ssh_args_schema,
         )
 
-    async def _create_filesystem_tool(self, config: dict, tool_name: str, tool_id: str):
+    async def _create_filesystem_tool(self, config: dict, tool_name: str, tool_id: str, permits: Callable[[str, str], bool] | None = None):
         """Create a filesystem search tool from config."""
         conn_config = config.get("connection_config", {})
         description = config.get("description", "")
         index_name = conn_config.get("index_name", "")
 
-        # Store tool_id for potential future use in logging/tracking
-        _tool_id = tool_id  # noqa: F841
+        if not tool_id or not public_index_name(index_name):
+            return None
 
         class FilesystemSearchInput(BaseModel):
+            mode: Literal["text", "hybrid", "semantic"] = Field(default="hybrid", description="Text, hybrid or semantic-only search.")
             query: str = Field(description="Natural language search query to find relevant documents/files")
             max_results: int = Field(
                 default=10,
@@ -7073,6 +7253,7 @@ class RAGComponents:
             query: str,
             max_results: int = 10,
             max_chars_per_result: int = 500,
+            mode: str = "hybrid",
             **_: Any,
         ) -> str:
             """Search the filesystem index."""
@@ -7080,6 +7261,9 @@ class RAGComponents:
             return await search_filesystem_index(
                 query=query,
                 index_name=index_name,
+                tool_config_id=tool_id,
+                reauthorize=tool_search_access(config, "filesystem", permits),
+                mode=mode,
                 max_results=max_results,
                 max_chars_per_result=max_chars_per_result,
             )
@@ -7097,22 +7281,13 @@ class RAGComponents:
             args_schema=FilesystemSearchInput,
         )
 
-    async def _create_pdm_search_tool(self, config: dict, tool_name: str, tool_id: str):
+    async def _create_pdm_search_tool(self, config: dict, tool_name: str, tool_id: str, permits: Callable[[str, str], bool] | None = None):
         """Create a SolidWorks PDM search tool from config."""
         description = config.get("description", "")
         max_results = max(1, min(50, int(config.get("max_results") or 10)))
 
         # Use tool_name for index lookup - matches how trigger_index creates it
         index_name = f"pdm_{tool_name}"
-
-        # Store tool_id for potential future use in logging/tracking
-        _tool_id = tool_id  # noqa: F841
-
-        # Check if there are any PDM embeddings for this tool
-        embedding_count = await pdm_indexer.get_embedding_count(tool_id, tool_name)
-        if embedding_count == 0:
-            logger.debug(f"PDM tool configured but no embeddings found for {tool_name}")
-            # Still create the tool - it will just return "no results" until indexed
 
         class PdmSearchInput(BaseModel):
             query: str = Field(
@@ -7133,6 +7308,8 @@ class RAGComponents:
             return await search_pdm_index(
                 query=query,
                 index_name=index_name,
+                tool_config_id=tool_id,
+                reauthorize=tool_search_access(config, "pdm", permits),
                 document_type=document_type,
                 max_results=max_results,
             )
@@ -7160,8 +7337,6 @@ class RAGComponents:
         max_results = max(1, min(50, int(config.get("max_results") or 10)))
         index_name = f"pdm_{tool_name}"
 
-        _tool_id = tool_id  # noqa: F841
-
         class PdmLookupInput(BaseModel):
             document_id: Optional[int] = Field(default=None, description="Exact PDM DocumentID")
             filename: Optional[str] = Field(default=None, description="Filename or substring, case-insensitive")
@@ -7187,6 +7362,9 @@ class RAGComponents:
 
             from ragtime.indexer.pdm_service import lookup_pdm_documents
 
+            access: dict[str, Any] = {}
+            if config.get("connection_config") or _search_grant.get():
+                access = {"tool_config_id": tool_id, "reauthorize": tool_search_access(config, "pdm")}
             return await lookup_pdm_documents(
                 index_name=index_name,
                 document_id=document_id,
@@ -7194,6 +7372,7 @@ class RAGComponents:
                 part_number=part_number,
                 configuration=configuration,
                 max_results=max_results,
+                **access,
             )
 
         tool_description = (
@@ -11413,9 +11592,18 @@ class RAGComponents:
             **_: Any,
         ) -> str:
             del reason
-            target_ws, _target_uid = await _resolve_target_workspace(workspace_id, "read")
+            target_ws, target_uid = await _resolve_target_workspace(workspace_id, "read")
+
+            async def reauthorize(scope: SearchScope) -> bool:
+                if scope != SearchScope("userspace", target_ws):
+                    return False
+                if await _resolve_target_workspace(workspace_id, "read") != (target_ws, target_uid):
+                    return False
+                return bool(await userspace_service.get_workspace(target_ws, target_uid))
+
             payload = await workspace_code_index_service.search_workspace_code(
                 workspace_id=target_ws,
+                reauthorize=reauthorize,
                 query=query,
                 mode=mode,
                 max_results=max_results,
@@ -15883,6 +16071,44 @@ class RAGComponents:
                     value_str = "read"
                 accessible_workspace_modes[key_str] = value_str
         has_workspace_context = bool(workspace_id and request_user_id)
+
+        async def search_grant(tool_id: str) -> bool:
+            if allowed_tool_config_ids is not None and tool_id not in allowed_tool_config_ids:
+                return False
+            if not request_user_id:
+                return not workspace_id
+            if workspace_id:
+                current = await userspace_service.get_workspace(workspace_id, request_user_id)
+                ids = await resolve_effective_tool_ids(
+                    tool_selection_mode=current.tool_selection_mode,
+                    selected_tool_ids=current.selected_tool_ids,
+                    selected_tool_group_ids=current.selected_tool_group_ids,
+                    list_healthy_enabled_tool_ids=repository.list_healthy_enabled_tool_ids,
+                    list_enabled_tool_ids=repository.list_enabled_tool_ids,
+                    get_tool_ids_for_groups=repository.get_tool_ids_for_groups,
+                )
+                if tool_id not in ids or tool_id not in await userspace_service.filter_tool_ids_for_workspace_owner(current, [tool_id]):
+                    return False
+            access = await resolve_tool_access(
+                user_id=request_user_id, is_admin=request_is_admin, surface="workspace" if workspace_id else "chat", tool_config_ids=[tool_id]
+            )
+            return access.get(tool_id, "deny") != "deny"
+
+        def bind_search_grant(tool: Any) -> Any:
+            name = getattr(tool, "name", "")
+            if not (name.startswith(("search_", "lookup_")) or name == "filesystem_search") or not getattr(tool, "coroutine", None):
+                return tool
+
+            async def invoke(*args: Any, **kwargs: Any) -> Any:
+                token = _search_grant.set(search_grant)
+                try:
+                    return await tool.coroutine(*args, **kwargs)
+                finally:
+                    _search_grant.reset(token)
+
+            return self._clone_structured_tool(tool, coroutine=invoke)
+
+        runtime_tools = [bind_search_grant(tool) for tool in runtime_tools]
         conversation_export_tool = self._build_conversation_export_tool(
             conversation_id=conversation_id,
             workspace_id=workspace_id or None,

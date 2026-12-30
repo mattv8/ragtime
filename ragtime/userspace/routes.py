@@ -51,6 +51,7 @@ from ragtime.indexer.models import (
     FetchBranchesRequest,
     FetchBranchesResponse,
     RepoVisibilityResponse,
+    SearchMode,
     ToolType,
     WorkspaceCodeIndexJobResponse,
 )
@@ -3580,6 +3581,7 @@ class WorkspaceCodeIndexAdminItem(BaseModel):
     workspace_id: str = Field(description="Workspace identifier")
     workspace_name: str = Field(description="Workspace display name")
     index_name: str = Field(description="Internal pgvector index name")
+    search_mode: SearchMode | None = Field(default=None, description="Published search mode, or null for a legacy or unbuilt index")
     status: str = Field(description="Current index status")
     file_count: int = Field(description="Number of indexed files")
     chunk_count: int = Field(description="Number of indexed chunks")
@@ -3590,6 +3592,13 @@ class WorkspaceCodeIndexAdminItem(BaseModel):
     last_error: Optional[str] = Field(default=None, description="Most recent error message")
     created_at: datetime = Field(description="State row creation timestamp")
     updated_at: datetime = Field(description="State row last update timestamp")
+
+
+class WorkspaceCodeIndexAdoption(BaseModel):
+    """Explicitly replace a workspace index's search policy during a full rebuild."""
+
+    search_mode: SearchMode
+    adopt_search_settings: Literal[True]
 
 
 class WorkspaceCodeIndexAdminActionResponse(BaseModel):
@@ -3619,6 +3628,7 @@ async def list_workspace_code_indexes(_user: Any = Depends(require_admin)):
             s.workspace_id,
             w.name AS workspace_name,
             s.index_name,
+            active.policy->>'mode' AS search_mode,
             s.status,
             s.file_count,
             s.chunk_count,
@@ -3631,11 +3641,14 @@ async def list_workspace_code_indexes(_user: Any = Depends(require_admin)):
             s.updated_at
         FROM workspace_code_index_states s
         JOIN workspaces w ON w.id = s.workspace_id
+        LEFT JOIN native_search_scopes active ON active.source = 'userspace'
+            AND active.index_id = s.workspace_id AND active.generation IS NOT NULL
         LEFT JOIN workspace_code_index_dirty_paths d ON d.workspace_id = s.workspace_id
         GROUP BY
             s.workspace_id,
             w.name,
             s.index_name,
+            active.policy->>'mode',
             s.status,
             s.file_count,
             s.chunk_count,
@@ -3713,10 +3726,14 @@ async def cancel_workspace_code_index_job(
 )
 async def reindex_workspace_code_index(
     workspace_id: str,
+    request: WorkspaceCodeIndexAdoption | None = None,
     _user: Any = Depends(require_admin),
 ):
-    """Mark a workspace code index for full reindexing. Admin only."""
-    await workspace_code_index_service.mark_dirty(workspace_id, operation="reindex")
+    """Queue a full rebuild, preserving the current search policy unless explicitly replaced."""
+    if request is None:
+        await workspace_code_index_service.mark_dirty(workspace_id, operation="reindex")
+    else:
+        await workspace_code_index_service.mark_dirty(workspace_id, operation="reindex", search_mode=request.search_mode, adopt_search_settings=True)
     return WorkspaceCodeIndexAdminActionResponse(workspace_id=workspace_id, success=True)
 
 

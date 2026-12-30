@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import mimetypes
 import os
 import re
 import uuid
-from datetime import datetime
+from collections.abc import Sequence
+from contextlib import nullcontext
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal, cast
@@ -21,11 +25,33 @@ from ragtime.indexer.filesystem_service import FilesystemIndexerService
 from ragtime.indexer.models import FilesystemConnectionConfig, OcrMode, VectorStoreType, WorkspaceCodeIndexJobPhase
 from ragtime.indexer.repository import IndexerRepository
 from ragtime.indexer.vector_backends import get_pgvector_backend
-from ragtime.indexer.vector_utils import embed_documents_subbatched, get_embeddings_model, search_pgvector_embeddings
+from ragtime.indexer.vector_utils import (
+    FILESYSTEM_STAGING_PREFIX,
+    embed_documents_subbatched,
+    get_embeddings_model,
+    get_external_embedding_dimension,
+    search_pgvector_embeddings,
+)
+from ragtime.search.contracts import SearchGeneration, SearchHit, SearchPolicy, SearchRecord, SearchScope
+from ragtime.search.extraction import CODE_EXTENSIONS, is_excluded_content, is_excluded_path
+from ragtime.search.indexing import begin_index, records_for_chunks, records_for_text
+from ragtime.search.policy import compatible, resolve_policy
+from ragtime.search.retrieval.server import search_server
+from ragtime.search.storage import SearchStore
 
 logger = get_logger(__name__)
 
 DirtyOperation = Literal["upsert", "delete", "reindex"]
+SearchMode = Literal["semantic", "symbols", "hybrid", "text"]
+Reauthorize = Callable[[SearchScope], Awaitable[bool]]
+_ADOPTION_MODES = {"reindex_text": "text", "reindex_hybrid": "hybrid"}
+
+
+@dataclass(frozen=True)
+class _WorkspaceMatches:
+    results: list[dict[str, Any]]
+    error: str | None = None
+    partial_semantic: bool = False
 
 
 class WorkspaceCodeIndexCancelled(Exception):
@@ -36,6 +62,7 @@ _DEFAULT_DEBOUNCE_SECONDS = 2
 _DEFAULT_RECONCILE_INTERVAL_SECONDS = 300
 _DEFAULT_MAX_DIRTY_ATTEMPTS = 3
 _MAX_SEARCH_RESULTS = 25
+_MAX_FILE_SIZE_MB = 5
 USERSPACE_WORKSPACE_CODE_INDEX_PREFIX = "userspace_workspace_"
 _UNSET_CURRENT_FILE = object()
 _INDEXABLE_EXCLUDE_PATTERNS = [
@@ -98,7 +125,7 @@ async def _load_code_index_setting_int(
 
 
 class WorkspaceCodeIndexService:
-    """Hidden per-workspace code index backed by filesystem_embeddings/pgvector."""
+    """Hidden per-workspace code, symbol and body index."""
 
     def __init__(
         self,
@@ -191,11 +218,16 @@ class WorkspaceCodeIndexService:
         if not callable(list_mount_paths):
             return []
         list_mount_paths = cast(Callable[[str], Awaitable[list[str]]], list_mount_paths)
-        try:
-            return [prefix for prefix in await list_mount_paths(workspace_id) if prefix]
-        except Exception:
-            logger.debug("Failed to load workspace mount prefixes for code index workspace=%s", workspace_id, exc_info=True)
-            return []
+        return [prefix for prefix in await list_mount_paths(workspace_id) if prefix]
+
+    def _allowed_path(self, path: str, mounts: list[str]) -> bool:
+        return (
+            bool(path)
+            and path == _normalize_path(path)
+            and not {"", ".", "..", ".ragtime"}.intersection(path.split("/"))
+            and not is_excluded_path(path)
+            and not any(self._workspace_path_matches_mount_prefix(path, prefix) for prefix in mounts)
+        )
 
     def _workspace_path_matches_mount_prefix(self, path: str, prefix: str) -> bool:
         matcher = getattr(self.userspace_service, "_workspace_path_matches_mount_prefix", None)
@@ -271,7 +303,15 @@ class WorkspaceCodeIndexService:
         )
         return index_name
 
-    async def mark_dirty(self, workspace_id: str, path: str = "", operation: DirtyOperation = "upsert") -> None:
+    async def mark_dirty(
+        self,
+        workspace_id: str,
+        path: str = "",
+        operation: DirtyOperation = "upsert",
+        *,
+        search_mode: str | None = None,
+        adopt_search_settings: bool = False,
+    ) -> None:
         if not await self._enabled():
             return
         normalized_path = _normalize_path(path)
@@ -279,6 +319,8 @@ class WorkspaceCodeIndexService:
             return
         if operation == "reindex":
             normalized_path = ""
+        if adopt_search_settings and (operation != "reindex" or search_mode not in _ADOPTION_MODES.values()):
+            raise ValueError("Adopting search settings requires a full reindex and an explicit search mode")
 
         await self.ensure_state(workspace_id)
         db = await get_db()
@@ -290,12 +332,16 @@ class WorkspaceCodeIndexService:
             """
         )
         next_operation = self.coalesce_dirty_operation(existing[0].get("operation") if existing else None, operation)
+        if adopt_search_settings:
+            next_operation = f"reindex_{search_mode}"
         await db.execute_raw(
             f"""
             INSERT INTO workspace_code_index_dirty_paths (id, workspace_id, path, operation, dirty_at, created_at, updated_at)
             VALUES ({_sql(str(uuid.uuid4()))}, {_sql(workspace_id)}, {_sql(normalized_path)}, {_sql(next_operation)}, NOW(), NOW(), NOW())
             ON CONFLICT (workspace_id, path) DO UPDATE SET
-                operation = EXCLUDED.operation,
+                operation = CASE
+                    WHEN EXCLUDED.operation = 'reindex' AND workspace_code_index_dirty_paths.operation IN ('reindex_text', 'reindex_hybrid')
+                    THEN workspace_code_index_dirty_paths.operation ELSE EXCLUDED.operation END,
                 dirty_at = NOW(),
                 attempt_count = 0,
                 last_error = NULL,
@@ -695,11 +741,6 @@ class WorkspaceCodeIndexService:
             LIMIT 250
             """
         )
-        if not dirty_rows:
-            await self._refresh_state_counts(workspace_id, status="ready")
-            await self._complete_job(job_id)
-            return
-
         await db.execute_raw(
             f"""
             UPDATE workspace_code_index_states
@@ -708,54 +749,31 @@ class WorkspaceCodeIndexService:
             """
         )
         try:
-            if any(row.get("operation") == "reindex" for row in dirty_rows):
-                dirty_ids = [str(row.get("id") or "") for row in dirty_rows if row.get("id")]
+            if not dirty_rows:
+                await self._repair_missing_embeddings(workspace_id, job_id)
+                await self._complete_job(job_id)
+                return
+            dirty_ids = [str(row.get("id") or "") for row in dirty_rows if row.get("id")]
+            rebuild = next((str(row["operation"]) for row in dirty_rows if row.get("operation") in {"reindex", *_ADOPTION_MODES}), None)
+            if rebuild:
                 await self.reindex_workspace(
                     workspace_id,
                     job_id=job_id,
                     processed_dirty_ids=dirty_ids,
                     process_started_at=process_started_at,
+                    search_mode=_ADOPTION_MODES.get(rebuild),
+                    adopt_search_settings=rebuild in _ADOPTION_MODES,
                 )
                 return
-            index_name = self.index_name_for_workspace(workspace_id)
             await self._update_job_progress(
                 job_id,
                 total_files=len(dirty_rows),
                 current_file=None,
                 phase=WorkspaceCodeIndexJobPhase.COLLECTING,
             )
-            embedding_dimension: int | None = None
-            processed_chunks = 0
-            for idx, row in enumerate(dirty_rows, start=1):
-                self._check_cancelled(job_id)
-                path = _normalize_path(str(row.get("path") or ""))
-                operation = str(row.get("operation") or "upsert")
-                if operation == "delete":
-                    await self.delete_file_from_index(workspace_id, path)
-                else:
-                    chunk_count, file_embedding_dimension = await self.index_file(
-                        workspace_id,
-                        path,
-                        job_id=job_id,
-                        processed_chunks_so_far=processed_chunks,
-                    )
-                    processed_chunks += chunk_count
-                    if file_embedding_dimension is not None:
-                        embedding_dimension = file_embedding_dimension
-                await db.execute_raw(
-                    f"""
-                    DELETE FROM workspace_code_index_dirty_paths
-                    WHERE workspace_id = {_sql(workspace_id)} AND path = {_sql(path)}
-                    """
-                )
-                await self._update_job_progress(job_id, processed_files=idx, current_file=path)
-            repo_settings = await IndexerRepository().get_settings()
-            await self._refresh_state_counts(
-                workspace_id,
-                status="ready",
-                embedding_dimension=embedding_dimension,
-                embedding_config_hash=repo_settings.get_embedding_config_hash(),
-            )
+            changes = [(_normalize_path(str(row["path"])), row.get("operation") == "delete") for row in dirty_rows]
+            await self._write_files(workspace_id, changes, job_id=job_id)
+            await self._acknowledge(workspace_id, dirty_ids, process_started_at)
             await self._complete_job(job_id)
         except WorkspaceCodeIndexCancelled:
             raise
@@ -772,6 +790,7 @@ class WorkspaceCodeIndexService:
                         last_error = {_sql(str(exc)[:2000])},
                         updated_at = NOW()
                     WHERE id IN ({quoted_ids})
+                      AND workspace_id = {_sql(workspace_id)} AND dirty_at <= {_sql(process_started_at.isoformat())}::timestamptz
                     """
                 )
             await db.execute_raw(
@@ -782,6 +801,40 @@ class WorkspaceCodeIndexService:
                 """
             )
 
+    async def _repair_missing_embeddings(self, workspace_id: str, job_id: str) -> None:
+        store = SearchStore(await get_db())
+        scope = SearchScope("userspace", workspace_id)
+        active = await store.active(scope)
+        if (
+            active
+            and active.policy.provider == "builtin"
+            and (await get_app_settings()).get("search_mode") != "text"
+            and await store.missing_embeddings(active, limit=1)
+        ):
+            self._check_cancelled(job_id)
+            async with await begin_index(store, scope, active.policy) as writer:
+                self._check_cancelled(job_id)
+                await writer.publish()
+                active = writer.generation
+        await self._refresh_state_counts(
+            workspace_id,
+            status="ready",
+            embedding_dimension=active.policy.dimension if active else None,
+            embedding_config_hash=active.policy.config_hash if active else None,
+        )
+
+    async def _acknowledge(self, workspace_id: str, dirty_ids: list[str], started: datetime) -> None:
+        if not dirty_ids:
+            return
+        db = await get_db()
+        await db.execute_raw(
+            f"""
+            DELETE FROM workspace_code_index_dirty_paths
+            WHERE workspace_id = {_sql(workspace_id)} AND id IN ({", ".join(_sql(item) for item in dirty_ids)})
+              AND dirty_at <= {_sql(started.isoformat())}::timestamptz
+            """
+        )
+
     async def reindex_workspace(
         self,
         workspace_id: str,
@@ -789,15 +842,12 @@ class WorkspaceCodeIndexService:
         job_id: str | None = None,
         processed_dirty_ids: list[str] | None = None,
         process_started_at: datetime | None = None,
+        search_mode: str | None = None,
+        adopt_search_settings: bool = False,
     ) -> None:
         supplied_job_id = job_id
         index_name = await self.ensure_state(workspace_id)
-        backend = get_pgvector_backend()
-        await backend.delete_index(index_name)
-        db = await get_db()
-        await db.execute_raw(f"DELETE FROM filesystem_file_metadata WHERE index_name = {_sql(index_name)}")
-        await db.execute_raw(f"DELETE FROM workspace_code_symbols WHERE workspace_id = {_sql(workspace_id)}")
-
+        started = process_started_at or utc_now()
         files = await self.collect_indexable_files(workspace_id)
         total_files = len(files)
         if job_id:
@@ -810,48 +860,16 @@ class WorkspaceCodeIndexService:
         else:
             job_id = await self._start_job(workspace_id, index_name, total_files=total_files, phase=WorkspaceCodeIndexJobPhase.LOADING_FILES)
         try:
-            processed_files = 0
-            embedding_dimension: int | None = None
-            processed_chunks = 0
-            for file_path in files:
-                if job_id:
-                    self._check_cancelled(job_id)
-                rel_path = file_path.relative_to(self.userspace_service._workspace_files_dir(workspace_id)).as_posix()
-                chunk_count, file_embedding_dimension = await self.index_file(
-                    workspace_id,
-                    rel_path,
-                    job_id=job_id,
-                    processed_chunks_so_far=processed_chunks,
-                )
-                processed_chunks += chunk_count
-                if file_embedding_dimension is not None:
-                    embedding_dimension = file_embedding_dimension
-                processed_files += 1
-                if job_id:
-                    await self._update_job_progress(job_id, processed_files=processed_files, current_file=rel_path)
-            if job_id:
-                await self._update_job_progress(job_id, phase=WorkspaceCodeIndexJobPhase.FINALIZING)
-            if processed_dirty_ids:
-                quoted_ids = ", ".join(_sql(item) for item in processed_dirty_ids)
-                started_at_sql = _sql((process_started_at or utc_now()).isoformat())
-                await db.execute_raw(
-                    f"""
-                    DELETE FROM workspace_code_index_dirty_paths
-                    WHERE workspace_id = {_sql(workspace_id)}
-                      AND id IN ({quoted_ids})
-                      AND dirty_at <= {started_at_sql}::timestamptz
-                    """
-                )
-            else:
-                await db.execute_raw(f"DELETE FROM workspace_code_index_dirty_paths WHERE workspace_id = {_sql(workspace_id)}")
-            repo_settings = await IndexerRepository().get_settings()
-            await self._refresh_state_counts(
+            root = self.userspace_service._workspace_files_dir(workspace_id)
+            await self._write_files(
                 workspace_id,
-                status="ready",
-                reconciled=True,
-                embedding_dimension=embedding_dimension,
-                embedding_config_hash=repo_settings.get_embedding_config_hash(),
+                [(path.relative_to(root).as_posix(), False) for path in files],
+                job_id=job_id,
+                rebuild=True,
+                search_mode=search_mode,
+                adopt_search_settings=adopt_search_settings,
             )
+            await self._acknowledge(workspace_id, processed_dirty_ids or [], started)
             if job_id:
                 await self._complete_job(job_id)
         except WorkspaceCodeIndexCancelled:
@@ -861,108 +879,209 @@ class WorkspaceCodeIndexService:
                 await self._fail_job(job_id, str(exc))
             raise
 
-    async def index_file(
+    async def _write_files(
         self,
         workspace_id: str,
-        path: str,
+        changes: list[tuple[str, bool]],
         *,
         job_id: str | None = None,
+        rebuild: bool = False,
+        search_mode: str | None = None,
+        adopt_search_settings: bool = False,
         processed_chunks_so_far: int = 0,
     ) -> tuple[int, int | None]:
-        normalized_path = _normalize_path(path)
-        if not normalized_path:
-            return 0, None
-        files_root = self.userspace_service._workspace_files_dir(workspace_id)
-        resolved_root = files_root.resolve()
-        file_path = (resolved_root / normalized_path).resolve()
+        db = await get_db()
+        scope = SearchScope("userspace", workspace_id)
+        store = SearchStore(db)
+        active = await store.active(scope)
+        index_name = self.index_name_for_workspace(workspace_id)
+        settings = await IndexerRepository().get_settings()
+        state = await db.query_raw(
+            """
+            SELECT embedding_config_hash, embedding_dimension,
+                   (chunk_count > 0 OR file_count > 0 OR EXISTS (
+                        SELECT 1 FROM filesystem_file_metadata WHERE index_name = $2
+                    ) OR EXISTS (SELECT 1 FROM filesystem_embeddings WHERE index_name = $2)) AS existing
+            FROM workspace_code_index_states WHERE workspace_id = $1 AND index_name = $2
+            """,
+            workspace_id,
+            index_name,
+        )
+        if not state:
+            raise WorkspaceCodeIndexCancelled()
+        dimension = None
+        adopting = rebuild and adopt_search_settings
+        if (
+            (adopting or (not active and not state[0].get("existing")))
+            and settings.search_mode != "text"
+            and (search_mode or settings.search_mode) == "hybrid"
+            and settings.embedding_provider != "builtin"
+        ):
+            dimension = await get_external_embedding_dimension(settings, search_mode=search_mode)
+            if not dimension:
+                raise ValueError("Workspace embedding dimension is unknown")
+        policy = resolve_policy(
+            settings,
+            active=active,
+            existing=bool(state[0].get("existing")),
+            rebuild=adopting,
+            search_mode=search_mode,
+            dimension=dimension,
+        )
+        if policy is None:
+            if (
+                settings.search_mode == "text"
+                or settings.embedding_provider == "builtin"
+                or state[0].get("embedding_config_hash") != settings.get_embedding_config_hash()
+            ):
+                raise ValueError("Workspace index requires its original embedding settings or explicit reindex with new settings")
+            dimension = state[0].get("embedding_dimension")
+            if not dimension:
+                raise ValueError("Workspace embedding dimension is unknown")
+        writer = await begin_index(store, scope, policy, rebuild=rebuild, search_mode=settings.search_mode) if policy else None
+        staging = f"{FILESYSTEM_STAGING_PREFIX}{uuid.uuid4().hex}"
+        total = processed_chunks_so_far
+        symbols: dict[str, list[str]] = {}
         try:
-            file_path.relative_to(resolved_root)
-        except ValueError:
-            return 0, None
-        if not file_path.exists() or not file_path.is_file():
-            await self.delete_file_from_index(workspace_id, normalized_path)
-            return 0, None
-        mount_prefixes = await self._workspace_mount_prefixes(workspace_id)
-        if any(self._workspace_path_matches_mount_prefix(normalized_path, prefix) for prefix in mount_prefixes):
-            await self.delete_file_from_index(workspace_id, normalized_path)
-            return 0, None
-        if is_excluded_by_patterns(file_path, resolved_root, _INDEXABLE_EXCLUDE_PATTERNS):
-            await self.delete_file_from_index(workspace_id, normalized_path)
-            return 0, None
-        if not should_index_file_type(file_path, matches_include_pattern=False, ocr_enabled=False):
-            await self.delete_file_from_index(workspace_id, normalized_path)
-            return 0, None
+            async with writer if writer else nullcontext():
+                if writer:
+                    policy = writer.generation.policy
+                external = policy is None or (
+                    policy.provider not in {"", "builtin"}
+                    and writer is not None
+                    and writer.semantic_available
+                    and compatible(policy, settings, dimension=dimension)
+                )
+                config_hash = policy.config_hash if policy else settings.get_embedding_config_hash()
+                dimension = policy.dimension if policy else dimension
+                for idx, (path, deleted) in enumerate(changes, start=1):
+                    if job_id:
+                        self._check_cancelled(job_id)
+                        await self._update_job_progress(job_id, current_file=path, phase=WorkspaceCodeIndexJobPhase.CHUNKING)
+                    records, definitions = ([], []) if deleted else await self._load_records(workspace_id, path, staging, policy)
+                    if definitions:
+                        symbols[path] = definitions
+                    if not records:
+                        if writer and not rebuild:
+                            await writer.remove([path])
+                    else:
+                        if job_id:
+                            await self._update_job_progress(
+                                job_id,
+                                total_chunks=total + len(records),
+                                processed_chunks=total,
+                                phase=WorkspaceCodeIndexJobPhase.EMBEDDING
+                                if external or (writer and writer.semantic_available)
+                                else WorkspaceCodeIndexJobPhase.CHUNKING,
+                            )
+                        if writer:
+                            await writer.stage(records)
+                        if external:
+                            model = await get_embeddings_model(settings, logger_override=logger)
+                            if model is None:
+                                raise build_embedding_configuration_error(settings, operation="index")
+                            chunks = [record.content for record in records]
+                            vectors = await embed_documents_subbatched(model, chunks, logger_override=logger)
+                            if len(vectors) != len(chunks) or any(
+                                len(vector) != dimension or not all(map(math.isfinite, vector)) or not any(vector) for vector in vectors
+                            ):
+                                raise ValueError("Incompatible workspace embeddings")
+                            metadata = {"source": path, "workspace_id": workspace_id, "index_kind": "userspace_workspace_code", "config_hash": config_hash}
+                            # Insert into the existing column only; never resize the shared table.
+                            await get_pgvector_backend()._insert_rows(db, staging, path, chunks, vectors, metadata, None)
+                        total += len(records)
+                    if job_id:
+                        await self._update_job_progress(
+                            job_id,
+                            processed_files=idx,
+                            processed_chunks=total,
+                            current_file=path,
+                            phase=WorkspaceCodeIndexJobPhase.INDEXING_SYMBOLS if definitions else None,
+                        )
+                if job_id:
+                    await self._update_job_progress(job_id, phase=WorkspaceCodeIndexJobPhase.FINALIZING)
+                    self._check_cancelled(job_id)
+                async with db.tx(timeout=timedelta(seconds=60)) as tx:
+                    await self._promote_files(tx, workspace_id, staging, None if rebuild else [path for path, _ in changes])
+                    for path, definitions in symbols.items():
+                        if job_id:
+                            self._check_cancelled(job_id)
+                        await self._insert_symbols(tx, workspace_id, path, definitions)
+                    if job_id:
+                        self._check_cancelled(job_id)
+                    if writer:
+                        await writer.publish(tx=tx)
+                    if job_id:
+                        await self._refresh_state_counts(
+                            workspace_id, status="ready", reconciled=rebuild, embedding_dimension=dimension, embedding_config_hash=config_hash, tx=tx
+                        )
+        except BaseException:
+            await db.execute_raw("DELETE FROM filesystem_file_metadata WHERE index_name = $1", staging)
+            await db.execute_raw("DELETE FROM filesystem_embeddings WHERE index_name = $1", staging)
+            raise
+        return total - processed_chunks_so_far, dimension if total > processed_chunks_so_far else None
 
-        index_name = await self.ensure_state(workspace_id)
+    async def _promote_files(self, tx: Any, workspace_id: str, staging: str, paths: list[str] | None) -> None:
+        index_name = self.index_name_for_workspace(workspace_id)
+        predicate = "" if paths is None else f" AND file_path IN ({', '.join(_sql(path) for path in paths)})"
+        for table in ("filesystem_embeddings", "filesystem_file_metadata"):
+            await tx.execute_raw(f"DELETE FROM {table} WHERE index_name = $1{predicate}", index_name)
+            await tx.execute_raw(f"UPDATE {table} SET index_name = $1 WHERE index_name = $2", index_name, staging)
+        symbol_predicate = "" if paths is None else f" AND path IN ({', '.join(_sql(path) for path in paths)})"
+        await tx.execute_raw(f"DELETE FROM workspace_code_symbols WHERE workspace_id = $1{symbol_predicate}", workspace_id)
+
+    async def index_file(self, workspace_id: str, path: str, *, job_id: str | None = None, processed_chunks_so_far: int = 0) -> tuple[int, int | None]:
+        await self.ensure_state(workspace_id)
+        return await self._write_files(workspace_id, [(_normalize_path(path), False)], job_id=job_id, processed_chunks_so_far=processed_chunks_so_far)
+
+    async def _load_records(self, workspace_id: str, path: str, staging: str, policy: SearchPolicy | None) -> tuple[list[SearchRecord], list[str]]:
+        if not self._allowed_path(path, await self._workspace_mount_prefixes(workspace_id)):
+            return [], []
+        resolved_root = self.userspace_service._workspace_files_dir(workspace_id).resolve()
+        file_path = resolved_root / path
+        if file_path.resolve() != file_path or not file_path.is_file() or file_path.stat().st_size > _MAX_FILE_SIZE_MB * 1024 * 1024:
+            return [], []
+        if is_excluded_by_patterns(file_path, resolved_root, _INDEXABLE_EXCLUDE_PATTERNS) or not should_index_file_type(
+            file_path, matches_include_pattern=False, ocr_enabled=False
+        ):
+            return [], []
         app_settings = await get_app_settings()
-        if job_id:
-            await self._update_job_progress(job_id, current_file=normalized_path, phase=WorkspaceCodeIndexJobPhase.CHUNKING)
         config = FilesystemConnectionConfig(
             base_path=str(resolved_root),
-            index_name=index_name,
+            index_name=self.index_name_for_workspace(workspace_id),
             recursive=True,
             chunk_size=int(app_settings.get("chunk_size") or 1000),
             chunk_overlap=int(app_settings.get("chunk_overlap") or 200),
-            max_file_size_mb=5,
+            max_file_size_mb=_MAX_FILE_SIZE_MB,
             ocr_mode=OcrMode.DISABLED,
             vector_store_type=VectorStoreType.PGVECTOR,
         )
         use_token_chunking = bool(app_settings.get("chunking_use_tokens", True))
+        text = ""
         try:
-            chunks = await self._filesystem_indexer._load_and_chunk_file(file_path, config, use_token_chunking)
+            if policy and file_path.suffix.lower() in CODE_EXTENSIONS:
+                text = await asyncio.to_thread(file_path.read_text, encoding="utf-8", errors="replace")
+                records = await asyncio.to_thread(records_for_text, path, text, chunk_size=config.chunk_size, chunk_overlap=config.chunk_overlap)
+            else:
+                chunks = await self._filesystem_indexer._load_and_chunk_file(file_path, config, use_token_chunking)
+                records = records_for_chunks(path, chunks)
         except Exception as exc:
             # One bad file must not stop the rest of the workspace.
-            logger.warning(f"Error processing {normalized_path} in workspace {workspace_id}: {exc}")
-            chunks = []
-        await self.delete_file_from_index(workspace_id, normalized_path)
-        if not chunks:
-            return 0, None
-
-        total_chunks = processed_chunks_so_far + len(chunks)
-        if job_id:
-            await self._update_job_progress(
-                job_id,
-                total_chunks=total_chunks,
-                processed_chunks=processed_chunks_so_far,
-                current_file=normalized_path,
-                phase=WorkspaceCodeIndexJobPhase.EMBEDDING,
+            logger.warning("Error processing %s in workspace %s: %s", path, workspace_id, exc)
+            records = []
+        definitions = list(
+            dict.fromkeys(
+                item["signature"] for record in records for item in record.metadata.get("structure", {}).get("definitions", []) if item.get("signature")
             )
-        embeddings_model = await get_embeddings_model(app_settings, logger_override=logger)
-        embeddings = await embed_documents_subbatched(embeddings_model, chunks, logger_override=logger)
-        backend = get_pgvector_backend()
-        await backend.store_embeddings(
-            index_name,
-            normalized_path,
-            chunks,
-            embeddings,
-            {
-                "source": normalized_path,
-                "workspace_id": workspace_id,
-                "index_kind": "userspace_workspace_code",
-            },
         )
-        await self._upsert_file_metadata(index_name, normalized_path, file_path, len(chunks))
-        if job_id:
-            await self._update_job_progress(
-                job_id,
-                total_chunks=total_chunks,
-                processed_chunks=total_chunks,
-                current_file=normalized_path,
-                phase=WorkspaceCodeIndexJobPhase.INDEXING_SYMBOLS,
-            )
-        await self._replace_symbols(workspace_id, normalized_path, file_path)
-
-        return len(chunks), len(embeddings[0]) if embeddings else None
-
-    async def delete_file_from_index(self, workspace_id: str, path: str) -> None:
-        normalized_path = _normalize_path(path)
-        if not normalized_path:
-            return
-        index_name = await self.ensure_state(workspace_id)
-        await get_pgvector_backend().delete_file_embeddings(index_name, normalized_path)
-        db = await get_db()
-        await db.execute_raw(f"DELETE FROM filesystem_file_metadata WHERE index_name = {_sql(index_name)} AND file_path = {_sql(normalized_path)}")
-        await db.execute_raw(f"DELETE FROM workspace_code_symbols WHERE workspace_id = {_sql(workspace_id)} AND path = {_sql(normalized_path)}")
+        if not definitions and file_path.suffix.lower() in CODE_EXTENSIONS:
+            if not text:
+                text = await asyncio.to_thread(file_path.read_text, encoding="utf-8", errors="replace")
+            if not is_excluded_content(text):
+                _, definitions = await asyncio.to_thread(extract_metadata, text, file_path.suffix.lower())
+        if records or definitions:
+            await self._upsert_file_metadata(staging, path, file_path, len(records))
+        return records, definitions[:200]
 
     async def delete_workspace_index(self, workspace_id: str) -> None:
         task = self._workspace_tasks.pop(workspace_id, None)
@@ -983,6 +1102,7 @@ class WorkspaceCodeIndexService:
             if active_job_id:
                 self._cancellation_flags[active_job_id] = True
         index_name = self.index_name_for_workspace(workspace_id)
+        await SearchStore(db).delete(SearchScope("userspace", workspace_id))
         await get_pgvector_backend().delete_index(index_name)
         await db.execute_raw(f"DELETE FROM filesystem_file_metadata WHERE index_name = {_sql(index_name)}")
         await db.execute_raw(f"DELETE FROM workspace_code_symbols WHERE workspace_id = {_sql(workspace_id)}")
@@ -1010,18 +1130,9 @@ class WorkspaceCodeIndexService:
             """
         )
 
-    async def _replace_symbols(self, workspace_id: str, rel_path: str, file_path: Path) -> None:
-        db = await get_db()
-        await db.execute_raw(f"DELETE FROM workspace_code_symbols WHERE workspace_id = {_sql(workspace_id)} AND path = {_sql(rel_path)}")
-        try:
-            text = file_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return
-        _imports, definitions = await asyncio.to_thread(extract_metadata, text, file_path.suffix.lower())
-        if not definitions:
-            return
+    async def _insert_symbols(self, db: Any, workspace_id: str, rel_path: str, definitions: list[str]) -> None:
         values = []
-        for signature in definitions[:200]:
+        for signature in definitions:
             values.append(
                 "("
                 + ", ".join(
@@ -1132,13 +1243,14 @@ class WorkspaceCodeIndexService:
         reconciled: bool = False,
         embedding_dimension: int | None = None,
         embedding_config_hash: str | None = None,
+        tx: Any = None,
     ) -> None:
-        index_name = await self.ensure_state(workspace_id)
-        db = await get_db()
+        index_name = self.index_name_for_workspace(workspace_id)
+        db = tx if tx is not None else await get_db()
         stats = await db.query_raw(
             f"""
-            SELECT COUNT(*)::int AS chunk_count, COUNT(DISTINCT file_path)::int AS file_count
-            FROM filesystem_embeddings
+            SELECT COALESCE(SUM(chunk_count), 0)::int AS chunk_count, COUNT(*)::int AS file_count
+            FROM filesystem_file_metadata
             WHERE index_name = {_sql(index_name)}
             """
         )
@@ -1148,7 +1260,7 @@ class WorkspaceCodeIndexService:
         symbol_count = int(symbol_stats[0].get("symbol_count") or 0) if symbol_stats else 0
         reconciled_sql = ", last_reconciled_at = NOW()" if reconciled else ""
         dimension_sql = f", embedding_dimension = {embedding_dimension}" if embedding_dimension is not None else ""
-        hash_sql = f", embedding_config_hash = {_sql(embedding_config_hash)}" if embedding_config_hash else ""
+        hash_sql = f", embedding_config_hash = {_sql(embedding_config_hash)}" if embedding_config_hash is not None else ""
         await db.execute_raw(
             f"""
             UPDATE workspace_code_index_states
@@ -1166,6 +1278,24 @@ class WorkspaceCodeIndexService:
             """
         )
 
+    async def _external_hits(self, generation: SearchGeneration, embedding: Sequence[float], limit: int) -> list[SearchHit]:
+        scope = generation.scope
+        rows = await search_pgvector_embeddings(
+            "filesystem_embeddings",
+            list(embedding),
+            index_name=self.index_name_for_workspace(scope.index_id),
+            extra_where=f"metadata->>'workspace_id' = {_sql(scope.index_id)} AND metadata->>'config_hash' = {_sql(generation.policy.config_hash)}",
+            max_results=limit,
+            logger_override=logger,
+        )
+        candidates = {(row["file_path"], int(row["chunk_index"])): row for row in rows}
+        records = await SearchStore(await get_db()).lookup(generation, list(candidates))
+        return [
+            SearchHit(scope, record, float(row["similarity"]), "semantic")
+            for record in records
+            if (row := candidates.get((record.path, record.ordinal))) and row["content"] == record.content
+        ]
+
     async def _search_workspace_code_rows(
         self,
         *,
@@ -1173,12 +1303,15 @@ class WorkspaceCodeIndexService:
         workspace_id: str,
         index_name: str,
         query: str,
-        mode: Literal["semantic", "symbols", "hybrid"],
+        mode: SearchMode,
         max_results: int,
         max_chars_per_result: int,
         best_effort_semantic: bool,
-    ) -> tuple[list[dict[str, Any]], str | None]:
+        reauthorize: Reauthorize | None,
+        state: dict[str, Any],
+    ) -> _WorkspaceMatches:
         results: list[dict[str, Any]] = []
+        mounts = await self._workspace_mount_prefixes(workspace_id)
         if mode in {"symbols", "hybrid"}:
             escaped_query = _escape_like(query)
             symbol_rows = await db.query_raw(
@@ -1201,22 +1334,75 @@ class WorkspaceCodeIndexService:
                     "source": "symbol",
                 }
                 for row in symbol_rows
+                if self._allowed_path(str(row.get("path") or ""), mounts)
             )
+        if mode == "symbols" or len(results) >= max_results:
+            return _WorkspaceMatches(results[:max_results])
+
+        scope = SearchScope("userspace", workspace_id)
+        active = await SearchStore(db).active(scope)
+        if active:
+
+            async def authorized(candidate: SearchScope) -> bool:
+                return (
+                    candidate == scope
+                    and (reauthorize is None or await reauthorize(candidate))
+                    and await self._enabled()
+                    and bool(await db.query_raw("SELECT 1 FROM workspace_code_index_states WHERE workspace_id = $1", workspace_id))
+                )
+
+            response = await search_server(query, scopes=[scope], reauthorize=authorized, mode=mode, limit=max_results, semantic=self._external_hits)
+            if mode == "semantic" and not response.semantic_available:
+                return _WorkspaceMatches([], "semantic search unavailable")
+            mounts = await self._workspace_mount_prefixes(workspace_id)
+            for hit in response.hits:
+                record = hit.record
+                if hit.scope != scope or not self._allowed_path(record.path, mounts) or (mode == "semantic" and hit.channel != "semantic"):
+                    continue
+                results.append(
+                    {
+                        "path": record.path,
+                        "chunk_index": record.ordinal,
+                        "start_line": record.start_line,
+                        "end_line": record.end_line,
+                        "snippet": record.content[:max_chars_per_result],
+                        "score": hit.score,
+                        "source": hit.channel,
+                    }
+                )
+            partial_semantic = mode in {"hybrid", "semantic"} and response.semantic_available and response.coverage.get(scope) == "partial"
+            return _WorkspaceMatches(results[:max_results], partial_semantic=partial_semantic)
         if mode in {"semantic", "hybrid"} and len(results) < max_results:
             app_settings = await get_app_settings()
+            if app_settings.get("search_mode") == "text" or app_settings.get("embedding_provider") == "builtin":
+                return _WorkspaceMatches(results, "semantic search unavailable" if mode == "semantic" else None)
+            if state.get("embedding_config_hash"):
+                legacy_policy = SearchPolicy(
+                    "hybrid",
+                    app_settings.get("embedding_provider", ""),
+                    app_settings.get("embedding_model", ""),
+                    state.get("embedding_dimension") or 0,
+                    "pgvector",
+                    state["embedding_config_hash"],
+                )
+                if not compatible(legacy_policy, app_settings):
+                    return _WorkspaceMatches(results, "semantic search unavailable" if mode == "semantic" else None)
             try:
                 embeddings_model = await get_embeddings_model(app_settings, logger_override=logger)
                 if embeddings_model is None:
                     raise build_embedding_configuration_error(app_settings, operation="query")
                 query_embedding = await embeddings_model.aembed_query(query)
+                if state.get("embedding_dimension") and len(query_embedding) != state["embedding_dimension"]:
+                    return _WorkspaceMatches(results, "semantic search unavailable")
             except EmbeddingOperationError as exc:
-                if not best_effort_semantic:
+                if not best_effort_semantic and mode == "semantic":
                     raise
-                return results[:max_results], str(exc)
+                return _WorkspaceMatches(results[:max_results], str(exc))
             semantic_rows = await search_pgvector_embeddings(
                 "filesystem_embeddings",
                 query_embedding,
                 index_name=index_name,
+                extra_where=f"metadata->>'workspace_id' = {_sql(workspace_id)}",
                 max_results=max_results,
                 logger_override=logger,
             )
@@ -1224,7 +1410,7 @@ class WorkspaceCodeIndexService:
             for row in semantic_rows:
                 snippet = str(row.get("content") or "")[:max_chars_per_result]
                 key = (str(row.get("file_path") or ""), snippet)
-                if key in seen:
+                if key in seen or not self._allowed_path(key[0], mounts):
                     continue
                 seen.add(key)
                 results.append(
@@ -1238,66 +1424,42 @@ class WorkspaceCodeIndexService:
                 )
                 if len(results) >= max_results:
                     break
-        return results[:max_results], None
+        return _WorkspaceMatches(results[:max_results])
 
     async def search_workspace_code(
         self,
         *,
         workspace_id: str,
         query: str,
-        mode: Literal["semantic", "symbols", "hybrid"] = "hybrid",
+        mode: SearchMode = "hybrid",
         max_results: int = 8,
         max_chars_per_result: int = 1200,
+        reauthorize: Reauthorize | None = None,
     ) -> dict[str, Any]:
-        query = str(query or "").strip()
-        max_results = max(1, min(int(max_results or 8), _MAX_SEARCH_RESULTS))
-        max_chars_per_result = max(200, min(int(max_chars_per_result or 1200), 6000))
-        if not query:
-            return {"status": "rejected", "results": [], "error": "query is required"}
-
-        if not await self._enabled():
-            return {
-                "status": "disabled",
-                "workspace_id": workspace_id,
-                "mode": mode,
-                "query": query,
-                "results": [],
-                "result_count": 0,
-                "error": "User Space code indexing is disabled",
-            }
-
-        index_name = await self.ensure_state(workspace_id)
-        db = await get_db()
-        state_rows = await db.query_raw(f"SELECT status, last_error FROM workspace_code_index_states WHERE workspace_id = {_sql(workspace_id)} LIMIT 1")
-        status = str(state_rows[0].get("status") if state_rows else "pending")
-        results, _error = await self._search_workspace_code_rows(
-            db=db,
-            workspace_id=workspace_id,
-            index_name=index_name,
-            query=query,
-            mode=mode,
-            max_results=max_results,
-            max_chars_per_result=max_chars_per_result,
-            best_effort_semantic=False,
-        )
-
-        return {
-            "status": status,
-            "workspace_id": workspace_id,
-            "mode": mode,
-            "query": query,
-            "results": results,
-            "result_count": len(results),
-        }
+        return await self._search(workspace_id, query, mode, max_results, max_chars_per_result, reauthorize, read_only=False)
 
     async def search_workspace_code_read_only(
         self,
         *,
         workspace_id: str,
         query: str,
-        mode: Literal["semantic", "symbols", "hybrid"] = "hybrid",
+        mode: SearchMode = "hybrid",
         max_results: int = 8,
         max_chars_per_result: int = 1200,
+        reauthorize: Reauthorize | None = None,
+    ) -> dict[str, Any]:
+        return await self._search(workspace_id, query, mode, max_results, max_chars_per_result, reauthorize, read_only=True)
+
+    async def _search(
+        self,
+        workspace_id: str,
+        query: str,
+        mode: SearchMode,
+        max_results: int,
+        max_chars_per_result: int,
+        reauthorize: Reauthorize | None,
+        *,
+        read_only: bool,
     ) -> dict[str, Any]:
         query = str(query or "").strip()
         max_results = max(1, min(int(max_results or 8), _MAX_SEARCH_RESULTS))
@@ -1316,9 +1478,15 @@ class WorkspaceCodeIndexService:
                 "error": "User Space code indexing is disabled",
             }
 
+        scope = SearchScope("userspace", workspace_id)
+        if reauthorize and not await reauthorize(scope):
+            return {"status": "missing", "results": [], "result_count": 0}
+        index_name = self.index_name_for_workspace(workspace_id) if read_only else await self.ensure_state(workspace_id)
         db = await get_db()
-        state_rows = await db.query_raw(f"SELECT status FROM workspace_code_index_states WHERE workspace_id = {_sql(workspace_id)} LIMIT 1")
-        status = str(state_rows[0].get("status") if state_rows else "missing")
+        state_rows = await db.query_raw(
+            f"SELECT status, embedding_dimension, embedding_config_hash FROM workspace_code_index_states WHERE workspace_id = {_sql(workspace_id)} LIMIT 1"
+        )
+        status = str(state_rows[0].get("status") if state_rows else ("missing" if read_only else "pending"))
         if status == "missing":
             return {
                 "status": status,
@@ -1329,26 +1497,32 @@ class WorkspaceCodeIndexService:
                 "result_count": 0,
             }
 
-        results, error = await self._search_workspace_code_rows(
+        matches = await self._search_workspace_code_rows(
             db=db,
             workspace_id=workspace_id,
-            index_name=self.index_name_for_workspace(workspace_id),
+            index_name=index_name,
             query=query,
             mode=mode,
             max_results=max_results,
             max_chars_per_result=max_chars_per_result,
-            best_effort_semantic=True,
+            best_effort_semantic=read_only,
+            reauthorize=reauthorize,
+            state=state_rows[0] if state_rows else {},
         )
+        if reauthorize and not await reauthorize(scope):
+            return {"status": "missing", "results": [], "result_count": 0}
         payload: dict[str, Any] = {
             "status": status,
             "workspace_id": workspace_id,
             "mode": mode,
             "query": query,
-            "results": results,
-            "result_count": len(results),
+            "results": matches.results,
+            "result_count": len(matches.results),
         }
-        if error:
-            payload["error"] = error
+        if matches.error:
+            payload["error"] = matches.error
+        if matches.partial_semantic:
+            payload["warnings"] = ["Semantic search coverage is partial. Some workspace code has not been embedded yet."]
         return payload
 
 

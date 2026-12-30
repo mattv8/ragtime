@@ -26,6 +26,7 @@ if TYPE_CHECKING or __package__:
         make_flags,
         root_kinds,
         rust_environment,
+        wheel_lock,
         windows_c_environment,
         write_verification_roots,
     )
@@ -35,7 +36,7 @@ if TYPE_CHECKING or __package__:
     from .macos_sign import sign_macos_runtime
     from .notices import check_coverage, component_rows, write_notices
     from .python_notices import python_rows
-    from .python_runtime import install_python_runtime
+    from .python_runtime import CUDA_TARGETS, LOCKS, install_python_runtime, select_runtime
     from .runtime_selection import trim_postgres, trim_python
     from .third_party_sources import build_sources
     from .windows_runtime import verify_windows_runtime
@@ -48,6 +49,7 @@ else:
         make_flags,
         root_kinds,
         rust_environment,
+        wheel_lock,
         windows_c_environment,
         write_verification_roots,
     )
@@ -57,7 +59,7 @@ else:
     from macos_sign import sign_macos_runtime
     from notices import check_coverage, component_rows, write_notices
     from python_notices import python_rows
-    from python_runtime import install_python_runtime
+    from python_runtime import CUDA_TARGETS, LOCKS, install_python_runtime, select_runtime
     from runtime_selection import trim_postgres, trim_python
     from third_party_sources import build_sources
     from windows_runtime import verify_windows_runtime
@@ -215,11 +217,12 @@ def add_notices(payload: Path, output: Path, target: str) -> None:
     check_coverage(payload, target)
 
 
-def prepare(target: str, output: Path) -> Path:
+def prepare(target: str, output: Path, runtime: str = "cpu") -> Path:
     assets = acquire_inputs(target, output / "inputs")
     work = output / "work"
     payload = output / "payload"
     payload.mkdir()
+    select_runtime(payload, target, runtime)
     _prepare_database(assets, payload, work, target)
     _prepare_engine(assets, payload, target)
     models = payload / "models"
@@ -231,7 +234,8 @@ def prepare(target: str, output: Path) -> Path:
     if target == "windows-x64":
         _prepare_windows_host(payload)
     standalone = extract_root(assets["python"], work / "interpreter")
-    install_python_runtime(standalone, target, ROOT)
+    with wheel_lock(LOCKS, target, payload) as lock:
+        install_python_runtime(standalone, target, ROOT, lock=lock)
     shutil.copytree(standalone, payload / "python", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
     trim_python(payload / "python", target)
     if target == "linux-x64":
@@ -242,7 +246,7 @@ def prepare(target: str, output: Path) -> Path:
 
         prepare_linux_payload(payload)
     if target == "windows-x64":
-        verify_windows_runtime(payload)
+        verify_windows_runtime(payload, runtime=runtime)
         stage_windows_license(payload)
     add_notices(payload, output, target)
     check_payload(payload, output, target)
@@ -361,14 +365,15 @@ def collect(target: str, output: Path, payload: Path, files: list[dict]) -> None
 def main() -> None:
     native = TARGETS.get((platform.system(), platform.machine()))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", choices=sorted(BUNDLES), default=native)
+    parser.add_argument("--target", choices=sorted(set(BUNDLES) | {f"{target}-cuda" for target in CUDA_TARGETS}), default=native)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    if sys.version_info < (3, 12) or not native or args.target != native:
+    if sys.version_info < (3, 12) or not native or args.target.removesuffix("-cuda") != native:
         parser.error("Use a supported native build host and Python 3.12 or newer")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    bundle(native, output, prepare(native, output))
+    runtime = "cuda" if args.target.endswith("-cuda") else "cpu"
+    bundle(native, output, prepare(native, output, runtime))
 
 
 if __name__ == "__main__":

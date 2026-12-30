@@ -565,7 +565,14 @@ print('exited')
                 cancelling.set()
                 await original_cancel(identifier)
 
-            with patch.object(folders, "_embed", side_effect=embedding), patch.object(folders, "cancel", side_effect=cancel):
+            from ragtime.desktop_folder_store import FolderInventory
+
+            cast(Any, folders.store).inventory.return_value = FolderInventory("", {})
+            with (
+                patch("ragtime.search.local.builtin_fingerprint", return_value="fixture"),
+                patch.object(folders, "_embed", side_effect=embedding),
+                patch.object(folders, "cancel", side_effect=cancel),
+            ):
                 await folders.scan(grant_id)
                 await asyncio.wait_for(entered.wait(), 5)
                 folders.grants._selected.clear()
@@ -574,7 +581,7 @@ print('exited')
                 release.set()
                 self.assertEqual(await asyncio.wait_for(renewal, 5), grant_id)
             self.assertFalse(folders.scanning)
-            cast(Any, folders.store).replace.assert_not_called()
+            cast(Any, folders.store).publish.assert_not_called()
 
     async def test_scan_during_removal_cannot_recreate_rows(self) -> None:
         from ragtime.desktop_folder_grants import GrantError
@@ -851,7 +858,7 @@ print('exited')
             self.assertEqual(folders.grants.read_text(grant_id, "note.txt"), "new")
             with patch.object(folders, "_embed", new_callable=AsyncMock, return_value=[[1.0]]):
                 self.assertEqual(await folders.search("old", grant_id), [])
-            store.replace.assert_not_called()
+            store.publish.assert_not_called()
             other = root / "other"
             other.mkdir()
             with patch.object(folders, "scan", new_callable=AsyncMock) as scan:
@@ -875,7 +882,6 @@ class DesktopFoldersTests(unittest.IsolatedAsyncioTestCase):
             async with open_desktop_storage(profile, payload, secrets.token_urlsafe(32)) as url:
                 label = profile.stat().st_dev
                 folders = _folders(profile, payload, url, label)
-                folders._fingerprint = "fixture"
                 with patch.object(folders, "_embed", side_effect=_embed_fixture):
                     grant_id = await folders.grant(source)
                     await folders.wait(grant_id)
@@ -886,7 +892,6 @@ class DesktopFoldersTests(unittest.IsolatedAsyncioTestCase):
                 real_fstat = os.fstat
                 for index, device in enumerate((label + 100, label + 200, label)):
                     restarted = _folders(profile, payload, url, label)
-                    restarted._fingerprint = "fixture"
 
                     def fstat(fd: int) -> os.stat_result:
                         result = real_fstat(fd)
@@ -929,7 +934,6 @@ class DesktopFoldersTests(unittest.IsolatedAsyncioTestCase):
             (source / "deleted.txt").write_text("old deleted content")
             async with open_desktop_storage(profile, payload, secrets.token_urlsafe(32)) as url:
                 initial = _folders(profile, payload, url, profile.stat().st_dev)
-                initial._fingerprint = "fixture"
                 with patch.object(initial, "_embed", side_effect=_embed_fixture):
                     grant_id = await initial.grant(source)
                     await initial.wait(grant_id)
@@ -937,7 +941,6 @@ class DesktopFoldersTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(rows), 2)
                 await initial.close()
                 folders = _folders(profile, payload, url, None)
-                folders._fingerprint = "fixture"
                 entered, release, cancelling = asyncio.Event(), asyncio.Event(), asyncio.Event()
                 original_cancel = folders.cancel
 
@@ -953,6 +956,7 @@ class DesktopFoldersTests(unittest.IsolatedAsyncioTestCase):
                 # An external selection is needed to start a scan, then it becomes
                 # unproven while the already-running scan is suspended.
                 folders.grants.grant(source, renew_id=grant_id)
+                (source / "changed.txt").write_text("pending update")
                 with patch.object(folders, "_embed", side_effect=blocked), patch.object(folders, "cancel", side_effect=observed_cancel):
                     await folders.scan(grant_id)
                     await asyncio.wait_for(entered.wait(), timeout=10)

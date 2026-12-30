@@ -7,10 +7,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from scoped_python_paths import DEFAULT_PYTHON_PATHS, EXTRA_RUFF_FILES, PYTHON_EXTENSIONS
+
 EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 ALL_ZERO_REF = "0" * 40
-PYTHON_ROOTS = ("docker/scripts", "ragtime", "runtime", "tests")
-PYTHON_EXTENSIONS = (".py", ".pyi")
 FRONTEND_ROOTS = ("ragtime/frontend",)
 FRONTEND_EXTENSIONS = (".js", ".jsx", ".cjs", ".mjs", ".ts", ".tsx")
 PYTHON_FULL_SCOPE_PATHS = (
@@ -51,6 +51,10 @@ QUALITY_ENVIRONMENT_PATHS = (
     ".github/workflows/base-images.yml",
 )
 CONTAINER_PATHS = (
+    *EXTRA_RUFF_FILES,
+    "desktop/packaging/sources.json",
+    "desktop/packaging/locks/cuda/linux-x64.txt",
+    "desktop/packaging/license_texts",
     "docker",
     "docker-compose.yml",
     ".dockerignore",
@@ -105,12 +109,16 @@ def main() -> int:
     quality_environment_changed = _quality_environment_changed(changed_paths)
     python_full_scope = quality_environment_changed or _needs_python_full_scope(changed_paths)
     frontend_full_scope = quality_environment_changed or _needs_frontend_full_scope(changed_paths)
-    mypy_paths = _filter_paths(repo_root, existing_paths, PYTHON_ROOTS, PYTHON_EXTENSIONS)
+    python_paths = _filter_paths(repo_root, existing_paths, DEFAULT_PYTHON_PATHS, PYTHON_EXTENSIONS)
+    extra_files = [path for path in EXTRA_RUFF_FILES if path in existing_paths and (repo_root / path).is_file()]
+    # Check namespace modules via their importers in the full mypy roots. Passing the
+    # files too gives mypy two names for each module (e.g. inputs and desktop.packaging.inputs).
+    mypy_full_scope = python_full_scope or not changed_paths.isdisjoint(EXTRA_RUFF_FILES)
     eslint_paths = _filter_paths(repo_root, existing_paths, FRONTEND_ROOTS, FRONTEND_EXTENSIONS)
     _print_scopes(
-        mypy_scope="all" if python_full_scope else _encode_scope(mypy_paths),
+        mypy_scope="all" if mypy_full_scope else _encode_scope(python_paths),
         eslint_scope="all" if frontend_full_scope else _encode_scope(eslint_paths),
-        ruff_scope="all" if python_full_scope else _encode_scope(mypy_paths),
+        ruff_scope="all" if python_full_scope else _encode_scope(sorted(python_paths + extra_files)),
         container_changed=_container_changed(changed_paths),
     )
     return 0

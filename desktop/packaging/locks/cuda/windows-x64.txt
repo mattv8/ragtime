@@ -1,0 +1,1 @@
+onnxruntime-gpu==1.28.0 --hash=sha256:3befb47dabd2843bb606a50abd6f14b1eb1324eb235d5e5f3b01dd8b8034af1f

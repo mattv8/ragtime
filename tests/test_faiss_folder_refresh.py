@@ -22,6 +22,8 @@ from ragtime.indexer.models import FilesystemConnectionConfig, FilesystemFileMet
 from ragtime.indexer.resource_governor import IndexingResourceGovernor, MiB, _Metrics
 from ragtime.indexer.vector_backends import FaissBackend
 from ragtime.rag.components import RAGComponents
+from ragtime.search.contracts import SearchGeneration, SearchHit, SearchPolicy, SearchRecord, SearchScope
+from ragtime.search.retrieval import SearchResult, server
 from ragtime.tools import filesystem_indexer, git_history
 
 
@@ -99,6 +101,15 @@ class FaissFolderRefreshTests(unittest.IsolatedAsyncioTestCase):
         if tool_id != self.tool_id:
             return None
         return SimpleNamespace(tool_type="filesystem_indexer", connection_config=self.config.model_dump(), enabled=True)
+
+    def folder_config(self, tool_id: str = "folder", name: str = "manuals") -> dict:
+        return {
+            "id": tool_id,
+            "name": name,
+            "tool_type": "filesystem_indexer",
+            "enabled": True,
+            "connection_config": {**self.config.model_dump(), "index_name": name},
+        }
 
     def read_rows(self, where: dict[str, str]) -> list[SimpleNamespace]:
         return [
@@ -434,6 +445,7 @@ class FaissFolderRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.rows["manuals"] = old
         cold = FaissBackend()
         rag = RAGComponents()
+        rag._tool_configs = [self.folder_config()]
         rag._app_settings = self.settings
         rag._embedding_model = self.model
         with patch.object(vector_backends, "_faiss_backend", cold):
@@ -615,6 +627,7 @@ class FaissFolderRefreshTests(unittest.IsolatedAsyncioTestCase):
         (self.folder / "one.txt").write_text("original")
         await self.refresh()
         rag = RAGComponents()
+        rag._tool_configs = [self.folder_config()]
         rag._app_settings = self.settings
         rag._embedding_model = self.model
         self.settings["embedding_model"] = "other"
@@ -762,6 +775,7 @@ class FaissFolderRefreshTests(unittest.IsolatedAsyncioTestCase):
         source.write_text("initial")
         await self.refresh()
         rag = RAGComponents()
+        rag._tool_configs = [self.folder_config()]
         rag._embedding_model = self.model
 
         async def switch(model: str) -> None:
@@ -868,6 +882,40 @@ class FaissFolderRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.backend.search(query, "manuals"), [])
         self.assertEqual(len(await self.search(self.backend, "query")), 1)
 
+    async def test_native_folder_aggregate_batches_only_live_scopes_and_rechecks_delivery(self) -> None:
+        configs = [self.folder_config(), self.folder_config("second-tool", "second"), self.folder_config("disabled", "denied")]
+        tools = {config["id"]: SimpleNamespace(**config) for config in configs}
+        tools["disabled"].enabled = False
+        first = SearchScope("filesystem", "folder")
+        second = SearchScope("filesystem", "second-tool")
+        policy = SearchPolicy("text", "", "", 0, "faiss")
+
+        async def batch(query, *, scopes, index_names, reauthorize, **kwargs):
+            self.assertEqual(list(scopes), [first, second])
+            self.assertEqual(index_names, {first: "manuals", second: "second"})
+            self.assertTrue(await reauthorize(first))
+            tools["folder"].enabled = False
+            self.assertFalse(await reauthorize(first))
+            stale = SearchHit(first, SearchRecord("a.txt", "revoked"), 1, "text")
+            valid = SearchHit(second, SearchRecord("b.txt", "permitted"), 1, "text")
+            return SearchResult((stale, valid, valid), False, ())
+
+        with (
+            patch("ragtime.core.app_settings.get_enabled_tool_configs", AsyncMock(return_value=configs)),
+            patch("ragtime.indexer.repository.repository.get_tool_config", AsyncMock(side_effect=tools.get)),
+            patch("ragtime.core.database.get_db", AsyncMock(return_value=self.database)),
+            patch("ragtime.search.storage.SearchStore.active", AsyncMock(side_effect=lambda scope: SearchGeneration(scope, "1", policy))),
+            patch("ragtime.search.retrieval.server.search_server", AsyncMock(side_effect=batch)) as search,
+            patch.object(filesystem_indexer, "_get_query_embedding", AsyncMock()) as embed,
+        ):
+            response = await filesystem_indexer.filesystem_indexer_tool.ainvoke({"query": "symbol"})
+            self.assertEqual(response.count("permitted"), 1)
+            self.assertNotIn("revoked", response)
+            tools["second-tool"].enabled = False
+            await filesystem_indexer.filesystem_indexer_tool.ainvoke({"query": "symbol"})
+            search.assert_awaited_once()
+            embed.assert_not_awaited()
+
     async def test_aggregate_delivery_rechecks_every_store_after_the_last_native_search(self) -> None:
         path = self.folder / "one.txt"
         path.write_text("closest")
@@ -877,6 +925,9 @@ class FaissFolderRefreshTests(unittest.IsolatedAsyncioTestCase):
         await self.refresh(full=True)
         self.tool_id, self.config.index_name = "folder", "manuals"
         run = vector_backends.faiss_search_coordinator.run
+        configs = [self.folder_config(), self.folder_config("second-tool", "second")]
+        tools = {config["id"]: SimpleNamespace(**config) for config in configs}
+        settings = {**self.settings, "embedding_config_hash": self.tracking.embedding_config_hash}
 
         for action in ("unchanged", "model-switch", "replace-first"):
             with self.subTest(action=action):
@@ -892,11 +943,19 @@ class FaissFolderRefreshTests(unittest.IsolatedAsyncioTestCase):
 
                 with (
                     patch.object(vector_backends.faiss_search_coordinator, "run", pause_second),
-                    patch.object(filesystem_indexer, "get_app_settings", AsyncMock(return_value=self.settings)),
-                    patch.object(filesystem_indexer, "get_embeddings_model", AsyncMock(return_value=self.model)),
-                    patch.object(filesystem_indexer, "get_pgvector_backend", return_value=SimpleNamespace(search=AsyncMock(return_value=[]))),
+                    patch("ragtime.core.app_settings.get_enabled_tool_configs", AsyncMock(return_value=configs)),
+                    patch("ragtime.indexer.repository.repository.get_tool_config", AsyncMock(side_effect=tools.get)),
+                    patch("ragtime.core.database.get_db", AsyncMock(return_value=self.database)),
+                    patch("ragtime.search.retrieval.server.get_db", AsyncMock(return_value=self.database)),
+                    patch("ragtime.search.retrieval.server.get_app_settings", AsyncMock(return_value=settings)),
+                    patch("ragtime.search.storage.SearchStore.active", AsyncMock(return_value=None)),
+                    patch.object(filesystem_indexer, "get_app_settings", AsyncMock(return_value=settings)),
+                    patch.object(filesystem_indexer, "get_embeddings_model", AsyncMock(return_value=self.model)) as factory,
+                    patch.object(filesystem_indexer, "get_pgvector_backend") as pg,
                 ):
-                    pending = asyncio.create_task(filesystem_indexer.search_filesystem_index("closest", max_results=1 if action == "replace-first" else 2))
+                    pending = asyncio.create_task(
+                        filesystem_indexer.filesystem_indexer_tool.ainvoke({"query": "closest", "max_results": 1 if action == "replace-first" else 2})
+                    )
                     try:
                         await asyncio.wait_for(reached.wait(), 5)
                         if action == "model-switch":
@@ -907,6 +966,8 @@ class FaissFolderRefreshTests(unittest.IsolatedAsyncioTestCase):
                     finally:
                         release.set()
                     response = await pending
+                    pg.assert_not_called()
+                    factory.assert_awaited_once()
                 self.assertEqual("Index: manuals" in response, action == "unchanged")
                 self.assertEqual("Index: second" in response, action != "model-switch")
                 self.assertNotIn("Content:\nnewer", response)
@@ -924,15 +985,18 @@ class FaissFolderRefreshTests(unittest.IsolatedAsyncioTestCase):
             self.model.endpoint = other.endpoint
             return vector
 
-        pg_hit = {"file_path": "pg.txt", "index_name": "manuals", "similarity": 0.8, "content": "pg result"}
-        pg = SimpleNamespace(search=AsyncMock(return_value=[pg_hit]))
+        scope = SearchScope("filesystem", self.tool_id)
+        settings = {**self.settings, "embedding_config_hash": self.tracking.embedding_config_hash}
         with (
-            patch.object(filesystem_indexer, "get_app_settings", AsyncMock(return_value=self.settings)),
+            patch("ragtime.core.database.get_db", AsyncMock(return_value=self.database)),
+            patch("ragtime.search.storage.SearchStore.active", AsyncMock(return_value=None)),
+            patch("ragtime.search.retrieval.server.search_server", AsyncMock(return_value=SearchResult((), False, (scope,)))),
+            patch.object(filesystem_indexer, "get_app_settings", AsyncMock(return_value=settings)),
             patch.object(filesystem_indexer, "get_embeddings_model", AsyncMock(return_value=self.model)) as factory,
-            patch.object(filesystem_indexer, "get_pgvector_backend", return_value=pg),
+            patch.object(filesystem_indexer, "get_pgvector_backend") as pg,
             patch.object(self.model, "aembed_query", AsyncMock(side_effect=delayed)) as embed,
         ):
-            query = asyncio.create_task(filesystem_indexer.search_filesystem_index("query", "manuals"))
+            query = asyncio.create_task(filesystem_indexer.search_filesystem_index("query", "manuals", tool_config_id=self.tool_id))
             try:
                 await asyncio.wait_for(started.wait(), 5)
                 (self.folder / "one.txt").write_text("B only")
@@ -944,11 +1008,11 @@ class FaissFolderRefreshTests(unittest.IsolatedAsyncioTestCase):
             result = await query
             factory.assert_awaited_once()
             embed.assert_awaited_once_with("query")
-            self.assertIn("pg result", result)
+            pg.assert_not_called()
             self.assertNotIn("B only", result)
             self.assertNotIn(".invalid", result)
             factory.return_value = other
-            self.assertIn("B only", await filesystem_indexer.search_filesystem_index("query", "manuals"))
+            self.assertIn("B only", await filesystem_indexer.search_filesystem_index("query", "manuals", tool_config_id=self.tool_id))
 
     async def test_git_history_reuses_the_original_provider_key_for_each_folder(self) -> None:
         self.model.endpoint = "https://a.invalid"
@@ -958,17 +1022,50 @@ class FaissFolderRefreshTests(unittest.IsolatedAsyncioTestCase):
             self.model.endpoint = "https://b.invalid"
             return self.model.embed_query(text)
 
+        scopes = (SearchScope("git", "first"), SearchScope("git", "second"))
+        policy = SearchPolicy("hybrid", "ollama", "local", self.model.dimensions, "faiss", faiss_refresh.embedding_config_hash(self.settings))
+        handles = {scope.index_id: MagicMock(index=SimpleNamespace(d=self.model.dimensions, ntotal=1)) for scope in scopes}
+        records = {
+            scope: SearchRecord("git:commit:12345678", f"commit in {scope.index_id}", metadata={"type": "git_commit", "commit_hash": "1234567890ab"})
+            for scope in scopes
+        }
+        self.database.indexmetadata.find_unique = AsyncMock(
+            side_effect=lambda where: SimpleNamespace(
+                id=where["name"], name=where["name"], sourceType="git", vectorStoreType="faiss", enabled=True, configSnapshot={"search_mode": "hybrid"}
+            )
+        )
+
+        async def retrieve(name, _fn, vector, **kwargs):
+            self.assertEqual(vector, self.model.embed_query("history"))
+            record = records[SearchScope("git", name)]
+            return [SimpleNamespace(page_content=record.content, metadata={**record.metadata, "source": record.path, "chunk_index": 0})]
+
         with (
             patch.object(git_history, "_find_git_repos", AsyncMock(return_value=[("first", self.folder), ("second", self.folder)])),
+            patch.object(server, "search_server", AsyncMock(wraps=server.search_server)) as adapter,
+            patch.object(server, "get_db", AsyncMock(return_value=self.database)),
+            patch.object(server, "get_app_settings", AsyncMock(return_value={**self.settings, "search_use_mmr": False})),
+            patch("ragtime.core.database.get_db", AsyncMock(return_value=self.database)),
+            patch("ragtime.search.storage.SearchStore.active", AsyncMock(side_effect=lambda scope: SearchGeneration(scope, "current", policy))),
+            patch("ragtime.search.storage.SearchStore.lookup", AsyncMock(side_effect=lambda generation, keys: [records[generation.scope]])),
             patch.object(git_history, "_search_commits_fuzzy", AsyncMock(return_value=(None, []))),
-            patch("ragtime.indexer.vector_utils.get_embeddings_model", AsyncMock(return_value=self.model)) as factory,
-            patch("ragtime.indexer.vector_utils.search_pgvector_embeddings", AsyncMock(return_value=[])),
-            patch("ragtime.rag.components.rag", SimpleNamespace(faiss_dbs={})),
+            patch.object(server, "get_embeddings_model", AsyncMock(return_value=self.model)) as factory,
+            patch("ragtime.rag.rag.faiss_dbs", handles),
             patch.object(self.model, "aembed_query", AsyncMock(side_effect=delayed)) as embed,
-            patch.object(self.backend, "get_loaded_indexes", return_value=["first", "second"]),
-            patch.object(self.backend, "search", AsyncMock(return_value=[])) as search,
+            patch.object(server.faiss_search_coordinator, "run", AsyncMock(side_effect=retrieve)) as search,
+            patch.object(self.backend, "search", AsyncMock()) as folder_search,
         ):
-            await git_history.search_git_history(action="search_commits", query="history")
+            response = await git_history.search_git_history(
+                action="search_commits",
+                query="history",
+                available_repos=["first", "second"],
+                reauthorize=AsyncMock(side_effect=lambda scope: scope in scopes),
+                mode="semantic",
+            )
         factory.assert_awaited_once()
         embed.assert_awaited_once_with("history")
-        self.assertEqual([call.kwargs.get("query_model") for call in search.await_args_list], [original, original])
+        self.assertEqual(list(adapter.call_args.kwargs["query_cache"]), [("history", original)])
+        self.assertEqual([call.args[0] for call in search.await_args_list], ["first", "second"])
+        self.assertIn("commit in first", response)
+        self.assertIn("commit in second", response)
+        folder_search.assert_not_awaited()

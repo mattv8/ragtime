@@ -575,6 +575,7 @@ export function JobsTable({
     toolConfigId?: string,
   ) => {
     setRetryConfirmId(null);
+    setErrorMessage(null);
     setActionLoading(jobId);
     try {
       if (jobType === 'filesystem' && toolConfigId) {
@@ -592,7 +593,6 @@ export function JobsTable({
       }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to retry job');
-      setTimeout(() => setErrorMessage(null), 5000);
     } finally {
       setActionLoading(null);
     }

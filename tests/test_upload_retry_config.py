@@ -56,6 +56,7 @@ def test_retry_restores_vision_config_from_durable_snapshot_without_mutating_fai
         "chunk_size": 750,
         "chunk_overlap": 125,
         "max_file_size_kb": 2048,
+        "search_mode": None,
         "embedding_model": "text-embedding-3-large",
         "vector_store_type": "pgvector",
         "ocr_mode": "vision",

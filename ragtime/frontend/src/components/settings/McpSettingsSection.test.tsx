@@ -88,6 +88,7 @@ function buildSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     userspace_generation_enabled: true,
     openapi_model_prefix_enabled: true,
     show_tool_card_footer_actions: false,
+    search_mode: 'hybrid',
     embedding_provider: 'openai',
     embedding_model: 'text-embedding-3-small',
     ollama_protocol: 'http',

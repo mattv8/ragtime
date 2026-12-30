@@ -13,6 +13,8 @@ import type {
   ImportFaissIndexResponse,
   AppSettings,
   GetSettingsResponse,
+  EmbeddingStatus,
+  SearchMode,
   UpdateSettingsRequest,
   OllamaTestRequest,
   OllamaTestResponse,
@@ -351,6 +353,15 @@ import type {
 
 const API_BASE = '/indexes';
 const AUTH_BASE = '/auth';
+
+function searchAdoption(mode?: SearchMode) {
+  return mode ? { search_mode: mode, adopt_search_settings: true } : {};
+}
+
+function toolIndexBody(fullReindex = false, mode?: SearchMode): string {
+  if (mode && !fullReindex) throw new Error('Changing search mode requires a full reindex.');
+  return JSON.stringify({ full_reindex: fullReindex, ...searchAdoption(mode) });
+}
 
 export type SshCleanupMode = 'disable_ssh' | 'pairing_only';
 export type ToolCleanupStepStatus = 'confirmed' | 'failed' | 'unconfirmed' | 'not_requested';
@@ -1760,11 +1771,11 @@ export const api = {
   /**
    * Re-index a git-based index by pulling latest changes
    */
-  async reindexFromGit(name: string, gitToken?: string): Promise<IndexJob> {
+  async reindexFromGit(name: string, gitToken?: string, mode?: SearchMode): Promise<IndexJob> {
     const response = await apiFetch(`${API_BASE}/${encodeURIComponent(name)}/reindex`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ git_token: gitToken }),
+      body: JSON.stringify({ git_token: gitToken, ...searchAdoption(mode) }),
     });
     return handleResponse<IndexJob>(response);
   },
@@ -1923,6 +1934,18 @@ export const api = {
   async getSettings(): Promise<GetSettingsResponse> {
     const response = await apiFetch(`${API_BASE}/settings`, { cache: 'no-store' });
     return handleResponse<GetSettingsResponse>(response);
+  },
+
+  async getEmbeddingStatus(): Promise<EmbeddingStatus> {
+    const response = await apiFetch(`${API_BASE}/settings/embedding-status`, { cache: 'no-store' });
+    return handleResponse<EmbeddingStatus>(response);
+  },
+
+  async retryEmbeddingStatus(): Promise<EmbeddingStatus> {
+    const response = await apiFetch(`${API_BASE}/settings/embedding-status/retry`, {
+      method: 'POST',
+    });
+    return handleResponse<EmbeddingStatus>(response);
   },
 
   /**
@@ -2946,11 +2969,12 @@ export const api = {
   async triggerFilesystemIndex(
     toolId: string,
     fullReindex?: boolean,
+    mode?: SearchMode,
   ): Promise<import('@/types').FilesystemIndexJob> {
     const response = await apiFetch(`${API_BASE}/tools/${toolId}/filesystem/index`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ full_reindex: fullReindex ?? false }),
+      body: toolIndexBody(fullReindex, mode),
     });
     return handleResponse<import('@/types').FilesystemIndexJob>(response);
   },
@@ -3166,11 +3190,12 @@ export const api = {
   async triggerSchemaIndex(
     toolId: string,
     fullReindex?: boolean,
+    mode?: SearchMode,
   ): Promise<import('@/types').SchemaIndexJob> {
     const response = await apiFetch(`${API_BASE}/tools/${toolId}/schema/index`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ full_reindex: fullReindex ?? false }),
+      body: toolIndexBody(fullReindex, mode),
     });
     return handleResponse<import('@/types').SchemaIndexJob>(response);
   },
@@ -3254,11 +3279,12 @@ export const api = {
   async triggerPdmIndex(
     toolId: string,
     fullReindex?: boolean,
+    mode?: SearchMode,
   ): Promise<import('@/types').PdmIndexJob> {
     const response = await apiFetch(`${API_BASE}/tools/${toolId}/pdm/index`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ full_reindex: fullReindex ?? false }),
+      body: toolIndexBody(fullReindex, mode),
     });
     return handleResponse<import('@/types').PdmIndexJob>(response);
   },
@@ -5068,11 +5094,16 @@ export const api = {
 
   async reindexUserSpaceCodeIndex(
     workspaceId: string,
+    mode?: SearchMode,
   ): Promise<UserSpaceCodeIndexAdminActionResponse> {
     const response = await apiFetch(
       `${API_BASE}/userspace/code-indexes/${encodeURIComponent(workspaceId)}/reindex`,
       {
         method: 'POST',
+        ...(mode && {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(searchAdoption(mode)),
+        }),
       },
     );
     return handleResponse<UserSpaceCodeIndexAdminActionResponse>(response);

@@ -150,8 +150,8 @@ export function JevClassifierFields(props: JevClassifierFieldsProps): JSX.Elemen
           role="alert"
           style={{ color: 'var(--color-warning)' }}
         >
-          ⚠ Saving this key will replace the shared OpenRouter key used by LLM Providers and
-          Embedding Configuration.
+          ⚠ Saving this key will replace the shared OpenRouter key used by LLM Providers and Search
+          &amp; Embeddings.
         </p>
       )}
       <FetchableModelField

@@ -4,29 +4,54 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import re
 import threading
+from collections.abc import Coroutine
+from dataclasses import replace
 from pathlib import Path
+from typing import Any, Literal, TypeVar
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from ragtime.desktop_embeddings import DesktopEmbeddings, asset_fingerprint
-from ragtime.desktop_folder_grants import FolderGrants, GrantError, GrantIdentityError, _Grant
-from ragtime.desktop_folder_store import FolderStore
+from ragtime.desktop_folder_grants import FolderGrants, GrantError, GrantIdentityError, _Grant, is_folder_code
+from ragtime.desktop_folder_store import FolderDelta, FolderInventory, FolderStore, valid_embedding
+from ragtime.search import local as embeddings
+from ragtime.search.contracts import SearchRecord
+from ragtime.search.extraction import is_excluded_content, is_excluded_path
+from ragtime.search.indexing import records_for_text
 
 _CHUNK_CHARS = 1400
 _MAX_CHUNKS = 8192
-_IDLE_SECONDS = 120
+_BATCH_SIZE = 16
 _FOLDER_CHECK_TIMEOUT = 2.0
 _MAX_FOLDER_CHECKS = 8
 _RESELECT_ERROR = "Ragtime can't confirm that this is the same folder. Select it again to keep using its index."
-_SECRET_NAME = re.compile(r"(?:^|[._ -])(?:credentials?|passwords?|secrets?|id_rsa|tokens?|api[_-]?keys?)(?:[._ -]|$)", re.I)
-_SECRET_CONTENT = re.compile(r"""-----BEGIN (?:\w+ )?PRIVATE KEY-----|(?:password|api[_-]?key|access[_-]?token|client[_-]?secret)["']?\s*[:=]\s*\S""", re.I)
+_SearchMode = Literal["hybrid", "text"]
+_T = TypeVar("_T")
 
 
 def _hash(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _records(path: str, text: str, signature: str) -> list[SearchRecord]:
+    metadata = {"source_hash": _hash(text), "signature": signature, "is_code": is_folder_code(path)}
+    return records_for_text(path, text, metadata=metadata, chunk_size=_CHUNK_CHARS)
+
+
+async def _finish_write(write: Coroutine[Any, Any, _T]) -> _T:
+    """Keep the grant lock until the worker has stopped mutating durable state."""
+    task = asyncio.create_task(write)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
 
 
 class DesktopFolders:
@@ -46,33 +71,28 @@ class DesktopFolders:
         self._jobs: dict[str, asyncio.Task] = {}
         self._statuses: dict[str, dict] = {}
         self._cancelled: set[str] = set()
-        self._model: DesktopEmbeddings | None = None
-        self._fingerprint = ""
-        self._release: asyncio.TimerHandle | None = None
-        self._inference = asyncio.Lock()
+        self._model: embeddings.BuiltinEmbeddings | None = None
+        self._closing = False
         self._scan = asyncio.Lock()
         self._grant_locks: dict[str, asyncio.Lock] = {}
         self._revisions: dict[str, int] = {}
         self._checks: dict[str, tuple[int, asyncio.Future[bool]]] = {}
         self._renewing: dict[str, asyncio.Event] = {}
 
-    def _release_model(self) -> None:
-        self._model = None
-        self._release = None
+    async def _pack_identity(self) -> str:
+        try:
+            return await asyncio.to_thread(embeddings.builtin_fingerprint, asset_dir=self.assets)
+        except (OSError, RuntimeError, ValueError):
+            return ""
 
     async def _embed(self, texts: list[str], *, query: bool = False) -> list[list[float]]:
-        async with self._inference:
-            if self._release:
-                self._release.cancel()
-            try:
-                if self._model is None:
-                    self._model = DesktopEmbeddings(self.assets)
-                    self._fingerprint = await asyncio.to_thread(asset_fingerprint, self.assets)
-                if query:
-                    return [await asyncio.to_thread(self._model.embed_query, texts[0])]
-                return await asyncio.to_thread(self._model.embed_documents, texts)
-            finally:
-                self._release = asyncio.get_running_loop().call_later(_IDLE_SECONDS, self._release_model)
+        if self._closing:
+            raise RuntimeError("Folder search is closing")
+        if self._model is None:
+            self._model = embeddings.get_builtin_embeddings(asset_dir=self.assets)
+        if query:
+            return [await self._model.aembed_query(texts[0])]
+        return await self._model.aembed_documents(texts)
 
     @property
     def scanning(self) -> bool:
@@ -90,9 +110,19 @@ class DesktopFolders:
             await saved.wait()
         return self.revision(grant_id)
 
+    def _folder_rows(self, entries: list[tuple[dict[str, str], _Grant]]) -> list[dict]:
+        return [
+            {
+                **row,
+                "search_mode": grant.search_mode,
+                "include_code": grant.include_code,
+                **self._statuses.get(grant.id, {"state": "idle", "processed": 0, "skipped": 0}),
+            }
+            for row, grant in entries
+        ]
+
     async def list_folders(self) -> list[dict]:
-        rows = await asyncio.to_thread(self.grants.list_grants)
-        return [row | self._statuses.get(row["id"], {"state": "idle", "processed": 0, "skipped": 0}) for row in rows]
+        return self._folder_rows(await asyncio.to_thread(self.grants.list_snapshot))
 
     def _start_check(self, grant: _Grant, revision: int) -> tuple[int, asyncio.Future[bool]]:
         loop = asyncio.get_running_loop()
@@ -132,7 +162,7 @@ class DesktopFolders:
         revisions = self._revisions.copy()
         entries = await asyncio.to_thread(self.grants.list_snapshot)
         deadline = loop.time() + _FOLDER_CHECK_TIMEOUT
-        rows = [row | self._statuses.get(row["id"], {"state": "idle", "processed": 0, "skipped": 0}) for row, _ in entries]
+        rows = self._folder_rows(entries)
         remaining = {grant.id: grant for _, grant in entries}
         pending: dict[str, tuple[int, asyncio.Future[bool]]] = {}
         finished: dict[str, tuple[int, bool]] = {}
@@ -164,7 +194,17 @@ class DesktopFolders:
                 row.update(state="reselect", error=_RESELECT_ERROR)
         return rows
 
-    async def grant(self, path: Path) -> str:
+    async def _update_grant(self, grant_id: str, write: Coroutine[Any, Any, _T]) -> _T:
+        saved = self._renewing[grant_id] = asyncio.Event()
+        self._advance_revision(grant_id)
+        try:
+            return await _finish_write(write)
+        finally:
+            self._advance_revision(grant_id)
+            del self._renewing[grant_id]
+            saved.set()
+
+    async def grant(self, path: Path, *, search_mode: _SearchMode = "hybrid", include_code: bool = False) -> str:
         selection = await asyncio.to_thread(self.grants.select, path)
         renew_id = selection.renew_id
         if renew_id:
@@ -172,38 +212,27 @@ class DesktopFolders:
                 if await asyncio.to_thread(self.grants.select, path) != selection:
                     raise GrantError("selected folder changed before renewal")
                 await self.cancel(renew_id)
-                saved = self._renewing[renew_id] = asyncio.Event()
-                self._advance_revision(renew_id)
-                save = asyncio.create_task(asyncio.to_thread(self.grants.grant, path, renew_id=renew_id, expected=selection))
-                cancelled = False
-                try:
-                    while True:
-                        try:
-                            grant_id = await asyncio.shield(save)
-                            break
-                        except asyncio.CancelledError:
-                            if save.cancelled():
-                                raise
-                            cancelled = True
-                finally:
-                    self._advance_revision(renew_id)
-                    del self._renewing[renew_id]
-                    saved.set()
+                grant_id = await self._update_grant(renew_id, asyncio.to_thread(self.grants.grant, path, renew_id=renew_id, expected=selection))
                 self._statuses.pop(grant_id, None)
                 self._cancelled.discard(grant_id)
-                if cancelled:
-                    raise asyncio.CancelledError
                 return grant_id
-        grant_id = await asyncio.to_thread(self.grants.grant, path, expected=selection)
+        grant_id = await asyncio.to_thread(self.grants.grant, path, expected=selection, search_mode=search_mode, include_code=include_code)
         await self.scan(grant_id)
         return grant_id
 
-    async def scan(self, grant_id: str) -> None:
+    async def scan(self, grant_id: str, *, search_mode: _SearchMode | None = None, include_code: bool | None = None) -> None:
         async with self._grant_locks.setdefault(grant_id, asyncio.Lock()):
-            if not any(row["id"] == grant_id for row in await self.list_folders()):
+            if self._closing or not any(row["id"] == grant_id for row in await self.list_folders()):
                 raise GrantError("Unknown folder")
-            if grant_id in self._jobs:
+            if search_mode is not None or include_code is not None:
+                if grant_id in self._jobs:
+                    await self.cancel(grant_id)
+                write = asyncio.to_thread(self.grants.configure, grant_id, search_mode=search_mode, include_code=include_code)
+                await self._update_grant(grant_id, write)
+            elif grant_id in self._jobs:
                 return
+            if self._closing:
+                raise GrantError("Folder search is closing")
             self._statuses[grant_id] = {"state": "scanning", "processed": 0, "skipped": 0}
             self._cancelled.discard(grant_id)
             self._jobs[grant_id] = asyncio.create_task(self._index(grant_id))
@@ -230,97 +259,180 @@ class DesktopFolders:
                 self._statuses.pop(grant_id, None)
                 self._cancelled.discard(grant_id)
 
-            removal = asyncio.create_task(finish_removal())
-            cancelled = False
-            while True:
-                try:
-                    await asyncio.shield(removal)
-                    break
-                except asyncio.CancelledError:
-                    if removal.cancelled():
-                        raise
-                    cancelled = True
-            if cancelled:
-                raise asyncio.CancelledError
+            await _finish_write(finish_removal())
 
     async def close(self) -> None:
+        self._closing = True
         self._cancelled.update(self._jobs)
         await asyncio.gather(*tuple(self._jobs.values()))
-        if self._release:
-            self._release.cancel()
-        self._release_model()
+        if self._model is not None:
+            await self._model.aclose()
+            self._model = None
 
     async def preview(self, grant_id: str, path: str) -> str:
         revision = await self._settled_revision(grant_id)
-        if _SECRET_NAME.search(Path(path).name):
+        if is_excluded_path(path):
             raise GrantError("Sensitive file cannot be opened")
         text = await asyncio.to_thread(self.grants.read_text, grant_id, path)
         if revision != self.revision(grant_id):
             raise GrantError("Folder selection changed")
-        if "\x00" in text or _SECRET_CONTENT.search(text):
+        if is_excluded_content(text):
             raise GrantError("File is not searchable plaintext")
         return text
+
+    async def _inventory(self, grant_id: str) -> dict[str, str]:
+        return await asyncio.to_thread(lambda: dict(self.grants.inventory(grant_id)))
+
+    async def _changes(self, grant_id: str, paths: dict[str, str], previous: FolderInventory, pack: str, mode: _SearchMode) -> FolderDelta | None:
+        status = self._statuses[grant_id]
+        identity = (previous.fingerprint or pack) if mode == "hybrid" else ""
+        delta = FolderDelta(identity, previous.files.keys() - paths.keys())
+        count = 0
+        for path, signature in paths.items():
+            if grant_id in self._cancelled:
+                return None
+            old = previous.files.get(path)
+            repair = bool(pack and pack == identity and old and not old.enriched)
+            if old and signature and signature == old.signature and not repair:
+                count += old.count
+            else:
+                try:
+                    text = await self.preview(grant_id, path)
+                except GrantIdentityError:
+                    raise
+                except (OSError, GrantError):
+                    status["skipped"] += 1
+                    if old:
+                        delta.removed.add(path)
+                    continue
+                if old and not signature and old.source_hash == _hash(text) and not repair:
+                    count += old.count
+                else:
+                    records = await asyncio.to_thread(_records, path, text, signature)
+                    if records:
+                        delta.changed[path] = records
+                        if repair and old and old.source_hash == records[0].metadata["source_hash"] and old.count == len(records):
+                            delta.repairs.add(path)
+                        count += len(records)
+                    elif old:
+                        delta.removed.add(path)
+            if count > _MAX_CHUNKS:
+                status.update(state="error", error="Folder is too large. Select a smaller folder.")
+                return None
+            status["processed"] += 1
+        return delta
+
+    async def _enrich(self, grant_id: str, previous: FolderInventory, delta: FolderDelta) -> bool:
+        existing = list(delta.changed.keys() & previous.files.keys())
+        vectors = {}
+        if existing and previous.fingerprint == delta.fingerprint:
+            vectors = await asyncio.to_thread(self.store.vectors, grant_id, delta.fingerprint, existing)
+        pending = list(dict.fromkeys(r.content for rows in delta.changed.values() for r in rows if r.content not in vectors))
+        complete = True
+        for start in range(0, len(pending), _BATCH_SIZE):
+            if grant_id in self._cancelled:
+                return False
+            batch = pending[start : start + _BATCH_SIZE]
+            try:
+                result = await self._embed(batch)
+                if len(result) != len(batch) or not all(valid_embedding(vector) for vector in result):
+                    complete = False
+                    break
+                vectors.update(zip(batch, result, strict=True))
+            except (ImportError, OSError, RuntimeError, ValueError):
+                complete = False
+                break
+        for path, rows in delta.changed.items():
+            delta.changed[path] = [replace(row, embedding=vectors.get(row.content)) for row in rows]
+        return complete
 
     async def _index(self, grant_id: str) -> None:
         status = self._statuses[grant_id]
         revision = self.revision(grant_id)
-        rows: list[tuple[str, int, str, str, str, list[float]]] = []
         try:
             async with self._scan:
-                paths = await asyncio.to_thread(lambda: list(self.grants.paths(grant_id)))
+                if grant_id in self._cancelled:
+                    status["state"] = "cancelled"
+                    return
+                mode, _ = await asyncio.to_thread(self.grants.options, grant_id)
+                paths = await self._inventory(grant_id)
                 status["total"] = len(paths)
-                for path in paths:
-                    if grant_id in self._cancelled:
+                previous = await asyncio.to_thread(self.store.inventory, grant_id)
+                pack = await self._pack_identity() if mode == "hybrid" else ""
+                delta = await self._changes(grant_id, paths, previous, pack, mode)
+                if delta is None:
+                    if status["state"] != "error":
                         status["state"] = "cancelled"
-                        return
-                    try:
-                        text = await self.preview(grant_id, path)
-                    except (OSError, GrantError):
-                        status["skipped"] += 1
-                        continue
-                    chunks = [
-                        text[offset : offset + _CHUNK_CHARS] for offset in range(0, len(text), _CHUNK_CHARS) if text[offset : offset + _CHUNK_CHARS].strip()
-                    ]
-                    if len(rows) + len(chunks) > _MAX_CHUNKS:
-                        status.update(state="error", error="Folder is too large. Select a smaller folder.")
-                        return
-                    digest = _hash(text)
-                    for start in range(0, len(chunks), 16):
-                        if grant_id in self._cancelled:
-                            status["state"] = "cancelled"
-                            return
-                        batch = chunks[start : start + 16]
-                        vectors = await self._embed(batch)
-                        rows.extend(
-                            (path, start + i, self._fingerprint, digest, chunk, vector) for i, (chunk, vector) in enumerate(zip(batch, vectors, strict=True))
-                        )
-                    status["processed"] += 1
+                    return
+                semantic = bool(pack and pack == delta.fingerprint)
+                if semantic and delta.changed:
+                    semantic = await self._enrich(grant_id, previous, delta)
+                if grant_id in self._cancelled:
+                    status["state"] = "cancelled"
+                    return
+                if paths != await self._inventory(grant_id):
+                    status.update(state="error", error="The folder changed during indexing. Scan it again.")
+                    return
                 if grant_id in self._cancelled or revision != self.revision(grant_id):
                     status["state"] = "cancelled"
                     return
-                await asyncio.to_thread(self.store.replace, grant_id, rows)
-                status["state"] = "ready"
+                if delta.changed or delta.removed or delta.fingerprint != previous.fingerprint:
+                    await asyncio.to_thread(self.store.publish, grant_id, delta)
+                status.update(state="ready", semantic_available=semantic)
         except Exception:
             status.update(state="error", error="Could not index this folder. Check access and the installed search resources.")
         finally:
             self._jobs.pop(grant_id, None)
 
-    async def search(self, query: str, grant_id: str | None = None, limit: int = 10) -> list[dict]:
+    async def _query_vector(self, ids: list[str], query: str) -> tuple[str, list[float] | None]:
+        if not ids:
+            return "", None
+        pack = await self._pack_identity()
+        if not pack or not await asyncio.to_thread(self.store.has_vectors, ids, pack):
+            return "", None
+        try:
+            vector = (await self._embed([query], query=True))[0]
+            if valid_embedding(vector):
+                return pack, vector
+        except (ImportError, OSError, RuntimeError, ValueError):
+            pass
+        return "", None
+
+    def _authorized(self, ids: list[str]) -> list[str]:
+        authorized = []
+        for grant_id in ids:
+            try:
+                self.grants.require_current(grant_id)
+            except (GrantError, OSError):
+                continue
+            authorized.append(grant_id)
+        return authorized
+
+    async def search(self, query: str, grant_id: str | None = None, limit: int = 10, *, local: bool = False) -> list[dict]:
+        if not query.strip() or limit <= 0 or self._closing:
+            return []
         ids = [row["id"] for row in await self.list_folders() if grant_id is None or grant_id == row["id"]]
         revisions = {item: await self._settled_revision(item) for item in ids}
-        if not ids or not query.strip():
+        authorized = await asyncio.to_thread(self._authorized, ids)
+        current = [row for row in await self.list_folders() if row["id"] in authorized and self.revision(row["id"]) == revisions[row["id"]]]
+        if not current:
             return []
-        vector = (await self._embed([query], query=True))[0]
-        candidates = await asyncio.to_thread(self.store.search, ids, self._fingerprint, query, vector, min(100, limit * 3))
+        ids = [row["id"] for row in current]
+        hybrid = [row["id"] for row in current if row["search_mode"] == "hybrid"]
+        code = [row["id"] for row in current if local and row["include_code"]]
+        fingerprint, vector = await self._query_vector(hybrid, query)
+        candidates = await asyncio.to_thread(self.store.search, ids, fingerprint, query, vector, min(100, limit * 3), hybrid_ids=hybrid, code_ids=code)
         results = []
         for row in candidates:
+            if row["grant_id"] not in ids or (is_folder_code(row["path"]) and row["grant_id"] not in code):
+                continue
             try:
                 text = await self.preview(row["grant_id"], row["path"])
             except (OSError, GrantError):
                 continue
             if _hash(text) != row["source_hash"]:
                 continue
-            results.append({key: row[key] for key in ("grant_id", "path", "ordinal", "content", "score")})
+            results.append({key: row[key] for key in ("grant_id", "path", "ordinal", "content", "score", "start_line", "end_line") if key in row})
             if len(results) == limit:
                 break
         active = {row["id"] for row in await self.list_folders()}
@@ -330,6 +442,16 @@ class DesktopFolders:
 class FolderPath(BaseModel):
     model_config = ConfigDict(extra="forbid")
     path: str = Field(min_length=1, max_length=4096)
+
+
+class FolderOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    search_mode: _SearchMode | None = None
+    include_code: StrictBool | None = None
+
+
+class FolderSelection(FolderPath, FolderOptions):
+    pass
 
 
 class Citation(FolderPath):
@@ -355,16 +477,16 @@ async def list_folders(request: Request) -> list[dict]:
 
 
 @router.post("/grant")
-async def grant_folder(request: Request, folder: FolderPath) -> dict:
+async def grant_folder(request: Request, folder: FolderSelection) -> dict:
     try:
-        return {"id": await _folders(request).grant(Path(folder.path))}
+        return {"id": await _folders(request).grant(Path(folder.path), search_mode=folder.search_mode or "hybrid", include_code=folder.include_code or False)}
     except (GrantError, OSError):
         raise HTTPException(422, "This folder cannot be granted. Select an ordinary local folder.") from None
 
 
 @router.post("/search")
 async def search_folders(request: Request, search: SearchQuery) -> list[dict]:
-    return await _folders(request).search(search.query, search.grant_id)
+    return await _folders(request).search(search.query, search.grant_id, local=True)
 
 
 @router.post("/preview")
@@ -376,8 +498,12 @@ async def preview(request: Request, citation: Citation) -> dict:
 
 
 @router.post("/{grant_id}/scan")
-async def rescan_folder(request: Request, grant_id: str) -> None:
-    await _folders(request).scan(grant_id)
+async def rescan_folder(request: Request, grant_id: str, options: FolderOptions | None = None) -> None:
+    options = options or FolderOptions()
+    try:
+        await _folders(request).scan(grant_id, search_mode=options.search_mode, include_code=options.include_code)
+    except (GrantError, OSError):
+        raise HTTPException(422, "This folder is no longer available.") from None
 
 
 @router.post("/{grant_id}/cancel")

@@ -984,10 +984,51 @@ async fn desktop_save_artifact(
     .map_err(|_| UNAVAILABLE)?
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum FolderSearchMode {
+    Hybrid,
+    Text,
+}
+
+#[derive(Serialize)]
+struct FolderGrantRequest {
+    path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_mode: Option<FolderSearchMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    include_code: Option<bool>,
+}
+
+#[cfg(test)]
+mod folder_request_tests {
+    use super::*;
+    use serde_json::{from_str, json, to_value};
+
+    #[test]
+    fn renewal_omits_options_and_explicit_scan_choices_survive() {
+        let mut request = FolderGrantRequest {
+            path: PathBuf::from("notes"),
+            search_mode: None,
+            include_code: None,
+        };
+        assert_eq!(to_value(&request).unwrap(), json!({"path": "notes"}));
+        request.search_mode = Some(from_str(r#""text""#).unwrap());
+        request.include_code = Some(false);
+        assert_eq!(
+            to_value(&request).unwrap(),
+            json!({"path": "notes", "search_mode": "text", "include_code": false})
+        );
+        assert!(from_str::<FolderSearchMode>(r#""unknown""#).is_err());
+    }
+}
+
 #[tauri::command]
 async fn desktop_pick_folder(
     app: AppHandle,
     launch_id: String,
+    search_mode: Option<FolderSearchMode>,
+    include_code: Option<bool>,
     state: State<'_, Shared>,
 ) -> Result<bool, String> {
     let _operation = profile_operation(&state, Some(&launch_id)).await?;
@@ -996,7 +1037,11 @@ async fn desktop_pick_folder(
     };
     let response = local_request(&state, reqwest::Method::POST, "/desktop/folders/grant")
         .await?
-        .json(&serde_json::json!({"path": folder}))
+        .json(&FolderGrantRequest {
+            path: folder,
+            search_mode,
+            include_code,
+        })
         .send()
         .await
         .map_err(|_| UNAVAILABLE)?;

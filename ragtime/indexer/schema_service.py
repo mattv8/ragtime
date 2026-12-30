@@ -1,5 +1,5 @@
 """
-Schema Indexer Service - Creates and manages pgvector-based schema indexes for SQL databases.
+Schema Indexer Service - Creates and manages text and hybrid schema indexes for SQL databases.
 
 This service handles:
 - Introspecting database schemas from PostgreSQL, MSSQL, and MySQL/MariaDB
@@ -21,6 +21,7 @@ import hashlib
 import json
 import subprocess
 import uuid
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, cast
 
@@ -33,8 +34,10 @@ from ragtime.core.ssh import (
     build_ssh_tunnel_config,
     ssh_tunnel_config_from_dict,
 )
+from ragtime.desktop_db_types import Json
 from ragtime.indexer.embedding_errors import EmbeddingOperationError, build_embedding_configuration_error
 from ragtime.indexer.models import (
+    AppSettings,
     SchemaIndexConfig,
     SchemaIndexJob,
     SchemaIndexJobResponse,
@@ -48,8 +51,16 @@ from ragtime.indexer.vector_utils import (
     ensure_embedding_column,
     ensure_pgvector_extension,
     get_embeddings_model,
+    get_external_embedding_dimension,
     search_pgvector_embeddings,
 )
+from ragtime.search.contracts import SearchGeneration, SearchHit, SearchPolicy, SearchRecord, SearchScope
+from ragtime.search.indexing import begin_index
+from ragtime.search.job_intent import JobContext, JobIntent, JobIntentError, check_source, load_retry_intent, prepare_job, verify_job
+from ragtime.search.policy import compatible, resolve_policy
+from ragtime.search.retrieval import format_hit
+from ragtime.search.retrieval.server import search_server
+from ragtime.search.storage import SearchStore
 
 logger = get_logger(__name__)
 
@@ -64,6 +75,56 @@ DB_TYPE_MYSQL = "mysql"
 
 # Tool types that support schema indexing
 SCHEMA_INDEXER_CAPABLE_TYPES = frozenset({DB_TYPE_POSTGRES, DB_TYPE_MSSQL, DB_TYPE_MYSQL})
+
+
+def _table_hash(table: TableSchemaInfo) -> str:
+    definition = table.model_dump(mode="json", exclude={"row_count_estimate"})
+    return hashlib.sha256(json.dumps(definition, sort_keys=True).encode()).hexdigest()
+
+
+def _schema_record(table: TableSchemaInfo, schema_hash: str) -> SearchRecord:
+    identifiers = [table.table_schema, table.table_name, table.full_name, *table.primary_key]
+    for column in table.columns:
+        name = column["name"]
+        identifiers.extend((name, f"{table.table_name}.{name}", f"{table.full_name}.{name}"))
+    for item in (*table.indexes, *table.check_constraints, *table.foreign_keys):
+        identifiers.extend((item.get("name", ""), item.get("references_table", ""), *item.get("references_columns", [])))
+    metadata = table.model_dump(mode="json", exclude={"row_count_estimate"})
+    metadata.update(
+        schema_hash=schema_hash,
+        column_count=len(table.columns),
+        has_pk=bool(table.primary_key),
+        fk_count=len(table.foreign_keys),
+        index_count=len(table.indexes),
+        row_estimate=table.row_count_estimate,
+    )
+    return SearchRecord(table.full_name, table.to_embedding_text(), identifiers=tuple(dict.fromkeys(filter(None, identifiers))), metadata=metadata)
+
+
+def _vector_name(scope: SearchScope) -> str:
+    return f"schema_{scope.index_id}"
+
+
+async def _schema_semantic(generation: SearchGeneration, vector: Sequence[float], limit: int) -> list[SearchHit]:
+    scope = generation.scope
+    if scope.source != "schema" or generation.policy.dimension != len(vector):
+        return []
+    rows = await search_pgvector_embeddings(
+        table_name="schema_embeddings",
+        query_embedding=list(vector),
+        index_name=_vector_name(scope),
+        max_results=limit,
+        columns=SCHEMA_COLUMNS,
+        logger_override=logger,
+    )
+    matches = {(row["table_name"], 0): row for row in rows if row["index_name"] == _vector_name(scope)}
+    records = await SearchStore(await get_db()).lookup(generation, list(matches))
+    hits = []
+    for record in records:
+        row = matches.get((record.path, record.ordinal))
+        if row and row["content"] == record.content and row["metadata"].get("config_hash") == generation.policy.config_hash:
+            hits.append(SearchHit(scope, record, row["similarity"], "semantic"))
+    return hits
 
 
 class SchemaIndexerService:
@@ -85,32 +146,46 @@ class SchemaIndexerService:
         connection_config: dict,
         full_reindex: bool = False,
         tool_name: str | None = None,
+        *,
+        search_mode: str | None = None,
+        adopt_search_settings: bool = False,
+        retry_intent: JobIntent | None = None,
     ) -> SchemaIndexJob:
         """
         Trigger schema indexing for a SQL database tool.
 
         Args:
             tool_config_id: The tool configuration ID
-            tool_type: Type of database (postgres, mssql, mysql)
-            connection_config: Database connection configuration
+            tool_type: Caller hint; the live tool determines the engine and connection
+            connection_config: Caller configuration, superseded by the verified tool
             full_reindex: If True, re-index all tables regardless of hash
-            tool_name: Safe tool name for display (if None, uses tool_config_id)
+            tool_name: Caller display hint, superseded by the verified tool name
 
         Returns:
             The created SchemaIndexJob
         """
-        # Check for existing active job
+        if not isinstance(tool_config_id, str) or not tool_config_id.strip():
+            raise JobIntentError()
+        context = await prepare_job(
+            SearchScope("schema", tool_config_id),
+            full_reindex=full_reindex,
+            search_mode=search_mode,
+            adopt_search_settings=adopt_search_settings,
+            retry_intent=retry_intent,
+        )
         existing_job = await self.get_active_job(tool_config_id)
         if existing_job and existing_job.status in (
             SchemaIndexStatus.PENDING,
             SchemaIndexStatus.INDEXING,
         ):
+            if retry_intent is not None:
+                raise JobIntentError()
             logger.info(f"Schema index job already running for tool {tool_config_id}")
             return existing_job
 
         # Create job - use tool_name for display, but still key by tool_config_id
         job_id = str(uuid.uuid4())
-        safe_name = tool_name or tool_config_id
+        safe_name = safe_tool_name(context.tool_name) or tool_config_id
         index_name = f"schema_{safe_name}"
 
         job = SchemaIndexJob(
@@ -122,13 +197,13 @@ class SchemaIndexerService:
         )
 
         # Store job in database
-        await self._create_job(job)
+        await self._create_job(job, context.intent)
         self._active_jobs[job_id] = job
         self._cancellation_flags[job_id] = False
 
         # Start background processing — hold a strong reference so the task
         # is not garbage-collected before completion (asyncio keeps only weak refs).
-        task = asyncio.create_task(self._process_index(job, tool_type, connection_config, full_reindex))
+        task = asyncio.create_task(self._process_index(job, context.tool_type, context.connection_config, context.intent.full_reindex, intent=context.intent))
         self._active_tasks[job_id] = task
 
         logger.info(f"Started schema indexing job {job_id} for tool {tool_config_id}")
@@ -315,44 +390,25 @@ class SchemaIndexerService:
         Returns:
             New job if successful, None if original job not found or not retryable
         """
-        try:
-            db = await get_db()
-
-            # Get the original job
-            db_job = await db.schemaindexjob.find_unique(where={"id": job_id})
-            if not db_job:
-                logger.warning(f"Cannot retry: job {job_id} not found")
-                return None
-
-            # Convert to get status as string
-            job_status = str(db_job.status)
-
-            # Only allow retry for failed or cancelled jobs
-            if job_status not in ("failed", "cancelled"):
-                logger.warning(f"Cannot retry: job {job_id} has status {job_status}")
-                return None
-
-            # Get the tool config to get connection details
-            tool_config = await repository.get_tool_config(db_job.toolConfigId)
-            if not tool_config:
-                logger.warning(f"Cannot retry: tool config {db_job.toolConfigId} not found")
-                return None
-            if not tool_config.id:
-                logger.warning(f"Cannot retry schema job {job_id}: tool config has no id")
-                return None
-
-            # Trigger a new indexing job
-            return await self.trigger_index(
-                tool_config_id=tool_config.id,
-                tool_type=tool_config.tool_type.value,
-                connection_config=tool_config.connection_config or {},
-                full_reindex=True,  # Force full reindex on retry
-                tool_name=safe_tool_name(tool_config.name) or None,
-            )
-
-        except Exception as e:
-            logger.error(f"Error retrying schema job {job_id}: {e}")
+        db = await get_db()
+        db_job = await db.schemaindexjob.find_unique(where={"id": job_id})
+        if not db_job or str(db_job.status) not in ("failed", "cancelled"):
             return None
+        tool_id = getattr(db_job, "toolConfigId", None)
+        if not isinstance(tool_id, str) or not tool_id.strip():
+            raise JobIntentError()
+        intent = load_retry_intent(db_job, SearchScope("schema", tool_id))
+        context = await verify_job(intent)
+        return await self.trigger_index(
+            tool_config_id=tool_id,
+            tool_type=context.tool_type,
+            connection_config=context.connection_config,
+            full_reindex=intent.full_reindex,
+            tool_name=safe_tool_name(context.tool_name) or None,
+            search_mode=intent.search_mode,
+            adopt_search_settings=intent.adopt_search_settings,
+            retry_intent=intent,
+        )
 
     async def delete_index(self, tool_config_id: str, tool_name: str | None = None) -> Tuple[bool, str]:
         """
@@ -369,7 +425,8 @@ class SchemaIndexerService:
         names_to_delete = []
         if tool_name:
             names_to_delete.append(f"schema_{tool_name}")
-        names_to_delete.append(f"schema_{tool_config_id}")
+        scope = SearchScope("schema", tool_config_id)
+        names_to_delete.append(_vector_name(scope))
 
         try:
             db = await get_db()
@@ -377,10 +434,11 @@ class SchemaIndexerService:
             total_deleted = 0
             for index_name in names_to_delete:
                 # Delete embeddings
-                result = await db.execute_raw(f"DELETE FROM schema_embeddings WHERE index_name = '{index_name}'")
+                result = await db.execute_raw("DELETE FROM schema_embeddings WHERE index_name = $1", index_name)
                 deleted_count = result if isinstance(result, int) else 0
                 total_deleted += deleted_count
 
+            await SearchStore(db).delete(scope)
             # Delete jobs
             await db.schemaindexjob.delete_many(where={"toolConfigId": tool_config_id})
 
@@ -409,8 +467,18 @@ class SchemaIndexerService:
 
         try:
             db = await get_db()
+            scope = SearchScope("schema", tool_config_id)
+            if await SearchStore(db).active(scope):
+                rows = await db.query_raw(
+                    """SELECT count(*) AS count FROM native_search_files f
+                       JOIN native_search_scopes s ON s.id = f.scope_id
+                       WHERE s.source = $1 AND s.index_id = $2 AND NOT f.staged""",
+                    scope.source,
+                    scope.index_id,
+                )
+                return int(rows[0]["count"])
             for index_name in names_to_check:
-                result = await db.query_raw(f"SELECT COUNT(*) as count FROM schema_embeddings WHERE index_name = '{index_name}'")
+                result = await db.query_raw("SELECT COUNT(*) AS count FROM schema_embeddings WHERE index_name = $1", index_name)
                 if result and int(result[0].get("count", 0)) > 0:
                     return int(result[0].get("count", 0))
         except Exception as e:
@@ -1730,9 +1798,24 @@ class SchemaIndexerService:
         tool_type: str,
         connection_config: dict,
         full_reindex: bool,
+        search_mode: str | None = None,
+        adopt_search_settings: bool = False,
+        *,
+        intent: JobIntent | None = None,
     ):
         """Main processing loop for schema indexing."""
         try:
+            context: JobContext | None = None
+            if intent is not None:
+                if intent.source != "schema" or intent.tool_config_id != job.tool_config_id:
+                    raise JobIntentError()
+                context = await verify_job(intent)
+                tool_type = context.tool_type
+                connection_config = context.connection_config
+                full_reindex = intent.full_reindex
+                search_mode = intent.effective_mode
+                adopt_search_settings = intent.adopt_search_settings
+
             # Update job status
             job.status = SchemaIndexStatus.INDEXING
             job.started_at = datetime.now(timezone.utc)
@@ -1754,57 +1837,6 @@ class SchemaIndexerService:
                     )
                 raise RuntimeError(f"Database connection failed: {error_msg}")
 
-            # Ensure pgvector is available
-            if not await self._ensure_pgvector():
-                raise RuntimeError("pgvector extension not available")
-
-            # Get app settings for embedding configuration
-            settings = await repository.get_settings()
-
-            # Check for embedding configuration mismatch
-            # Auto-correct by forcing full re-index when config changes
-            current_config_hash = settings.get_embedding_config_hash()
-            tracking_needs_update = settings.embedding_dimension is None or settings.embedding_config_hash is None
-
-            if settings.embedding_config_hash is not None:
-                if settings.embedding_config_hash != current_config_hash:
-                    # Mismatch detected - auto-correct by treating as full reindex
-                    logger.warning(
-                        f"Embedding config changed: {settings.embedding_config_hash} -> {current_config_hash}. "
-                        "Auto-triggering full re-index to correct dimension mismatch."
-                    )
-                    full_reindex = True  # Force full reindex to clear old embeddings
-                    tracking_needs_update = True
-
-            embeddings = await self._get_embeddings(settings)
-
-            if embeddings is None:
-                raise RuntimeError("No embedding provider configured. Configure an embedding provider in Settings.")
-
-            # Check embedding dimension and ensure column matches
-            # Timeout after 60 seconds to prevent indefinite hangs
-            try:
-                test_embedding = await asyncio.wait_for(
-                    embeddings.aembed_documents(["test"]),
-                    timeout=60.0,
-                )
-            except asyncio.TimeoutError:
-                raise RuntimeError("Embedding provider timed out after 60 seconds. Check that the embedding service is running and responsive.")
-            embedding_dim = len(test_embedding[0])
-            index_lists = settings.ivfflat_lists or 100
-            # This will raise RuntimeError with detailed message if it fails
-            await self._ensure_embedding_column(embedding_dim, index_lists)
-
-            # Update tracking if needed (first index or config change)
-            if tracking_needs_update:
-                await repository.update_settings(
-                    {
-                        "embedding_dimension": embedding_dim,
-                        "embedding_config_hash": current_config_hash,
-                    }
-                )
-                logger.info(f"Updated embedding tracking: dim={embedding_dim}, hash={current_config_hash}")
-
             # Introspect database schema with progress reporting
             logger.info(f"Introspecting {tool_type} schema...")
             job.status_detail = "Discovering tables..."
@@ -1822,14 +1854,8 @@ class SchemaIndexerService:
 
             tables = await self.introspect_schema(tool_type, connection_config, on_progress=on_introspection_progress)
 
-            if not tables:
-                job.status = SchemaIndexStatus.COMPLETED
-                job.completed_at = datetime.now(timezone.utc)
-                job.error_message = "No tables found in database"
-                await self._update_job(job)
-                return
-
             job.total_tables = len(tables)
+            job.total_chunks = len(tables)
             job.introspected_tables = len(tables)
             job.status_detail = None  # Clear detail for embedding phase
             await self._update_job(job)
@@ -1841,75 +1867,68 @@ class SchemaIndexerService:
                 await self._update_job(job)
                 return
 
-            # Compute schema hash for change detection
+            full_reindex = full_reindex or adopt_search_settings
             schema_hash = self._compute_schema_hash(tables)
-
-            # Check if schema has changed (skip if same hash and not full reindex)
-            if not full_reindex:
-                stored_hash = connection_config.get("schema_hash")
-                if stored_hash == schema_hash:
-                    logger.info("Schema unchanged, skipping re-index")
-                    await self._update_schema_hash(job.tool_config_id, schema_hash)
-                    job.status = SchemaIndexStatus.COMPLETED
-                    job.completed_at = datetime.now(timezone.utc)
-                    job.processed_tables = len(tables)
-                    await self._update_job(job)
-                    return
-
-            # Clear existing embeddings for this index
-            await self._clear_embeddings(job.index_name)
-
-            # Generate embeddings for each table
-            for table in tables:
-                if self._cancellation_flags.get(job.id, False):
-                    job.status = SchemaIndexStatus.CANCELLED
-                    job.completed_at = datetime.now(timezone.utc)
-                    await self._update_job(job)
-                    return
-
-                try:
-                    # Convert table to embedding text
-                    content = table.to_embedding_text()
-
-                    # Generate embedding with 120s timeout per table
-                    try:
-                        embedding = await asyncio.wait_for(
-                            embeddings.aembed_documents([content]),
-                            timeout=120.0,
-                        )
-                    except asyncio.TimeoutError:
-                        logger.warning(f"Embedding timed out for table {table.full_name}, skipping")
-                        continue
-
-                    # Store in database
-                    await self._insert_embedding(
-                        index_name=job.index_name,
-                        table_name=table.full_name,
-                        table_schema=table.table_schema,
-                        content=content,
-                        embedding=embedding[0],
-                        metadata={
-                            "table_type": table.table_type,
-                            "column_count": len(table.columns),
-                            "has_pk": len(table.primary_key) > 0,
-                            "fk_count": len(table.foreign_keys),
-                            "index_count": len(table.indexes),
-                            "row_estimate": table.row_count_estimate,
-                        },
+            scope = SearchScope("schema", job.tool_config_id)
+            db = await get_db()
+            store = SearchStore(db)
+            context = await verify_job(intent) if intent is not None else None
+            active = context.active if context else await store.active(scope)
+            legacy = None
+            if active is None:
+                legacy = await db.query_raw(
+                    "SELECT index_name FROM schema_embeddings WHERE index_name IN ($1, $2) LIMIT 1",
+                    job.index_name,
+                    f"schema_{job.tool_config_id}",
+                )
+            if not tables:
+                job.error_message = "No tables found in database"
+            if legacy and not full_reindex and connection_config.get("schema_hash") == schema_hash:
+                job.processed_tables = len(tables)
+            elif tables or active:
+                settings = context.settings if context else await repository.get_settings()
+                mode = search_mode or (None if adopt_search_settings or active or legacy else connection_config.get("search_mode"))
+                runtime_text = settings.search_mode == "text" or mode == "text"
+                dimension = None
+                new_identity = adopt_search_settings or (active is None and not legacy)
+                if new_identity and not runtime_text and settings.embedding_provider != "builtin":
+                    dimension = await get_external_embedding_dimension(settings, search_mode=mode)
+                policy = resolve_policy(
+                    settings,
+                    active=active,
+                    existing=bool(legacy),
+                    rebuild=adopt_search_settings,
+                    search_mode=mode,
+                    dimension=dimension,
+                )
+                if policy is None:
+                    if runtime_text or settings.embedding_provider == "builtin" or settings.embedding_config_hash != settings.get_embedding_config_hash():
+                        raise ValueError("Legacy schema requires its original embedding settings or explicit conversion.")
+                    dimension = settings.embedding_dimension or settings.embedding_dimensions
+                    if not dimension:
+                        raise ValueError("Legacy schema requires its original embedding dimension.")
+                    await self._refresh_legacy(job, tables, settings, dimension, intent=intent)
+                else:
+                    await self._refresh_native(
+                        job,
+                        tables,
+                        store,
+                        active,
+                        policy,
+                        settings,
+                        rebuild=full_reindex,
+                        runtime_text=runtime_text,
+                        converting_legacy=bool(legacy),
+                        adopt_search_settings=adopt_search_settings,
+                        intent=intent,
                     )
 
-                    job.processed_tables += 1
-                    job.processed_chunks += 1
-                    job.total_chunks = job.total_tables  # One chunk per table
-
-                except Exception as e:
-                    logger.warning(f"Error processing table {table.full_name}: {e}")
-
-                # Update progress for every table to keep UI responsive
+            if job.status == SchemaIndexStatus.CANCELLED:
+                job.completed_at = datetime.now(timezone.utc)
                 await self._update_job(job)
-
-            # Update schema hash in connection config
-            await self._update_schema_hash(job.tool_config_id, schema_hash)
+                return
+            if tables or active:
+                await self._update_schema_hash(job.tool_config_id, schema_hash)
 
             # Mark complete
             job.status = SchemaIndexStatus.COMPLETED
@@ -1921,7 +1940,7 @@ class SchemaIndexerService:
         except Exception as e:
             logger.error(f"Schema indexing failed: {e}", exc_info=True)
             job.status = SchemaIndexStatus.FAILED
-            job.error_message = str(e)
+            job.error_message = str(e).replace(f"schema-stage:{job.id}", "schema index")
             job.completed_at = datetime.now(timezone.utc)
             try:
                 await self._update_job(job)
@@ -1933,6 +1952,146 @@ class SchemaIndexerService:
             self._active_jobs.pop(job.id, None)
             self._active_tasks.pop(job.id, None)
             self._cancellation_flags.pop(job.id, None)
+
+    async def _refresh_native(
+        self,
+        job: SchemaIndexJob,
+        tables: list[TableSchemaInfo],
+        store: SearchStore,
+        active: SearchGeneration | None,
+        policy: SearchPolicy,
+        settings: AppSettings,
+        *,
+        rebuild: bool,
+        runtime_text: bool,
+        converting_legacy: bool,
+        adopt_search_settings: bool = False,
+        intent: JobIntent | None = None,
+    ) -> None:
+        scope = SearchScope("schema", job.tool_config_id)
+        db = await get_db()
+        preserve_vectors = bool(active and runtime_text and not adopt_search_settings and active.policy.mode == "hybrid")
+        replace_all = rebuild and not preserve_vectors
+        previous: dict[str, dict[str, Any]] = {}
+        if active and not replace_all:
+            rows = await db.query_raw(
+                """SELECT f.path, r.metadata->>'schema_hash' AS schema_hash, e.id AS vector_id
+                   FROM native_search_scopes s JOIN native_search_files f ON f.scope_id = s.id
+                   JOIN native_search_records r ON r.file_id = f.id
+                   LEFT JOIN schema_embeddings e ON e.index_name = $4 AND e.table_name = f.path
+                   WHERE s.source = $1 AND s.index_id = $2 AND s.generation = $3 AND NOT f.staged""",
+                scope.source,
+                scope.index_id,
+                active.generation,
+                _vector_name(scope),
+            )
+            previous = {row["path"]: row for row in rows}
+        external = policy.mode == "hybrid" and policy.provider != "builtin"
+        enrich = external and not runtime_text and compatible(policy, settings, dimension=policy.dimension)
+        changed = []
+        for table in tables:
+            schema_hash = _table_hash(table)
+            prior = previous.pop(table.full_name, {})
+            if prior.get("schema_hash") != schema_hash or (enrich and not prior.get("vector_id")):
+                changed.append(_schema_record(table, schema_hash))
+        job.processed_tables = len(tables) - len(changed)
+        job.processed_chunks = job.processed_tables
+        if not changed and not previous and active and not replace_all:
+            if runtime_text or policy.provider != "builtin" or not await store.missing_embeddings(active, limit=1):
+                return
+
+        writer = await begin_index(store, scope, policy, rebuild=replace_all, search_mode="text" if runtime_text else None)
+        async with writer:
+            if previous:
+                await writer.remove(list(previous))
+            staged = f"schema-stage:{job.id}"
+            try:
+                embeddings = await self._external_embeddings(settings, policy.dimension) if changed and enrich else None
+                for record in changed:
+                    if self._cancellation_flags.get(job.id):
+                        job.status = SchemaIndexStatus.CANCELLED
+                        return
+                    if embeddings is not None:
+                        await self._insert_embedding(staged, record, embeddings, policy.dimension, policy.config_hash)
+                    await writer.stage([record])
+                    job.processed_tables += 1
+                    job.processed_chunks += 1
+                    await self._update_job(job)
+                if self._cancellation_flags.get(job.id):
+                    job.status = SchemaIndexStatus.CANCELLED
+                    return
+
+                needs_vector_promote = bool(external or (active and active.policy.provider not in ("", "builtin")) or converting_legacy)
+
+                async def promote(tx: Any) -> None:
+                    if intent is not None:
+                        await check_source(tx, intent)
+                    if needs_vector_promote:
+                        removed = [*previous, *(record.path for record in changed)]
+                        await self._promote_vectors(tx, staged, _vector_name(scope), None if replace_all else removed, len(changed) if enrich else 0)
+                        if converting_legacy and job.index_name != _vector_name(scope):
+                            await tx.execute_raw("DELETE FROM schema_embeddings WHERE index_name = $1", job.index_name)
+
+                if intent is not None:
+                    await verify_job(intent)
+                if needs_vector_promote or intent is not None:
+                    await writer.publish(before_publish=promote)
+                else:
+                    await writer.publish()
+            finally:
+                if changed and enrich:
+                    await self._clear_embeddings(staged)
+
+    async def _refresh_legacy(
+        self, job: SchemaIndexJob, tables: list[TableSchemaInfo], settings: AppSettings, dimension: int, *, intent: JobIntent | None = None
+    ) -> None:
+        embeddings = await self._external_embeddings(settings, dimension)
+        staged = f"schema-stage:{job.id}"
+        db = await get_db()
+        try:
+            for table in tables:
+                if self._cancellation_flags.get(job.id):
+                    job.status = SchemaIndexStatus.CANCELLED
+                    return
+                record = _schema_record(table, _table_hash(table))
+                await self._insert_embedding(staged, record, embeddings, dimension, settings.get_embedding_config_hash())
+                job.processed_tables += 1
+                job.processed_chunks += 1
+                await self._update_job(job)
+            if self._cancellation_flags.get(job.id):
+                job.status = SchemaIndexStatus.CANCELLED
+                return
+            if intent is not None:
+                await verify_job(intent)
+            async with db.tx() as tx:
+                if intent is not None:
+                    await check_source(tx, intent)
+                await self._promote_vectors(tx, staged, job.index_name, None, len(tables))
+        finally:
+            await self._clear_embeddings(staged)
+
+    @staticmethod
+    async def _promote_vectors(tx: Any, staged: str, target: str, removed: list[str] | None, expected: int) -> None:
+        if removed is None:
+            await tx.execute_raw("DELETE FROM schema_embeddings WHERE index_name = $1", target)
+        elif removed:
+            await tx.execute_raw(
+                "DELETE FROM schema_embeddings WHERE index_name = $1 AND table_name IN (SELECT jsonb_array_elements_text($2::jsonb))",
+                target,
+                json.dumps(removed),
+            )
+        promoted = await tx.execute_raw("UPDATE schema_embeddings SET index_name = $1 WHERE index_name = $2", target, staged)
+        if promoted != expected:
+            raise RuntimeError("Incomplete staged schema embeddings.")
+
+    async def _external_embeddings(self, settings: AppSettings, dimension: int) -> Any:
+        if not await self._ensure_pgvector():
+            raise RuntimeError("pgvector extension not available")
+        await self._ensure_embedding_column(dimension, settings.ivfflat_lists or 100)
+        embeddings = await self._get_embeddings(settings)
+        if embeddings is None:
+            raise RuntimeError("No embedding provider configured.")
+        return embeddings
 
     async def _get_embeddings(self, settings):
         return await get_embeddings_model(
@@ -1964,51 +2123,26 @@ class SchemaIndexerService:
         """Clear all embeddings for an index."""
         try:
             db = await get_db()
-            await db.execute_raw(f"DELETE FROM schema_embeddings WHERE index_name = '{index_name}'")
+            await db.execute_raw("DELETE FROM schema_embeddings WHERE index_name = $1", index_name)
         except Exception as e:
             logger.warning(f"Error clearing embeddings: {e}")
 
-    async def _insert_embedding(
-        self,
-        index_name: str,
-        table_name: str,
-        table_schema: str,
-        content: str,
-        embedding: List[float],
-        metadata: dict,
-    ):
-        """Insert a schema embedding into the database."""
-        try:
-            db = await get_db()
-            embedding_id = str(uuid.uuid4())
-            embedding_str = "[" + ",".join(str(x) for x in embedding) + "]"
-            escaped_content = content.replace("'", "''")
-            metadata_json = json.dumps(metadata).replace("'", "''")
-
-            await db.execute_raw(
-                f"""
-                INSERT INTO schema_embeddings
-                (id, index_name, table_name, table_schema, content, metadata, embedding, created_at)
-                VALUES (
-                    '{embedding_id}',
-                    '{index_name}',
-                    '{table_name}',
-                    '{table_schema}',
-                    '{escaped_content}',
-                    '{metadata_json}'::jsonb,
-                    '{embedding_str}'::vector,
-                    NOW()
-                )
-                ON CONFLICT (index_name, table_name) DO UPDATE SET
-                    content = EXCLUDED.content,
-                    metadata = EXCLUDED.metadata,
-                    embedding = EXCLUDED.embedding,
-                    created_at = NOW()
-            """
-            )
-        except Exception as e:
-            logger.error(f"Error inserting embedding: {e}")
-            raise
+    async def _insert_embedding(self, index_name: str, record: SearchRecord, embeddings: Any, dimension: int, config_hash: str) -> None:
+        (vector,) = await asyncio.wait_for(embeddings.aembed_documents([record.content]), timeout=120)
+        if len(vector) != dimension or not any(vector):
+            raise ValueError("Schema embedding does not match the selected model.")
+        db = await get_db()
+        await db.execute_raw(
+            """INSERT INTO schema_embeddings (id, index_name, table_name, table_schema, content, metadata, embedding, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::text::vector, NOW())""",
+            str(uuid.uuid4()),
+            index_name,
+            record.path,
+            record.metadata["table_schema"],
+            record.content,
+            json.dumps({**record.metadata, "config_hash": config_hash}),
+            json.dumps(vector, allow_nan=False),
+        )
 
     def _compute_schema_hash(self, tables: List[TableSchemaInfo]) -> str:
         """Compute a hash of the schema for change detection."""
@@ -2021,6 +2155,9 @@ class SchemaIndexerService:
                     "columns": table.columns,
                     "pk": table.primary_key,
                     "fks": table.foreign_keys,
+                    "comment": table.table_comment,
+                    "indexes": table.indexes,
+                    "checks": table.check_constraints,
                 }
             )
         schema_json = json.dumps(schema_data, sort_keys=True)
@@ -2043,28 +2180,22 @@ class SchemaIndexerService:
     # Job Persistence
     # =========================================================================
 
-    async def _create_job(self, job: SchemaIndexJob):
+    async def _create_job(self, job: SchemaIndexJob, intent: JobIntent) -> None:
         """Create a job record in the database."""
-        try:
-            db = await get_db()
-            await db.schemaindexjob.create(
-                data=cast(
-                    Any,
-                    {
-                        "id": job.id,
-                        "toolConfigId": job.tool_config_id,
-                        "status": job.status.value,
-                        "indexName": job.index_name,
-                        "totalTables": job.total_tables,
-                        "processedTables": job.processed_tables,
-                        "totalChunks": job.total_chunks,
-                        "processedChunks": job.processed_chunks,
-                        "createdAt": job.created_at,
-                    },
-                )
-            )
-        except Exception as e:
-            logger.error(f"Error creating schema job: {e}")
+        db = await get_db()
+        await db.schemaindexjob.create(
+            data={
+                "id": job.id,
+                "toolConfigId": job.tool_config_id,
+                "searchIntent": Json(intent.model_dump(mode="json")),
+                "indexName": job.index_name,
+                "totalTables": job.total_tables,
+                "processedTables": job.processed_tables,
+                "totalChunks": job.total_chunks,
+                "processedChunks": job.processed_chunks,
+                "createdAt": job.created_at,
+            }
+        )
 
     async def _update_job(self, job: SchemaIndexJob):
         """Update a job record in the database."""
@@ -2154,6 +2285,10 @@ async def search_schema_index(
     query: str,
     index_name: str,
     max_results: int = 5,
+    *,
+    tool_config_id: str | None = None,
+    reauthorize: Callable[[SearchScope], Awaitable[bool]] | None = None,
+    mode: str = "hybrid",
 ) -> str:
     """
     Search schema embeddings for relevant table information.
@@ -2167,10 +2302,35 @@ async def search_schema_index(
         Formatted string with matching table schemas
     """
     try:
-        # Get embedding model
+        no_matches = "No matching tables found in schema index."
+        scope = SearchScope("schema", tool_config_id) if tool_config_id else None
+        if scope is not None:
+            if reauthorize is None:
+                return no_matches
+            native = await search_server(
+                query,
+                scopes=[scope],
+                reauthorize=reauthorize,
+                limit=max_results,
+                mode=mode,
+                semantic=_schema_semantic,
+            )
+            if scope not in native.missing_scopes:
+                output = "\n\n---\n\n".join(format_hit(hit) for hit in native.hits if hit.scope == scope) or no_matches
+                if mode != "text" and native.coverage.get(scope) == "partial":
+                    output += "\n\nWarning: Semantic coverage is partial. Some schema matches may be missing."
+                return output
+            if not await reauthorize(scope):
+                return no_matches
+        if not index_name.startswith("schema_") or mode == "text":
+            return no_matches
         settings = await repository.get_settings()
         if settings is None:
             return "Error: Application settings not configured"
+        if getattr(settings, "search_mode", None) == "text" or getattr(settings, "embedding_provider", None) == "builtin":
+            return no_matches
+        if isinstance(settings, AppSettings) and settings.has_embedding_config_changed():
+            return no_matches
 
         embeddings = await get_embeddings_model(
             settings,
@@ -2183,6 +2343,8 @@ async def search_schema_index(
 
         # Generate query embedding
         embedding = await embeddings.aembed_query(query)
+        if scope and reauthorize and not await reauthorize(scope):
+            return no_matches
 
         # Search using centralized pgvector search
         results = await search_pgvector_embeddings(
@@ -2194,8 +2356,8 @@ async def search_schema_index(
             logger_override=logger,
         )
 
-        if not results:
-            return "No matching tables found in schema index."
+        if not results or (scope and reauthorize and not await reauthorize(scope)):
+            return no_matches
 
         output_parts = []
         for result in results:
@@ -2212,4 +2374,4 @@ async def search_schema_index(
         return f"Error: {str(e)}"
     except Exception as e:
         logger.error(f"Error searching schema index: {e}")
-        return f"Error searching schema: {str(e)}"
+        return "Error searching schema."

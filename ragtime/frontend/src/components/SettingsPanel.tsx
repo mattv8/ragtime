@@ -107,6 +107,7 @@ import { McpSettingsSection } from './settings/McpSettingsSection';
 import { MasterToggle } from './settings/MasterToggle';
 import { ServerBackupRestoreSettingsSection } from './settings/ServerBackupRestoreSettingsSection';
 import { IndexingResourcesSettings } from './settings/IndexingResourcesSettings';
+import { SearchSettings } from './settings/SearchSettings';
 import { useIndexResourceStatus } from '@/hooks/useIndexResourceStatus';
 import { getLdapGroupDisplayName, type LdapGroup } from './LdapGroupSelect';
 import {
@@ -531,15 +532,7 @@ function availableModelSettingsLabel(model: AvailableModel): string {
   return label;
 }
 
-type SharedLlmEmbeddingProvider =
-  | 'openai'
-  | 'openrouter'
-  | 'openai_codex'
-  | 'ollama'
-  | 'llama_cpp'
-  | 'lmstudio'
-  | 'omlx'
-  | 'openai_compatible';
+type SharedLlmEmbeddingProvider = Exclude<AppSettings['embedding_provider'], 'builtin'>;
 
 function getDefaultEmbeddingModelForProvider(provider: SharedLlmEmbeddingProvider): string {
   if (provider === 'ollama') {
@@ -614,6 +607,7 @@ function getEmbeddingSettingsFormData(
   data: AppSettings,
 ): Pick<
   UpdateSettingsRequest,
+  | 'search_mode'
   | 'embedding_provider'
   | 'embedding_model'
   | 'embedding_dimensions'
@@ -643,7 +637,8 @@ function getEmbeddingSettingsFormData(
   | 'ocr_concurrency_limit'
 > {
   return {
-    embedding_provider: data.embedding_provider,
+    search_mode: data.search_mode ?? 'hybrid',
+    embedding_provider: data.embedding_provider ?? 'builtin',
     embedding_model: data.embedding_model,
     embedding_dimensions: data.embedding_dimensions,
     ollama_protocol: data.ollama_protocol,
@@ -1073,6 +1068,11 @@ export function SettingsPanel({
 
   // Form state
   const [formData, setFormData] = useState<UpdateSettingsRequest>({});
+  const embeddingModelDrafts = useRef<Partial<Record<SharedLlmEmbeddingProvider, string>>>({});
+  const searchMode = formData.search_mode ?? 'hybrid';
+  const embeddingProvider = formData.embedding_provider ?? 'builtin';
+  const externalProvider =
+    searchMode === 'hybrid' && embeddingProvider !== 'builtin' ? embeddingProvider : null;
   const [userspaceExecTimeoutDefaultDraft, setUserspaceExecTimeoutDefaultDraft] = useState(
     String(USERSPACE_EXEC_TIMEOUT_DEFAULT_SECONDS),
   );
@@ -1109,7 +1109,6 @@ export function SettingsPanel({
   }, [userspaceExecTimeoutDefaultDraft, userspaceExecTimeoutMaxDraft]);
 
   // Track if we've already auto-tested Ollama
-  const hasAutoTestedOllama = useRef(false);
   const hasAutoTestedLlmOllama = useRef(false);
 
   const resetEmbeddingOllamaState = useCallback(() => {
@@ -2724,18 +2723,6 @@ export function SettingsPanel({
           /* OpenAI Codex status is best-effort */
         });
 
-      // Auto-test Ollama if using ollama embedding provider
-      if (data.embedding_provider === 'ollama' && !hasAutoTestedOllama.current) {
-        hasAutoTestedOllama.current = true;
-        if (data.ollama_host?.trim()) {
-          testOllamaConnection(
-            data.ollama_protocol || DEFAULT_OLLAMA_PROTOCOL,
-            data.ollama_host,
-            data.ollama_port || DEFAULT_OLLAMA_PORT,
-          );
-        }
-      }
-
       // Auto-test LLM Ollama if using ollama LLM provider
       if (data.llm_provider === 'ollama' && !hasAutoTestedLlmOllama.current) {
         hasAutoTestedLlmOllama.current = true;
@@ -2824,7 +2811,6 @@ export function SettingsPanel({
     resetLlmModelsState,
     resetLlmOllamaState,
     testLlmOllamaConnection,
-    testOllamaConnection,
     toast,
   ]);
 
@@ -3202,7 +3188,6 @@ export function SettingsPanel({
     }
   };
 
-  // Save Embedding Configuration
   const handleSaveEmbedding = async () => {
     if (
       formData.default_ocr_mode === 'vision' &&
@@ -3214,49 +3199,55 @@ export function SettingsPanel({
     setEmbeddingSaving(true);
 
     try {
+      const externalSettings: UpdateSettingsRequest = externalProvider
+        ? {
+            embedding_model: formData.embedding_model,
+            embedding_dimensions: formData.embedding_dimensions ?? null,
+            ollama_protocol: formData.ollama_protocol,
+            ollama_host: formData.ollama_host,
+            ollama_port: formData.ollama_port,
+            ollama_base_url: buildOllamaBaseUrl(
+              formData.ollama_protocol,
+              formData.ollama_host,
+              formData.ollama_port,
+            ),
+            llama_cpp_protocol: formData.llama_cpp_protocol,
+            llama_cpp_host: formData.llama_cpp_host,
+            llama_cpp_port: formData.llama_cpp_port,
+            llama_cpp_base_url: buildLocalBaseUrl(
+              formData.llama_cpp_protocol,
+              formData.llama_cpp_host,
+              formData.llama_cpp_port,
+              PROVIDER_CONNECTIONS.llamaCppEmbedding,
+            ),
+            lmstudio_protocol: formData.lmstudio_protocol,
+            lmstudio_host: formData.lmstudio_host,
+            lmstudio_port: formData.lmstudio_port,
+            lmstudio_base_url: buildLocalBaseUrl(
+              formData.lmstudio_protocol,
+              formData.lmstudio_host,
+              formData.lmstudio_port,
+              PROVIDER_CONNECTIONS.lmstudioEmbedding,
+            ),
+            lmstudio_api_key: formData.lmstudio_api_key,
+            openrouter_api_key: formData.openrouter_api_key,
+            omlx_protocol: formData.omlx_protocol,
+            omlx_host: formData.omlx_host,
+            omlx_port: formData.omlx_port,
+            omlx_base_url: buildLocalBaseUrl(
+              formData.omlx_protocol,
+              formData.omlx_host,
+              formData.omlx_port,
+              PROVIDER_CONNECTIONS.omlxEmbedding,
+            ),
+            omlx_api_key: formData.omlx_api_key,
+            ollama_embedding_timeout_seconds: formData.ollama_embedding_timeout_seconds,
+          }
+        : {};
       const dataToSave: UpdateSettingsRequest = {
-        embedding_provider: formData.embedding_provider,
-        embedding_model: formData.embedding_model,
-        embedding_dimensions: formData.embedding_dimensions ?? null,
-        ollama_protocol: formData.ollama_protocol,
-        ollama_host: formData.ollama_host,
-        ollama_port: formData.ollama_port,
-        ollama_base_url: buildOllamaBaseUrl(
-          formData.ollama_protocol,
-          formData.ollama_host,
-          formData.ollama_port,
-        ),
-        llama_cpp_protocol: formData.llama_cpp_protocol,
-        llama_cpp_host: formData.llama_cpp_host,
-        llama_cpp_port: formData.llama_cpp_port,
-        llama_cpp_base_url: buildLocalBaseUrl(
-          formData.llama_cpp_protocol,
-          formData.llama_cpp_host,
-          formData.llama_cpp_port,
-          PROVIDER_CONNECTIONS.llamaCppEmbedding,
-        ),
-        lmstudio_protocol: formData.lmstudio_protocol,
-        lmstudio_host: formData.lmstudio_host,
-        lmstudio_port: formData.lmstudio_port,
-        lmstudio_base_url: buildLocalBaseUrl(
-          formData.lmstudio_protocol,
-          formData.lmstudio_host,
-          formData.lmstudio_port,
-          PROVIDER_CONNECTIONS.lmstudioEmbedding,
-        ),
-        lmstudio_api_key: formData.lmstudio_api_key,
-        openrouter_api_key: formData.openrouter_api_key,
-        omlx_protocol: formData.omlx_protocol,
-        omlx_host: formData.omlx_host,
-        omlx_port: formData.omlx_port,
-        omlx_base_url: buildLocalBaseUrl(
-          formData.omlx_protocol,
-          formData.omlx_host,
-          formData.omlx_port,
-          PROVIDER_CONNECTIONS.omlxEmbedding,
-        ),
-        omlx_api_key: formData.omlx_api_key,
-        ollama_embedding_timeout_seconds: formData.ollama_embedding_timeout_seconds,
+        search_mode: searchMode,
+        ...(searchMode === 'hybrid' && { embedding_provider: embeddingProvider }),
+        ...externalSettings,
         sequential_index_loading: formData.sequential_index_loading,
         chunking_max_workers: formData.chunking_max_workers,
         chunking_max_batch_size: formData.chunking_max_batch_size,
@@ -3266,7 +3257,7 @@ export function SettingsPanel({
         default_ocr_vision_model: formData.default_ocr_vision_model,
         ocr_concurrency_limit: formData.ocr_concurrency_limit,
       };
-      if (formData.embedding_provider === 'openai_compatible') {
+      if (externalProvider === 'openai_compatible') {
         dataToSave.openai_compatible_base_url = formData.openai_compatible_base_url;
         dataToSave.openai_compatible_api_key = formData.openai_compatible_api_key;
         dataToSave.openai_compatible_provider_name =
@@ -3276,20 +3267,24 @@ export function SettingsPanel({
       setSettings(updated);
       setFormData((prev) => ({
         ...prev,
-        ...getEmbeddingSettingsFormData(updated),
-        openai_compatible_base_url: updated.openai_compatible_base_url || '',
-        openai_compatible_api_key: updated.openai_compatible_api_key || '',
-        openai_compatible_provider_name: updated.openai_compatible_provider_name || '',
+        ...(externalProvider && getEmbeddingSettingsFormData(updated)),
+        search_mode: updated.search_mode ?? searchMode,
+        ...(externalProvider === 'openai_compatible' && {
+          openai_compatible_base_url: updated.openai_compatible_base_url || '',
+          openai_compatible_api_key: updated.openai_compatible_api_key || '',
+          openai_compatible_provider_name: updated.openai_compatible_provider_name || '',
+        }),
       }));
-      if (formData.embedding_provider === 'openai_compatible') {
+      if (externalProvider === 'openai_compatible') {
         setOpenAiCompatibleLoadedKey(updated.openai_compatible_api_key || '');
         refreshModels();
         await refreshDefaultChatModelPreview();
       }
       await onSettingsSaved?.();
-      toast.success('Embedding configuration saved');
+      toast.success('Search and OCR settings saved');
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to save embedding settings');
+      const detail = err instanceof Error && err.message ? `: ${err.message}` : '';
+      toast.error(`Failed to save search and OCR settings${detail}`);
     } finally {
       setEmbeddingSaving(false);
     }
@@ -4341,7 +4336,7 @@ export function SettingsPanel({
   const embeddingOpenAiCompatibleConfigured = openAiCompatibleConfigured;
   const llmProviderForEmbeddingCopy = (() => {
     const provider = normalizeLlmProvider(formData.llm_provider || 'openai');
-    if (provider !== (formData.embedding_provider || 'ollama')) {
+    if (provider !== externalProvider) {
       return null;
     }
     switch (provider) {
@@ -4366,7 +4361,7 @@ export function SettingsPanel({
     }
   })();
   const embeddingProviderForLlmCopy = (() => {
-    const provider = formData.embedding_provider || 'ollama';
+    const provider = externalProvider;
     if (provider !== normalizeLlmProvider(formData.llm_provider || 'openai')) {
       return null;
     }
@@ -4487,7 +4482,7 @@ export function SettingsPanel({
     filteredChatModels,
   );
   const hostedEmbeddingProviderConfig = (() => {
-    if (formData.embedding_provider === 'openai') {
+    if (externalProvider === 'openai') {
       return {
         provider: 'openai' as const,
         label: 'OpenAI',
@@ -4505,7 +4500,7 @@ export function SettingsPanel({
         },
       };
     }
-    if (formData.embedding_provider === 'openai_codex') {
+    if (externalProvider === 'openai_codex') {
       const connected = Boolean(
         openAiCodexAuthStatus?.connected || settings?.has_openai_codex_auth,
       );
@@ -4520,7 +4515,7 @@ export function SettingsPanel({
         loadedHelp: () => 'Select an embedding model verified by the configured endpoint.',
       };
     }
-    if (formData.embedding_provider === 'openrouter') {
+    if (externalProvider === 'openrouter') {
       return {
         provider: 'openrouter' as const,
         label: 'OpenRouter',
@@ -7239,7 +7234,7 @@ export function SettingsPanel({
                 formData.llm_provider === 'lmstudio' ||
                 formData.llm_provider === 'github_copilot' ||
                 formData.llm_provider === 'openai_codex') &&
-                formData.embedding_provider === 'openai' && (
+                externalProvider === 'openai' && (
                   <div className="form-group">
                     <label>OpenAI API Key (for embeddings)</label>
                     <input
@@ -7694,177 +7689,57 @@ export function SettingsPanel({
             </fieldset>
           </SettingsAccordionSection>
 
-          {/* Embedding Configuration */}
           <SettingsAccordionSection
             id="embedding"
-            title="Embedding Configuration"
+            title="Search & Embeddings"
             open={openAccordionSections.embedding}
             onToggle={handleToggleAccordionSection}
-            status={embeddingProviderStatus}
+            status={
+              externalProvider
+                ? embeddingProviderStatus
+                : searchMode === 'text'
+                  ? 'Text & structure only'
+                  : 'Built-in (local)'
+            }
           >
             <fieldset id="setting-embedding_config">
-              <legend>Embedding Configuration</legend>
-              <p className="fieldset-help">
-                Configure how document embeddings are generated for FAISS indexes.
-              </p>
+              <legend>Search &amp; Embeddings</legend>
+              <SearchSettings
+                mode={searchMode}
+                provider={embeddingProvider}
+                savedMode={settings?.search_mode ?? 'hybrid'}
+                savedProvider={settings?.embedding_provider ?? 'builtin'}
+                open={openAccordionSections.embedding && settings !== null}
+                saving={embeddingSaving}
+                onModeChange={(search_mode) => {
+                  resetEmbeddingModelsState();
+                  resetEmbeddingOllamaState();
+                  setFormData({ ...formData, search_mode });
+                }}
+                onProviderChange={(provider) => {
+                  if (externalProvider) {
+                    embeddingModelDrafts.current[externalProvider] = formData.embedding_model ?? '';
+                  }
+                  resetEmbeddingOllamaState();
+                  resetEmbeddingModelsState();
+                  setFormData({
+                    ...formData,
+                    embedding_provider: provider,
+                    embedding_model:
+                      provider === 'builtin'
+                        ? formData.embedding_model
+                        : (embeddingModelDrafts.current[provider] ??
+                          getDefaultEmbeddingModelForProvider(provider)),
+                  });
+                }}
+                onCopyLlm={
+                  llmProviderForEmbeddingCopy
+                    ? () => copyLlmProviderToEmbeddings(llmProviderForEmbeddingCopy)
+                    : undefined
+                }
+              />
 
-              <div className="form-row">
-                <div className="form-group" id="setting-embedding_provider">
-                  <label>Provider</label>
-                  <div className="input-with-button input-with-actions">
-                    <select
-                      value={formData.embedding_provider}
-                      onChange={(e) => {
-                        const newProvider = e.target.value as
-                          | 'ollama'
-                          | 'openai'
-                          | 'openrouter'
-                          | 'llama_cpp'
-                          | 'lmstudio'
-                          | 'omlx'
-                          | 'openai_compatible';
-                        setFormData({
-                          ...formData,
-                          embedding_provider: newProvider,
-                          // Set sensible default model when switching providers
-                          embedding_model:
-                            newProvider === 'ollama'
-                              ? 'nomic-embed-text'
-                              : newProvider === 'llama_cpp'
-                                ? ''
-                                : newProvider === 'lmstudio'
-                                  ? ''
-                                  : newProvider === 'omlx'
-                                    ? ''
-                                    : newProvider === 'openai_compatible'
-                                      ? ''
-                                      : newProvider === 'openrouter'
-                                        ? ''
-                                        : 'text-embedding-3-small',
-                        });
-                        // Reset Ollama connection state when switching providers
-                        if (newProvider !== 'ollama') {
-                          resetEmbeddingOllamaState();
-                        }
-                        resetEmbeddingModelsState();
-                      }}
-                    >
-                      <option value="ollama">Ollama</option>
-                      <option value="llama_cpp">llama.cpp</option>
-                      <option value="lmstudio">LM Studio</option>
-                      <option value="omlx">oMLX</option>
-                      <option value="openai_compatible">OpenAI-compatible</option>
-                      <option value="openai">OpenAI</option>
-                      <option value="openrouter">OpenRouter</option>
-                      {formData.embedding_provider === 'openai_codex' && (
-                        <option value="openai_codex" disabled>
-                          OpenAI Codex (existing configuration)
-                        </option>
-                      )}
-                    </select>
-                    {llmProviderForEmbeddingCopy && (
-                      <button
-                        type="button"
-                        className="btn btn-test"
-                        onClick={() => copyLlmProviderToEmbeddings(llmProviderForEmbeddingCopy)}
-                      >
-                        Use LLM Provider
-                      </button>
-                    )}
-                  </div>
-                  <p className="field-help">
-                    Model capability filtering comes from the shared model metadata. Providers with
-                    no embedding-capable models will return an empty model list.
-                  </p>
-                  {(formData.embedding_provider as string) === 'openai_codex' && (
-                    <p className="field-help">
-                      Existing OpenAI Codex embedding configuration is retained. Its configured
-                      endpoint must verify embedding capability before indexing.
-                    </p>
-                  )}
-                </div>
-                {/* Show embedding dimension info */}
-                {(() => {
-                  // Get the dimension from the selected model if available
-                  const selectedOllamaModel = ollamaModels.find(
-                    (m) => m.name === formData.embedding_model,
-                  );
-                  const selectedOpenAIModel = embeddingModels.find(
-                    (m) => m.id === formData.embedding_model,
-                  );
-                  const selectedLlamaCppModel = embeddingModels.find(
-                    (m) => m.id === formData.embedding_model,
-                  );
-                  const selectedLmstudioModel = embeddingModels.find(
-                    (m) => m.id === formData.embedding_model,
-                  );
-                  const selectedModelDimension =
-                    selectedOllamaModel?.dimensions ||
-                    selectedOpenAIModel?.dimensions ||
-                    selectedLlamaCppModel?.dimensions ||
-                    selectedLmstudioModel?.dimensions;
-                  const storedDimension = settings?.embedding_dimension;
-
-                  // Determine if there's a mismatch between stored and selected
-                  const hasMismatch =
-                    storedDimension &&
-                    selectedModelDimension &&
-                    storedDimension !== selectedModelDimension;
-                  // Use selected model dimension if available, otherwise fall back to stored
-                  const displayDimension = selectedModelDimension || storedDimension;
-
-                  return (
-                    <div className="form-group" style={{ flex: '0 0 auto', minWidth: '180px' }}>
-                      <label>
-                        {selectedModelDimension ? 'Model Dimensions' : 'Current Dimensions'}
-                      </label>
-                      <div
-                        style={{
-                          padding: '0.5rem 1rem',
-                          backgroundColor: hasMismatch
-                            ? 'var(--color-warning-light)'
-                            : 'var(--color-bg-secondary)',
-                          borderRadius: '4px',
-                          border: `1px solid ${hasMismatch ? 'var(--color-warning)' : 'var(--color-border)'}`,
-                          fontFamily: 'var(--font-mono)',
-                          fontSize: '1.1rem',
-                          textAlign: 'center',
-                        }}
-                      >
-                        {displayDimension ? (
-                          <>
-                            {displayDimension.toLocaleString()}
-                            {hasMismatch && (
-                              <span
-                                style={{
-                                  color: 'var(--color-warning)',
-                                  fontSize: '0.75rem',
-                                  marginLeft: '0.25rem',
-                                }}
-                              >
-                                (change)
-                              </span>
-                            )}
-                          </>
-                        ) : (
-                          <span style={{ color: 'var(--color-text-muted)', fontSize: '0.9rem' }}>
-                            —
-                          </span>
-                        )}
-                      </div>
-                      <p className="field-help">
-                        {hasMismatch
-                          ? `Indexes use ${storedDimension?.toLocaleString()} dims. Re-index required.`
-                          : storedDimension
-                            ? 'Matches existing indexes.'
-                            : 'Will be set on first index.'}
-                      </p>
-                    </div>
-                  );
-                })()}
-              </div>
-
-              {formData.embedding_provider === 'ollama' && (
+              {externalProvider === 'ollama' && (
                 <OllamaConnectionForm
                   protocol={formData.ollama_protocol || 'http'}
                   host={formData.ollama_host || ''}
@@ -7895,7 +7770,7 @@ export function SettingsPanel({
                 />
               )}
 
-              {formData.embedding_provider === 'llama_cpp' && (
+              {externalProvider === 'llama_cpp' && (
                 <>
                   <OllamaConnectionForm
                     protocol={formData.llama_cpp_protocol || DEFAULT_LLAMA_CPP_PROTOCOL}
@@ -7942,7 +7817,7 @@ export function SettingsPanel({
                 </>
               )}
 
-              {formData.embedding_provider === 'lmstudio' && (
+              {externalProvider === 'lmstudio' && (
                 <>
                   <div className="form-group">
                     <label>LM Studio API Key</label>
@@ -8034,7 +7909,7 @@ export function SettingsPanel({
                 </>
               )}
 
-              {formData.embedding_provider === 'omlx' && (
+              {externalProvider === 'omlx' && (
                 <>
                   <div className="form-group">
                     <label>oMLX API Key</label>
@@ -8092,7 +7967,7 @@ export function SettingsPanel({
                 </>
               )}
 
-              {formData.embedding_provider === 'openai_compatible' && (
+              {externalProvider === 'openai_compatible' && (
                 <div id="embedding-provider-config-openai-compatible">
                   <p id="openai-compatible-embedding-connection-help" className="field-help">
                     This shared connection is also used by the OpenAI-compatible LLM provider.
@@ -8309,48 +8184,50 @@ export function SettingsPanel({
               <details style={{ marginBottom: '16px' }} id="setting-embedding_advanced">
                 <summary className="settings-advanced-summary">Advanced Settings</summary>
 
-                <div className="form-row">
-                  <div className="form-group" style={{ flex: 1 }}>
-                    <label>Embedding Timeout (seconds)</label>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                      <input
-                        type="range"
-                        min="30"
-                        max="600"
-                        step="10"
-                        style={{ flex: 1 }}
-                        value={
-                          formData.ollama_embedding_timeout_seconds ??
-                          settings?.ollama_embedding_timeout_seconds ??
-                          180
-                        }
-                        onChange={(e) =>
-                          setFormData({
-                            ...formData,
-                            ollama_embedding_timeout_seconds: parseInt(e.target.value, 10),
-                          })
-                        }
-                      />
-                      <span
-                        style={{
-                          minWidth: '48px',
-                          textAlign: 'right',
-                          fontFamily: 'var(--font-mono)',
-                        }}
-                      >
-                        {formData.ollama_embedding_timeout_seconds ??
-                          settings?.ollama_embedding_timeout_seconds ??
-                          180}
-                        s
-                      </span>
+                {externalProvider && (
+                  <div className="form-row">
+                    <div className="form-group" style={{ flex: 1 }}>
+                      <label>Embedding Timeout (seconds)</label>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <input
+                          type="range"
+                          min="30"
+                          max="600"
+                          step="10"
+                          style={{ flex: 1 }}
+                          value={
+                            formData.ollama_embedding_timeout_seconds ??
+                            settings?.ollama_embedding_timeout_seconds ??
+                            180
+                          }
+                          onChange={(e) =>
+                            setFormData({
+                              ...formData,
+                              ollama_embedding_timeout_seconds: parseInt(e.target.value, 10),
+                            })
+                          }
+                        />
+                        <span
+                          style={{
+                            minWidth: '48px',
+                            textAlign: 'right',
+                            fontFamily: 'var(--font-mono)',
+                          }}
+                        >
+                          {formData.ollama_embedding_timeout_seconds ??
+                            settings?.ollama_embedding_timeout_seconds ??
+                            180}
+                          s
+                        </span>
+                      </div>
+                      <p className="field-help">
+                        Maximum time allowed per embedding sub-batch for any embedding provider. If
+                        a batch times out, it is automatically retried with a smaller batch size.
+                        Increase for slow hardware or large embedding models.
+                      </p>
                     </div>
-                    <p className="field-help">
-                      Maximum time allowed per embedding sub-batch for any embedding provider. If a
-                      batch times out, it is automatically retried with a smaller batch size.
-                      Increase for slow hardware or large embedding models.
-                    </p>
                   </div>
-                </div>
+                )}
 
                 <IndexingResourcesSettings
                   settings={settings}
@@ -8651,7 +8528,7 @@ export function SettingsPanel({
                   onClick={handleSaveEmbedding}
                   disabled={embeddingSaving}
                 >
-                  {embeddingSaving ? 'Saving...' : 'Save Embedding and OCR Configuration'}
+                  {embeddingSaving ? 'Saving...' : 'Save search and OCR settings'}
                 </button>
               </div>
             </fieldset>

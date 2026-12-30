@@ -42,6 +42,11 @@ def python_components(payload: Path, target: str) -> list[Component]:
         if natives and target not in review.get("reviewed", []):
             raise ValueError(f"{key} has native files, but its embedded parts have not been reviewed for {target}")
         components.append(_distribution(payload, info, metadata, review, natives))
+        if "includes" in review:
+            shared = reviews[review["includes"]]
+            if target not in shared["reviewed"]:
+                raise ValueError(f"unreviewed base components for {key} on {target}")
+            components += present_components(payload, _embedded_components(name, _for_site(shared, site), target))
         components += present_components(payload, _embedded_components(name, _for_site(review, site), target))
     if not components:
         raise ValueError("no installed Python packages")

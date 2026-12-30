@@ -15,7 +15,7 @@ import json
 import re
 import time
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -43,6 +43,7 @@ from ragtime.rag.components import (
     get_http_api_catalog_from_config,
     search_http_api_catalog_entries,
     serialize_knowledge_search_payload,
+    tool_search_access,
 )
 from ragtime.solidworks.linking import links_of
 from ragtime.solidworks.service import resolve_timeout_cap as resolve_solidworks_timeout_cap
@@ -58,6 +59,7 @@ logger = get_logger(__name__)
 
 MCP_TOOL_TIMEOUT_GRACE_SECONDS = 10.0
 mcp_streaming: ContextVar[bool] = ContextVar("mcp_streaming", default=False)
+_SEARCH_MODE = {"type": "string", "enum": ["text", "hybrid", "semantic"], "default": "hybrid", "description": "Text, hybrid or semantic-only search."}
 
 
 def _explain_json_limit(result: str, limit: int) -> str:
@@ -189,6 +191,7 @@ TOOL_INPUT_SCHEMAS: dict[str, dict] = {
     "filesystem_indexer": {
         "type": "object",
         "properties": {
+            "mode": _SEARCH_MODE,
             "query": {
                 "type": "string",
                 "description": "Natural language search query to find relevant documents/files",
@@ -390,6 +393,7 @@ TOOL_INPUT_SCHEMAS: dict[str, dict] = {
     "git_history": {
         "type": "object",
         "properties": {
+            "mode": _SEARCH_MODE,
             "action": {
                 "type": "string",
                 "description": (
@@ -471,6 +475,14 @@ class McpRouteFilter:
     selected_document_indexes: list[str] | None = None  # None = all, [] = none, list = specific
     selected_filesystem_indexes: list[str] | None = None  # Filter by filesystem tool IDs
     selected_schema_indexes: list[str] | None = None  # Filter by schema tool IDs
+    search_revoked: bool = field(default=False, init=False)
+
+    def documents(self) -> list[str] | None:
+        return self.selected_document_indexes if self.include_knowledge_search and not self.search_revoked else []
+
+    def permits(self, source: str, tool_id: str) -> bool:
+        selected = {"filesystem": self.selected_filesystem_indexes, "schema": self.selected_schema_indexes}.get(source)
+        return not self.search_revoked and tool_id in self.tool_config_ids and (selected is None or tool_id in selected)
 
 
 class MCPToolAdapter:
@@ -485,7 +497,7 @@ class MCPToolAdapter:
     - Support for filtered tool lists (custom MCP routes)
     """
 
-    def __init__(self, heartbeat_cache_ttl: float = 30.0):
+    def __init__(self, heartbeat_cache_ttl: float = 30.0, *, route_filter: McpRouteFilter | None = None):
         """
         Initialize the adapter.
 
@@ -498,6 +510,7 @@ class MCPToolAdapter:
         self._heartbeat_refresh_task: asyncio.Task[None] | None = None
         self._tool_executors: dict[str, Callable[..., Awaitable[str]]] = {}
         self._tool_definitions: dict[str, MCPToolDefinition] = {}
+        self._route_filter = route_filter
         self.http_call_limit_enabled: bool = True
 
     async def get_http_call_timeout_limit(self) -> int:
@@ -613,7 +626,7 @@ class MCPToolAdapter:
                         continue
 
             # Create MCP tool definition
-            tool_def = await self._create_tool_definition(config)
+            tool_def = await self._create_tool_definition(config, route_filter=route_filter)
             if tool_def:
                 tool_def.is_healthy = status.alive if status is not None else True
                 tools.append(tool_def)
@@ -632,7 +645,7 @@ class MCPToolAdapter:
             if route_filter is not None and route_filter.selected_schema_indexes is not None:
                 if tool_id not in route_filter.selected_schema_indexes:
                     continue
-            schema_tool_def = await self._create_schema_search_tool_definition(config)
+            schema_tool_def = await self._create_schema_search_tool_definition(config, route_filter=route_filter)
             if schema_tool_def:
                 schema_tool_def.is_healthy = status.alive if status is not None else True
                 tools.append(schema_tool_def)
@@ -652,14 +665,13 @@ class MCPToolAdapter:
 
             if aggregate_search:
                 # Single aggregated search_knowledge tool
-                # When aggregate_search is true, always include all indexes (don't filter)
-                knowledge_tool = await self._create_knowledge_search_tool(selected_indexes=None)
+                knowledge_tool = await self._create_knowledge_search_tool(route_filter=route_filter)
                 if knowledge_tool:
                     tools.append(knowledge_tool)
             else:
                 # Separate search_<index_name> tools for each index
                 # Apply document index filter when in per-index mode
-                per_index_tools = await self._create_per_index_search_tools(selected_indexes=(route_filter.selected_document_indexes if route_filter else None))
+                per_index_tools = await self._create_per_index_search_tools(route_filter=route_filter)
                 tools.extend(per_index_tools)
         else:
             app_settings = await get_app_settings()
@@ -670,7 +682,7 @@ class MCPToolAdapter:
         include_git = route_filter is None or route_filter.include_git_history
 
         if include_git:
-            git_history_tools = await self._create_git_history_tools(aggregate_search)
+            git_history_tools = await self._create_git_history_tools(aggregate_search, route_filter)
             tools.extend(git_history_tools)
 
         transfer = await self.get_ssh_transfer_definition(route_filter, configs=tool_configs)
@@ -748,7 +760,7 @@ class MCPToolAdapter:
         caps = [int(config.get("timeout_max_seconds", 0) or 0) for config in endpoint_configs]
         return min([300] + [cap for cap in caps if cap > 0])
 
-    async def execute_tool(self, tool_name: str, arguments: dict[str, Any]) -> str:
+    async def execute_tool(self, tool_name: str, arguments: dict[str, Any], *, route_filter: McpRouteFilter | None = None) -> str:
         """
         Execute a tool by name with the given arguments.
 
@@ -759,6 +771,15 @@ class MCPToolAdapter:
         Returns:
             Tool execution result as string
         """
+        route = self._route_filter or route_filter
+        if route and tool_name.startswith("search_"):
+            # The transport checks the route separately from execution. Never
+            # resolve a filtered alias through the unrestricted executor cache.
+            definition = None if route.search_revoked else await self._route_search(tool_name, route)
+            if definition is None:
+                return "Error: Search tool is not available."
+            return await self._execute_tool_definition(definition, arguments)
+
         # Check if we have a cached executor. Cache entries are dropped by
         # invalidate_cache() whenever tools change (e.g. an admin toggles
         # read/write), so a surviving entry is safe to reuse here.
@@ -945,12 +966,44 @@ class MCPToolAdapter:
         resolve = resolve_http_tool_timeout if self.http_call_limit_enabled else resolve_effective_tool_timeout
         return resolve(arguments.get("timeout"), int(configured_max or 0))
 
+    async def _route_search(self, name: str, route: McpRouteFilter) -> MCPToolDefinition | None:
+        for config in await self._get_configs_for_name_resolution():
+            if config.get("id") not in route.tool_config_ids or not config.get("enabled", True):
+                continue
+            if self._build_tool_name(config) == name:
+                if (
+                    config.get("tool_type") == "filesystem_indexer"
+                    and route.selected_filesystem_indexes is not None
+                    and config["id"] not in route.selected_filesystem_indexes
+                ):
+                    return None
+                return await self._create_tool_definition(config, route_filter=route)
+            if self._build_http_api_catalog_search_tool_name(config) == name:
+                return await self._create_http_api_catalog_search_tool_definition(config)
+            if self._build_schema_tool_name(config) == name and (route.selected_schema_indexes is None or config["id"] in route.selected_schema_indexes):
+                return await self._create_schema_search_tool_definition(config, route_filter=route)
+
+        aggregate = (await get_app_settings()).get("aggregate_search", True)
+        if name == "search_git_history" or name.startswith("search_git_history_"):
+            if not route.include_git_history:
+                return None
+            definitions = await self._create_git_history_tools(aggregate, route)
+        elif not route.include_knowledge_search:
+            return None
+        elif aggregate:
+            return await self._create_knowledge_search_tool(route_filter=route) if name == "search_knowledge" else None
+        else:
+            definitions = await self._create_per_index_search_tools(route_filter=route)
+        return next((tool for tool in definitions if tool.name == name), None)
+
     async def is_tool_allowed_by_route_filter(self, tool_name: str, route_filter: McpRouteFilter) -> bool:
         """Return whether a tool name is selected by a route filter.
 
         This intentionally avoids get_available_tools(): call-time authorization
         should not rebuild tools or run heartbeat checks before every tool call.
         """
+        if route_filter.search_revoked and tool_name.startswith("search_"):
+            return False
         if tool_name == "ssh_transfer" and await self.get_ssh_transfer_definition(route_filter) is not None:
             return True
         tool_configs = await self._get_configs_for_name_resolution()
@@ -979,16 +1032,24 @@ class MCPToolAdapter:
                 if schema_tool_name == tool_name:
                     return True
 
-        if route_filter.include_knowledge_search:
+        if tool_name == "search_git_history" or tool_name.startswith("search_git_history_"):
+            return route_filter.include_git_history and route_filter.selected_document_indexes != []
+
+        if route_filter.include_knowledge_search and route_filter.selected_document_indexes != []:
             app_settings = await get_app_settings()
             aggregate_search = app_settings.get("aggregate_search", True)
             if aggregate_search and tool_name == "search_knowledge":
                 return True
-            if not aggregate_search and tool_name.startswith("search_") and not tool_name.endswith("_schema") and not tool_name.endswith("_api"):
-                return True
-
-        if route_filter.include_git_history and (tool_name == "search_git_history" or tool_name.startswith("search_git_history_")):
-            return True
+            if (
+                not aggregate_search
+                and route_filter.selected_document_indexes
+                and tool_name.startswith("search_")
+                and not tool_name.endswith(("_schema", "_api"))
+            ):
+                return any(
+                    tool_name == "search_" + re.sub(r"[^a-zA-Z0-9]+", "_", name).strip("_").lower()
+                    for name in rag.document_indexes(route_filter.selected_document_indexes)
+                )
 
         return False
 
@@ -1219,7 +1280,7 @@ class MCPToolAdapter:
             execute_fn=search_catalog,
         )
 
-    async def _create_schema_search_tool_definition(self, config: dict) -> MCPToolDefinition | None:
+    async def _create_schema_search_tool_definition(self, config: dict, *, route_filter: McpRouteFilter | None = None) -> MCPToolDefinition | None:
         """
         Create an MCP tool definition for schema search if enabled.
 
@@ -1262,6 +1323,8 @@ class MCPToolAdapter:
             result = await search_schema_index(
                 query=prompt,
                 index_name=index_name,
+                tool_config_id=config["id"],
+                reauthorize=tool_search_access(config, "schema", route_filter.permits if route_filter else None),
                 max_results=min(limit, 20),
             )
             return result
@@ -1274,7 +1337,7 @@ class MCPToolAdapter:
             execute_fn=search_schema,
         )
 
-    async def _create_tool_definition(self, config: dict) -> MCPToolDefinition | None:
+    async def _create_tool_definition(self, config: dict, *, route_filter: McpRouteFilter | None = None) -> MCPToolDefinition | None:
         """
         Create an MCP tool definition from a ToolConfig.
 
@@ -1294,7 +1357,7 @@ class MCPToolAdapter:
         description = self._build_tool_description(config)
 
         # Create executor function
-        execute_fn = await self._create_executor(config, tool_type)
+        execute_fn = await self._create_executor(config, tool_type, route_filter=route_filter)
 
         return MCPToolDefinition(
             name=tool_name,
@@ -1336,7 +1399,7 @@ class MCPToolAdapter:
 
         return base_desc + tool_skill_lines(config)
 
-    async def _create_executor(self, config: dict, tool_type: str) -> Callable[..., Awaitable[str]]:
+    async def _create_executor(self, config: dict, tool_type: str, *, route_filter: McpRouteFilter | None = None) -> Callable[..., Awaitable[str]]:
         """
         Create an async executor function for the tool.
 
@@ -1368,9 +1431,9 @@ class MCPToolAdapter:
         elif tool_type in {"ssh_shell", "windows_shell"}:
             tool = await rag_temp._create_ssh_tool(config, tool_name, tool_id)  # pyright: ignore[reportPrivateUsage]
         elif tool_type == "filesystem_indexer":
-            tool = await rag_temp._create_filesystem_tool(config, tool_name, tool_id)  # pyright: ignore[reportPrivateUsage]
+            tool = await rag_temp._create_filesystem_tool(config, tool_name, tool_id, route_filter.permits if route_filter else None)
         elif tool_type == "solidworks_pdm":
-            tool = await rag_temp._create_pdm_search_tool(config, tool_name, tool_id)  # pyright: ignore[reportPrivateUsage]
+            tool = await rag_temp._create_pdm_search_tool(config, tool_name, tool_id, route_filter.permits if route_filter else None)
         else:
 
             async def unknown_executor(**_kwargs: Any) -> str:
@@ -1396,7 +1459,9 @@ class MCPToolAdapter:
 
         return executor
 
-    async def _create_knowledge_search_tool(self, selected_indexes: list[str] | None = None) -> MCPToolDefinition | None:
+    async def _create_knowledge_search_tool(
+        self, selected_indexes: list[str] | None = None, *, route_filter: McpRouteFilter | None = None
+    ) -> MCPToolDefinition | None:
         """Create the knowledge search tool if indexes are available.
 
         Args:
@@ -1407,23 +1472,13 @@ class MCPToolAdapter:
         if not rag.is_ready:
             return None
 
-        # If indexes are still loading but none available yet, skip for now
-        if not rag.retrievers:
-            if rag._indexes_loading:  # pyright: ignore[reportPrivateUsage]
-                logger.debug("Knowledge search tool skipped - indexes still loading")
+        def selected() -> list[str] | None:
+            return route_filter.documents() if route_filter else selected_indexes
+
+        advertised = rag.document_indexes(selected())
+        if not advertised:
             return None
-
-        # Filter FAISS dbs based on selected_indexes
-        if selected_indexes is not None:
-            if not selected_indexes:
-                return None  # Empty list means no document indexes selected
-            available_dbs = {name: db for name, db in rag.faiss_dbs.items() if name in selected_indexes}
-            if not available_dbs:
-                return None
-        else:
-            available_dbs = rag.faiss_dbs
-
-        index_names = list(available_dbs.keys())
+        index_names = list(advertised)
 
         # Get default k and MMR settings
         app_settings = rag._app_settings or {}  # pyright: ignore[reportPrivateUsage]
@@ -1441,14 +1496,12 @@ class MCPToolAdapter:
             "Use 'max_chars_per_result' to control content length (0 for full content when results are truncated)."
         )
 
-        # Capture available_dbs in closure
-        dbs_snapshot = available_dbs
-
         async def search_knowledge(
             query: str,
             index_name: str = "",
             k: int = default_k,
             max_chars_per_result: int = 500,
+            mode: str = "hybrid",
             **_: Any,
         ) -> str:
             """Execute knowledge search with dynamic k and content length."""
@@ -1463,13 +1516,19 @@ class MCPToolAdapter:
             logger.debug(
                 f"MCP search_knowledge called with query='{query[:50] if query else ''}...', index_name='{index_name}', k={k}, max_chars={max_chars_per_result}"
             )
-            logger.debug(f"Available FAISS dbs: {list(dbs_snapshot.keys())}")
-
-            # Determine which dbs to search
-            if index_name and index_name in dbs_snapshot:
-                dbs_to_search = {index_name: dbs_snapshot[index_name]}
-            else:
-                dbs_to_search = dbs_snapshot
+            native = await rag.search_document_indexes(
+                query,
+                advertised=advertised,
+                index_name=index_name,
+                tool_name=KNOWLEDGE_SEARCH_TOOL_ID,
+                k=k,
+                max_chars_per_result=max_chars_per_result,
+                mode=mode,
+                selected=selected,
+            )
+            if native is not None:
+                return native
+            dbs_to_search = {name: db for name, db in rag.faiss_dbs.items() if name in advertised and (not index_name or name == index_name)}
 
             if not dbs_to_search:
                 logger.warning("No FAISS dbs available for MCP search_knowledge")
@@ -1628,6 +1687,7 @@ class MCPToolAdapter:
         knowledge_schema = {
             "type": "object",
             "properties": {
+                "mode": _SEARCH_MODE,
                 "query": TOOL_INPUT_SCHEMAS["knowledge_search"]["properties"]["query"],
                 "index_name": {
                     "type": "string",
@@ -1666,7 +1726,9 @@ class MCPToolAdapter:
             execute_fn=search_knowledge,
         )
 
-    async def _create_per_index_search_tools(self, selected_indexes: list[str] | None = None) -> list[MCPToolDefinition]:
+    async def _create_per_index_search_tools(
+        self, selected_indexes: list[str] | None = None, *, route_filter: McpRouteFilter | None = None
+    ) -> list[MCPToolDefinition]:
         """Create separate search tools for each index.
 
         When aggregate_search is disabled, this creates search_<index_name>
@@ -1680,21 +1742,10 @@ class MCPToolAdapter:
         if not rag.is_ready:
             return []
 
-        # If indexes are still loading but none available yet, skip for now
-        if not rag.faiss_dbs:
-            if rag._indexes_loading:  # pyright: ignore[reportPrivateUsage]
-                logger.debug("Per-index search tools skipped - indexes still loading")
-            return []
+        def selected() -> list[str] | None:
+            return (route_filter.documents() or []) if route_filter else selected_indexes
 
-        # Filter FAISS dbs based on selected_indexes
-        if selected_indexes is not None:
-            if not selected_indexes:
-                return []  # Empty list means no document indexes selected
-            available_dbs = {name: db for name, db in rag.faiss_dbs.items() if name in selected_indexes}
-            if not available_dbs:
-                return []
-        else:
-            available_dbs = rag.faiss_dbs
+        advertised = rag.document_indexes(selected())
 
         tools: list[MCPToolDefinition] = []
 
@@ -1715,6 +1766,7 @@ class MCPToolAdapter:
         per_index_schema = {
             "type": "object",
             "properties": {
+                "mode": _SEARCH_MODE,
                 "query": {
                     "type": "string",
                     "description": "Search query describing what to find in this index (which may contain code, documentation, business records, paperwork, or any other ingested content).",
@@ -1737,7 +1789,8 @@ class MCPToolAdapter:
             "required": ["query"],
         }
 
-        for index_name, db in available_dbs.items():
+        for index_name in advertised:
+            db = rag.faiss_dbs.get(index_name)
             # Sanitize index name for tool name
             safe_name = re.sub(r"[^a-zA-Z0-9]+", "_", index_name).strip("_").lower()
             tool_name = f"search_{safe_name}"
@@ -1763,6 +1816,7 @@ class MCPToolAdapter:
                     query: str,
                     k: int = default_k_,
                     max_chars_per_result: int = 500,
+                    mode: str = "hybrid",
                     **_: Any,
                 ) -> str:
                     """Execute search on a specific index with dynamic k."""
@@ -1775,6 +1829,18 @@ class MCPToolAdapter:
 
                     logger.debug(f"MCP search_{idx_name} called with query='{query[:50] if query else ''}...', k={k}, max_chars={max_chars_per_result}")
 
+                    native = await rag.search_document_indexes(
+                        query,
+                        advertised=advertised,
+                        index_name=idx_name,
+                        tool_name=f"search_{idx_name}",
+                        k=k,
+                        max_chars_per_result=max_chars_per_result,
+                        mode=mode,
+                        selected=selected,
+                    )
+                    if native is not None:
+                        return native
                     started_at = time.monotonic()
                     embedding_model = rag._embedding_model  # pyright: ignore[reportPrivateUsage]
                     if embedding_model is None:
@@ -1907,7 +1973,7 @@ class MCPToolAdapter:
 
         return tools
 
-    async def _create_git_history_tools(self, aggregate_search: bool) -> list[MCPToolDefinition]:
+    async def _create_git_history_tools(self, aggregate_search: bool, route_filter: McpRouteFilter | None = None) -> list[MCPToolDefinition]:
         """Create git history search tool(s) for git-based indexes.
 
         When aggregate_search is enabled: creates a single search_git_history tool
@@ -1932,9 +1998,20 @@ class MCPToolAdapter:
                         repos.append((d.name, gr))
             return repos
 
+        def selected() -> list[str] | None:
+            if route_filter is None:
+                return None
+            if not route_filter.include_git_history or route_filter.search_revoked:
+                return []
+            return route_filter.selected_document_indexes if aggregate_search else route_filter.selected_document_indexes or []
+
+        advertised = rag.document_indexes(selected())
+        authorized = rag.git_search_access(advertised, selected)
         disk_repos = await asyncio.to_thread(_discover_git_repos_mcp)
 
         for repo_dir_name, git_repo in disk_repos:
+            if advertised.get(repo_dir_name, {}).get("source_type") != "git":
+                continue
             # Get metadata including config_snapshot to check git_history_depth
             description = ""
             git_history_depth = 0  # Default to full history
@@ -1962,7 +2039,7 @@ class MCPToolAdapter:
             repo_names = [name for name, _, _ in git_repos]
 
             async def execute_aggregate(**kwargs: Any) -> str:
-                return await search_git_history(**kwargs)
+                return await search_git_history(**kwargs, available_repos=repo_names, reauthorize=authorized)
 
             # Create schema with available repos in index_name description
             git_history_schema = {
@@ -2007,6 +2084,7 @@ class MCPToolAdapter:
                     "type": "object",
                     "properties": {
                         "action": TOOL_INPUT_SCHEMAS["git_history"]["properties"]["action"],
+                        "mode": _SEARCH_MODE,
                         "query": TOOL_INPUT_SCHEMAS["git_history"]["properties"]["query"],
                         "commit_hash": TOOL_INPUT_SCHEMAS["git_history"]["properties"]["commit_hash"],
                         "file_path": TOOL_INPUT_SCHEMAS["git_history"]["properties"]["file_path"],
@@ -2028,7 +2106,7 @@ class MCPToolAdapter:
                     async def search_repo(**kwargs: Any) -> str:
                         # Force index_name to this repo
                         kwargs["index_name"] = idx_name
-                        return await search_git_history(**kwargs)
+                        return await search_git_history(**kwargs, available_repos=[idx_name], reauthorize=authorized)
 
                     return search_repo
 
@@ -2054,6 +2132,10 @@ class MCPToolAdapter:
         in a closure, so it must be dropped here; otherwise execute_tool() would
         keep serving a stale definition after an admin changes the tool config.
         """
+        if self._route_filter is not None:
+            # Filtered adapters are discarded on route changes. An in-flight
+            # search still holds its old filter and must fail its delivery check.
+            self._route_filter.search_revoked = True
         self._heartbeat_cache = {}
         self._last_heartbeat_check = None
         refresh_task = self._heartbeat_refresh_task

@@ -79,7 +79,7 @@ The `CI Gate` check runs the full validation suite:
 - SolidWorks agent .NET build and tests
 - Manifest, README sync, and workflow validation
 
-Feature-branch pushes without an open PR run no CI. Once a PR is opened, `CI Gate` runs automatically on every push and must pass before merge.
+The [CI](.github/workflows/ci.yml) and [Desktop validation](.github/workflows/desktop-ci.yml) workflows run automatically for PRs into `beta` or `main`. A stacked PR targeting another feature branch won't start either workflow. Run the local checks on the combined source, then verify the checks on the current revision once the PR targets a supported branch. Passing checks on the parent don't cover the child.
 
 ### Local Checks
 
@@ -106,6 +106,32 @@ bash tests/run_all_tests.sh
 ```
 
 Vitest also runs with `npm test` in `ragtime/frontend/` for local iteration.
+
+### Checking native search
+
+From the project root, use a Python 3.12 environment with the app and test dependencies and a generated Prisma client. Run the focused tests with `python -m pytest tests/native_search tests/benchmarks/native_search`. Use a disposable database for opt-in database cases. For Desktop, also check offline folder search in the [packaged app](#build-ragtime-desktop), since a source checkout can hide missing modules or model files.
+
+The [benchmark](scripts/benchmark_native_search.py) uses synthetic documents. Start with the text baseline, which uses SQLite FTS5 and doesn't need a model:
+
+```bash
+python -m scripts.benchmark_native_search --size 10000 --batch-size 32 --queries 100
+```
+
+For the embedding run, append `--mode embedding --asset-dir "$MODEL_DIR"` with `MODEL_DIR` set to the directory containing the pinned `model.onnx` and `tokenizer.json` (see [model inputs](desktop/packaging/sources.json)). Keep the document count, batch size and query count the same when comparing machines.
+
+`mixed_elapsed_seconds` includes cold model startup, document and query encoding, and any accelerator calibration that overlaps that work. It excludes ranking and shutdown. `final_device`, `final_provider`, `threads` and `fallback_reason` describe one snapshot after encoding, so they don't tell you which device ran each batch. Text mode reports `null` for both device and provider.
+
+Compare queue wait and query latency separately from retrieval time. Peak RSS measures process memory on Linux and macOS, not device memory. Neither mode measures end-to-end hybrid search or database performance.
+
+#### CPU and optional CUDA builds
+
+The standard build uses CPU inference. On Windows x64, install the current **Microsoft Visual C++ x64 Redistributable**. Both ONNX Runtime builds need `MSVCP140.dll`, `MSVCP140_1.dll`, `VCRUNTIME140.dll`, `VCRUNTIME140_1.dll` and Windows DXGI, even for CPU fallback.
+
+To test CUDA, use the `production-cuda` Docker target on Linux/amd64 or pass `--target linux-x64-cuda` or `--target windows-x64-cuda` to the Desktop builder on the matching OS. Supply a compatible NVIDIA driver, CUDA 13 runtime libraries (including cuBLAS, cuRAND and NVRTC) and cuDNN 9. These aren't bundled or downloaded on first use. In Docker, make the libraries visible to the loader **inside the container**. Exposing the GPU alone isn't enough.
+
+The [scheduler](ragtime/search/scheduler.py) starts on CPU with at most two threads. It can try an accelerator when resources permit, either on a new request after 512 rows in 60 seconds or after two batches of a request known to exceed 512 rows. The [runtime](ragtime/search/inference/__init__.py) checks that the device actually ran graph operations, that cosine similarity to CPU results is at least 0.999 and that measured time falls by more than 10%. On Apple silicon, the bundled BGE model with ONNX Runtime 1.28.0 stays on CPU because Core ML graph setup blocked the event loop (`coreml_session_blocks_event_loop`).
+
+Check **Settings → Search & Embeddings** after indexing. Opening the section doesn't warm up the model. If the runtime advertises CUDA but can't start it (`cuda_unavailable`), **Ready on CPU** includes a reminder to check the driver and libraries. Use **Retry** if the model itself is unavailable. A listed provider or a successful CPU fallback doesn't verify GPU execution.
 
 ### Request timing diagnostics
 

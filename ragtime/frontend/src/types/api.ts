@@ -540,7 +540,11 @@ export type OcrProvider =
   | 'lmstudio'
   | 'llama_cpp';
 
+export type SearchMode = 'hybrid' | 'text';
+
 export interface IndexConfig {
+  search_mode?: SearchMode | null;
+  adopt_search_settings?: boolean;
   name: string;
   description?: string;
   file_patterns: string[];
@@ -633,6 +637,7 @@ export interface IndexResourceStatus {
 }
 
 export interface IndexConfigSnapshot {
+  search_mode?: SearchMode | null;
   file_patterns: string[];
   exclude_patterns: string[];
   chunk_size: number;
@@ -650,6 +655,7 @@ export interface IndexConfigSnapshot {
 }
 
 export interface IndexInfo {
+  search_mode?: SearchMode | null;
   name: string; // Safe tool name (lowercase, alphanumeric with underscores)
   display_name: string | null; // Human-readable name for UI display
   path: string;
@@ -736,6 +742,7 @@ export interface RenameIndexResponse {
 }
 
 export interface CreateIndexRequest {
+  search_mode?: SearchMode | null;
   name: string;
   git_url?: string;
   git_branch?: string;
@@ -862,6 +869,8 @@ export interface FetchBranchesResponse {
 }
 
 export interface UploadFormData {
+  search_mode?: SearchMode | null;
+  adopt_search_settings?: boolean;
   name: string;
   file: File;
   file_patterns: string;
@@ -871,6 +880,8 @@ export interface UploadFormData {
 }
 
 export interface GitFormData {
+  search_mode?: SearchMode | null;
+  adopt_search_settings?: boolean;
   name: string;
   git_url: string;
   git_branch: string;
@@ -1033,6 +1044,12 @@ export type LlmProvider =
 // Legacy wire compatibility for older persisted/provider values.
 export type LlmProviderWire = LlmProvider | 'github_models';
 
+export interface EmbeddingStatus {
+  state: 'idle' | 'loading' | 'ready' | 'unavailable' | 'disabled';
+  device: string | null;
+  message: string | null;
+}
+
 export interface AppSettings {
   id: string;
   // Server branding
@@ -1048,8 +1065,9 @@ export interface AppSettings {
   export_password_require_lowercase?: boolean;
   export_password_require_number?: boolean;
   export_password_require_special?: boolean;
-  // Embedding Configuration (for FAISS indexing)
+  search_mode: SearchMode;
   embedding_provider:
+    | 'builtin'
     | 'ollama'
     | 'openai'
     | 'openai_codex'
@@ -1232,15 +1250,8 @@ export interface UpdateSettingsRequest {
   export_password_require_number?: boolean;
   export_password_require_special?: boolean;
   // Embedding settings
-  embedding_provider?:
-    | 'ollama'
-    | 'openai'
-    | 'openai_codex'
-    | 'openrouter'
-    | 'llama_cpp'
-    | 'lmstudio'
-    | 'omlx'
-    | 'openai_compatible';
+  search_mode?: SearchMode;
+  embedding_provider?: AppSettings['embedding_provider'];
   embedding_model?: string;
   embedding_dimensions?: number | null;
   ollama_protocol?: 'http' | 'https';
@@ -1389,6 +1400,7 @@ export interface UpdateSettingsRequest {
 }
 
 export interface UserSpaceCodeIndexAdminItem {
+  search_mode?: SearchMode | null;
   workspace_id: string;
   workspace_name: string;
   index_name: string;
@@ -1789,6 +1801,7 @@ export interface DockerSSHConfig {
 }
 
 export interface PostgresConnectionConfig extends SSHTunnelConfig, DockerSSHConfig {
+  search_mode?: SearchMode | null;
   host?: string;
   port?: number;
   user?: string;
@@ -1806,6 +1819,7 @@ export interface PostgresConnectionConfig extends SSHTunnelConfig, DockerSSHConf
 }
 
 export interface MssqlConnectionConfig extends SSHTunnelConfig {
+  search_mode?: SearchMode | null;
   host: string;
   port?: number;
   user: string;
@@ -1821,6 +1835,7 @@ export interface MssqlConnectionConfig extends SSHTunnelConfig {
 }
 
 export interface MysqlConnectionConfig extends SSHTunnelConfig, DockerSSHConfig {
+  search_mode?: SearchMode | null;
   host?: string;
   port?: number;
   user?: string;
@@ -2101,6 +2116,7 @@ export interface RemotePairingCreatedResponse extends RemotePairingResponse {
 }
 
 export interface FilesystemConnectionConfig {
+  search_mode?: SearchMode | null;
   // Mount configuration
   mount_type: FilesystemMountType;
   base_path: string;
@@ -2146,6 +2162,7 @@ export interface FilesystemConnectionConfig {
 }
 
 export interface SolidworksPdmConnectionConfig extends SSHTunnelConfig {
+  search_mode?: SearchMode | null;
   // MSSQL Connection (same as MssqlConnectionConfig)
   host: string;
   port?: number;
@@ -2777,6 +2794,8 @@ export interface FilesystemIndexStats {
 }
 
 export interface TriggerFilesystemIndexRequest {
+  search_mode?: SearchMode | null;
+  adopt_search_settings?: boolean;
   full_reindex?: boolean;
 }
 

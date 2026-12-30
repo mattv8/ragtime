@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -306,7 +307,10 @@ class GitPatValidationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_metadata_overwrite_clears_credentials_unless_preservation_is_explicit(self) -> None:
         repository = IndexerRepository()
-        db = SimpleNamespace(indexmetadata=SimpleNamespace(upsert=mock.AsyncMock()))
+        db = mock.AsyncMock()
+        db.tx = mock.Mock(return_value=nullcontext(db))
+        db.indexmetadata.find_unique.return_value = None
+        db.query_raw.return_value = []
         with mock.patch.object(repository, "_get_db", new=mock.AsyncMock(return_value=db)):
             for preserve in (False, True):
                 await repository.upsert_index_metadata(

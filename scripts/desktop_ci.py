@@ -202,7 +202,7 @@ def check_inputs(target: str) -> None:
     check_wheel_lock(target)
 
 
-def check_wheel_lock(target: str) -> dict[str, str]:
+def check_wheel_lock(target: str, payload: Path | None = None) -> dict[str, str]:
     lock = Path("desktop/packaging/locks") / f"{target}.txt"
     lines = lock.read_text(encoding="utf-8").replace("\\\n", " ").splitlines()
     packages = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
@@ -220,16 +220,43 @@ def check_wheel_lock(target: str) -> dict[str, str]:
         raise ValueError(f"missing mandatory pins: {sorted(missing)}")
     if versions["psycopg"] != versions["psycopg-binary"]:
         raise ValueError("expected matching locked Psycopg and binary distributions")
+    if {name for name in versions if name.startswith("onnxruntime")} != {"onnxruntime"}:
+        raise ValueError("expected one ONNX Runtime distribution")
+    if payload is not None:
+        selection = payload / "cuda.txt"
+        if selection.is_symlink():
+            raise ValueError("linked CUDA selection")
+        if selection.exists():
+            overlay = lock.parent / "cuda" / lock.name
+            if target not in {"linux-x64", "windows-x64"} or selection.read_bytes() != overlay.read_bytes():
+                raise ValueError("incorrect CUDA wheel pin")
+            runtime = pinned.fullmatch(overlay.read_text(encoding="utf-8").strip())
+            if not runtime or runtime[1] != "onnxruntime-gpu" or runtime[2] != versions["onnxruntime"]:
+                raise ValueError("expected matching ONNX Runtime CUDA version")
+            versions["onnxruntime-gpu"] = versions.pop("onnxruntime")
     return versions
 
 
 def check_python_packages(target: str) -> None:
     if any(importlib.util.find_spec(name) is not None for name in ("prisma", "nodeenv", "ragtime.desktop_query_engine")):
         raise ValueError("generated client or pilot bridge importable in packaged Python")
-    for name, version in check_wheel_lock(target).items():
+    versions = check_wheel_lock(target, Path(sys.prefix).parent)
+    runtime = "onnxruntime-gpu" if "onnxruntime-gpu" in versions else "onnxruntime"
+    installed = [re.sub(r"[-_.]+", "-", item.name.lower()) for item in importlib.metadata.distributions() if item.name.lower().startswith("onnxruntime")]
+    if installed != [runtime]:
+        raise ValueError("unexpected ONNX Runtime distribution")
+    for name, version in versions.items():
         if importlib.metadata.version(name) != version:
             raise ValueError(f"unexpected installed version: {name}")
     # A matching wheel tag and version do not guarantee its native libraries can load.
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    ort = importlib.import_module("onnxruntime")
+    ort.disable_telemetry_events()
+    providers = set(ort.get_available_providers())
+    if "CPUExecutionProvider" not in providers or ("CUDAExecutionProvider" in providers) != (runtime == "onnxruntime-gpu"):
+        raise ValueError("unexpected ONNX execution providers")
+    if target == "macos-arm64" and "CoreMLExecutionProvider" not in providers:
+        raise ValueError("missing CoreML execution provider")
     for module in REQUIRED_WHEELS.values():
         importlib.import_module(module)
 
@@ -351,7 +378,6 @@ def check_components(root: Path, target: str) -> None:
         raise ValueError("only the standalone schema engine belongs in engine/")
     required = [
         *tools,
-        "python/**/site-packages/ragtime/desktop.py",
         "python/**/site-packages/ragtime/desktop_db.py",
         "python/**/site-packages/ragtime/desktop_db_types.py",
         "python/**/site-packages/ragtime/desktop_db_driver.py",
@@ -370,6 +396,27 @@ def check_components(root: Path, target: str) -> None:
     for pattern in required:
         if not any(file.is_file() and file.stat().st_size for file in root.glob(pattern)):
             raise ValueError(f"missing or empty component: {pattern}")
+    # A second site-packages directory is not on the service's isolated import path.
+    services = list(root.glob("python/**/site-packages/ragtime/desktop.py"))
+    if len(services) != 1 or not services[0].is_file() or not services[0].stat().st_size:
+        raise ValueError("expected one nonempty ragtime/desktop.py")
+    search = services[0].parent / "search"
+    for module in (
+        "__init__.py",
+        "contracts.py",
+        "extraction/__init__.py",
+        "extraction/code.py",
+        "indexing.py",
+        "inference/__init__.py",
+        "local.py",
+        "policy.py",
+        "retrieval/__init__.py",
+        "scheduler.py",
+        "storage.py",
+    ):
+        file = search / module
+        if not file.is_file() or not file.stat().st_size:
+            raise ValueError(f"missing or empty component: ragtime/search/{module}")
     if not windows and any(not (root / tool).stat().st_mode & 0o111 for tool in tools):
         raise ValueError("non-executable service or database tool")
 

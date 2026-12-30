@@ -44,14 +44,52 @@ it('only reloads after a native selection, not picker cancellation', async () =>
   vi.mocked(invoke).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
   render(<DesktopFolders />);
   const add = await screen.findByRole('button', { name: 'Add a folder' });
+  const mode = screen.getByLabelText('Search mode') as HTMLSelectElement;
+  expect(mode.value).toBe('hybrid');
+  await user.selectOptions(mode, 'text');
+  await user.click(screen.getByLabelText('Include code files'));
   await user.click(add);
   expect(invoke).toHaveBeenCalledWith('desktop_pick_folder', {
     launchId: 'active',
+    searchMode: 'text',
+    includeCode: true,
   });
   expect(request).toHaveBeenCalledTimes(1);
   await user.click(add);
   await screen.findByRole('button', { name: /Remove Notes/ });
   expect(request.mock.calls.map(([url]) => url)).toEqual(['/desktop/folders', '/desktop/folders']);
+});
+
+it('changes a local folder to text only on explicit scan', async () => {
+  const user = userEvent.setup();
+  request
+    .mockResolvedValueOnce(
+      Response.json([{ ...folder, search_mode: 'hybrid', include_code: true }]),
+    )
+    .mockResolvedValueOnce(new Response())
+    .mockResolvedValueOnce(Response.json([{ ...folder, search_mode: 'text' }]));
+  render(<DesktopFolders />);
+  await screen.findByRole('button', { name: 'Scan Notes' });
+  const mode = screen.getByLabelText('Search mode for Notes') as HTMLSelectElement;
+  expect(mode.value).toBe('hybrid');
+  const row = mode.closest('li')!;
+  expect(row.querySelector('[role="status"]')).toBeNull();
+  await user.selectOptions(mode, 'text');
+  expect(row.querySelector('[role="status"]')).not.toBeNull();
+  await user.selectOptions(mode, 'hybrid');
+  expect(row.querySelector('[role="status"]')).toBeNull();
+  await user.click(screen.getByLabelText('Include code files for Notes'));
+  expect(row.querySelector('[role="status"]')).not.toBeNull();
+  await user.selectOptions(mode, 'text');
+  expect(request).toHaveBeenCalledTimes(1);
+  await user.click(screen.getByRole('button', { name: /Scan Notes/ }));
+  expect(request).toHaveBeenCalledWith(
+    '/desktop/folders/abc/scan',
+    expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ search_mode: 'text', include_code: false }),
+    }),
+  );
 });
 
 it('polls once per second during a scan and stops after cancellation', async () => {
@@ -102,7 +140,7 @@ it('scopes keyboard search, renders plain text and discards stale previews on co
     .mockResolvedValueOnce(new Response())
     .mockResolvedValueOnce(Response.json([remaining]));
   render(<DesktopFolders />);
-  await user.selectOptions(await screen.findByRole('combobox'), 'abc');
+  await user.selectOptions(await screen.findByRole('combobox', { name: 'Folder' }), 'abc');
   await user.type(screen.getByRole('searchbox'), 'draft{Enter}');
   expect(request).toHaveBeenCalledWith(
     '/desktop/folders/search',
@@ -242,7 +280,7 @@ it('disables unavailable search scopes and falls back when a selected folder nee
     .mockResolvedValueOnce(new Response())
     .mockResolvedValueOnce(Response.json([reselect]));
   render(<DesktopFolders />);
-  const scope = await screen.findByRole('combobox');
+  const scope = await screen.findByRole('combobox', { name: 'Folder' });
   await user.selectOptions(scope, 'abc');
   await user.click(screen.getByRole('button', { name: 'Scan Notes' }));
   const option = await screen.findByRole('option', {
