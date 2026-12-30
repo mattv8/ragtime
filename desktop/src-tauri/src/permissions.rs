@@ -59,8 +59,17 @@ pub fn admitted(method: &str, path: &str) -> bool {
         ("POST", ["", "desktop", "provider", "test"]) => true,
         ("GET", ["", "desktop", "folders"]) => true,
         ("POST", ["", "desktop", "folders", "search" | "preview"]) => true,
-        ("POST", ["", "desktop", "folders", id, "scan" | "cancel"]) => identifier(id),
+        ("POST", ["", "desktop", "folders", id, "scan" | "cancel" | "analyze"]) => identifier(id),
         ("DELETE", ["", "desktop", "folders", id]) => identifier(id),
+        ("POST", ["", "desktop", "indexer", "drafts", id, "analyze" | "start"])
+        | ("DELETE", ["", "desktop", "indexer", "drafts", id]) => identifier(id),
+        ("GET", ["", "desktop", "git"]) => true,
+        ("POST", ["", "desktop", "git", "branches"]) => true,
+        ("POST", ["", "desktop", "indexer", "git-drafts", "analyze"]) => true,
+        ("POST", ["", "desktop", "indexer", "git-drafts", id, "start"])
+        | ("DELETE", ["", "desktop", "indexer", "git-drafts", id]) => identifier(id),
+        ("POST", ["", "desktop", "git", id, "analyze" | "refresh" | "cancel"]) => identifier(id),
+        ("DELETE", ["", "desktop", "git", id]) => *id != "branches" && identifier(id),
         ("GET" | "POST", ["", "desktop", "connections"]) => true,
         ("GET" | "DELETE", ["", "desktop", "company"]) => true,
         ("POST", ["", "desktop", "company", "refresh"]) => true,

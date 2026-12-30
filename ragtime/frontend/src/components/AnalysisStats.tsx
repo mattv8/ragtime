@@ -4,27 +4,38 @@ interface AnalysisStatsProps {
   result: IndexAnalysisResult;
   /** Called when user clicks the sequential loading link */
   onNavigateToSettings?: () => void;
+  chunkLimit?: number;
 }
 
 /**
  * Shared component for displaying index analysis statistics.
  * Used by GitIndexWizard and UploadForm.
  */
-export function AnalysisStats({ result, onNavigateToSettings }: AnalysisStatsProps) {
+export function AnalysisStats({ result, onNavigateToSettings, chunkLimit }: AnalysisStatsProps) {
   const formatMemory = (mb: number): string => {
     if (mb < 1024) return `${mb.toLocaleString()} MB`;
     return `${(mb / 1024).toFixed(1)} GB`;
   };
 
   // Build array of stat items to render
-  const stats: Array<{ value: string; label: string; color?: string }> = [
+  const stats: Array<{ value: string; label: string; color?: string; warning?: string }> = [
     { value: result.total_files.toLocaleString(), label: 'Files' },
     { value: `${result.total_size_mb.toLocaleString()} MB`, label: 'Source Size' },
-    { value: result.estimated_chunks.toLocaleString(), label: 'Est. Chunks' },
+    {
+      value: `${result.estimated_chunks.toLocaleString()}${chunkLimit === undefined ? '' : ` / ${chunkLimit.toLocaleString()}`}`,
+      label: 'Est. Chunks',
+      color:
+        chunkLimit !== undefined && result.estimated_chunks > chunkLimit
+          ? 'var(--color-error)'
+          : undefined,
+      warning:
+        chunkLimit !== undefined && result.estimated_chunks > chunkLimit ? 'Over limit' : undefined,
+    },
     {
       value: `${result.estimated_index_size_mb.toLocaleString()} MB`,
       label: 'Est. Index Size',
-      color: result.estimated_index_size_mb > 500 ? '#f87171' : undefined,
+      color: result.estimated_index_size_mb > 500 ? 'var(--color-error)' : undefined,
+      warning: result.estimated_index_size_mb > 500 ? 'Over 500 MB' : undefined,
     },
   ];
 
@@ -57,63 +68,59 @@ export function AnalysisStats({ result, onNavigateToSettings }: AnalysisStatsPro
     }
   }
 
-  // Split stats into two rows for balanced display
-  const midpoint = Math.ceil(stats.length / 2);
-  const topRow = stats.slice(0, midpoint);
-  const bottomRow = stats.slice(midpoint);
-
   const statBoxStyle: React.CSSProperties = {
-    background: 'var(--color-bg-tertiary)',
+    border: '1px solid var(--color-border)',
+    background: 'var(--color-panel, var(--color-surface))',
     padding: '12px',
-    borderRadius: '8px',
+    borderRadius: 'var(--radius-sm)',
     textAlign: 'center',
     flex: '1 1 0',
     minWidth: '80px',
   };
 
+  // Source order is label then value (valid <dl>); column-reverse keeps the value visually on top.
+  const statBoxColumnStyle: React.CSSProperties = {
+    ...statBoxStyle,
+    display: 'flex',
+    flexDirection: 'column-reverse',
+  };
+
   return (
     <div style={{ marginBottom: '16px' }}>
-      {/* Stats in two balanced rows */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '12px' }}>
-        <div style={{ display: 'flex', gap: '12px' }}>
-          {topRow.map((stat, i) => (
-            <div key={i} style={statBoxStyle}>
-              <div
-                style={{
-                  fontSize: '1.5rem',
-                  fontWeight: 'bold',
-                  color: stat.color || 'var(--color-accent)',
-                }}
-              >
-                {stat.value}
-              </div>
-              <div style={{ fontSize: '0.85rem', color: 'var(--color-text-secondary)' }}>
-                {stat.label}
-              </div>
-            </div>
-          ))}
-        </div>
-        {bottomRow.length > 0 && (
-          <div style={{ display: 'flex', gap: '12px' }}>
-            {bottomRow.map((stat, i) => (
-              <div key={i} style={statBoxStyle}>
-                <div
+      <dl
+        data-analysis-stats
+        style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', margin: '0 0 12px' }}
+      >
+        {stats.map((stat) => (
+          <div key={stat.label} data-analysis-stat={stat.label} style={statBoxColumnStyle}>
+            <dt style={{ fontSize: '0.85rem', color: 'var(--color-text-secondary)' }}>
+              {stat.label}
+            </dt>
+            <dd
+              style={{
+                fontSize: '1.5rem',
+                fontWeight: 'bold',
+                color: stat.color || 'var(--color-accent)',
+                margin: 0,
+              }}
+            >
+              {stat.value}
+              {stat.warning && (
+                <span
                   style={{
-                    fontSize: '1.5rem',
-                    fontWeight: 'bold',
-                    color: stat.color || 'var(--color-accent)',
+                    display: 'block',
+                    fontSize: '0.85rem',
+                    fontWeight: 'normal',
+                    color: 'var(--color-error)',
                   }}
                 >
-                  {stat.value}
-                </div>
-                <div style={{ fontSize: '0.85rem', color: 'var(--color-text-secondary)' }}>
-                  {stat.label}
-                </div>
-              </div>
-            ))}
+                  {stat.warning}
+                </span>
+              )}
+            </dd>
           </div>
-        )}
-      </div>
+        ))}
+      </dl>
 
       {/* Memory note with dimension info */}
       {result.memory_estimate && (

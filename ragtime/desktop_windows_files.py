@@ -22,8 +22,13 @@ _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
 _DRIVE_FIXED = 3
 _DRIVE_REMOVABLE = 2
+_DRIVE_REMOTE = 4
 _FILE_TYPE_DISK = 1
 _DOS_PREFIX = "\\\\?\\"
+
+
+class NetworkDriveError(OSError):
+    pass
 
 
 def valid_component(name: str) -> bool:
@@ -85,6 +90,7 @@ class Node:
     identity: tuple[int, int]
     directory: bool
     size: int
+    attributes: int = 0
 
 
 def _verify(handle: int, path: Path) -> Node:
@@ -104,7 +110,7 @@ def _verify(handle: int, path: Path) -> Node:
     if not 0 < length < len(final) or final.value.lower() != (_DOS_PREFIX + str(path)).lower():
         raise OSError("unexpected final path")
     identity = (info.volume, info.index_high << 32 | info.index_low)
-    return Node(handle, identity, directory, info.size_high << 32 | info.size_low)
+    return Node(handle, identity, directory, info.size_high << 32 | info.size_low, info.attributes)
 
 
 @contextmanager
@@ -128,7 +134,12 @@ def _open(path: Path) -> Iterator[Node]:
 
 @contextmanager
 def pinned_root(root: Path, expected: tuple[int, int] | None = None) -> Iterator[Node]:
-    if not valid_root(PureWindowsPath(root)) or _kernel.GetDriveTypeW(root.anchor) not in (_DRIVE_FIXED, _DRIVE_REMOVABLE):
+    if not valid_root(PureWindowsPath(root)):
+        raise OSError("not a local folder")
+    drive_type = _kernel.GetDriveTypeW(root.anchor)
+    if drive_type == _DRIVE_REMOTE:
+        raise NetworkDriveError("network drive cannot be pinned")
+    if drive_type not in (_DRIVE_FIXED, _DRIVE_REMOVABLE):
         raise OSError("not a local folder")
     with ExitStack() as stack:
         for path in (*reversed(root.parents), root):

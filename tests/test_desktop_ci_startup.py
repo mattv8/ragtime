@@ -126,7 +126,9 @@ class PackagedServiceTests(unittest.IsolatedAsyncioTestCase):
             (folder / f"{code}.md").write_text(f"# {code}\n\n{description}\n", encoding="utf-8")
 
         self.assertFalse((await client.get("/desktop/provider")).raise_for_status().json()["configured"])
-        grant = (await client.post("/desktop/folders/grant", json={"path": str(folder)})).raise_for_status().json()["id"]
+        draft = (await client.post("/desktop/indexer/drafts", json={"path": str(folder)})).raise_for_status().json()["draft_id"]
+        review = (await client.post(f"/desktop/indexer/drafts/{draft}/analyze", json={})).raise_for_status().json()["review_token"]
+        grant = (await client.post(f"/desktop/indexer/drafts/{draft}/start", json={"review_token": review})).raise_for_status().json()["id"]
         while True:
             folders = (await client.get("/desktop/folders")).raise_for_status().json()
             status = next(row for row in folders if row["id"] == grant)

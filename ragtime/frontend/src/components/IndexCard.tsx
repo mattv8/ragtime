@@ -4,8 +4,8 @@ import { Icon } from './Icon';
 interface IndexCardProps {
   title: string;
   description?: string;
-  enabled: boolean;
-  onToggle: (enabled: boolean) => void;
+  enabled?: boolean;
+  onToggle?: (enabled: boolean) => void;
   onEditTitle?: (newTitle: string) => Promise<void>;
   onEditDescription?: (newDescription: string) => Promise<void>;
   metaPills?: ReactNode;
@@ -17,12 +17,13 @@ interface IndexCardProps {
   toggleTitle?: string;
   titleChildren?: ReactNode; // Elements to render alongside the title
   toggleDisabled?: boolean;
+  dataAttributes?: Record<`data-${string}`, string | number | boolean | undefined>;
 }
 
 export function IndexCard({
   title,
   description,
-  enabled,
+  enabled = true,
   onToggle,
   onEditTitle,
   onEditDescription,
@@ -35,8 +36,13 @@ export function IndexCard({
   toggleTitle,
   titleChildren,
   toggleDisabled = false,
+  dataAttributes,
 }: IndexCardProps) {
   const Component = as;
+  const toggleLabel =
+    toggleTitle && !toggleTitle.includes(title)
+      ? `${title}: ${toggleTitle}`
+      : toggleTitle || `Enable ${title}`;
 
   // Inline editing state
   const [editingField, setEditingField] = useState<'title' | 'description' | null>(null);
@@ -125,7 +131,11 @@ export function IndexCard({
   };
 
   return (
-    <Component className={`index-item ${!enabled ? 'index-disabled' : ''} ${className}`} id={id}>
+    <Component
+      className={`index-item ${!enabled ? 'index-disabled' : ''} ${className}`}
+      id={id}
+      {...dataAttributes}
+    >
       <div className="index-info">
         {/* Header Row: Title and Actions */}
         <div className="index-title-row">
@@ -161,6 +171,7 @@ export function IndexCard({
                       handleStartEdit('title');
                     }}
                     title="Edit name"
+                    aria-label={`Edit ${title} name`}
                   >
                     <Icon name="pencil" size={12} />
                   </button>
@@ -172,20 +183,23 @@ export function IndexCard({
           {/* Actions moved here */}
           <div className="index-actions">
             {actions}
-            <div className="index-toggle">
-              <label
-                className="toggle-switch"
-                title={toggleTitle || (enabled ? 'Enabled' : 'Disabled')}
-              >
-                <input
-                  type="checkbox"
-                  checked={enabled}
-                  disabled={toggleDisabled}
-                  onChange={(e) => onToggle(e.target.checked)}
-                />
-                <span className="toggle-slider"></span>
-              </label>
-            </div>
+            {onToggle && (
+              <div className="index-toggle">
+                <label
+                  className="toggle-switch"
+                  title={toggleTitle || (enabled ? 'Enabled' : 'Disabled')}
+                >
+                  <input
+                    type="checkbox"
+                    aria-label={toggleLabel}
+                    checked={enabled}
+                    disabled={toggleDisabled}
+                    onChange={(e) => onToggle(e.target.checked)}
+                  />
+                  <span className="toggle-slider"></span>
+                </label>
+              </div>
+            )}
           </div>
         </div>
 
@@ -235,6 +249,7 @@ export function IndexCard({
                       handleStartEdit('description');
                     }}
                     title="Edit description"
+                    aria-label={`Edit ${title} description`}
                   >
                     <Icon name="pencil" size={12} />
                   </button>

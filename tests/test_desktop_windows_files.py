@@ -12,6 +12,16 @@ from ragtime.desktop_folder_grants import FolderGrants, GrantError
 
 
 class WindowsPathTests(unittest.TestCase):
+    def test_remote_drive_and_invalid_root_are_distinct(self) -> None:
+        with patch.object(windows, "_kernel") as kernel:
+            kernel.GetDriveTypeW.return_value = 4
+            with self.assertRaises(windows.NetworkDriveError):
+                with windows.pinned_root(PureWindowsPath(r"C:\docs")):
+                    pass
+            with self.assertRaisesRegex(OSError, "not a local folder"):
+                with windows.pinned_root(PureWindowsPath(r"\\server\share")):
+                    pass
+
     def test_only_plain_drive_paths_below_root(self) -> None:
         self.assertTrue(windows.valid_root(PureWindowsPath(r"C:\Docs\Letters")))
         for name in ("C:\\", "C:docs", r"\docs", r"\\server\share\docs", r"\\?\C:\docs", r"C:\NUL\docs"):

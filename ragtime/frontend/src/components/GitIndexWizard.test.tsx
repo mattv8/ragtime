@@ -233,6 +233,148 @@ afterEach(() => {
 });
 
 describe('GitIndexWizard', () => {
+  it('uses only the desktop adapter and invalidates review when options change', async () => {
+    const adapter = {
+      gitAvailable: true,
+      fetchBranches: vi
+        .fn()
+        .mockResolvedValue({ branches: ['main'], default_branch: 'main', visibility: 'public' }),
+      analyzeDraft: vi.fn().mockResolvedValue({
+        ...analysisResult,
+        draft_id: 'draft',
+        review_token: 'review',
+        over_limit: false,
+      }),
+      startDraft: vi.fn().mockResolvedValue({ id: 'source' }),
+      discardDraft: vi.fn().mockResolvedValue({ ok: true }),
+    };
+    const onJobCreated = vi.fn();
+    render(<GitIndexWizard desktopAdapter={adapter} onJobCreated={onJobCreated} />);
+    fireEvent.change(screen.getByLabelText('Git URL'), {
+      target: { value: 'https://example.com/a/b' },
+    });
+    expect(adapter.fetchBranches).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Load branches' }));
+    await waitFor(() => expect(adapter.fetchBranches).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze Repository' }));
+    const start = (await screen.findByRole('button', {
+      name: 'Start Indexing',
+    })) as HTMLButtonElement;
+    expect(adapter.analyzeDraft.mock.calls[0][0]).toEqual(
+      expect.objectContaining({ search_mode: 'hybrid', include_code: true }),
+    );
+    fireEvent.click(screen.getByLabelText('Include code files'));
+    expect(start.disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Re-analyze' }));
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(screen.getByText('Advanced file filters'));
+    fireEvent.change(screen.getByLabelText('Exclude Patterns'), {
+      target: { value: '**/build/**' },
+    });
+    expect(start.disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Re-analyze' }));
+    await waitFor(() => expect(start.disabled).toBe(false));
+    fireEvent.click(start);
+    await waitFor(() => expect(onJobCreated).toHaveBeenCalledTimes(1));
+    expect(adapter.startDraft).toHaveBeenCalled();
+    for (const mock of Object.values(apiMock)) expect(mock).not.toHaveBeenCalled();
+  });
+
+  it('offers cancellation when desktop Git is unavailable', () => {
+    const onCancel = vi.fn();
+    const adapter = {
+      gitAvailable: false,
+      fetchBranches: vi.fn(),
+      analyzeDraft: vi.fn(),
+      startDraft: vi.fn(),
+    };
+    render(<GitIndexWizard desktopAdapter={adapter} onCancel={onCancel} />);
+    expect(screen.getByRole('alert').textContent).toMatch(/Git.*not installed/i);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onCancel).toHaveBeenCalled();
+  });
+
+  it('blocks an over-limit review and discards it on cancel', async () => {
+    const adapter = {
+      gitAvailable: true,
+      fetchBranches: vi.fn(),
+      analyzeDraft: vi.fn().mockResolvedValue({
+        ...analysisResult,
+        draft_id: 'draft',
+        review_token: 'review',
+        over_limit: true,
+      }),
+      startDraft: vi.fn(),
+      discardDraft: vi.fn().mockResolvedValue({ ok: true }),
+    };
+    render(<GitIndexWizard desktopAdapter={adapter} />);
+    fireEvent.change(screen.getByLabelText('Git URL'), {
+      target: { value: 'https://example.com/a/b' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze Repository' }));
+    const start = (await screen.findByRole('button', {
+      name: 'Start Indexing',
+    })) as HTMLButtonElement;
+    expect(start.disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(adapter.discardDraft).toHaveBeenCalledWith('draft');
+    expect(adapter.startDraft).not.toHaveBeenCalled();
+  });
+
+  it('links an over-limit review message to the disabled Start Indexing button', async () => {
+    const adapter = {
+      gitAvailable: true,
+      fetchBranches: vi.fn(),
+      analyzeDraft: vi.fn().mockResolvedValue({
+        ...analysisResult,
+        draft_id: 'draft',
+        review_token: 'review',
+        over_limit: true,
+      }),
+      startDraft: vi.fn(),
+    };
+    render(<GitIndexWizard desktopAdapter={adapter} />);
+    fireEvent.change(screen.getByLabelText('Git URL'), {
+      target: { value: 'https://example.com/a/b' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze Repository' }));
+    const start = await screen.findByRole('button', { name: 'Start Indexing' });
+    expect(start.getAttribute('aria-describedby')).toBe('desktop-git-over-limit');
+    expect(screen.getByRole('alert').textContent).toMatch(/8,192-chunk limit/);
+  });
+
+  it('names the review, offers Back to edit inputs, and cancels from Escape', async () => {
+    const onCancel = vi.fn();
+    const adapter = {
+      gitAvailable: true,
+      fetchBranches: vi.fn(),
+      analyzeDraft: vi.fn().mockResolvedValue({
+        ...analysisResult,
+        label: 'example/repo',
+        branch: 'main',
+        commit_sha: 'abcdef1234',
+        draft_id: 'draft',
+        review_token: 'review',
+        over_limit: false,
+      }),
+      startDraft: vi.fn(),
+      discardDraft: vi.fn().mockResolvedValue({ ok: true }),
+    };
+    render(<GitIndexWizard desktopAdapter={adapter} onCancel={onCancel} />);
+    fireEvent.change(screen.getByLabelText('Git URL'), {
+      target: { value: 'https://example.com/a/b' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze Repository' }));
+    await screen.findByRole('button', { name: 'Start Indexing' });
+    expect(screen.getByRole('heading', { name: 'Review example/repo' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    expect(screen.getByRole('heading', { name: 'Add Git repository' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Start Indexing' })).toBeNull();
+    fireEvent.keyDown(screen.getByRole('heading', { name: 'Add Git repository' }), {
+      key: 'Escape',
+    });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
   it('does not show raw provider diagnostics after a queued rebuild fails', async () => {
     apiMock.getJob.mockResolvedValue({
       ...startingJob,

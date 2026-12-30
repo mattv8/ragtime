@@ -315,3 +315,88 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
         configs.clear()
         self.assertNotIn("fixture", await selected.ainvoke({"arguments": {}}))
         network.read.assert_not_awaited()
+
+
+class DesktopGitToolsTests(unittest.IsolatedAsyncioTestCase):
+    def _git(self) -> SimpleNamespace:
+        rows = [{"id": "repo-1", "label": "docs", "branch": "main"}]
+        revisions = {"repo-1": 0}
+
+        async def list_for_tools() -> list[dict[str, Any]]:
+            return list(rows)
+
+        return SimpleNamespace(
+            rows=rows,
+            revisions=revisions,
+            list_for_tools=list_for_tools,
+            revision=lambda source_id: revisions.get(source_id, 0),
+            search=AsyncMock(return_value=[
+                {"path": "README.md", "content": "hello docs"},
+                {"path": "src/app.py", "content": "def run(): return 'docs'", "kind": "code"},
+            ]),
+        )
+
+    def _tools(self, git: SimpleNamespace) -> Any:
+        from ragtime.desktop_tools import DesktopTools
+
+        folders = cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[])))
+        return DesktopTools(
+            "owner", folders, cast(Any, SimpleNamespace(list=lambda: [])),
+            git_sources=git,
+        )
+
+    async def test_git_source_is_unselected_until_chosen_and_listed(self) -> None:
+        git = self._git()
+        tools = self._tools(git)
+        self.assertEqual((await tools.choices())["git:repo-1"], "Git: docs (main)")
+        self.assertEqual(await tools.for_chat("owner", "chat"), [])
+        await tools.select("chat", ["git:repo-1"])
+        self.assertEqual(len(await tools.for_chat("owner", "chat")), 1)
+        if hasattr(tools, "catalog"):
+            entries = {item["id"]: item for item in (await tools.catalog("chat"))["catalog"]}
+            entry = entries["git:repo-1"]
+            self.assertEqual(entry["name"], "Git: docs (main)")
+            self.assertEqual(entry["group_id"], "desktop:git")
+            self.assertEqual(entry["group_name"], "Git Repositories")
+            self.assertEqual(entry["tool_type"], "git_index")
+            self.assertFalse(entry["allow_write"])
+
+    async def test_git_tool_searches_and_returns_text_and_code_hits(self) -> None:
+        git = self._git()
+        tools = self._tools(git)
+        await tools.select("chat", ["git:repo-1"])
+        (tool,) = await tools.for_chat("owner", "chat")
+        output = await tool.ainvoke({"query": "query"})
+        git.search.assert_awaited_once_with("query", "repo-1", 5, local=False)
+        self.assertIn("README.md", output)
+        self.assertIn("hello docs", output)
+        self.assertIn("src/app.py", output)
+        self.assertIn("def run()", output)
+
+    async def test_git_removal_revokes_access_immediately(self) -> None:
+        git = self._git()
+        tools = self._tools(git)
+        await tools.select("chat", ["git:repo-1"])
+        (tool,) = await tools.for_chat("owner", "chat")
+        tools.remove_choice("git:repo-1")
+        self.assertEqual(await tool.ainvoke({"query": "query"}), "Access was revoked.")
+        await tools.select("chat", ["git:repo-1"])
+        (tool,) = await tools.for_chat("owner", "chat")
+        git.rows.clear()
+        self.assertEqual(await tool.ainvoke({"query": "query"}), "Access was revoked.")
+        git.search.assert_not_awaited()
+
+    async def test_git_revision_change_mid_read_withholds_result(self) -> None:
+        git = self._git()
+
+        async def search(query: str, source_id: str, limit: int, *, local: bool) -> list[dict[str, Any]]:
+            git.revisions["repo-1"] += 1
+            return [{"path": "README.md", "content": "stale docs"}]
+
+        git.search = AsyncMock(side_effect=search)
+        tools = self._tools(git)
+        await tools.select("chat", ["git:repo-1"])
+        (tool,) = await tools.for_chat("owner", "chat")
+        output = await tool.ainvoke({"query": "query"})
+        self.assertEqual(output, "This repository changed while Ragtime was reading it. Try again.")
+        self.assertNotIn("stale docs", output)

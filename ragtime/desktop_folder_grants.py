@@ -8,20 +8,30 @@ following links. Windows pins the entire path from the local drive anchor throug
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import secrets
 import stat
 import tempfile
 import threading
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from ragtime import desktop_windows_files as windows
 from ragtime.desktop_documents import DESKTOP_SUFFIXES, document_text
-from ragtime.search.extraction import CODE_EXTENSIONS, is_excluded_path
+from ragtime.desktop_indexer_utils import (
+    build_analysis_result,
+    detect_location_warnings,
+    is_dataless_or_offline_stat,
+    is_prunable_directory,
+    matches_source_filters,
+    normalize_glob_patterns,
+)
+from ragtime.search.extraction import CODE_EXTENSIONS
 
 STORE_FILE_NAME = "folder-grants.json"
 STORE_VERSION = 1
@@ -48,6 +58,10 @@ class GrantIdentityError(GrantError):
     """The folder opened but its saved identity is not proven."""
 
 
+class GrantNetworkDriveError(GrantError):
+    """Network drives cannot be pinned safely."""
+
+
 class _Identity(NamedTuple):
     dev: int
     ino: int
@@ -61,9 +75,14 @@ class _Grant:
     on_root_failure: Callable[[], None] | None = None
     search_mode: _SearchMode = "hybrid"
     include_code: bool = False
+    file_patterns: tuple[str, ...] = ()
+    exclude_patterns: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.search_mode not in ("hybrid", "text") or not isinstance(self.include_code, bool):
+            raise GrantError(_CORRUPT_STORE)
+        if any(not isinstance(patterns, tuple) or not all(isinstance(p, str) for p in patterns)
+               for patterns in (self.file_patterns, self.exclude_patterns)):
             raise GrantError(_CORRUPT_STORE)
 
 
@@ -78,6 +97,10 @@ class _Selection(NamedTuple):
 class _EntryBudget:
     def __init__(self, limit: int) -> None:
         self._remaining = limit
+
+    @property
+    def remaining(self) -> int:
+        return self._remaining
 
     def take(self) -> None:
         if self._remaining <= 0:
@@ -108,7 +131,10 @@ class FolderGrants:
         expected: _Selection | None = None,
         search_mode: _SearchMode = "hybrid",
         include_code: bool = False,
+        file_patterns: Sequence[str] | None = None,
+        exclude_patterns: Sequence[str] | None = None,
     ) -> str:
+        norm_inc, norm_exc = _normalize_patterns(file_patterns), _normalize_patterns(exclude_patterns)
         try:
             root, identity = _pin_root(Path(path))
         except OSError as exc:
@@ -129,7 +155,8 @@ class FolderGrants:
             if renew_id:
                 grants = [replace(grant, identity=stored) if grant.id == renew_id else grant for grant in grants]
             else:
-                grants.append(_Grant(grant_id, root, stored, search_mode=search_mode, include_code=include_code))
+                grants.append(_Grant(grant_id, root, stored, search_mode=search_mode, include_code=include_code,
+                                     file_patterns=norm_inc, exclude_patterns=norm_exc))
             self._save(grants)
             self._selected[grant_id] = identity
         return grant_id
@@ -157,7 +184,16 @@ class FolderGrants:
             grant = _find_grant(self._load(), grant_id)
             return grant.search_mode, grant.include_code
 
-    def configure(self, grant_id: str, *, search_mode: _SearchMode | None = None, include_code: bool | None = None) -> None:
+    def full_options(self, grant_id: str) -> dict[str, Any]:
+        with self._lock:
+            grant = _find_grant(self._load(), grant_id)
+            return {"search_mode": grant.search_mode, "include_code": grant.include_code,
+                    "file_patterns": list(grant.file_patterns), "exclude_patterns": list(grant.exclude_patterns)}
+
+    def configure(self, grant_id: str, *, search_mode: _SearchMode | None = None, include_code: bool | None = None,
+                  file_patterns: Sequence[str] | None = None, exclude_patterns: Sequence[str] | None = None) -> None:
+        norm_inc = _normalize_patterns(file_patterns) if file_patterns is not None else None
+        norm_exc = _normalize_patterns(exclude_patterns) if exclude_patterns is not None else None
         with self._lock:
             grants = self._load()
             grant = _find_grant(grants, grant_id)
@@ -165,6 +201,8 @@ class FolderGrants:
                 grant,
                 search_mode=grant.search_mode if search_mode is None else search_mode,
                 include_code=grant.include_code if include_code is None else include_code,
+                file_patterns=grant.file_patterns if norm_inc is None else norm_inc,
+                exclude_patterns=grant.exclude_patterns if norm_exc is None else norm_exc,
             )
             if updated == grant:
                 return
@@ -240,6 +278,35 @@ class FolderGrants:
                 return _Selection(root, identity, grant.id)
         return _Selection(root, identity, None)
 
+    def pin_draft_root(self, path: Path) -> tuple[Path, _Identity]:
+        root, identity = _pin_root(path)
+        if any(_overlaps(root, protected) for protected in self._protected_roots):
+            raise GrantError("folder overlaps application data")
+        return root, identity
+
+    def analyze_grant(self, grant_id: str, *, include_code: bool | None = None,
+                      file_patterns: Sequence[str] | None = None,
+                      exclude_patterns: Sequence[str] | None = None) -> dict[str, Any]:
+        grant = self._active_grant(grant_id)
+        return self.analyze_pinned(grant.root, grant.identity,
+                                   include_code=grant.include_code if include_code is None else include_code,
+                                   file_patterns=grant.file_patterns if file_patterns is None else file_patterns,
+                                   exclude_patterns=grant.exclude_patterns if exclude_patterns is None else exclude_patterns)
+
+    def analyze_pinned(self, root: Path, identity: _Identity, *, include_code: bool = False,
+                       file_patterns: Sequence[str] = (), exclude_patterns: Sequence[str] = ()) -> dict[str, Any]:
+        grant = _Grant("draft", root, identity, include_code=include_code,
+                       file_patterns=_normalize_patterns(file_patterns), exclude_patterns=_normalize_patterns(exclude_patterns))
+        analysis = _Analysis(grant)
+        analysis.walk()
+        network, warnings = detect_location_warnings(root)
+        if analysis.offline:
+            warnings.append("Cloud placeholder files may need to download before indexing.")
+        return build_analysis_result(label=root.name, entries=analysis.entries, seen_dirs=analysis.seen_dirs,
+                                     skipped_files=analysis.skipped, scanned_entries=analysis.scanned,
+                                     location_warnings=warnings, is_network=network, elapsed_seconds=analysis.elapsed,
+                                     truncated=analysis.truncated, current_excludes=grant.exclude_patterns)
+
     def _active_grant(self, grant_id: str) -> _Grant:
         with self._lock:
             return self._effective_grant(_find_grant(self._load(), grant_id))
@@ -277,7 +344,7 @@ def _find_grant(grants: list[_Grant], grant_id: str) -> _Grant:
 
 
 def _grant_entry(grant: _Grant) -> dict[str, object]:
-    return {
+    entry: dict[str, object] = {
         "id": grant.id,
         "root": str(grant.root),
         "dev": grant.identity.dev,
@@ -285,6 +352,28 @@ def _grant_entry(grant: _Grant) -> dict[str, object]:
         "search_mode": grant.search_mode,
         "include_code": grant.include_code,
     }
+    if grant.file_patterns:
+        entry["file_patterns"] = list(grant.file_patterns)
+    if grant.exclude_patterns:
+        entry["exclude_patterns"] = list(grant.exclude_patterns)
+    return entry
+
+
+def _normalize_patterns(patterns: Sequence[str] | None) -> tuple[str, ...]:
+    try:
+        return normalize_glob_patterns(patterns)
+    except ValueError as exc:
+        raise GrantError("invalid glob pattern") from exc
+
+
+def _stored_patterns(entry: dict[str, Any], key: str) -> tuple[str, ...]:
+    value = entry.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise GrantError(_CORRUPT_STORE)
+    try:
+        return normalize_glob_patterns(value)
+    except ValueError as exc:
+        raise GrantError(_CORRUPT_STORE) from exc
 
 
 def _grant_from_entry(entry: object) -> _Grant:
@@ -299,6 +388,8 @@ def _grant_from_entry(entry: object) -> _Grant:
         _Identity(dev, ino),
         search_mode=entry.get("search_mode", "hybrid"),
         include_code=entry.get("include_code", False),
+        file_patterns=_stored_patterns(entry, "file_patterns"),
+        exclude_patterns=_stored_patterns(entry, "exclude_patterns"),
     )
 
 
@@ -337,8 +428,11 @@ def _is_link_like(st: os.stat_result) -> bool:
 
 def _pin_root(path: Path) -> tuple[Path, _Identity]:
     if os.name == "nt":
-        with windows.pinned_root(path) as node:
-            return path, _Identity(*node.identity)
+        try:
+            with windows.pinned_root(path) as node:
+                return path, _Identity(*node.identity)
+        except windows.NetworkDriveError as exc:
+            raise GrantNetworkDriveError("network drive is not supported for local folder grants") from exc
     if not path.is_absolute():
         raise GrantError("folder path must be absolute")
     first = os.lstat(path)
@@ -370,8 +464,9 @@ def is_folder_code(path: str) -> bool:
 
 
 def _allowed_path(path: str, grant: _Grant) -> bool:
-    suffix = PurePosixPath(path).suffix.lower()
-    return (suffix in DESKTOP_SUFFIXES or (grant.include_code and suffix in _CODE_SUFFIXES)) and not is_excluded_path(path)
+    return matches_source_filters(path, include_code=grant.include_code, file_patterns=grant.file_patterns,
+                                  exclude_patterns=grant.exclude_patterns, allowed_doc_suffixes=DESKTOP_SUFFIXES,
+                                  allowed_code_suffixes=_CODE_SUFFIXES)
 
 
 def _relative_parts(relative_path: object, grant: _Grant) -> tuple[str, ...]:
@@ -467,6 +562,13 @@ def _read_file_at(dir_fd: int, name: str) -> bytes:
         os.close(fd)
 
 
+def _dir_entries(directory: int | Path, limit: int | None = None) -> list[str]:
+    """Sorted entry names; reads at most `limit` entries from the directory when one is given."""
+    with os.scandir(directory) as entries:
+        selected = entries if limit is None else itertools.islice(entries, limit)
+        return sorted(entry.name for entry in selected)
+
+
 def _read_in_dir(dir_fd: int, parts: tuple[str, ...]) -> bytes:
     if len(parts) == 1:
         return _read_file_at(dir_fd, parts[0])
@@ -491,15 +593,122 @@ def _read_relative(grant: _Grant, parts: tuple[str, ...]) -> bytes:
         os.close(root_fd)
 
 
-def _walk_subdir(dir_fd: int, name: str, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[tuple[str, str]]:
+class _Analysis:
+    def __init__(self, grant: _Grant) -> None:
+        self.grant = grant
+        self.budget = _EntryBudget(MAX_TRAVERSAL_ENTRIES)
+        self.entries: list[tuple[str, int]] = []
+        self.seen_dirs: set[str] = set()
+        self.skipped = 0
+        self.scanned = 0
+        self.elapsed = 0.0
+        self.offline = False
+        self.truncated = False
+
+    def walk(self) -> None:
+        if os.name == "nt":
+            try:
+                with windows.pinned_root(self.grant.root, self.grant.identity):
+                    self._windows(self.grant.root, ())
+            except OSError as exc:
+                raise GrantError("granted folder is not accessible") from exc
+        else:
+            fd = _open_root(self.grant)
+            try:
+                self._posix(fd, ())
+            finally:
+                os.close(fd)
+
+    def _names(self, directory: int | Path, limit: int | None = None) -> list[str]:
+        started = time.perf_counter()
+        try:
+            return _dir_entries(directory, limit)
+        finally:
+            self.elapsed += time.perf_counter() - started
+
+    def _entry_limit(self) -> int:
+        """One entry past the budget, so a directory that exceeds it still reports truncation."""
+        return self.budget.remaining + 1
+
+    def _take(self) -> bool:
+        try:
+            self.budget.take()
+        except GrantError:
+            self.truncated = True
+            return False
+        self.scanned += 1
+        return True
+
+    def _file(self, path: str, size: int, offline: bool) -> None:
+        if not _allowed_path(path, self.grant) or not 0 < size <= MAX_FILE_BYTES:
+            self.skipped += 1
+            return
+        self.entries.append((path, size))
+        self.offline |= offline
+
+    def _posix(self, fd: int, prefix: tuple[str, ...]) -> None:
+        self.seen_dirs.add("/".join(prefix))
+        for name in self._names(fd, self._entry_limit()):
+            if not self._take():
+                return
+            if not _valid_component(name):
+                self.skipped += 1
+                continue
+            started = time.perf_counter()
+            try:
+                st = _entry_stat(fd, name)
+            finally:
+                self.elapsed += time.perf_counter() - started
+            path = "/".join((*prefix, name))
+            if stat.S_ISDIR(st.st_mode):
+                self.seen_dirs.add(path)
+                if len(prefix) < MAX_DEPTH and not is_prunable_directory(path, self.grant.exclude_patterns):
+                    child = _open_dir_at(fd, name)
+                    try:
+                        self._posix(child, (*prefix, name))
+                    finally:
+                        os.close(child)
+                    if self.truncated:
+                        return
+            elif stat.S_ISREG(st.st_mode) and not _is_link_like(st):
+                self._file(path, st.st_size, is_dataless_or_offline_stat(st))
+            else:
+                self.skipped += 1
+
+    def _windows(self, directory: Path, prefix: tuple[str, ...]) -> None:
+        self.seen_dirs.add("/".join(prefix))
+        for name in self._names(directory, self._entry_limit()):
+            if not self._take():
+                return
+            if not _valid_component(name):
+                self.skipped += 1
+                continue
+            path = "/".join((*prefix, name))
+            try:
+                with windows.pinned_child(directory, name) as node:
+                    if node.directory:
+                        self.seen_dirs.add(path)
+                        if len(prefix) < MAX_DEPTH and not is_prunable_directory(path, self.grant.exclude_patterns):
+                            self._windows(directory / name, (*prefix, name))
+                            if self.truncated:
+                                return
+                    else:
+                        self._file(path, node.size, bool(node.attributes & (0x1000 | 0x400000)))
+            except OSError:
+                self.skipped += 1
+
+
+def _walk_subdir(dir_fd: int, name: str, prefix: tuple[str, ...], budget: _EntryBudget,
+                 exclude_patterns: Sequence[str] = ()) -> Iterator[tuple[str, str]]:
     child = _open_dir_at(dir_fd, name)
     try:
-        yield from _walk_dir(child, (*prefix, name), budget)
+        yield from _walk_dir(child, (*prefix, name), budget, exclude_patterns)
     finally:
         os.close(child)
 
 
-def _walk_dir(dir_fd: int, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[tuple[str, str]]:
+def _walk_dir(dir_fd: int, prefix: tuple[str, ...], budget: _EntryBudget,
+              exclude_patterns: Sequence[str] = ()) -> Iterator[tuple[str, str]]:
     with os.scandir(dir_fd) as entries:
         names = [entry.name for entry in entries]
     for name in names:
@@ -508,27 +717,30 @@ def _walk_dir(dir_fd: int, prefix: tuple[str, ...], budget: _EntryBudget) -> Ite
             continue
         st = _entry_stat(dir_fd, name)
         if stat.S_ISDIR(st.st_mode):
-            if len(prefix) < MAX_DEPTH:
-                yield from _walk_subdir(dir_fd, name, prefix, budget)
+            if len(prefix) < MAX_DEPTH and not is_prunable_directory("/".join((*prefix, name)), exclude_patterns):
+                yield from _walk_subdir(dir_fd, name, prefix, budget, exclude_patterns)
         elif stat.S_ISREG(st.st_mode):
             fields = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, stat.S_IMODE(st.st_mode))
             signature = ":".join(map(str, fields)) if st.st_ino and None not in fields else ""
             yield "/".join((*prefix, name)), signature
 
 
-def _walk_windows(directory: Path, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[tuple[str, str]]:
+def _walk_windows(directory: Path, prefix: tuple[str, ...], budget: _EntryBudget,
+                  exclude_patterns: Sequence[str] = ()) -> Iterator[tuple[str, str]]:
     with os.scandir(directory) as entries:
         for entry in entries:
             budget.take()
             name = entry.name
+            if not _valid_component(name):
+                continue
             with contextlib.ExitStack() as stack:
                 try:
                     node = stack.enter_context(windows.pinned_child(directory, name))
                 except OSError:
                     continue
                 if node.directory:
-                    if len(prefix) < MAX_DEPTH:
-                        yield from _walk_windows(directory / name, (*prefix, name), budget)
+                    if len(prefix) < MAX_DEPTH and not is_prunable_directory("/".join((*prefix, name)), exclude_patterns):
+                        yield from _walk_windows(directory / name, (*prefix, name), budget, exclude_patterns)
                 else:
                     # Pinned nodes lack change times and permission mode; never trust a partial signature.
                     yield "/".join((*prefix, name)), ""
@@ -538,12 +750,12 @@ def _walk_grant(grant: _Grant) -> Iterator[tuple[str, str]]:
     if os.name == "nt":
         try:
             with windows.pinned_root(grant.root, grant.identity):
-                yield from _walk_windows(grant.root, (), _EntryBudget(MAX_TRAVERSAL_ENTRIES))
+                yield from _walk_windows(grant.root, (), _EntryBudget(MAX_TRAVERSAL_ENTRIES), grant.exclude_patterns)
         except OSError as exc:
             raise GrantError("granted folder is not accessible") from exc
         return
     root_fd = _open_root(grant)
     try:
-        yield from _walk_dir(root_fd, (), _EntryBudget(MAX_TRAVERSAL_ENTRIES))
+        yield from _walk_dir(root_fd, (), _EntryBudget(MAX_TRAVERSAL_ENTRIES), grant.exclude_patterns)
     finally:
         os.close(root_fd)

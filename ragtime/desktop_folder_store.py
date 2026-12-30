@@ -2,8 +2,9 @@
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from ragtime.search.contracts import SearchHit, SearchRecord, SearchScope
 from ragtime.search.local import BUILTIN_DIMENSION
@@ -11,6 +12,13 @@ from ragtime.search.retrieval import rank_hits
 
 _MAX_RESULTS = 100
 _DELETE = "DELETE FROM desktop_folder_chunks WHERE grant_id=%s"
+_UPSERT_INDEX = """
+    INSERT INTO desktop_folder_indexes (grant_id, fingerprint, last_indexed_at, source_revision)
+    VALUES (%s, %s, now(), %s)
+    ON CONFLICT (grant_id) DO UPDATE
+    SET fingerprint = excluded.fingerprint, last_indexed_at = excluded.last_indexed_at,
+        source_revision = COALESCE(excluded.source_revision, desktop_folder_indexes.source_revision)
+"""
 _INSERT = """
     INSERT INTO desktop_folder_chunks(grant_id, path, ordinal, fingerprint, source_hash, content, embedding, metadata)
     VALUES (%s, %s, %s, %s, %s, %s, %s::vector, %s::jsonb)
@@ -164,7 +172,14 @@ class FolderStore:
             )
             return {content: json.loads(vector) for content, vector in rows}
 
-    def publish(self, grant_id: str, delta: FolderDelta) -> None:
+    def publish(
+        self,
+        grant_id: str,
+        delta: FolderDelta,
+        *,
+        before_commit: Callable[[], None] | None = None,
+        source_revision: str | None = None,
+    ) -> None:
         values = [
             (
                 grant_id,
@@ -191,10 +206,8 @@ class FolderStore:
         # A transaction publishes the entire delta. Readers see the old or new index, never a partial refresh.
         with psycopg.connect(self._database_url) as db, db.cursor() as cursor:
             cursor.execute(
-                """INSERT INTO desktop_folder_indexes (grant_id, fingerprint) VALUES (%s, %s)
-                   ON CONFLICT (grant_id) DO UPDATE SET fingerprint = excluded.fingerprint
-                   WHERE desktop_folder_indexes.fingerprint <> excluded.fingerprint""",
-                (grant_id, delta.fingerprint),
+                _UPSERT_INDEX,
+                (grant_id, delta.fingerprint, source_revision),
             )
             paths = list(delta.removed | (delta.changed.keys() - delta.repairs))
             if paths:
@@ -208,6 +221,68 @@ class FolderStore:
                          AND (embedding IS NULL OR fingerprint <> %s)""",
                     repairs,
                 )
+            if before_commit is not None:
+                before_commit()
+
+    def touch_indexed(
+        self,
+        grant_id: str,
+        fingerprint: str,
+        *,
+        before_commit: Callable[[], None] | None = None,
+        source_revision: str | None = None,
+    ) -> None:
+        import psycopg
+
+        with psycopg.connect(self._database_url) as db:
+            db.execute(_UPSERT_INDEX, (grant_id, fingerprint, source_revision))
+            if before_commit is not None:
+                before_commit()
+
+    def source_revisions(self, grant_ids: list[str]) -> dict[str, str | None]:
+        if not grant_ids:
+            return {}
+        import psycopg
+
+        with psycopg.connect(self._database_url) as db:
+            rows = db.execute(
+                "SELECT grant_id, source_revision FROM desktop_folder_indexes WHERE grant_id = ANY(%s)",
+                (grant_ids,),
+            ).fetchall()
+        return {row[0]: row[1] for row in rows}
+
+    def stats(self, grant_ids: list[str]) -> dict[str, dict[str, Any]]:
+        if not grant_ids:
+            return {}
+        import psycopg
+
+        with psycopg.connect(self._database_url) as db:
+            rows = db.execute(
+                """SELECT k.grant_id,
+                          count(DISTINCT c.path) AS file_count,
+                          count(c.path) AS chunk_count,
+                          coalesce(sum(octet_length(c.content) + CASE WHEN c.embedding IS NOT NULL THEN 1536 ELSE 0 END + octet_length(c.path)), 0) AS size_bytes,
+                          i.last_indexed_at,
+                          count(c.path) FILTER (WHERE c.embedding IS NOT NULL AND coalesce(i.fingerprint, c.fingerprint) <> '' AND c.fingerprint = coalesce(i.fingerprint, c.fingerprint)) AS embedded_count,
+                          coalesce(max(i.fingerprint), max(c.fingerprint), '') AS fingerprint
+                   FROM unnest(%s::text[]) AS k(grant_id)
+                   LEFT JOIN desktop_folder_indexes i ON i.grant_id = k.grant_id
+                   LEFT JOIN desktop_folder_chunks c ON c.grant_id = k.grant_id
+                   GROUP BY k.grant_id, i.last_indexed_at""",
+                (grant_ids,),
+            )
+            return {
+                grant_id: {
+                    "file_count": int(file_count),
+                    "chunk_count": int(chunk_count),
+                    "size_bytes": int(size_bytes),
+                    "last_indexed_at": timestamp.isoformat() if timestamp is not None else None,
+                    "embedded_count": int(embedded_count),
+                    "fingerprint": str(fingerprint or ""),
+                }
+                for grant_id, file_count, chunk_count, size_bytes, timestamp, embedded_count, fingerprint in rows
+                if file_count or chunk_count or timestamp is not None or fingerprint
+            }
 
     def remove(self, grant_id: str) -> None:
         import psycopg
@@ -215,6 +290,15 @@ class FolderStore:
         with psycopg.connect(self._database_url) as db:
             db.execute(_DELETE, (grant_id,))
             db.execute("DELETE FROM desktop_folder_indexes WHERE grant_id=%s", (grant_id,))
+
+    def prune_prefix(self, prefix: str, keep_ids: Sequence[str]) -> None:
+        if not prefix or any(c in prefix for c in "%_"):
+            raise ValueError("Invalid prefix")
+        import psycopg
+
+        with psycopg.connect(self._database_url) as db:
+            db.execute("DELETE FROM desktop_folder_chunks WHERE starts_with(grant_id, %s) AND NOT (grant_id = ANY(%s))", (prefix, list(keep_ids)))
+            db.execute("DELETE FROM desktop_folder_indexes WHERE starts_with(grant_id, %s) AND NOT (grant_id = ANY(%s))", (prefix, list(keep_ids)))
 
     def has_vectors(self, ids: list[str], fingerprint: str) -> bool:
         import psycopg

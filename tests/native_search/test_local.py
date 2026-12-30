@@ -45,6 +45,21 @@ assert not {"numpy", "tokenizers", "onnxruntime", "langchain", "langchain_core",
         result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_desktop_assets_are_resolved_without_heavy_imports(self) -> None:
+        code = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from ragtime.search import local
+with patch("ragtime.core.profiles.desktop_launch", return_value=SimpleNamespace(payload_root=Path("payload"))):
+    assert local._assets(None) == (Path("payload") / "models").absolute()
+    assert local._assets(Path("override")) == Path("override").absolute()
+assert not {"numpy", "tokenizers", "onnxruntime", "langchain", "langchain_core", "prisma"}.intersection(sys.modules)
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_native_governor_import_preserves_lazy_indexer_exports(self) -> None:
         code = """
 import sys

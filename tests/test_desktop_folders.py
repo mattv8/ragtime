@@ -12,12 +12,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import psycopg
 from fastapi import FastAPI
 
+from ragtime.desktop_folder_drafts import NETWORK_DRIVE_DETAIL
+from ragtime.desktop_folder_store import FileState, FolderInventory
 from ragtime.desktop_folders import DesktopFolders
 from ragtime.desktop_storage import open_desktop_storage
 
@@ -38,6 +40,76 @@ def _rows(url: str, grant_id: str) -> list:
 
 async def _embed_fixture(texts: list[str], *, query: bool = False) -> list[list[float]]:
     return [[1.0] + [0.0] * 383 for _ in texts]
+
+
+class FolderStatsTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        self.notes = root / "notes"
+        self.notes.mkdir()
+        with patch("ragtime.desktop_folders.FolderStore"):
+            self.folders = DesktopFolders(root / "profile", root, "unused")
+        self.addAsyncCleanup(self.folders.close)
+        self.store = cast(Any, self.folders.store)
+        self.grant_id = self.folders.grants.grant(self.notes)
+        self.stats = {"file_count": 1, "chunk_count": 2, "size_bytes": 25, "last_indexed_at": "today",
+                      "embedded_count": 2, "fingerprint": "pack"}
+
+    async def test_cache_fetches_only_missing_keys_and_ignores_invalid_rows(self) -> None:
+        self.store.stats.return_value = {self.grant_id: self.stats, "bad": {"file_count": MagicMock()}}
+        self.assertEqual(self.folders.cached_stats([self.grant_id, "bad"]), {self.grant_id: self.stats})
+        self.store.stats.return_value = MagicMock()
+        self.assertEqual(self.folders.cached_stats([self.grant_id, "bad"]), {self.grant_id: self.stats})
+        self.store.stats.assert_called_with(["bad"])
+        self.store.stats.side_effect = OSError("offline")
+        self.assertEqual(self.folders.cached_stats(["unavailable"]), {})
+
+    async def test_listing_merges_stats_only_on_identity_route(self) -> None:
+        self.store.stats.return_value = {self.grant_id: self.stats}
+        rows = await self.folders.list_folders()
+        self.store.stats.assert_not_called()
+        self.assertEqual(rows[0]["source_kind"], "folder")
+        self.assertEqual(rows[0]["file_patterns"], [])
+        self.assertEqual(rows[0]["exclude_patterns"], [])
+        with patch.object(self.folders, "_pack_identity", new_callable=AsyncMock, return_value="pack") as pack:
+            row = (await self.folders.list_with_identity())[0]
+            self.assertEqual((row["file_count"], row["chunk_count"], row["size_bytes"], row["last_indexed_at"]),
+                             (1, 2, 25, "today"))
+            self.assertTrue(row["semantic_available"])
+            pack.assert_awaited_once()
+        self.folders._statuses[self.grant_id] = {"state": "ready", "semantic_available": False}
+        with patch.object(self.folders, "_pack_identity", new_callable=AsyncMock) as pack:
+            self.assertFalse((await self.folders.list_with_identity())[0]["semantic_available"])
+            pack.assert_not_awaited()
+
+    async def test_unchanged_scan_touches_index_and_invalidates_stats(self) -> None:
+        from ragtime.desktop_folder_store import FolderInventory
+
+        self.store.inventory.return_value = FolderInventory("", {})
+        self.folders._stats_cache[self.grant_id] = self.stats
+        await self.folders.scan(self.grant_id, search_mode="text")
+        await self.folders.wait(self.grant_id)
+        self.store.touch_indexed.assert_called_once_with(self.grant_id, "")
+        self.store.publish.assert_not_called()
+        self.assertNotIn(self.grant_id, self.folders._stats_cache)
+        self.assertEqual((await self.folders.list_folders())[0]["state"], "ready")
+
+    async def test_scan_route_forwards_pattern_options(self) -> None:
+        from ragtime.desktop_folders import router
+
+        app = FastAPI()
+        app.state.folders = self.folders
+        app.include_router(router)
+        with patch.object(self.folders, "_index", new_callable=AsyncMock):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                response = await client.post(f"/desktop/folders/{self.grant_id}/scan",
+                                             json={"file_patterns": ["*.txt"], "exclude_patterns": ["sub/**"]})
+            self.assertEqual(response.status_code, 200)
+            options = self.folders.grants.full_options(self.grant_id)
+            self.assertEqual(options["file_patterns"], ["*.txt"])
+            self.assertEqual(options["exclude_patterns"], ["sub/**"])
 
 
 class FolderSelectionRaceTests(unittest.IsolatedAsyncioTestCase):
@@ -866,6 +938,269 @@ print('exited')
                 self.assertNotEqual(other_id, grant_id)
                 scan.assert_awaited_once_with(other_id)
             await folders.close()
+
+
+class FolderSourceSeamTests(unittest.IsolatedAsyncioTestCase):
+    """Stats-cache epochs, renewal-only grants, drafts, and the external-source seam."""
+
+    async def asyncSetUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.notes = self.root / "notes"
+        self.notes.mkdir()
+        (self.notes / "a.txt").write_text("alpha note")
+        with patch("ragtime.desktop_folders.FolderStore"):
+            self.folders = DesktopFolders(self.root / "profile", self.root, "unused")
+        self.addAsyncCleanup(self.folders.close)
+        self.store = cast(Any, self.folders.store)
+        self.store.stats.return_value = {}
+        self.grant_id = self.folders.grants.grant(self.notes)
+        self.stats = {"file_count": 1, "chunk_count": 1, "size_bytes": 10, "last_indexed_at": None,
+                      "embedded_count": 0, "fingerprint": ""}
+
+    def _client(self) -> httpx.AsyncClient:
+        from ragtime.desktop_folders import router
+
+        app = FastAPI()
+        app.state.folders = self.folders
+        app.include_router(router)
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+    async def test_stats_fetch_overlapping_a_write_is_not_cached(self) -> None:
+        def stats_then_write(_keys: list[str]) -> dict:
+            self.folders._invalidate_stats(self.grant_id)
+            return {self.grant_id: self.stats}
+
+        self.store.stats.side_effect = stats_then_write
+        self.assertEqual(self.folders.cached_stats([self.grant_id]), {})
+        self.assertNotIn(self.grant_id, self.folders._stats_cache)
+        self.store.stats.side_effect = None
+        self.store.stats.return_value = {self.grant_id: self.stats}
+        self.assertEqual(self.folders.cached_stats([self.grant_id]), {self.grant_id: self.stats})
+
+    async def test_grant_route_refuses_new_folders_and_accepts_renewals_only(self) -> None:
+        other = self.root / "other"
+        other.mkdir()
+        with patch.object(self.folders, "scan", new_callable=AsyncMock) as scan:
+            async with self._client() as client:
+                refused = await client.post("/desktop/folders/grant", json={"path": str(other)})
+                self.assertEqual(refused.status_code, 422)
+                self.assertEqual(refused.json()["detail"], "Select the original folder to restore access, or use Add a folder.")
+                self.assertEqual(len(self.folders.grants.list_grants()), 1)
+                self.notes.rename(self.root / "previous")
+                self.notes.mkdir()
+                (self.notes / "a.txt").write_text("replacement")
+                restored = await client.post("/desktop/folders/grant", json={"path": str(self.notes)})
+        self.assertEqual(restored.status_code, 200)
+        self.assertEqual(restored.json(), {"id": self.grant_id})
+        scan.assert_not_awaited()
+
+    async def test_grant_route_reports_network_drive_refusal(self) -> None:
+        from ragtime.desktop_folder_grants import GrantNetworkDriveError
+
+        with patch.object(self.folders.grants, "select", side_effect=GrantNetworkDriveError("network")):
+            async with self._client() as client:
+                response = await client.post("/desktop/folders/grant", json={"path": str(self.notes)})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json(), {"detail": NETWORK_DRIVE_DETAIL, "code": "network_drive_unsupported"})
+
+    async def test_analyze_route_reviews_granted_folder_and_rejects_unknown_ids(self) -> None:
+        async with self._client() as client:
+            response = await client.post(f"/desktop/folders/{self.grant_id}/analyze", json={"include_code": False})
+            missing = await client.post("/desktop/folders/missing/analyze")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["label"], "notes")
+        self.assertEqual(missing.status_code, 422)
+
+    async def test_external_publish_forwards_before_commit_and_invalidates_stats(self) -> None:
+        self.store.inventory.return_value = FolderInventory("", {})
+        self.folders._stats_cache["git:src"] = self.stats
+        commit = MagicMock()
+
+        async def read(path: str) -> str:
+            return f"text of {path}"
+
+        result = await self.folders.index_external_source(
+            "git:src", mode="text", files={"a.md": "sig-a"}, read_file=read, is_cancelled=lambda: False, before_commit=commit,
+        )
+        self.assertEqual(result, {"semantic_available": False, "processed": 1, "skipped": 0})
+        args = self.store.publish.call_args
+        self.assertEqual(args.args[0], "git:src")
+        self.assertIs(args.kwargs["before_commit"], commit)
+        self.assertNotIn("git:src", self.folders._stats_cache)
+
+    async def test_unchanged_external_source_only_touches_index_with_before_commit(self) -> None:
+        self.store.inventory.return_value = FolderInventory("", {})
+        commit = MagicMock()
+        await self.folders.index_external_source(
+            "git:src", mode="text", files={}, read_file=AsyncMock(), is_cancelled=lambda: False, before_commit=commit,
+        )
+        self.store.touch_indexed.assert_called_once_with("git:src", "", before_commit=commit)
+        self.store.publish.assert_not_called()
+
+    async def test_unreadable_external_file_is_skipped_and_its_old_chunks_removed(self) -> None:
+        self.store.inventory.return_value = FolderInventory("", {"a.md": FileState("old", 1, False)})
+
+        async def unreadable(_path: str) -> str:
+            raise OSError("gone")
+
+        result = await self.folders.index_external_source(
+            "git:src", mode="text", files={"a.md": "new"}, read_file=unreadable, is_cancelled=lambda: False,
+        )
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(self.store.publish.call_args.args[1].removed, {"a.md"})
+
+    async def test_cancelled_external_source_publishes_nothing(self) -> None:
+        self.store.inventory.return_value = FolderInventory("", {})
+        result = await self.folders.index_external_source(
+            "git:src", mode="text", files={}, read_file=AsyncMock(), is_cancelled=lambda: True,
+        )
+        self.assertTrue(result["cancelled"])
+        self.store.publish.assert_not_called()
+        self.store.touch_indexed.assert_not_called()
+
+    async def test_search_store_keys_returns_only_rows_whose_source_still_matches(self) -> None:
+        good = "good text"
+        self.store.search.return_value = [
+            {"grant_id": "git:abc", "path": "a.md", "ordinal": 0, "content": good, "score": 1.0,
+             "source_hash": hashlib.sha256(good.encode()).hexdigest()},
+            {"grant_id": "git:abc", "path": "b.md", "ordinal": 0, "content": "stale", "score": 0.9, "source_hash": "x"},
+        ]
+
+        async def verify(_key: str, path: str) -> str | None:
+            return good if path == "a.md" else "changed"
+
+        hits = await self.folders.search_store_keys("good", ["git:abc"], hybrid_keys=[], code_keys=[], verify_file=verify)
+        self.assertEqual([hit["path"] for hit in hits], ["a.md"])
+
+    async def test_prune_and_remove_store_keys_drop_cached_stats(self) -> None:
+        self.folders._stats_cache.update({"git:keep": self.stats, "git:drop": self.stats, self.grant_id: self.stats})
+        self.folders.prune_external_keys("git:", ["git:keep"])
+        self.assertEqual(set(self.folders._stats_cache), {"git:keep", self.grant_id})
+        self.store.prune_prefix.assert_called_once_with("git:", ["git:keep"])
+        self.store.prune_prefix.side_effect = OSError("offline")
+        self.folders.prune_external_keys("git:", [])
+        self.folders.remove_store_key(self.grant_id)
+        self.store.remove.assert_called_once_with(self.grant_id)
+        self.assertNotIn(self.grant_id, self.folders._stats_cache)
+
+    async def test_scanning_reflects_attached_git_sources(self) -> None:
+        git = MagicMock()
+        git.scanning = True
+        self.assertFalse(self.folders.scanning)
+        self.folders.attach_git_sources(git)
+        self.assertTrue(self.folders.scanning)
+
+    async def test_search_and_preview_routes_dispatch_by_source_id(self) -> None:
+        git_row = {"grant_id": "git:abc", "path": "README.md", "ordinal": 0, "content": "readme", "score": 0.9,
+                   "source_id": "git:abc", "source_kind": "git"}
+        git = MagicMock()
+        git.scanning = False
+        git.search = AsyncMock(return_value=[git_row])
+        git.preview = AsyncMock(return_value="git text")
+        self.folders.attach_git_sources(git)
+        folder_row = {"grant_id": self.grant_id, "path": "a.txt", "ordinal": 0, "content": "alpha", "score": 0.5}
+        with patch.object(self.folders, "search", AsyncMock(return_value=[folder_row])):
+            async with self._client() as client:
+                git_hits = await client.post("/desktop/folders/search", json={"query": "readme", "source_id": "git:abc"})
+                tagged = await client.post("/desktop/folders/search", json={"query": "alpha", "grant_id": self.grant_id})
+                merged = await client.post("/desktop/folders/search", json={"query": "alpha"})
+                mismatch = await client.post("/desktop/folders/search",
+                                             json={"query": "alpha", "grant_id": self.grant_id, "source_id": "git:abc"})
+                preview_git = await client.post("/desktop/folders/preview", json={"path": "README.md", "source_id": "git:abc"})
+                preview_none = await client.post("/desktop/folders/preview", json={"path": "a.txt"})
+        git.search.assert_any_await("readme", "abc", local=True)
+        self.assertEqual(git_hits.json(), [git_row])
+        self.assertEqual(tagged.json()[0]["source_id"], f"folder:{self.grant_id}")
+        self.assertEqual(tagged.json()[0]["source_kind"], "folder")
+        git.search.assert_any_await("alpha", None, local=True)
+        self.assertEqual([row["source_id"] for row in merged.json()], ["git:abc", f"folder:{self.grant_id}"])
+        self.assertEqual(mismatch.status_code, 422)
+        self.assertEqual(preview_git.json(), {"content": "git text"})
+        self.assertEqual(preview_none.status_code, 422)
+
+    async def test_renewal_revoked_before_its_lock_refuses_and_creates_no_grant(self) -> None:
+        self.notes.rename(self.root / "previous")
+        self.notes.mkdir()
+        (self.notes / "a.txt").write_text("replacement")
+        real_select = self.folders.grants.select
+        calls = 0
+
+        def select_then_revoke(path: Path) -> Any:
+            nonlocal calls
+            calls += 1
+            selection = real_select(path)
+            if calls == 2:  # The renewal's first look; the revocation lands before its lock and re-check.
+                self.folders.grants.revoke(self.grant_id)
+            return selection
+
+        with (
+            patch.object(self.folders.grants, "select", select_then_revoke),
+            patch.object(self.folders.grants, "grant", new_callable=MagicMock) as grant,
+            patch.object(self.folders, "scan", new_callable=AsyncMock) as scan,
+        ):
+            async with self._client() as client:
+                response = await client.post("/desktop/folders/grant", json={"path": str(self.notes)})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(self.folders.grants.list_grants(), [])
+        grant.assert_not_called()
+        scan.assert_not_awaited()
+
+    async def test_all_sources_search_keeps_literal_first_folder_order(self) -> None:
+        def folder_row(path: str, score: float) -> dict:
+            return {"grant_id": self.grant_id, "path": path, "ordinal": 0, "content": path, "score": score}
+
+        literal, later = folder_row("literal.txt", 0.1), folder_row("later.txt", 0.9)
+        git = MagicMock()
+        git.scanning = False
+        git.search = AsyncMock(return_value=[{"grant_id": "git:abc", "path": "README.md", "ordinal": 0, "content": "readme",
+                                              "score": 0.5, "source_id": "git:abc", "source_kind": "git"}])
+        self.folders.attach_git_sources(git)
+        with patch.object(self.folders, "search", AsyncMock(return_value=[literal, later])):
+            async with self._client() as client:
+                mixed = await client.post("/desktop/folders/search", json={"query": "text"})
+                git.search.return_value = []
+                folders_only = await client.post("/desktop/folders/search", json={"query": "text"})
+        self.assertEqual(len(mixed.json()), 3)
+        self.assertEqual([row["path"] for row in mixed.json() if row["source_kind"] == "folder"], ["literal.txt", "later.txt"])
+        self.assertEqual([row["path"] for row in folders_only.json()], ["literal.txt", "later.txt"])
+
+    async def test_concurrent_invalidation_never_breaks_cached_stats(self) -> None:
+        self.store.stats.return_value = {self.grant_id: self.stats}
+        stop = threading.Event()
+        failures: list[object] = []
+
+        def churn() -> None:
+            while not stop.is_set():
+                self.folders._invalidate_stats(self.grant_id)
+
+        worker = threading.Thread(target=churn, daemon=True)
+        worker.start()
+        try:
+            for _ in range(2000):
+                try:
+                    stats = self.folders.cached_stats([self.grant_id])
+                except Exception as exc:
+                    failures.append(exc)
+                    break
+                if stats not in ({}, {self.grant_id: self.stats}):
+                    failures.append(stats)
+                    break
+        finally:
+            stop.set()
+            worker.join(5)
+        self.assertEqual(failures, [])
+        self.assertEqual(self.folders.cached_stats([self.grant_id]), {self.grant_id: self.stats})
+
+    async def test_source_revision_is_passed_through_only_when_given(self) -> None:
+        self.store.inventory.return_value = FolderInventory("", {})
+        await self.folders.index_external_source("git:src", mode="text", files={}, read_file=AsyncMock(), is_cancelled=lambda: False)
+        self.assertNotIn("source_revision", self.store.touch_indexed.call_args.kwargs)
+        await self.folders.index_external_source(
+            "git:src", mode="text", files={}, read_file=AsyncMock(), is_cancelled=lambda: False, source_revision="rev1",
+        )
+        self.assertEqual(self.store.touch_indexed.call_args.kwargs["source_revision"], "rev1")
 
 
 @unittest.skipUnless(os.getenv("RAGTIME_DESKTOP_TEST_PAYLOAD"), "Requires a local payload including the pinned ONNX model")

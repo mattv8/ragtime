@@ -10,6 +10,7 @@ import httpx
 from fastapi import FastAPI
 
 from ragtime import desktop_folder_store as storage
+from ragtime.desktop_folder_drafts import draft_router
 from ragtime.desktop_folders import DesktopFolders, router
 from ragtime.search import local
 from ragtime.search.contracts import SearchRecord
@@ -43,6 +44,7 @@ class DesktopIndexTests(unittest.IsolatedAsyncioTestCase):
         app = FastAPI()
         app.state.folders = self.folders
         app.include_router(router)
+        app.include_router(draft_router)
         self.client = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test"))
 
     def inventory(self, grant_id: str) -> "storage.FolderInventory":
@@ -52,7 +54,7 @@ class DesktopIndexTests(unittest.IsolatedAsyncioTestCase):
         }
         return storage.FolderInventory(self.bound, files)
 
-    def publish(self, grant_id: str, delta: "storage.FolderDelta") -> None:
+    def publish(self, grant_id: str, delta: "storage.FolderDelta", **_: object) -> None:
         self.bound = delta.fingerprint
         for path in delta.removed:
             self.rows.pop(path, None)
@@ -70,7 +72,15 @@ class DesktopIndexTests(unittest.IsolatedAsyncioTestCase):
         ]
 
     async def grant(self, **options: object) -> str:
-        response = await self.client.post("/desktop/folders/grant", json={"path": str(self.source), **options})
+        draft = await self.client.post("/desktop/indexer/drafts", json={"path": str(self.source)})
+        self.assertEqual(draft.status_code, 200, draft.text)
+        draft_id = draft.json()["draft_id"]
+        analysis = await self.client.post(f"/desktop/indexer/drafts/{draft_id}/analyze", json=options)
+        self.assertEqual(analysis.status_code, 200, analysis.text)
+        review_token = analysis.json()["review_token"]
+        response = await self.client.post(
+            f"/desktop/indexer/drafts/{draft_id}/start", json={"review_token": review_token, **options}
+        )
         self.assertEqual(response.status_code, 200, response.text)
         grant_id = response.json()["id"]
         await self.folders.wait(grant_id)

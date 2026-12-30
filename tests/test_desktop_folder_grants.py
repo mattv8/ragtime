@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import os
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -37,6 +39,68 @@ class FolderGrantTests(unittest.TestCase):
         (self.outside / "secret.txt").write_text("outside secret", encoding="utf-8")
         (self.folder / "a.txt").write_text("alpha", encoding="utf-8")
         self.grants = FolderGrants(self.profile)
+
+    def test_patterns_persist_and_empty_patterns_keep_legacy_bytes(self) -> None:
+        grant_id = self.grants.grant(self.folder)
+        store = self.profile / module.STORE_FILE_NAME
+        original = store.read_bytes()
+        self.grants.configure(grant_id, file_patterns=[], exclude_patterns=[])
+        self.assertEqual(store.read_bytes(), original)
+        self.grants.configure(grant_id, file_patterns=[" ./a.txt "], exclude_patterns=["sub/**"])
+        self.assertEqual(FolderGrants(self.profile).full_options(grant_id)["file_patterns"], ["a.txt"])
+        self.assertEqual(self.grants.full_options(grant_id)["exclude_patterns"], ["sub/**"])
+        self.assertEqual(self.grants.options(grant_id), ("hybrid", False))
+
+    def test_invalid_stored_patterns_fail_closed(self) -> None:
+        self.grants.grant(self.folder)
+        store = self.profile / module.STORE_FILE_NAME
+        original = json.loads(store.read_text())
+        for value in ("*.txt", [1], ["bad\0glob"]):
+            payload = json.loads(json.dumps(original))
+            payload["grants"][0]["file_patterns"] = value
+            store.write_text(json.dumps(payload))
+            with self.subTest(value=value), self.assertRaises(GrantError):
+                self.grants.list_grants()
+
+    def test_draft_pin_refuses_overlap_without_saving(self) -> None:
+        with self.assertRaises(GrantError):
+            self.grants.pin_draft_root(self.profile)
+        self.assertFalse((self.profile / module.STORE_FILE_NAME).exists())
+
+    def test_analysis_truncates_without_reading_contents(self) -> None:
+        root, identity = self.grants.pin_draft_root(self.folder)
+        with mock.patch.object(module, "MAX_TRAVERSAL_ENTRIES", 0), mock.patch.object(module.os, "read", side_effect=AssertionError):
+            result = self.grants.analyze_pinned(root, identity)
+        self.assertTrue(result["truncated"])
+        self.assertTrue(result["over_limit"])
+
+    def test_analysis_filters_and_skips_invalid_files_without_reading(self) -> None:
+        (self.folder / "empty.txt").write_bytes(b"")
+        (self.folder / "code.py").write_text("print(1)")
+        (self.folder / ".hidden.txt").write_text("hidden")
+        os.symlink(self.outside / "secret.txt", self.folder / "link.txt")
+        root, identity = self.grants.pin_draft_root(self.folder)
+        with mock.patch.object(module.os, "read", side_effect=AssertionError):
+            result = self.grants.analyze_pinned(root, identity, file_patterns=["*.txt"])
+        self.assertEqual(result["total_files"], 1)
+        self.assertEqual(result["skipped_files"], 4)
+
+    def test_windows_network_error_is_translated(self) -> None:
+        path = self.folder
+        with (
+            mock.patch.object(module.os, "name", "nt"),
+            mock.patch.object(module.windows, "pinned_root", side_effect=module.windows.NetworkDriveError),
+            self.assertRaises(module.GrantNetworkDriveError),
+        ):
+            module._pin_root(path)
+
+    def test_excluded_directory_walk_matches_filtered_inventory(self) -> None:
+        (self.folder / "sub").mkdir()
+        (self.folder / "sub" / "x.txt").write_text("x")
+        grant_id = self.grants.grant(self.folder)
+        unfiltered = set(self.grants.paths(grant_id))
+        self.grants.configure(grant_id, exclude_patterns=["sub/**"])
+        self.assertEqual(set(self.grants.paths(grant_id)), {p for p in unfiltered if not p.startswith("sub/")})
 
     def test_grant_returns_random_id_and_lists_basename_only(self) -> None:
         grant_id = self.grants.grant(self.folder)
@@ -487,6 +551,31 @@ class FolderGrantTests(unittest.TestCase):
 
         with mock.patch.object(module, "MAX_TRAVERSAL_ENTRIES", 3), self.assertRaises(GrantError):
             list(self.grants.paths(grant_id))
+
+    def test_wide_directory_enumeration_stops_at_the_budget(self) -> None:
+        for index in range(50):
+            (self.folder / f"wide-{index:02}.txt").write_text("x", encoding="utf-8")
+        root, identity = self.grants.pin_draft_root(self.folder)
+        real_scandir = os.scandir
+        read_entries: list[str] = []
+
+        @contextlib.contextmanager
+        def counting_scandir(directory: Any) -> Iterator[Any]:
+            with real_scandir(directory) as entries:
+                def counted() -> Iterator[os.DirEntry[str]]:
+                    for entry in entries:
+                        read_entries.append(entry.name)
+                        yield entry
+
+                yield counted() if isinstance(directory, int) else entries
+
+        with (
+            mock.patch.object(module, "MAX_TRAVERSAL_ENTRIES", 5),
+            mock.patch.object(module.os, "scandir", counting_scandir),
+        ):
+            result = self.grants.analyze_pinned(root, identity)
+        self.assertTrue(result["truncated"])
+        self.assertLessEqual(len(read_entries), module.MAX_TRAVERSAL_ENTRIES + 1)
 
     def test_traversal_depth_is_bounded(self) -> None:
         deep = self.folder

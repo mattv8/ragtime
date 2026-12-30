@@ -1001,6 +1001,17 @@ struct FolderGrantRequest {
     include_code: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct FolderDraftSelection {
+    draft_id: String,
+    label: String,
+}
+
+#[derive(serde::Serialize)]
+struct FolderDraftRequest {
+    path: PathBuf,
+}
+
 #[cfg(test)]
 mod folder_request_tests {
     use super::*;
@@ -1021,6 +1032,25 @@ mod folder_request_tests {
             json!({"path": "notes", "search_mode": "text", "include_code": false})
         );
         assert!(from_str::<FolderSearchMode>(r#""unknown""#).is_err());
+    }
+
+    #[test]
+    fn folder_draft_selection_round_trips() {
+        let selection = FolderDraftSelection {
+            draft_id: "draft_123".into(),
+            label: "Notes".into(),
+        };
+        assert_eq!(
+            serde_json::from_value::<FolderDraftSelection>(to_value(&selection).unwrap()).unwrap(),
+            selection
+        );
+        assert_eq!(
+            to_value(FolderDraftRequest {
+                path: PathBuf::from("notes")
+            })
+            .unwrap(),
+            json!({"path": "notes"})
+        );
     }
 }
 
@@ -1050,6 +1080,43 @@ async fn desktop_pick_folder(
         return Err("Choose a local folder outside the application data directory".into());
     }
     Ok(true)
+}
+
+#[tauri::command]
+async fn desktop_pick_folder_draft(
+    window: tauri::WebviewWindow,
+    app: AppHandle,
+    launch_id: String,
+    state: State<'_, Shared>,
+) -> Result<Option<FolderDraftSelection>, String> {
+    if window.label() != "main" {
+        return Err("This operation is unavailable on desktop".into());
+    }
+    let _operation = profile_operation(&state, Some(&launch_id)).await?;
+    let Some(folder) = dialogs::pick(&app, dialogs::Picker::Folder).await? else {
+        return Ok(None);
+    };
+    let response = local_request(&state, reqwest::Method::POST, "/desktop/indexer/drafts")
+        .await?
+        .json(&FolderDraftRequest { path: folder })
+        .send()
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    if !response.status().is_success() {
+        let body = response.json::<serde_json::Value>().await.ok();
+        let detail = body
+            .as_ref()
+            .and_then(|value| value.get("detail"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|detail| !detail.is_empty())
+            .map(|detail| detail.chars().take(400).collect())
+            .unwrap_or_else(|| {
+                "Choose a local folder outside the application data directory".into()
+            });
+        return Err(detail);
+    }
+    let selection = response.json().await.map_err(|_| UNAVAILABLE)?;
+    Ok(Some(selection))
 }
 
 #[tauri::command]
@@ -1675,6 +1742,7 @@ fn main() {
             desktop_tray,
             desktop_restart,
             desktop_pick_folder,
+            desktop_pick_folder_draft,
             desktop_pick_document,
             desktop_data_transfer,
             updates::desktop_check_update,

@@ -37,6 +37,10 @@ class FolderQuery(_Closed):
     query: str = Field(min_length=1, max_length=512, description="Plain-text search of the granted local folder")
 
 
+class GitQuery(_Closed):
+    query: str = Field(min_length=1, max_length=512, description="Plain-text search of the granted Git repository")
+
+
 class ReadArguments(_Closed):
     arguments: dict = Field(default_factory=dict, description="Read parameters for this selected connection only")
 
@@ -49,10 +53,15 @@ class ToolChoice(_Closed):
     ids: list[str] = Field(max_length=20)
 
 
+def _git_label(row: dict[str, Any]) -> str:
+    return f"Git: {row['label']} ({row['branch']})" if row.get("branch") else f"Git: {row['label']}"
+
+
 class DesktopTools:
-    def __init__(self, owner: str, folders: DesktopFolders, connections: Connections, profile_root: Path | None = None) -> None:
+    def __init__(self, owner: str, folders: DesktopFolders, connections: Connections, profile_root: Path | None = None, *, git_sources: Any = None) -> None:
         self.owner = owner
         self.folders = folders
+        self.git_sources = git_sources
         self.connections = connections
         self.engineering: Any = None
         self.company: Any = None
@@ -133,6 +142,8 @@ class DesktopTools:
     async def choices(self) -> dict[str, str]:
         options = {f"folder:{folder['id']}": f"Folder: {folder['label']}" for folder in await self.folders.list_folders()}
         options.update({f"connection:{row['id']}": row["name"] for row in self.connections.list()})
+        if self.git_sources is not None:
+            options.update({f"git:{row['id']}": _git_label(row) for row in await self.git_sources.list_for_tools()})
         if self.document:
             options["cad:part"] = f"SolidWorks: {self.document}"
         if self.vault:
@@ -211,6 +222,9 @@ class DesktopTools:
         if family == "folder":
             schema = FolderQuery
             description += ". Search local documents. Cite the relative path with relevant excerpts."
+        elif family == "git":
+            schema = GitQuery
+            description += ". Search indexed repository files. Cite the relative path with relevant excerpts."
         elif family == "connection":
             row = next(row for row in self.connections.list() if row["id"] == identifier)
             description += ". " + _DESCRIPTIONS[row["kind"]]
@@ -231,6 +245,7 @@ class DesktopTools:
                 arguments = kwargs.get("arguments", {})
                 result: list[dict] | dict
                 folder_revision = None
+                git_revision = None
                 if family == "folder":
                     folder_revision = self.folders.revision(identifier)
                     try:
@@ -238,6 +253,11 @@ class DesktopTools:
                     except GrantIdentityError:
                         return "Select this folder again in Ragtime to keep using its index."
                     result = await self.folders.search(kwargs["query"], identifier, 5)
+                elif family == "git":
+                    if self.git_sources is None:
+                        return "Unknown desktop tool."
+                    git_revision = self.git_sources.revision(identifier)
+                    result = await self.git_sources.search(kwargs["query"], identifier, 5, local=False)
                 elif family == "connection":
                     result = await self.connections.read(identifier, arguments)
                 elif family == "company":
@@ -258,6 +278,8 @@ class DesktopTools:
                     return "Access was revoked."
                 if family == "folder" and self.folders.revision(identifier) != folder_revision:
                     return "This folder changed while Ragtime was reading it. Try again."
+                if family == "git" and self.git_sources.revision(identifier) != git_revision:
+                    return "This repository changed while Ragtime was reading it. Try again."
                 return json.dumps(result, default=str, ensure_ascii=False)[:32_768]
             except Exception:
                 return "This read failed. Check access in Tools."

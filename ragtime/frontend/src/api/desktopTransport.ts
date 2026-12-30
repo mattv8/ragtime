@@ -60,6 +60,7 @@ type ProfileCommand =
   | 'desktop_pick_document'
   | 'desktop_save_artifact'
   | 'desktop_pick_folder'
+  | 'desktop_pick_folder_draft'
   | 'desktop_connect_company'
   | 'desktop_switch_profile';
 

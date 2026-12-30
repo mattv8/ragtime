@@ -47,3 +47,38 @@ fn only_named_paths_and_methods_cross_the_native_boundary() {
         assert!(!permissions::admitted(method, path), "{method} {path}");
     }
 }
+
+#[test]
+fn desktop_indexer_routes_are_scoped_to_review_and_sources() {
+    for (method, path) in [
+        ("POST", "/desktop/indexer/drafts/draft_123/analyze"),
+        ("POST", "/desktop/indexer/drafts/draft_123/start"),
+        ("DELETE", "/desktop/indexer/drafts/draft_123"),
+        ("POST", "/desktop/folders/src-abc/analyze"),
+        ("GET", "/desktop/git"),
+        ("POST", "/desktop/git/branches"),
+        ("POST", "/desktop/indexer/git-drafts/analyze"),
+        ("POST", "/desktop/indexer/git-drafts/draft_123/start"),
+        ("DELETE", "/desktop/indexer/git-drafts/draft_123"),
+        ("POST", "/desktop/git/src-abc/analyze"),
+        ("POST", "/desktop/git/src-abc/refresh"),
+        ("POST", "/desktop/git/src-abc/cancel"),
+        ("DELETE", "/desktop/git/src-abc"),
+    ] {
+        assert!(permissions::admitted(method, path), "{method} {path}");
+    }
+    for (method, path) in [
+        ("POST", "/desktop/folders/grant"),
+        ("POST", "/desktop/indexer/drafts"),
+        ("GET", "/desktop/indexer/drafts"),
+        ("POST", "/desktop/indexer/drafts/../../etc/passwd/analyze"),
+        ("POST", "/desktop/git/grant"),
+        ("POST", "/desktop/indexer/git-drafts"),
+        ("GET", "/desktop/git/abc/refresh"),
+        ("DELETE", "/desktop/git/branches"),
+        ("POST", "/desktop/folders/abc/start"),
+        ("GET", "/desktop/git/drafts"),
+    ] {
+        assert!(!permissions::admitted(method, path), "{method} {path}");
+    }
+}

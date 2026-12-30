@@ -32,7 +32,12 @@ _T = TypeVar("_T")
 
 
 def _assets(asset_dir: Path | None) -> Path:
-    return _SERVER_ASSETS if asset_dir is None else Path(asset_dir).absolute()
+    if asset_dir is not None:
+        return Path(asset_dir).absolute()
+    from ragtime.core.profiles import desktop_launch
+
+    launch = desktop_launch()
+    return (launch.payload_root / "models").absolute() if launch is not None else _SERVER_ASSETS
 
 
 def builtin_fingerprint(*, asset_dir: Path | None = None) -> str:

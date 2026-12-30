@@ -3,13 +3,19 @@ import { bindDesktopLaunch } from '@/api/desktopTransport';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { apiFetch } from '@/api/client';
 import { DesktopFolders } from './DesktopFolders';
 
-vi.mock('@/api/client', () => ({ apiFetch: vi.fn() }));
+const { request, gitRequest } = vi.hoisted(() => ({ request: vi.fn(), gitRequest: vi.fn() }));
+vi.mock('@/api/client', () => ({
+  apiFetch: async (url: string, options?: RequestInit) => {
+    const response: Response =
+      url === '/desktop/git' ? await gitRequest(url, options) : await request(url, options);
+    if (response.ok && !(await response.clone().text())) return Response.json(null);
+    return response;
+  },
+}));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 
-const request = vi.mocked(apiFetch);
 const folder = {
   id: 'abc',
   label: 'Notes',
@@ -29,8 +35,130 @@ const reselectError =
 const reselect = { ...folder, state: 'reselect', error: reselectError };
 const pickerUnavailable = 'Could not open the file window. Restart Ragtime and try again.';
 const click = (name: RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+const draftReview = {
+  review_token: 'review',
+  label: 'Notes',
+  chunk_limit: 8192,
+  over_limit: false,
+  total_files: 2,
+  total_size_mb: 1,
+  estimated_chunks: 2,
+  estimated_index_size_mb: 1,
+  warnings: [],
+  suggested_exclusions: [],
+  file_type_stats: [],
+};
 
-beforeEach(() => bindDesktopLaunch('active'));
+it('lists git sources and retries authentication with an in-memory token', async () => {
+  const repository = {
+    ...folder,
+    id: 'repo',
+    source_kind: 'git',
+    label: 'Repository',
+    branch: 'main',
+    search_mode: 'text',
+    include_code: true,
+    file_patterns: [],
+    exclude_patterns: [],
+  };
+  let refreshes = 0;
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    if (url === '/desktop/git/repo/refresh') {
+      refreshes++;
+      return refreshes === 1
+        ? Response.json({ detail: 'Unauthorized' }, { status: 401 })
+        : Response.json({ id: 'repo' });
+    }
+    throw new Error(`Unexpected request ${url}`);
+  });
+  gitRequest.mockImplementation(() =>
+    Response.json({ git_available: true, sources: [repository] }),
+  );
+  render(<DesktopFolders />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Fetch and re-index Repository' }));
+  fireEvent.change(await screen.findByLabelText('Personal access token'), {
+    target: { value: 'secret' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Fetch with token' }));
+  await vi.waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      '/desktop/git/repo/refresh',
+      expect.objectContaining({ body: JSON.stringify({ git_token: 'secret' }) }),
+    ),
+  );
+});
+
+it('keeps known Git sources when refresh fails and retries without claiming Git is missing', async () => {
+  const repository = {
+    ...folder,
+    id: 'repo',
+    source_kind: 'git',
+    label: 'Repository',
+    search_mode: 'text',
+    include_code: true,
+    file_patterns: [],
+    exclude_patterns: [],
+  };
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    if (url === '/desktop/git/repo/refresh') return Response.json({ id: 'repo' });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  gitRequest
+    .mockImplementationOnce(() => Response.json({ git_available: true, sources: [repository] }))
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockImplementation(() => Response.json({ git_available: true, sources: [repository] }));
+  render(<DesktopFolders />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Fetch and re-index Repository' }));
+  expect(await screen.findByText('Could not refresh Git repositories.')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Fetch and re-index Repository' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  await vi.waitFor(() =>
+    expect(screen.queryByText('Could not refresh Git repositories.')).toBeNull(),
+  );
+});
+
+it('allows the Git wizard while availability is still unknown', async () => {
+  request.mockImplementation(() => Response.json([]));
+  gitRequest.mockReturnValue(new Promise(() => {}));
+  render(<DesktopFolders />);
+  fireEvent.click(screen.getByRole('button', { name: 'Add Git repository' }));
+  expect(screen.getByLabelText('Git URL')).toBeTruthy();
+  expect(screen.queryByText(/Git is not installed/)).toBeNull();
+});
+
+it('discards an open folder draft on unmount and focuses its heading', async () => {
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    if (url === '/desktop/indexer/drafts/draft/analyze') return new Promise(() => {});
+    if (url === '/desktop/indexer/drafts/draft') return Response.json({ ok: true });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
+  const { unmount } = render(<DesktopFolders />);
+  fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
+  const heading = await screen.findByRole('heading', { name: 'Checking Notes…' });
+  expect(document.activeElement).toBe(heading);
+  expect((screen.getByRole('button', { name: 'Add a folder' }) as HTMLButtonElement).disabled).toBe(
+    true,
+  );
+  expect(
+    (screen.getByRole('button', { name: 'Add Git repository' }) as HTMLButtonElement).disabled,
+  ).toBe(true);
+  unmount();
+  await vi.waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      '/desktop/indexer/drafts/draft',
+      expect.objectContaining({ method: 'DELETE' }),
+    ),
+  );
+});
+
+beforeEach(() => {
+  bindDesktopLaunch('active');
+  gitRequest.mockImplementation(() => Response.json({ git_available: false, sources: [] }));
+});
 afterEach(() => {
   bindDesktopLaunch(undefined);
   cleanup();
@@ -38,26 +166,168 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-it('only reloads after a native selection, not picker cancellation', async () => {
+it('renders indexer panels directly under the route and opens Tools on request', async () => {
+  request.mockResolvedValue(Response.json([folder]));
+  const onOpenTools = vi.fn();
+  const { container } = render(
+    <div id="workbench-indexer-route">
+      <DesktopFolders onOpenTools={onOpenTools} />
+    </div>,
+  );
+  await screen.findByRole('button', { name: 'Add a folder' });
+  expect(
+    container.querySelector('#workbench-indexer-route > #desktop-indexer-sources.card'),
+  ).toBeTruthy();
+  expect(
+    container.querySelector('#workbench-indexer-route > #desktop-folder-search.card'),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  expect(onOpenTools).toHaveBeenCalledOnce();
+});
+
+it('reviews a folder draft before starting indexing', async () => {
+  const result = {
+    review_token: 'review',
+    label: 'Notes',
+    chunk_limit: 8192,
+    over_limit: false,
+    total_files: 2,
+    total_size_mb: 1,
+    estimated_chunks: 2,
+    estimated_index_size_mb: 1,
+    warnings: ['Network folder'],
+    suggested_exclusions: [],
+    file_type_stats: [],
+  };
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    if (url === '/desktop/indexer/drafts/draft/analyze') return Response.json(result);
+    if (url === '/desktop/indexer/drafts/draft/start') return Response.json({ id: 'abc' });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
+  render(<DesktopFolders />);
+  fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
+  expect(await screen.findByText('Review Notes')).toBeTruthy();
+  expect(screen.getByText('Network folder')).toBeTruthy();
+  fireEvent.click(screen.getByLabelText('Include code files'));
+  const start = screen.getByRole('button', { name: 'Start indexing' }) as HTMLButtonElement;
+  expect(start.disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Re-analyze' }));
+  await vi.waitFor(() => expect(start.disabled).toBe(false));
+  fireEvent.click(start);
+  await vi.waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      '/desktop/indexer/drafts/draft/start',
+      expect.objectContaining({ method: 'POST' }),
+    ),
+  );
+});
+
+it('discards a draft while analysis is pending and ignores the late response', async () => {
+  let finish!: (response: Response) => void;
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    if (url === '/desktop/indexer/drafts/draft/analyze')
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    if (url === '/desktop/indexer/drafts/draft') return Response.json({ ok: true });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
+  render(<DesktopFolders />);
+  fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
+  await screen.findByText('Checking Notes…');
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  await act(async () => finish(Response.json(draftReview)));
+  expect(screen.queryByText('Review Notes')).toBeNull();
+  expect(request).toHaveBeenCalledWith(
+    '/desktop/indexer/drafts/draft',
+    expect.objectContaining({ method: 'DELETE' }),
+  );
+});
+
+it('applies suggested exclusions and requires a new review while blocking over-limit drafts', async () => {
+  const analysis = {
+    ...draftReview,
+    over_limit: true,
+    warnings: ['Network folder', 'Large folder'],
+    suggested_exclusions: ['node_modules/**'],
+  };
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    if (url === '/desktop/indexer/drafts/draft/analyze') return Response.json(analysis);
+    throw new Error(`Unexpected request ${url}`);
+  });
+  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
+  render(<DesktopFolders />);
+  fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
+  expect(await screen.findByText('Network folder')).toBeTruthy();
+  expect(screen.getByText('Large folder')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: /Apply All/i }));
+  expect(
+    (screen.getByRole('button', { name: 'Start indexing' }) as HTMLButtonElement).disabled,
+  ).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Re-analyze' }));
+  await vi.waitFor(() =>
+    expect(request).toHaveBeenLastCalledWith(
+      '/desktop/indexer/drafts/draft/analyze',
+      expect.objectContaining({
+        body: expect.stringContaining('"exclude_patterns":["node_modules/**"]'),
+      }),
+    ),
+  );
+  expect(
+    (screen.getByRole('button', { name: 'Start indexing' }) as HTMLButtonElement).disabled,
+  ).toBe(true);
+});
+
+it('starts a git wizard and announces the changed selection', async () => {
+  gitRequest.mockImplementation(() => Response.json({ git_available: true, sources: [] }));
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    if (url === '/desktop/indexer/git-drafts/analyze')
+      return Response.json({ ...draftReview, draft_id: 'gitdraft' });
+    if (url === '/desktop/indexer/git-drafts/gitdraft/start') return Response.json({ id: 'repo' });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const changed = vi.fn();
+  window.addEventListener('ragtime-desktop-tools-changed', changed);
+  try {
+    render(<DesktopFolders />);
+    await screen.findByText('Add a folder or Git repository to start searching your files.');
+    fireEvent.click(screen.getByRole('button', { name: 'Add Git repository' }));
+    fireEvent.change(screen.getByLabelText('Git URL'), {
+      target: { value: 'https://example.com/repo.git' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze Repository' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Indexing' }));
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledOnce());
+    expect(screen.queryByLabelText('Git URL')).toBeNull();
+  } finally {
+    window.removeEventListener('ragtime-desktop-tools-changed', changed);
+  }
+});
+
+it('reviews a selected draft and does not reload on picker cancellation', async () => {
   const user = userEvent.setup();
-  request.mockResolvedValueOnce(Response.json([])).mockResolvedValueOnce(Response.json([folder]));
-  vi.mocked(invoke).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  request
+    .mockResolvedValueOnce(Response.json([]))
+    .mockResolvedValueOnce(Response.json(draftReview))
+    .mockResolvedValueOnce(Response.json({ id: 'abc' }))
+    .mockResolvedValueOnce(Response.json([folder]));
+  vi.mocked(invoke)
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
   render(<DesktopFolders />);
   const add = await screen.findByRole('button', { name: 'Add a folder' });
-  const mode = screen.getByLabelText('Search mode') as HTMLSelectElement;
-  expect(mode.value).toBe('hybrid');
-  await user.selectOptions(mode, 'text');
-  await user.click(screen.getByLabelText('Include code files'));
   await user.click(add);
-  expect(invoke).toHaveBeenCalledWith('desktop_pick_folder', {
-    launchId: 'active',
-    searchMode: 'text',
-    includeCode: true,
-  });
+  expect(invoke).toHaveBeenCalledWith('desktop_pick_folder_draft', { launchId: 'active' });
   expect(request).toHaveBeenCalledTimes(1);
   await user.click(add);
+  await user.click(await screen.findByRole('button', { name: 'Start indexing' }));
   await screen.findByRole('button', { name: /Remove Notes/ });
-  expect(request.mock.calls.map(([url]) => url)).toEqual(['/desktop/folders', '/desktop/folders']);
 });
 
 it('changes a local folder to text only on explicit scan', async () => {
@@ -70,24 +340,23 @@ it('changes a local folder to text only on explicit scan', async () => {
     .mockResolvedValueOnce(Response.json([{ ...folder, search_mode: 'text' }]));
   render(<DesktopFolders />);
   await screen.findByRole('button', { name: 'Scan Notes' });
-  const mode = screen.getByLabelText('Search mode for Notes') as HTMLSelectElement;
+  await user.click(screen.getByRole('button', { name: 'Edit Notes' }));
+  const mode = screen.getByLabelText('Search mode') as HTMLSelectElement;
   expect(mode.value).toBe('hybrid');
-  const row = mode.closest('li')!;
-  expect(row.querySelector('[role="status"]')).toBeNull();
   await user.selectOptions(mode, 'text');
-  expect(row.querySelector('[role="status"]')).not.toBeNull();
-  await user.selectOptions(mode, 'hybrid');
-  expect(row.querySelector('[role="status"]')).toBeNull();
-  await user.click(screen.getByLabelText('Include code files for Notes'));
-  expect(row.querySelector('[role="status"]')).not.toBeNull();
-  await user.selectOptions(mode, 'text');
+  await user.click(screen.getByLabelText('Include code files'));
   expect(request).toHaveBeenCalledTimes(1);
-  await user.click(screen.getByRole('button', { name: /Scan Notes/ }));
+  await user.click(screen.getByRole('button', { name: 'Save & rescan' }));
   expect(request).toHaveBeenCalledWith(
     '/desktop/folders/abc/scan',
     expect.objectContaining({
       method: 'POST',
-      body: JSON.stringify({ search_mode: 'text', include_code: false }),
+      body: JSON.stringify({
+        search_mode: 'text',
+        include_code: false,
+        file_patterns: [],
+        exclude_patterns: [],
+      }),
     }),
   );
 });
@@ -140,7 +409,7 @@ it('scopes keyboard search, renders plain text and discards stale previews on co
     .mockResolvedValueOnce(new Response())
     .mockResolvedValueOnce(Response.json([remaining]));
   render(<DesktopFolders />);
-  await user.selectOptions(await screen.findByRole('combobox', { name: 'Folder' }), 'abc');
+  await user.selectOptions(await screen.findByRole('combobox', { name: 'Source' }), 'folder:abc');
   await user.type(screen.getByRole('searchbox'), 'draft{Enter}');
   expect(request).toHaveBeenCalledWith(
     '/desktop/folders/search',
@@ -155,7 +424,7 @@ it('scopes keyboard search, renders plain text and discards stale previews on co
     '/desktop/folders/preview',
     expect.objectContaining({
       method: 'POST',
-      body: JSON.stringify({ grant_id: 'abc', path: 'draft.txt' }),
+      body: JSON.stringify({ path: 'draft.txt', grant_id: 'abc' }),
     }),
   );
   click(/Remove Notes/);
@@ -184,6 +453,8 @@ it('lets keyboard users dismiss removal from the trigger without revoking access
   await user.keyboard('{Escape}');
   expect(screen.queryByRole('button', { name: 'Confirm removal' })).toBeNull();
   expect(document.activeElement).toBe(remove);
+  await user.keyboard('{Enter}{Enter}');
+  expect(screen.queryByRole('button', { name: 'Confirm removal' })).toBeNull();
   expect(request).toHaveBeenCalledTimes(1);
 });
 
@@ -227,7 +498,6 @@ it('selects a folder again through the native picker and reloads without startin
   });
   await screen.findByRole('button', { name: 'Scan Notes' });
   expect((await screen.findByText('Folder list updated.')).getAttribute('role')).toBe('status');
-  expect(document.activeElement?.id).toBe('desktop-folder-action-abc');
   expect(request.mock.calls.map(([url]) => url)).toEqual(['/desktop/folders', '/desktop/folders']);
 });
 
@@ -280,8 +550,8 @@ it('disables unavailable search scopes and falls back when a selected folder nee
     .mockResolvedValueOnce(new Response())
     .mockResolvedValueOnce(Response.json([reselect]));
   render(<DesktopFolders />);
-  const scope = await screen.findByRole('combobox', { name: 'Folder' });
-  await user.selectOptions(scope, 'abc');
+  const scope = await screen.findByRole('combobox', { name: 'Source' });
+  await user.selectOptions(scope, 'folder:abc');
   await user.click(screen.getByRole('button', { name: 'Scan Notes' }));
   const option = await screen.findByRole('option', {
     name: 'Notes (select again)',
@@ -309,7 +579,7 @@ it('uses the fallback reason and retains removal and other state errors', async 
     reselectError,
   );
   expect(screen.getByRole('alert').textContent).toBe('Scan failed');
-  expect(screen.getByRole('button', { name: 'Scan Bad' }).id).toBe('desktop-folder-action-bad');
+  expect(screen.getByRole('button', { name: 'Scan Bad' })).toBeTruthy();
   await user.click(screen.getByRole('button', { name: 'Remove Notes' }));
   request.mockResolvedValueOnce(new Response()).mockResolvedValueOnce(Response.json([failed]));
   await user.click(screen.getByRole('button', { name: 'Confirm removal' }));
@@ -341,7 +611,9 @@ it('offers list retry when the picker succeeds but refreshing fails', async () =
   const user = userEvent.setup();
   render(<DesktopFolders />);
   await user.click(await screen.findByRole('button', { name: 'Select again: Notes' }));
-  expect((await screen.findByRole('alert')).textContent).toContain('Could not refresh folders');
+  expect((await screen.findByRole('alert')).textContent).toContain(
+    'Could not refresh local folders',
+  );
   expect(screen.queryByText(/Could not select/)).toBeNull();
   await user.click(screen.getByRole('button', { name: 'Retry' }));
   await screen.findByRole('button', { name: 'Scan Notes' });
@@ -378,7 +650,7 @@ it('ignores an older in-flight poll after a successful selection', async () => {
   expect(screen.getByRole('button', { name: 'Scan Notes' })).toBeTruthy();
 });
 
-it('clears all-folder results and ignores a late preview after a successful pick', async () => {
+it('clears all-folder results and ignores a late preview after starting a draft', async () => {
   const user = userEvent.setup();
   let finish!: (response: Response) => void;
   const pending = new Promise<Response>((resolve) => {
@@ -388,18 +660,21 @@ it('clears all-folder results and ignores a late preview after a successful pick
     .mockResolvedValueOnce(Response.json([folder]))
     .mockResolvedValueOnce(Response.json([hit]))
     .mockReturnValueOnce(pending)
+    .mockResolvedValueOnce(Response.json(draftReview))
+    .mockResolvedValueOnce(Response.json({ id: 'abc' }))
     .mockResolvedValueOnce(Response.json([folder]));
-  vi.mocked(invoke).mockResolvedValueOnce(true);
+  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
   render(<DesktopFolders />);
   await user.type(await screen.findByRole('searchbox'), 'draft{Enter}');
   await user.click(await screen.findByRole('button', { name: /draft.txt/ }));
   await user.click(screen.getByRole('button', { name: 'Add a folder' }));
+  await user.click(await screen.findByRole('button', { name: 'Start indexing' }));
   await act(async () => finish(Response.json({ content: 'late preview' })));
   expect(screen.queryByText('excerpt')).toBeNull();
   expect(screen.queryByText('late preview')).toBeNull();
 });
 
-it('ignores a late all-folder search after a successful pick even without a state change', async () => {
+it('ignores a late all-folder search after starting a draft even without a state change', async () => {
   const user = userEvent.setup();
   let finish!: (response: Response) => void;
   const pending = new Promise<Response>((resolve) => {
@@ -408,11 +683,14 @@ it('ignores a late all-folder search after a successful pick even without a stat
   request
     .mockResolvedValueOnce(Response.json([folder]))
     .mockReturnValueOnce(pending)
+    .mockResolvedValueOnce(Response.json(draftReview))
+    .mockResolvedValueOnce(Response.json({ id: 'abc' }))
     .mockResolvedValueOnce(Response.json([folder]));
-  vi.mocked(invoke).mockResolvedValueOnce(true);
+  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
   render(<DesktopFolders />);
   await user.type(await screen.findByRole('searchbox'), 'draft{Enter}');
   await user.click(screen.getByRole('button', { name: 'Add a folder' }));
+  await user.click(await screen.findByRole('button', { name: 'Start indexing' }));
   await act(async () => finish(Response.json([hit])));
   expect(screen.queryByText('excerpt')).toBeNull();
 });
@@ -496,7 +774,17 @@ it('says when the file window could not open while adding a folder', async () =>
   expect((await screen.findByRole('alert')).textContent).toBe(pickerUnavailable);
 });
 
-it('keeps the add message for other picker failures and stays quiet on cancel', async () => {
+it('surfaces a specific folder draft picker error', async () => {
+  request.mockResolvedValue(Response.json([folder]));
+  vi.mocked(invoke).mockRejectedValueOnce(new Error('Network drives cannot be pinned safely.'));
+  render(<DesktopFolders />);
+  await userEvent.setup().click(await screen.findByRole('button', { name: 'Add a folder' }));
+  expect((await screen.findByRole('alert')).textContent).toBe(
+    'Network drives cannot be pinned safely.',
+  );
+});
+
+it('shows a plain string picker rejection as the message and stays quiet on cancel', async () => {
   const user = userEvent.setup();
   request.mockResolvedValueOnce(Response.json([folder]));
   vi.mocked(invoke).mockResolvedValueOnce(false).mockRejectedValueOnce('Some other native error');
@@ -505,6 +793,25 @@ it('keeps the add message for other picker failures and stays quiet on cancel', 
   await user.click(add);
   expect(screen.queryByRole('alert')).toBeNull();
   await user.click(add);
+  expect((await screen.findByRole('alert')).textContent).toBe('Some other native error');
+});
+
+it('renders a plain string rejection from Tauri as the exact alert message', async () => {
+  const message =
+    'Network drives cannot be pinned safely on Windows. Copy the files you need to a local folder, or index a Git repository.';
+  request.mockResolvedValueOnce(Response.json([folder]));
+  vi.mocked(invoke).mockRejectedValueOnce(message);
+  render(<DesktopFolders />);
+  await userEvent.setup().click(await screen.findByRole('button', { name: 'Add a folder' }));
+  expect((await screen.findByRole('alert')).textContent).toBe(message);
+});
+
+it('uses the generic add message for an empty or multiline string rejection', async () => {
+  const user = userEvent.setup();
+  request.mockResolvedValueOnce(Response.json([folder]));
+  vi.mocked(invoke).mockRejectedValueOnce('line one\nstack trace here');
+  render(<DesktopFolders />);
+  await user.click(await screen.findByRole('button', { name: 'Add a folder' }));
   expect((await screen.findByRole('alert')).textContent).toBe(
     'Could not add the folder. Check access and try again.',
   );

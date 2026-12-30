@@ -3,266 +3,324 @@ import {
   isPickerUnavailable,
   PICKER_UNAVAILABLE_MESSAGE,
 } from '@/api/desktopTransport';
-import { useEffect, useRef, useState } from 'react';
-import { apiFetch } from '@/api/client';
-import type { SearchMode } from '@/types';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { HardDrive } from 'lucide-react';
+import { formatSizeMB } from '@/utils/format';
+import {
+  analyzeFolderDraft,
+  discardFolderDraft,
+  pickFolderDraft,
+  startFolderDraft,
+  listDesktopFolders,
+  listDesktopGitSources,
+  scanDesktopFolder,
+  refreshDesktopGitSource,
+  cancelDesktopFolder,
+  cancelDesktopGitSource,
+  removeDesktopFolder,
+  removeDesktopGitSource,
+  fetchDesktopGitBranches,
+  analyzeDesktopGitDraft,
+  startDesktopGitDraft,
+  discardDesktopGitDraft,
+  type DesktopAnalysisResult,
+  type DesktopFolderDraftSelection,
+  type DesktopSourceOptions,
+  type DesktopIndexSource,
+} from '@/api/desktopIndexer';
 import { SearchModeField } from './SearchModeField';
+import { AnalysisStats } from './AnalysisStats';
+import { FileTypeStatsTable } from './FileTypeStatsTable';
+import { SuggestedExclusionsBanner } from './SuggestedExclusionsBanner';
+import { WarningsBanner } from './WarningsBanner';
+import { DesktopSourceCard } from './DesktopSourceCard';
+import { DesktopSourceSearch } from './DesktopSourceSearch';
+import { GitIndexWizard } from './GitIndexWizard';
 import '@/styles/desktop-folders.css';
 
-interface FolderOptions {
-  search_mode: SearchMode;
-  include_code: boolean;
-}
-
-interface Folder extends FolderOptions {
-  id: string;
-  label: string;
-  state: string;
-  processed: number;
-  skipped: number;
-  total?: number;
-  error?: string;
-}
-
-interface Match {
-  grant_id: string;
-  path: string;
-  ordinal: number;
-  content: string;
-  score: number;
-}
-
-const base = '/desktop/folders';
 const pollInterval = 1000;
+const addFolderFallback = 'Could not add the folder. Check access and try again.';
 
-function FolderSearchOptions({
-  folder,
-  options,
-  disabled,
-  onChange,
+/** Tauri rejects with a plain string; only single-line, user-safe text is shown. */
+function folderPickerMessage(error: unknown): string {
+  if (typeof error === 'string' && error.trim() && !/[\r\n]|traceback|stack trace/i.test(error))
+    return error.trim();
+  if (error instanceof Error && error.message) return error.message;
+  return addFolderFallback;
+}
+
+function FolderDraftWizard({
+  draft,
+  onClose,
+  onStarted,
 }: {
-  folder?: Folder;
-  options: FolderOptions;
-  disabled: boolean;
-  onChange: (options: FolderOptions) => void;
+  draft: DesktopFolderDraftSelection;
+  onClose: () => void;
+  onStarted: (id: string) => void;
 }) {
-  const suffix = folder ? ` for ${folder.label}` : '';
-  const changed =
-    folder &&
-    (options.search_mode !== (folder.search_mode ?? 'text') ||
-      options.include_code !== (folder.include_code ?? false));
-  return (
-    <div data-folder-options={folder?.id ?? 'new'}>
-      <SearchModeField
-        id={`desktop-search-mode-${folder?.id ?? 'new'}`}
-        label={`Search mode${suffix}`}
-        mode={options.search_mode}
-        provider="builtin"
-        disabled={disabled}
-        onChange={(search_mode) => onChange({ ...options, search_mode })}
-      />
-      <label
-        className="toggle-container"
-        style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-sm)' }}
-      >
-        <input
-          type="checkbox"
-          style={{ width: 'auto', margin: 0 }}
-          checked={options.include_code}
-          disabled={disabled}
-          onChange={(event) => onChange({ ...options, include_code: event.target.checked })}
-        />
-        Include code files{suffix}
-      </label>
-      {changed && <p role="status">Scan to rebuild this local index with the new settings.</p>}
-    </div>
-  );
-}
-
-async function folderRequest(path: string, options?: RequestInit) {
-  const response = await apiFetch(base + path, options);
-  if (!response.ok) throw new Error('Folder request failed');
-  return response;
-}
-
-async function postJson<T>(path: string, body: object): Promise<T> {
-  const response = await folderRequest(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+  const [options, setOptions] = useState<DesktopSourceOptions>({
+    search_mode: 'hybrid',
+    include_code: false,
+    file_patterns: [],
+    exclude_patterns: [],
   });
-  return response.json();
-}
-
-function FolderSearch({ folders, resetKey }: { folders: Folder[]; resetKey: string }) {
-  const [query, setQuery] = useState('');
-  const [scope, setScope] = useState('');
-  const [matches, setMatches] = useState<Match[]>();
-  const [preview, setPreview] = useState<{ match: Match; content: string }>();
-  const [loading, setLoading] = useState<'search' | 'preview'>();
+  const [include, setInclude] = useState('');
+  const [exclude, setExclude] = useState('');
+  const [result, setResult] = useState<DesktopAnalysisResult>();
+  const [stale, setStale] = useState(false);
+  const [applied, setApplied] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
   const generation = useRef(0);
-
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const hasResult = Boolean(result);
   useEffect(() => {
-    resetResults();
-    setQuery('');
-  }, [resetKey]);
-
+    headingRef.current?.focus();
+  }, [hasResult]);
+  const analyze = useCallback(
+    async (next: DesktopSourceOptions) => {
+      const current = ++generation.current;
+      setBusy(true);
+      setError('');
+      setStale(true);
+      try {
+        const analysis = await analyzeFolderDraft(draft.draft_id, next);
+        if (generation.current === current) {
+          setResult(analysis);
+          setStale(false);
+          setApplied(false);
+        }
+      } catch (err) {
+        if (generation.current === current)
+          setError(err instanceof Error ? err.message : 'Analysis failed.');
+      } finally {
+        if (generation.current === current) setBusy(false);
+      }
+    },
+    [draft.draft_id],
+  );
   useEffect(() => {
-    if (scope && !folders.some((folder) => folder.id === scope && folder.state !== 'reselect')) {
-      setScope('');
-      resetResults();
-    }
-  }, [folders, scope]);
-
-  function resetResults() {
+    const currentGeneration = generation;
+    void analyze({
+      search_mode: 'hybrid',
+      include_code: false,
+      file_patterns: [],
+      exclude_patterns: [],
+    });
+    return () => {
+      currentGeneration.current++;
+    };
+  }, [analyze]);
+  const change = (next: DesktopSourceOptions) => {
+    setOptions(next);
+    setStale(true);
+  };
+  const cancel = () => {
     generation.current++;
-    setMatches(undefined);
-    setPreview(undefined);
+    void discardFolderDraft(draft.draft_id).catch(() => {});
+    onClose();
+  };
+  const start = async () => {
+    if (!result || stale || busy || result.over_limit) return;
+    setBusy(true);
     setError('');
-    setLoading(undefined);
-  }
-
-  async function search() {
-    if (!query.trim() || loading === 'search') return;
-    resetResults();
-    const current = generation.current;
-    setLoading('search');
     try {
-      const results = await postJson<Match[]>('/search', {
-        query: query.trim(),
-        grant_id: scope || undefined,
-      });
-      if (current === generation.current) setMatches(results);
-    } catch {
-      if (current === generation.current)
-        setError('Search failed. Check the folder status and try again.');
-    } finally {
-      if (current === generation.current) setLoading(undefined);
+      const source = await startFolderDraft(draft.draft_id, result.review_token, options);
+      onStarted(source.id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start indexing.');
+      setBusy(false);
     }
-  }
-
-  async function showPreview(match: Match) {
-    const current = ++generation.current;
-    setPreview(undefined);
-    setError('');
-    setLoading('preview');
-    try {
-      const { content } = await postJson<{ content: string }>('/preview', {
-        grant_id: match.grant_id,
-        path: match.path,
-      });
-      if (current === generation.current) setPreview({ match, content });
-    } catch {
-      if (current === generation.current)
-        setError('Could not preview this file. Scan the folder again.');
-    } finally {
-      if (current === generation.current) setLoading(undefined);
-    }
-  }
-
+  };
+  const patterns = (value: string) =>
+    value
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean);
   return (
-    <section id="desktop-folder-search" aria-labelledby="desktop-folder-search-title">
-      <h2 id="desktop-folder-search-title">Search files</h2>
-      <form
-        id="desktop-folder-query"
-        role="search"
-        aria-label="Local files"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void search();
-        }}
-      >
-        <select
-          aria-label="Folder"
-          value={scope}
-          onChange={(event) => {
-            resetResults();
-            setScope(event.target.value);
-          }}
-        >
-          <option value="">All folders</option>
-          {folders.map((folder) => (
-            <option key={folder.id} value={folder.id} disabled={folder.state === 'reselect'}>
-              {folder.label}
-              {folder.state === 'reselect' && ' (select again)'}
-            </option>
-          ))}
-        </select>
-        <input
-          type="search"
-          aria-label="Search files"
-          placeholder="Search indexed text"
-          value={query}
-          onChange={(event) => {
-            resetResults();
-            setQuery(event.target.value);
-          }}
-        />
-        <button className="btn btn-sm" disabled={!query.trim() || loading === 'search'}>
-          Search
-        </button>
-      </form>
-      <div role="status">
-        {loading === 'preview' && 'Loading preview…'}
-        {loading === 'search' && 'Searching…'}
-        {!loading && matches && `Matches: ${matches.length}`}
-      </div>
-      {error && <p role="alert">{error}</p>}
-      {!!matches?.length && (
-        <ul id="desktop-folder-results">
-          {matches.map((match) => {
-            const key = JSON.stringify([match.grant_id, match.path, match.ordinal]);
-            return (
-              <li key={key} data-folder-result={key}>
-                <button
-                  type="button"
-                  aria-expanded={preview?.match === match}
-                  onClick={() => void showPreview(match)}
-                >
-                  {folders.find((folder) => folder.id === match.grant_id)?.label} / {match.path}
-                </button>
-                <p>{match.content}</p>
-                {preview?.match === match && (
-                  <pre id="desktop-folder-preview" tabIndex={0} aria-label="File preview">
-                    {preview.content}
-                  </pre>
-                )}
-              </li>
-            );
-          })}
-        </ul>
+    <section
+      id="desktop-source-wizard"
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          cancel();
+        }
+      }}
+    >
+      {!result ? (
+        <>
+          <h3 ref={headingRef} tabIndex={-1}>
+            {error ? `Could not check ${draft.label}` : `Checking ${draft.label}…`}
+          </h3>
+          {busy && <p role="status">Scanning files…</p>}
+        </>
+      ) : (
+        <>
+          <h3 ref={headingRef} tabIndex={-1}>
+            Review {draft.label}
+          </h3>
+          <WarningsBanner warnings={result.warnings} />
+          <SuggestedExclusionsBanner
+            exclusions={result.suggested_exclusions}
+            applied={applied}
+            onApply={() => {
+              const exclusions = [
+                ...new Set([...options.exclude_patterns, ...result.suggested_exclusions]),
+              ];
+              setExclude(exclusions.join(', '));
+              change({ ...options, exclude_patterns: exclusions });
+              setExpanded(true);
+              setApplied(true);
+            }}
+          />
+          <AnalysisStats result={result} chunkLimit={result.chunk_limit || 8192} />
+          <FileTypeStatsTable stats={result.file_type_stats} maxRows={10} />
+          <SearchModeField
+            id="desktop-draft-search-mode"
+            mode={options.search_mode}
+            provider="builtin"
+            disabled={busy}
+            onChange={(search_mode) => change({ ...options, search_mode })}
+          />
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={options.include_code}
+              disabled={busy}
+              onChange={(event) => change({ ...options, include_code: event.target.checked })}
+            />{' '}
+            Include code files
+          </label>
+          <p>
+            When included, code is searchable here only. Chats can't read code from local folders.
+          </p>
+          <details
+            data-desktop-filters
+            open={expanded}
+            onToggle={(event) => setExpanded(event.currentTarget.open)}
+          >
+            <summary>Advanced file filters</summary>
+            <div className="form-group">
+              <label htmlFor="desktop-draft-includes">Include patterns</label>
+              <input
+                id="desktop-draft-includes"
+                type="text"
+                placeholder="docs/**, *.md (comma-separated)"
+                value={include}
+                disabled={busy}
+                onChange={(event) => {
+                  setInclude(event.target.value);
+                  change({ ...options, file_patterns: patterns(event.target.value) });
+                }}
+              />
+            </div>
+            <div className="form-group">
+              <label htmlFor="desktop-draft-excludes">Exclude patterns</label>
+              <input
+                id="desktop-draft-excludes"
+                type="text"
+                placeholder="docs/**, *.md (comma-separated)"
+                value={exclude}
+                disabled={busy}
+                onChange={(event) => {
+                  setExclude(event.target.value);
+                  change({ ...options, exclude_patterns: patterns(event.target.value) });
+                }}
+              />
+            </div>
+          </details>
+          {busy && <p role="status">Analyzing…</p>}
+          {!busy && stale && (
+            <p role="status">Settings changed. Re-analyze before starting indexing.</p>
+          )}
+          {result.over_limit && (
+            <p id="desktop-draft-over-limit" role="alert">
+              This folder exceeds the 8,192-chunk limit. Exclude some files, then re-analyze.
+            </p>
+          )}
+        </>
       )}
+      {error && <p role="alert">{error}</p>}
+      <div className="wizard-actions" data-wizard-actions>
+        <button type="button" className="btn btn-secondary" onClick={cancel}>
+          {result ? "Don't add" : 'Cancel'}
+        </button>
+        {(result || error) && (
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busy}
+            onClick={() => void analyze(options)}
+          >
+            Re-analyze
+          </button>
+        )}
+        {result && (
+          <button
+            type="button"
+            className="btn"
+            disabled={busy || stale || result.over_limit}
+            aria-describedby={result.over_limit ? 'desktop-draft-over-limit' : undefined}
+            onClick={() => void start()}
+          >
+            Start indexing
+          </button>
+        )}
+      </div>
     </section>
   );
 }
 
-export function DesktopFolders() {
-  const [folders, setFolders] = useState<Folder[]>();
-  const [newOptions, setNewOptions] = useState<FolderOptions>({
-    search_mode: 'hybrid',
-    include_code: false,
-  });
-  const [edits, setEdits] = useState<Record<string, FolderOptions>>({});
+export function DesktopFolders({ onOpenTools }: { onOpenTools?: () => void }) {
+  const [sources, setSources] = useState<DesktopIndexSource[]>();
+  const [gitState, setGitState] = useState<'unknown' | 'available' | 'missing'>('unknown');
+  const [gitFailed, setGitFailed] = useState(false);
+  const gitSourcesRef = useRef<DesktopIndexSource[]>([]);
+  const [draft, setDraft] = useState<DesktopFolderDraftSelection>();
+  const [showGitWizard, setShowGitWizard] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [selectionRevision, setSelectionRevision] = useState(0);
   const [listFailed, setListFailed] = useState(false);
   const [actionError, setActionError] = useState('');
   const [actionStatus, setActionStatus] = useState('');
   const [busy, setBusy] = useState(false);
-  const [confirmId, setConfirmId] = useState('');
   const [focusId, setFocusId] = useState('');
-  const [selectionRevision, setSelectionRevision] = useState(0);
   const addButton = useRef<HTMLButtonElement>(null);
+  const addGitButton = useRef<HTMLButtonElement>(null);
+  const draftRef = useRef<DesktopFolderDraftSelection>();
+  const pendingSourceFocus = useRef<string>();
   const focusMoved = useRef(false);
-  const listController = useRef<AbortController>();
-  const reload = () => setRevision((value) => value + 1);
+  const generation = useRef(0);
+  useEffect(
+    () => () => {
+      if (draftRef.current) void discardFolderDraft(draftRef.current.draft_id).catch(() => {});
+    },
+    [],
+  );
+  useEffect(() => {
+    if (pendingSourceFocus.current && sources) {
+      const card = document.getElementById(`desktop-source-folder-${pendingSourceFocus.current}`);
+      if (card) {
+        card.setAttribute('tabindex', '-1');
+        card.focus();
+      } else {
+        addButton.current?.focus();
+      }
+      pendingSourceFocus.current = undefined;
+    }
+  }, [sources]);
+  const reload = () => {
+    generation.current++;
+    setRevision((value) => value + 1);
+  };
 
   useEffect(() => {
     if (!busy && focusId) {
       const action =
         focusId === 'add'
           ? addButton.current
-          : document.getElementById(`desktop-folder-action-${focusId.slice(4)}`);
+          : document.getElementById(`desktop-folder-action-${focusId}`);
       if (
         !focusMoved.current &&
         (document.activeElement === document.body || document.activeElement === action)
@@ -271,47 +329,59 @@ export function DesktopFolders() {
       }
       setFocusId('');
     }
-  }, [busy, focusId, folders]);
+  }, [busy, focusId, sources]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    listController.current = controller;
-    const { signal } = controller;
+    const currentGeneration = generation;
+    const current = ++currentGeneration.current;
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
-      if (signal.aborted) return;
       try {
-        const response = await folderRequest('', { signal });
-        const next: Folder[] = await response.json();
-        if (signal.aborted) return;
-        setFolders(next);
+        const [folders, git] = await Promise.all([
+          listDesktopFolders()
+            .then((value) => ({ value }))
+            .catch(() => ({ value: null })),
+          listDesktopGitSources()
+            .then((value) => ({ value }))
+            .catch(() => ({ value: null })),
+        ]);
+        if (currentGeneration.current !== current) return;
+        if (git.value) {
+          gitSourcesRef.current = git.value.sources;
+          setGitState(git.value.git_available ? 'available' : 'missing');
+          setGitFailed(false);
+        } else {
+          setGitFailed(true);
+        }
+        if (!folders.value) {
+          setListFailed(true);
+          return;
+        }
+        const next = [
+          ...folders.value.map((folder) => ({
+            ...folder,
+            source_kind: 'folder' as const,
+            search_mode: folder.search_mode ?? 'text',
+            include_code: folder.include_code ?? false,
+            file_patterns: folder.file_patterns ?? [],
+            exclude_patterns: folder.exclude_patterns ?? [],
+          })),
+          ...gitSourcesRef.current,
+        ];
+        setSources(next);
         setListFailed(false);
-        if (next.some((folder) => folder.state === 'scanning'))
+        if (next.some((source) => source.state === 'scanning'))
           timer = setTimeout(refresh, pollInterval);
       } catch {
-        if (!signal.aborted) setListFailed(true);
+        if (currentGeneration.current === current) setListFailed(true);
       }
     }
     void refresh();
     return () => {
-      controller.abort();
-      listController.current?.abort();
+      currentGeneration.current++;
       clearTimeout(timer);
     };
   }, [revision]);
-
-  async function runAction(action: () => Promise<boolean>, failure: string) {
-    setBusy(true);
-    setActionError('');
-    setActionStatus('');
-    try {
-      if (await action()) reload();
-    } catch (error) {
-      setActionError(isPickerUnavailable(error) ? PICKER_UNAVAILABLE_MESSAGE : failure);
-    } finally {
-      setBusy(false);
-    }
-  }
 
   function trackPickerFocus(button: HTMLElement | null) {
     focusMoved.current = false;
@@ -322,9 +392,9 @@ export function DesktopFolders() {
     return () => document.removeEventListener('focusin', onFocus);
   }
 
-  async function selectAgain(folder: Folder) {
+  async function selectAgain(source: DesktopIndexSource) {
     const stopTrackingFocus = trackPickerFocus(
-      document.getElementById(`desktop-folder-action-${folder.id}`),
+      document.getElementById(`desktop-folder-action-${source.id}`),
     );
     setBusy(true);
     setActionError('');
@@ -332,251 +402,245 @@ export function DesktopFolders() {
     try {
       if (await invoke<boolean>('desktop_pick_folder')) {
         setSelectionRevision((value) => value + 1);
-        listController.current?.abort();
-        const controller = new AbortController();
-        listController.current = controller;
-        const { signal } = controller;
-        let next: Folder[];
-        try {
-          const response = await folderRequest('', { signal });
-          next = await response.json();
-        } catch {
-          if (!signal.aborted) setListFailed(true);
-          return;
-        }
-        if (signal.aborted) return;
-        setFolders(next);
-        setListFailed(false);
         setActionStatus('Folder list updated.');
-        if (next.some((item) => item.state === 'scanning')) reload();
+        reload();
       }
     } catch (error) {
       setActionError(
         isPickerUnavailable(error)
           ? PICKER_UNAVAILABLE_MESSAGE
-          : `Could not select ${folder.label} again. Check access and try again.`,
+          : `Could not select ${source.label} again. Check access and try again.`,
       );
     } finally {
       stopTrackingFocus();
-      setFocusId(`row:${folder.id}`);
+      setFocusId(source.id);
       setBusy(false);
     }
   }
 
-  function changeFolder(folder: Folder, action: 'scan' | 'cancel' | 'remove') {
-    const path = `/${encodeURIComponent(folder.id)}`;
-    void runAction(
-      async () => {
-        if (action === 'remove') {
-          await folderRequest(path, { method: 'DELETE' });
-          setFolders((current) => current?.filter((item) => item.id !== folder.id));
-          setConfirmId('');
-          requestAnimationFrame(() => addButton.current?.focus());
-        } else if (action === 'scan' && edits[folder.id]) {
-          const options = edits[folder.id];
-          const changes = {
-            ...(options.search_mode !== folder.search_mode && { search_mode: options.search_mode }),
-            ...(options.include_code !== folder.include_code && {
-              include_code: options.include_code,
-            }),
-          };
-          await folderRequest(`${path}/scan`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(changes),
-          });
-        } else {
-          await folderRequest(`${path}/${action}`, { method: 'POST' });
-        }
-        if (action !== 'cancel')
-          setEdits((current) => {
-            const next = { ...current };
-            delete next[folder.id];
-            return next;
-          });
-        return true;
-      },
-      `Could not ${action === 'cancel' ? 'cancel the scan for' : action} ${folder.label}. Try again.`,
-    );
+  async function addFolder() {
+    const stopTrackingFocus = trackPickerFocus(addButton.current);
+    setBusy(true);
+    setActionError('');
+    let opened = false;
+    try {
+      const chosen = await pickFolderDraft();
+      if (chosen && typeof chosen.draft_id === 'string' && typeof chosen.label === 'string') {
+        setShowGitWizard(false);
+        draftRef.current = chosen;
+        setDraft(chosen);
+        opened = true;
+      }
+    } catch (error) {
+      setActionError(
+        isPickerUnavailable(error) ? PICKER_UNAVAILABLE_MESSAGE : folderPickerMessage(error),
+      );
+    } finally {
+      stopTrackingFocus();
+      if (!opened) setFocusId('add');
+      setBusy(false);
+    }
   }
 
+  async function action(operation: () => Promise<unknown>, failure: string) {
+    setBusy(true);
+    setActionError('');
+    try {
+      await operation();
+      reload();
+    } catch {
+      setActionError(failure);
+      throw new Error(failure);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function selectionChanged() {
+    setSelectionRevision((value) => value + 1);
+    window.dispatchEvent(new Event('ragtime-desktop-tools-changed'));
+    reload();
+  }
+
+  const gitAdapter = {
+    gitAvailable: gitState !== 'missing',
+    fetchBranches: fetchDesktopGitBranches,
+    analyzeDraft: analyzeDesktopGitDraft,
+    startDraft: startDesktopGitDraft,
+    discardDraft: discardDesktopGitDraft,
+  };
+  const totalBytes = sources?.reduce((sum, source) => sum + (source.size_bytes ?? 0), 0) ?? 0;
+
   return (
-    <div id="desktop-folders">
-      <section id="desktop-folder-grants" aria-labelledby="desktop-folders-title">
+    <>
+      <section
+        id="desktop-indexer-sources"
+        className="card"
+        aria-labelledby="desktop-folders-title"
+      >
         <header id="desktop-folder-toolbar">
-          <h2 id="desktop-folders-title">Local folders</h2>
-          <button
-            ref={addButton}
-            className="btn btn-sm"
-            disabled={busy}
-            onClick={() =>
-              void runAction(async () => {
-                const stopTrackingFocus = trackPickerFocus(addButton.current);
-                try {
-                  const chosen = await invoke<boolean>('desktop_pick_folder', {
-                    searchMode: newOptions.search_mode,
-                    includeCode: newOptions.include_code,
-                  });
-                  if (chosen) setSelectionRevision((value) => value + 1);
-                  return chosen;
-                } finally {
-                  stopTrackingFocus();
-                  setFocusId('add');
-                }
-              }, 'Could not add the folder. Check access and try again.')
-            }
-          >
-            Add a folder
-          </button>
+          <h2 id="desktop-folders-title">Indexed sources</h2>
+          {totalBytes > 0 && (
+            <span className="memory-badge">
+              <HardDrive size={12} /> {formatSizeMB(totalBytes / (1024 * 1024))} indexed
+            </span>
+          )}
+          <div className="desktop-toolbar-actions" data-toolbar-actions>
+            <button
+              ref={addButton}
+              className="btn btn-sm"
+              disabled={busy || Boolean(draft) || showGitWizard}
+              onClick={() => void addFolder()}
+            >
+              Add a folder
+            </button>
+            <button
+              ref={addGitButton}
+              className="btn btn-sm"
+              disabled={busy || Boolean(draft) || showGitWizard}
+              onClick={() => {
+                if (draft) void discardFolderDraft(draft.draft_id).catch(() => {});
+                setDraft(undefined);
+                setShowGitWizard(true);
+              }}
+            >
+              Add Git repository
+            </button>
+          </div>
         </header>
-        <p>Ragtime reads only folders you choose. Indexing and search stay on this computer.</p>
-        <FolderSearchOptions options={newOptions} disabled={busy} onChange={setNewOptions} />
+        <p>
+          Ragtime reads only the folders and repositories you add. Git repositories are downloaded
+          from their host; indexing and search run on this computer. Choose which sources each chat
+          can read with the wrench button in the chat composer
+          {onOpenTools ? (
+            <>
+              {' '}
+              (manage connections in{' '}
+              <button type="button" className="btn-link" onClick={onOpenTools}>
+                Tools
+              </button>
+              ).
+            </>
+          ) : (
+            '.'
+          )}
+        </p>
+        {draft && (
+          <FolderDraftWizard
+            key={draft.draft_id}
+            draft={draft}
+            onClose={() => {
+              draftRef.current = undefined;
+              setDraft(undefined);
+              requestAnimationFrame(() => addButton.current?.focus());
+            }}
+            onStarted={(id) => {
+              draftRef.current = undefined;
+              pendingSourceFocus.current = id;
+              setDraft(undefined);
+              selectionChanged();
+            }}
+          />
+        )}
+        {showGitWizard && (
+          <div id="desktop-source-wizard">
+            <GitIndexWizard
+              desktopAdapter={gitAdapter}
+              onJobCreated={() => {
+                setShowGitWizard(false);
+                selectionChanged();
+              }}
+              onCancel={() => {
+                setShowGitWizard(false);
+                requestAnimationFrame(() => addGitButton.current?.focus());
+              }}
+            />
+          </div>
+        )}
         {actionError && <p role="alert">{actionError}</p>}
+        {gitFailed && (
+          <p role="alert">
+            Could not refresh Git repositories.{' '}
+            <button className="btn btn-sm" onClick={reload}>
+              Retry
+            </button>
+          </p>
+        )}
         <p role="status" id="desktop-folder-action-status">
           {actionStatus}
         </p>
         {listFailed ? (
           <p role="alert">
-            Could not refresh folders.{' '}
+            Could not refresh local folders.{' '}
             <button className="btn btn-sm" onClick={reload}>
               Retry
             </button>
           </p>
-        ) : !folders ? (
-          <p role="status">Loading folders…</p>
+        ) : !sources ? (
+          <p role="status">Loading indexed sources…</p>
         ) : (
-          !folders.length && <p>Add a folder to start searching your files.</p>
+          !sources.length && <p>Add a folder or Git repository to start searching your files.</p>
         )}
-        {!!folders?.length && (
+        {!!sources?.length && (
           <ul id="desktop-folder-list">
-            {folders.map((folder) => {
-              const scanning = folder.state === 'scanning';
-              const reselect = folder.state === 'reselect';
-              const removeId = `desktop-folder-remove-${folder.id}`;
-              const errorId = `desktop-folder-reason-${folder.id}`;
-              function keepFolder() {
-                setConfirmId('');
-                document.getElementById(removeId)?.focus();
-              }
-              return (
-                <li
-                  key={folder.id}
-                  data-folder-grant={folder.id}
-                  data-folder-state={folder.state}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Escape' && confirmId === folder.id) keepFolder();
-                  }}
-                >
-                  <div>
-                    <strong>{folder.label}</strong>
-                    {reselect ? (
-                      <p id={errorId} className="folder-reason">
-                        {folder.error ||
-                          "Ragtime can't confirm that this is the same folder. Select it again to keep using its index."}
-                      </p>
-                    ) : (
-                      <>
-                        <p>
-                          {folder.state} · {folder.processed}
-                          {folder.total != null && ` of ${folder.total}`} processed ·{' '}
-                          {folder.skipped} skipped
-                        </p>
-                        {folder.error && <p role="alert">{folder.error}</p>}
-                        <FolderSearchOptions
-                          folder={folder}
-                          disabled={busy || scanning}
-                          options={
-                            edits[folder.id] ?? {
-                              search_mode: folder.search_mode ?? 'text',
-                              include_code: folder.include_code ?? false,
-                            }
-                          }
-                          onChange={(options) =>
-                            setEdits((current) => ({ ...current, [folder.id]: options }))
-                          }
-                        />
-                      </>
-                    )}
-                  </div>
-                  <div
-                    data-folder-actions={folder.id}
-                    style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-sm)' }}
-                  >
-                    {reselect ? (
-                      <button
-                        id={`desktop-folder-action-${folder.id}`}
-                        className="btn btn-sm"
-                        disabled={busy}
-                        aria-label={`Select again: ${folder.label}`}
-                        aria-describedby={errorId}
-                        onClick={() => void selectAgain(folder)}
-                      >
-                        Select again
-                      </button>
-                    ) : (
-                      <button
-                        id={`desktop-folder-action-${folder.id}`}
-                        className="btn btn-sm"
-                        disabled={busy}
-                        aria-label={`${scanning ? 'Cancel scan for' : 'Scan'} ${folder.label}`}
-                        onClick={() => changeFolder(folder, scanning ? 'cancel' : 'scan')}
-                      >
-                        {scanning ? 'Cancel scan' : 'Scan'}
-                      </button>
-                    )}
-                    <button
-                      id={removeId}
-                      className="btn btn-sm"
-                      disabled={busy}
-                      aria-label={`Remove ${folder.label}`}
-                      aria-expanded={confirmId === folder.id}
-                      onClick={() => {
-                        setActionError('');
-                        setActionStatus('');
-                        setConfirmId(confirmId === folder.id ? '' : folder.id);
-                      }}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                  {confirmId === folder.id && (
-                    <div
-                      data-folder-confirm={folder.id}
-                      role="group"
-                      aria-label={`Remove ${folder.label}?`}
-                      aria-describedby={`${removeId}-consequences`}
-                    >
-                      <p id={`${removeId}-consequences`}>
-                        Removing access clears the folder index, not your files. Past messages and
-                        backups may still contain file content.
-                      </p>
-                      <button className="btn btn-sm" disabled={busy} onClick={keepFolder}>
-                        Keep folder
-                      </button>
-                      <button
-                        className="btn btn-sm btn-danger"
-                        disabled={busy}
-                        onClick={() => changeFolder(folder, 'remove')}
-                      >
-                        Confirm removal
-                      </button>
-                    </div>
-                  )}
-                </li>
-              );
-            })}
+            {sources.map((source) => (
+              <DesktopSourceCard
+                key={`${source.source_kind}:${source.id}`}
+                source={source}
+                busy={busy}
+                onScanFolder={async (item, changes) => {
+                  await scanDesktopFolder(item.id, changes);
+                  reload();
+                }}
+                onRefreshGit={async (item, params) => {
+                  await refreshDesktopGitSource(item.id, params ?? {});
+                  reload();
+                }}
+                onCancelScan={async (item) =>
+                  action(
+                    () =>
+                      item.source_kind === 'folder'
+                        ? cancelDesktopFolder(item.id)
+                        : cancelDesktopGitSource(item.id),
+                    `Could not cancel the scan for ${item.label}. Try again.`,
+                  ).catch(() => {})
+                }
+                onSelectAgain={selectAgain}
+                onRemove={async (item) => {
+                  await action(async () => {
+                    if (item.source_kind === 'folder') await removeDesktopFolder(item.id);
+                    else {
+                      await removeDesktopGitSource(item.id);
+                      gitSourcesRef.current = gitSourcesRef.current.filter(
+                        (source) => source.id !== item.id,
+                      );
+                    }
+                    setSources((current) =>
+                      current?.filter(
+                        (source) =>
+                          source.id !== item.id || source.source_kind !== item.source_kind,
+                      ),
+                    );
+                    setSelectionRevision((value) => value + 1);
+                    window.dispatchEvent(new Event('ragtime-desktop-tools-changed'));
+                    focusMoved.current = false;
+                    setFocusId('add');
+                  }, `Could not remove ${item.label}. Try again.`).catch(() => {});
+                }}
+              />
+            ))}
           </ul>
         )}
       </section>
-      {!!folders?.length && (
-        <FolderSearch
-          resetKey={JSON.stringify([
-            selectionRevision,
-            folders.map((folder) => [folder.id, folder.state === 'reselect']).sort(),
-          ])}
-          folders={folders}
-        />
-      )}
-    </div>
+      <DesktopSourceSearch
+        sources={sources ?? []}
+        resetKey={JSON.stringify([
+          selectionRevision,
+          sources
+            ?.map((source) => [source.source_kind, source.id, source.state === 'reselect'])
+            .sort(),
+        ])}
+      />
+    </>
   );
 }

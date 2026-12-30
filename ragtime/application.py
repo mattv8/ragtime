@@ -27,9 +27,11 @@ from ragtime.desktop_connections import router as connections_router
 from ragtime.desktop_data import recover_openai_profile
 from ragtime.desktop_data import router as data_router
 from ragtime.desktop_db_types import AuthProvider, User, UserRole
+from ragtime.desktop_folder_drafts import draft_router
 from ragtime.desktop_folders import DesktopFolders
 from ragtime.desktop_folders import router as folder_router
 from ragtime.desktop_generations import saved_device
+from ragtime.desktop_git_sources import DesktopGitSources, git_draft_router, git_router
 from ragtime.desktop_tools import DesktopTools
 from ragtime.desktop_tools import router as tools_router
 from ragtime.desktop_transport import DesktopTransport
@@ -194,13 +196,22 @@ async def _desktop_lifespan(app: FastAPI) -> AsyncIterator[None]:
             saved_device=saved_device(app.state.original_root),
         )
         stack.push_async_callback(app.state.folders.close)
+        app.state.git_sources = DesktopGitSources(context.profile_root, app.state.folders)
+        app.state.folders.attach_git_sources(app.state.git_sources)
+        stack.push_async_callback(app.state.git_sources.close)
         storage = app.state.storage_session
         app.state.desktop_owner = await _initialize_owner(existing=storage is not None and storage.mode != "first")
         app.state.transfer_lock = asyncio.Lock()
         app.state.active_writers = 0
         app.state.restart_required = False
         app.state.connections = Connections(context.profile_root)
-        app.state.desktop_tools = DesktopTools(app.state.desktop_owner.id, app.state.folders, app.state.connections, context.profile_root)
+        app.state.desktop_tools = DesktopTools(
+            app.state.desktop_owner.id,
+            app.state.folders,
+            app.state.connections,
+            context.profile_root,
+            git_sources=app.state.git_sources,
+        )
         outbound = await stack.enter_async_context(httpx.AsyncClient(timeout=20, trust_env=False, follow_redirects=False))
         app.state.desktop_tools.company = CompanyConnection(outbound, context.profile_root)
         rag.desktop_tools = app.state.desktop_tools
@@ -400,6 +411,9 @@ def create_desktop_app(
     _attach_shared_chat(app)
     app.include_router(provider_router)
     app.include_router(folder_router)
+    app.include_router(draft_router)
+    app.include_router(git_router)
+    app.include_router(git_draft_router)
     app.include_router(connections_router)
     app.include_router(company_router)
     app.include_router(data_router)

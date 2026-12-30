@@ -473,7 +473,12 @@ function Workbench({
           </div>
           {active === 'indexer' && (
             <div id="workbench-indexer-route" data-workbench-route-root="indexer">
-              <DesktopFolders />
+              <DesktopFolders
+                onOpenTools={() => {
+                  setVisitedTools(true);
+                  setActive('tools');
+                }}
+              />
             </div>
           )}
           {visitedTools && (

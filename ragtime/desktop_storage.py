@@ -135,6 +135,8 @@ def ensure_folder_schema(db: psycopg.Connection) -> None:
             grant_id text PRIMARY KEY, fingerprint text NOT NULL
         )"""
     )
+    db.execute("ALTER TABLE desktop_folder_indexes ADD COLUMN IF NOT EXISTS last_indexed_at timestamptz")
+    db.execute("ALTER TABLE desktop_folder_indexes ADD COLUMN IF NOT EXISTS source_revision text")
 
 
 def _certificate(directory: Path) -> Path:
@@ -768,7 +770,7 @@ class _Cluster:
             db.execute("SELECT id FROM users LIMIT 1")
             db.execute("SELECT id FROM app_settings LIMIT 1")
             db.execute("SELECT metadata, embedding IS NULL FROM desktop_folder_chunks LIMIT 1")
-            db.execute("SELECT fingerprint FROM desktop_folder_indexes LIMIT 1")
+            db.execute("SELECT fingerprint, last_indexed_at, source_revision FROM desktop_folder_indexes LIMIT 1")
 
 
 @dataclass

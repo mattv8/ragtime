@@ -2,6 +2,7 @@ import os
 import secrets
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,6 +22,118 @@ def _delta(*rows: tuple[str, int, str, str, list[float]], removed: tuple[str, ..
 
 
 class FolderStoreInputTests(unittest.TestCase):
+    def test_before_commit_exceptions_reach_connection_context(self) -> None:
+        for method in ("publish", "touch_indexed"):
+            with self.subTest(method=method), patch("psycopg.connect") as connect:
+                connection = connect.return_value
+                db = connection.__enter__.return_value
+                error = RuntimeError("write failed")
+
+                def before_commit() -> None:
+                    connection.__exit__.assert_not_called()
+                    if method == "publish":
+                        db.cursor.return_value.__enter__.return_value.execute.assert_called()
+                    else:
+                        db.execute.assert_called()
+                    raise error
+
+                with self.assertRaisesRegex(RuntimeError, "write failed"):
+                    store = FolderStore("unused")
+                    if method == "publish":
+                        store.publish("a", FolderDelta("pack"), before_commit=before_commit)
+                    else:
+                        store.touch_indexed("a", "pack", before_commit=before_commit)
+                self.assertIs(connection.__exit__.call_args.args[1], error)
+
+    def test_prune_prefix_rejects_invalid_prefix_without_connecting(self) -> None:
+        with patch("psycopg.connect") as connect:
+            for prefix in ("", "git:%", "git:_"):
+                with self.subTest(prefix=prefix), self.assertRaisesRegex(ValueError, "Invalid prefix"):
+                    FolderStore("unused").prune_prefix(prefix, [])
+            connect.assert_not_called()
+
+    def test_prune_prefix_deletes_both_tables_with_parameters(self) -> None:
+        with patch("psycopg.connect") as connect:
+            db = connect.return_value.__enter__.return_value
+            FolderStore("unused").prune_prefix("git:", ("git:keep",))
+        self.assertEqual(db.execute.call_count, 2)
+        for call, table in zip(db.execute.call_args_list, ("desktop_folder_chunks", "desktop_folder_indexes"), strict=True):
+            sql, params = call.args
+            self.assertEqual(sql, f"DELETE FROM {table} WHERE starts_with(grant_id, %s) AND NOT (grant_id = ANY(%s))")
+            self.assertEqual(params, ("git:", ["git:keep"]))
+
+    def test_publish_refreshes_index_timestamp_unconditionally(self) -> None:
+        with patch("psycopg.connect") as connect:
+            cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            FolderStore("unused").publish("a", FolderDelta("pack"))
+        sql, params = cursor.execute.call_args_list[0].args
+        self.assertIn("now(), %s)", sql)
+        self.assertIn("last_indexed_at = excluded.last_indexed_at", sql)
+        self.assertNotIn("WHERE", sql.upper())
+        self.assertEqual(params, ("a", "pack", None))
+
+    def test_publish_records_source_revision_in_index_upsert(self) -> None:
+        with patch("psycopg.connect") as connect:
+            cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            FolderStore("unused").publish("git:a", FolderDelta("pack"), source_revision="rev1")
+        sql, params = cursor.execute.call_args_list[0].args
+        self.assertIn("source_revision", sql)
+        self.assertEqual(params, ("git:a", "pack", "rev1"))
+
+    def test_touch_indexed_upserts_timestamp(self) -> None:
+        with patch("psycopg.connect") as connect:
+            db = connect.return_value.__enter__.return_value
+            FolderStore("unused").touch_indexed("a", "pack")
+        sql, params = db.execute.call_args.args
+        self.assertIn("ON CONFLICT", sql)
+        self.assertIn("last_indexed_at = excluded.last_indexed_at", sql)
+        self.assertEqual(params, ("a", "pack", None))
+
+    def test_touch_indexed_records_source_revision(self) -> None:
+        with patch("psycopg.connect") as connect:
+            db = connect.return_value.__enter__.return_value
+            FolderStore("unused").touch_indexed("git:a", "pack", source_revision="rev1")
+        sql, params = db.execute.call_args.args
+        self.assertIn("source_revision = COALESCE(excluded.source_revision", sql)
+        self.assertEqual(params, ("git:a", "pack", "rev1"))
+
+    def test_empty_source_revisions_needs_no_connection(self) -> None:
+        with patch("psycopg.connect") as connect:
+            self.assertEqual(FolderStore("unused").source_revisions([]), {})
+            connect.assert_not_called()
+
+    def test_source_revisions_maps_rows_by_grant(self) -> None:
+        with patch("psycopg.connect") as connect:
+            db = connect.return_value.__enter__.return_value
+            db.execute.return_value.fetchall.return_value = [("git:a", "rev1"), ("git:b", None)]
+            result = FolderStore("unused").source_revisions(["git:a", "git:b"])
+        self.assertEqual(result, {"git:a": "rev1", "git:b": None})
+        sql, params = db.execute.call_args.args
+        self.assertIn("source_revision FROM desktop_folder_indexes WHERE grant_id = ANY(%s)", sql)
+        self.assertEqual(params, (["git:a", "git:b"],))
+
+    def test_empty_stats_needs_no_connection(self) -> None:
+        with patch("psycopg.connect") as connect:
+            self.assertEqual(FolderStore("unused").stats([]), {})
+            connect.assert_not_called()
+
+    def test_stats_returns_typed_values_and_omits_missing_grants(self) -> None:
+        timestamp = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        with patch("psycopg.connect") as connect:
+            db = connect.return_value.__enter__.return_value
+            db.execute.return_value = [
+                ("a", 2, 3, 2000, timestamp, 2, "pack"),
+                ("b", 1, 1, 42, None, 0, "legacy"),
+                ("missing", 0, 0, 0, None, 0, ""),
+            ]
+            result = FolderStore("unused").stats(["a", "b", "missing"])
+        self.assertEqual(result, {
+            "a": {"file_count": 2, "chunk_count": 3, "size_bytes": 2000, "last_indexed_at": "2026-01-02T00:00:00+00:00", "embedded_count": 2, "fingerprint": "pack"},
+            "b": {"file_count": 1, "chunk_count": 1, "size_bytes": 42, "last_indexed_at": None, "embedded_count": 0, "fingerprint": "legacy"},
+        })
+        self.assertEqual(db.execute.call_count, 1)
+        self.assertEqual(db.execute.call_args.args[1], (["a", "b", "missing"],))
+
     def test_fusion_keeps_exact_priority_scope_citations_and_lexical_fallback(self) -> None:
         base = {
             "grant_id": "a",

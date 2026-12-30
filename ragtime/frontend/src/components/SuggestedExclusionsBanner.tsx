@@ -22,15 +22,16 @@ export function SuggestedExclusionsBanner({
   if (applied) {
     return (
       <div
+        data-suggested-exclusions
         style={{
           background: 'var(--color-success-light)',
           border: '1px solid var(--color-success-border)',
-          borderRadius: '8px',
+          borderRadius: 'var(--radius-sm)',
           padding: '12px',
           marginBottom: '16px',
         }}
       >
-        <strong style={{ color: 'var(--color-success)' }}>Exclusions applied!</strong>
+        <strong style={{ color: 'var(--color-success)' }}>Exclusions applied.</strong>
         <span
           style={{ marginLeft: '8px', color: 'var(--color-text-secondary)', fontSize: '0.9rem' }}
         >
@@ -42,22 +43,18 @@ export function SuggestedExclusionsBanner({
 
   return (
     <div
+      data-suggested-exclusions
       style={{
         background: 'var(--color-info-light)',
         border: '1px solid var(--color-info-border)',
-        borderRadius: '8px',
+        borderRadius: 'var(--radius-sm)',
         padding: '12px',
         marginBottom: '16px',
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '8px' }}>
         <strong style={{ color: 'var(--color-accent)' }}>Suggested Exclusions:</strong>
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={onApply}
-          style={{ fontSize: '0.8rem', padding: '4px 12px' }}
-        >
+        <button type="button" className="btn btn-sm" onClick={onApply}>
           Apply All
         </button>
       </div>
