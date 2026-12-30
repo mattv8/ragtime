@@ -13,7 +13,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from langchain_core.tools import StructuredTool
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from ragtime.desktop_connections import Connections
 from ragtime.desktop_folder_grants import GrantIdentityError
@@ -51,6 +51,11 @@ class EngineeringRead(ReadArguments):
 
 class ToolChoice(_Closed):
     ids: list[str] = Field(max_length=20)
+    mcp_revision: StrictInt | None = None
+
+
+class McpRevisionChanged(ValueError):
+    pass
 
 
 def _git_label(row: dict[str, Any]) -> str:
@@ -65,6 +70,8 @@ class DesktopTools:
         self.connections = connections
         self.engineering: Any = None
         self.company: Any = None
+        self.mcp: Any = None
+        self._mcp_snapshot: tuple[int, int] | None = None
         self.document: str | None = None
         self.vault: tuple[str, str] | None = None
         self.vault_user: str | None = None
@@ -119,6 +126,7 @@ class DesktopTools:
         self._scopes = updated
 
     def queue_stamp(self, conversation_id: str) -> str:
+        self._sync_mcp_grants()
         snapshot = [
             self._session,
             self._revision,
@@ -131,6 +139,16 @@ class DesktopTools:
         ]
         return hashlib.sha256(json.dumps(snapshot).encode()).hexdigest()
 
+    def _sync_mcp_grants(self) -> None:
+        snapshot = (id(self.mcp), self.mcp.revision) if self.mcp is not None else None
+        if snapshot != self._mcp_snapshot:
+            for chat, selected in self._selected.items():
+                retained = frozenset(item for item in selected if not item.startswith("mcp:"))
+                if retained != selected:
+                    self._selected[chat] = retained
+                    self._chat_revisions[chat] = self._chat_revisions.get(chat, 0) + 1
+            self._mcp_snapshot = snapshot
+
     def can_dispatch(self, conversation_id: str, stamp: object) -> bool:
         return self.can_open(conversation_id) and isinstance(stamp, str) and secrets.compare_digest(stamp, self.queue_stamp(conversation_id))
 
@@ -140,6 +158,7 @@ class DesktopTools:
         self._selected.clear()
 
     async def choices(self) -> dict[str, str]:
+        self._sync_mcp_grants()
         options = {f"folder:{folder['id']}": f"Folder: {folder['label']}" for folder in await self.folders.list_folders()}
         options.update({f"connection:{row['id']}": row["name"] for row in self.connections.list()})
         if self.git_sources is not None:
@@ -150,11 +169,30 @@ class DesktopTools:
             options["pdm:vault"] = f"PDM: {self.vault[0]}"
         if self.company:
             options.update(self.company.choices())
+        if self.mcp:
+            options.update(self.mcp.choices())
         return options
 
-    async def select(self, conversation_id: str, ids: list[str]) -> None:
+    def sources(self) -> dict[str, str]:
+        if not self.mcp:
+            return {}
+        return {
+            f"mcp:{server.id}:{tool.name}": server.name
+            for server in self.mcp.list()
+            for tool in server.tools
+        }
+
+    async def select(self, conversation_id: str, ids: list[str], *, mcp_revision: int | None = None) -> None:
         stamp = self.queue_stamp(conversation_id)
-        if not conversation_id or not set(ids).issubset(await self.choices()) or not self.can_dispatch(conversation_id, stamp):
+        includes_mcp = any(item.startswith("mcp:") for item in ids)
+        snapshot = self._mcp_snapshot
+        if includes_mcp and (snapshot is None or mcp_revision != snapshot[1]):
+            raise McpRevisionChanged("MCP connections changed")
+        options = await self.choices()
+        self._sync_mcp_grants()
+        if includes_mcp and (snapshot != self._mcp_snapshot or self._mcp_snapshot is None or mcp_revision != self._mcp_snapshot[1]):
+            raise McpRevisionChanged("MCP connections changed")
+        if not conversation_id or not set(ids).issubset(options) or not self.can_dispatch(conversation_id, stamp):
             raise ValueError("Unavailable desktop tool")
         if any(item.startswith("company:") for item in ids) and any(not item.startswith("company:") for item in ids):
             raise ValueError("Use company and local tools separately")
@@ -237,6 +275,8 @@ class DesktopTools:
             )
         elif family == "company":
             description += ". " + self.company.description(identifier)
+        elif family == "mcp":
+            description += ". " + self.mcp.description(item)
 
         async def read(**kwargs: Any) -> str:
             try:
@@ -262,6 +302,12 @@ class DesktopTools:
                     result = await self.connections.read(identifier, arguments)
                 elif family == "company":
                     result = await self.company.read(identifier, arguments)
+                elif family == "mcp":
+                    result = await self.mcp.call(
+                        item, arguments,
+                        admitted=lambda: self.can_dispatch(conversation_id, grant)
+                        and item in self._selected.get(conversation_id, ()),
+                    )
                 elif family in {"cad", "pdm"}:
                     operation = kwargs.get("operation", "")
                     allowed = (
@@ -306,15 +352,27 @@ async def _session(request: Request, conversation_id: str) -> DesktopTools:
 @router.get("/{conversation_id}")
 async def chat_tools(request: Request, conversation_id: str) -> dict:
     tools = await _session(request, conversation_id)
-    options = await tools.choices()
-    return {"options": options, "selected": sorted(tools._selected.get(conversation_id, frozenset()).intersection(options))}
+    while True:
+        tools._sync_mcp_grants()
+        snapshot = tools._mcp_snapshot
+        options = await tools.choices()
+        tools._sync_mcp_grants()
+        if snapshot != tools._mcp_snapshot:
+            continue
+        sources = tools.sources()
+        tools._sync_mcp_grants()
+        if snapshot == tools._mcp_snapshot:
+            return {"options": options, "selected": sorted(tools._selected.get(conversation_id, frozenset()).intersection(options)),
+                    "sources": sources, "mcp_revision": snapshot[1] if snapshot else None}
 
 
 @router.put("/{conversation_id}")
 async def select_chat_tools(request: Request, conversation_id: str, choice: ToolChoice) -> dict:
     tools = await _session(request, conversation_id)
     try:
-        await tools.select(conversation_id, choice.ids)
+        await tools.select(conversation_id, choice.ids, mcp_revision=choice.mcp_revision)
+    except McpRevisionChanged as exc:
+        raise HTTPException(409, await chat_tools(request, conversation_id)) from exc
     except ValueError as exc:
         raise HTTPException(422, "Choose active local or company tools, separately.") from exc
     return await chat_tools(request, conversation_id)

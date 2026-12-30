@@ -21,6 +21,153 @@ export interface AgentBehaviorSettingsSectionProps {
   userspaceExecTimeoutError: string | null;
 }
 
+export function AgentBehaviorFields({
+  formData,
+  setFormData,
+  desktop = false,
+}: {
+  formData: UpdateSettingsRequest;
+  setFormData: Dispatch<SetStateAction<UpdateSettingsRequest>>;
+  desktop?: boolean;
+}): JSX.Element {
+  const toolSkillsEnabled = formData.tool_skills_enabled === true;
+  const maxIterations = formData.max_iterations ?? 30;
+  const maxToolOutputChars = formData.max_tool_output_chars ?? 5000;
+  const scratchpadWindowSize = formData.scratchpad_window_size ?? 6;
+
+  return (
+    <>
+      {!desktop ? (
+        <MasterToggle
+          settingId="setting-tool_skills_enabled"
+          inputId="agent-behavior-tool-skills-enabled"
+          label="Load tools on demand"
+          checked={toolSkillsEnabled}
+          onChange={(checked) => setFormData({ ...formData, tool_skills_enabled: checked })}
+          help={
+            toolSkillsEnabled
+              ? 'Only essential tools and the tool-skill controls are sent initially. The agent can load other tools during the same request. Loaded tools remain available for the conversation while current access and health checks continue to apply.'
+              : 'All eligible tools and schemas are sent with every request, matching legacy behavior.'
+          }
+        />
+      ) : (
+        <p className="field-help">
+          On-demand tool loading is unavailable in Desktop settings. Tools remain restricted to the
+          grants selected for each chat.
+        </p>
+      )}
+
+      <div className="agent-behavior-settings-grid">
+        <div className="form-group">
+          <label htmlFor="agent-behavior-max-iterations">Max Tool Iterations</label>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <input
+              id="agent-behavior-max-iterations"
+              type="range"
+              min="1"
+              max="100"
+              step="1"
+              style={{ flex: 1 }}
+              value={maxIterations}
+              onChange={(e) =>
+                setFormData({
+                  ...formData,
+                  max_iterations: parseInt(e.target.value, 10),
+                })
+              }
+            />
+            <span
+              style={{
+                minWidth: '30px',
+                textAlign: 'right',
+                fontFamily: 'var(--font-mono)',
+              }}
+            >
+              {maxIterations}
+            </span>
+          </div>
+          <p className="field-help">Maximum number of agent tool-calling steps.</p>
+        </div>
+
+        <div className="form-group">
+          <label htmlFor="agent-behavior-max-tool-output">Max Tool Output (chars)</label>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <input
+              id="agent-behavior-max-tool-output"
+              type="range"
+              min="0"
+              max="50000"
+              step="1000"
+              style={{ flex: 1 }}
+              value={maxToolOutputChars}
+              onChange={(e) =>
+                setFormData({
+                  ...formData,
+                  max_tool_output_chars: parseInt(e.target.value, 10),
+                })
+              }
+            />
+            <span
+              style={{
+                minWidth: '60px',
+                textAlign: 'right',
+                fontFamily: 'var(--font-mono)',
+              }}
+            >
+              {maxToolOutputChars === 0 ? 'Off' : `${(maxToolOutputChars / 1000).toFixed(0)}K`}
+            </span>
+          </div>
+          <p className="field-help">
+            Cap on each tool response before truncation (0 = no limit). Lower values curb token
+            growth during multi-step tool loops.
+          </p>
+        </div>
+
+        <div className="form-group">
+          <label htmlFor="agent-behavior-context-window">Context Window (steps)</label>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <input
+              id="agent-behavior-context-window"
+              type="range"
+              min="0"
+              max="30"
+              step="1"
+              style={{ flex: 1 }}
+              value={scratchpadWindowSize}
+              disabled={desktop}
+              onChange={(e) =>
+                setFormData({
+                  ...formData,
+                  scratchpad_window_size: parseInt(e.target.value, 10),
+                })
+              }
+            />
+            <span
+              style={{
+                minWidth: '40px',
+                textAlign: 'right',
+                fontFamily: 'var(--font-mono)',
+              }}
+            >
+              {scratchpadWindowSize === 0 ? 'All' : scratchpadWindowSize}
+            </span>
+          </div>
+          <p className="field-help">
+            {desktop ? (
+              'This preference is not currently applied to Desktop chat.'
+            ) : (
+              <>
+                Number of recent tool steps kept in full detail; older steps are compressed (0 =
+                keep all). Smaller windows reduce input tokens in long conversations.
+              </>
+            )}
+          </p>
+        </div>
+      </div>
+    </>
+  );
+}
+
 export function AgentBehaviorSettingsSection(
   props: AgentBehaviorSettingsSectionProps,
 ): JSX.Element {
@@ -39,11 +186,6 @@ export function AgentBehaviorSettingsSection(
     userspaceExecTimeoutError,
   } = props;
 
-  const toolSkillsEnabled = formData.tool_skills_enabled === true;
-  const maxIterations = formData.max_iterations ?? 30;
-  const maxToolOutputChars = formData.max_tool_output_chars ?? 5000;
-  const scratchpadWindowSize = formData.scratchpad_window_size ?? 6;
-
   return (
     <SettingsAccordionSection
       id="agent-behavior"
@@ -54,120 +196,7 @@ export function AgentBehaviorSettingsSection(
       <fieldset id="setting-agent_behavior">
         <legend>Agent Behavior</legend>
         <p className="fieldset-help">Configure global agent execution and tool behavior.</p>
-
-        <MasterToggle
-          settingId="setting-tool_skills_enabled"
-          inputId="agent-behavior-tool-skills-enabled"
-          label="Load tools on demand"
-          checked={toolSkillsEnabled}
-          onChange={(checked) => setFormData({ ...formData, tool_skills_enabled: checked })}
-          help={
-            toolSkillsEnabled
-              ? 'Only essential tools and the tool-skill controls are sent initially. The agent can load other tools during the same request. Loaded tools remain available for the conversation while current access and health checks continue to apply.'
-              : 'All eligible tools and schemas are sent with every request, matching legacy behavior.'
-          }
-        />
-
-        <div className="agent-behavior-settings-grid">
-          <div className="form-group">
-            <label htmlFor="agent-behavior-max-iterations">Max Tool Iterations</label>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <input
-                id="agent-behavior-max-iterations"
-                type="range"
-                min="1"
-                max="100"
-                step="1"
-                style={{ flex: 1 }}
-                value={maxIterations}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    max_iterations: parseInt(e.target.value, 10),
-                  })
-                }
-              />
-              <span
-                style={{
-                  minWidth: '30px',
-                  textAlign: 'right',
-                  fontFamily: 'var(--font-mono)',
-                }}
-              >
-                {maxIterations}
-              </span>
-            </div>
-            <p className="field-help">Maximum number of agent tool-calling steps.</p>
-          </div>
-
-          <div className="form-group">
-            <label htmlFor="agent-behavior-max-tool-output">Max Tool Output (chars)</label>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <input
-                id="agent-behavior-max-tool-output"
-                type="range"
-                min="0"
-                max="50000"
-                step="1000"
-                style={{ flex: 1 }}
-                value={maxToolOutputChars}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    max_tool_output_chars: parseInt(e.target.value, 10),
-                  })
-                }
-              />
-              <span
-                style={{
-                  minWidth: '60px',
-                  textAlign: 'right',
-                  fontFamily: 'var(--font-mono)',
-                }}
-              >
-                {maxToolOutputChars === 0 ? 'Off' : `${(maxToolOutputChars / 1000).toFixed(0)}K`}
-              </span>
-            </div>
-            <p className="field-help">
-              Cap on each tool response before truncation (0 = no limit). Lower values curb token
-              growth during multi-step tool loops.
-            </p>
-          </div>
-
-          <div className="form-group">
-            <label htmlFor="agent-behavior-context-window">Context Window (steps)</label>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <input
-                id="agent-behavior-context-window"
-                type="range"
-                min="0"
-                max="30"
-                step="1"
-                style={{ flex: 1 }}
-                value={scratchpadWindowSize}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    scratchpad_window_size: parseInt(e.target.value, 10),
-                  })
-                }
-              />
-              <span
-                style={{
-                  minWidth: '40px',
-                  textAlign: 'right',
-                  fontFamily: 'var(--font-mono)',
-                }}
-              >
-                {scratchpadWindowSize === 0 ? 'All' : scratchpadWindowSize}
-              </span>
-            </div>
-            <p className="field-help">
-              Number of recent tool steps kept in full detail; older steps are compressed (0 = keep
-              all). Smaller windows reduce input tokens in long conversations.
-            </p>
-          </div>
-        </div>
+        <AgentBehaviorFields formData={formData} setFormData={setFormData} />
 
         {isAdmin && (
           <div

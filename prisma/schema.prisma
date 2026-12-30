@@ -14,6 +14,13 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+model DesktopVerifiedModels {
+  id      Int  @id
+  catalog Json
+
+  @@map("desktop_verified_models")
+}
+
 // -----------------------------------------------------------------------------
 // Indexer Job Models
 // -----------------------------------------------------------------------------

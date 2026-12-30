@@ -38,9 +38,16 @@ _LEGACY_SETTINGS = (
     "default_theme_pack",
 )
 _SETTINGS = (*_LEGACY_SETTINGS, "openai_api_key", "anthropic_api_key", "openai_compatible_model_limits")
+_LOCAL_DEFAULTS = {"llama_cpp": 8080, "lmstudio": 1234, "omlx": 8000}
+_PORTABLE_SETTINGS = (
+    *_SETTINGS,
+    *(f"llm_{name}_{part}" for name in _LOCAL_DEFAULTS for part in ("protocol", "host", "port", "base_url")),
+)
+_OLD_PROVIDERS = frozenset(("openai", "anthropic", "ollama", "openai_compatible"))
 
 
-def _validate_provider(provider: dict[str, Any]) -> None:
+def _validate_provider(provider: dict[str, Any], *, extended: bool = False) -> None:
+    from ragtime.core.model_providers import LLM_PROVIDER_NAMES  # inline-import: keep
     from ragtime.desktop_models import canonical_openai_root  # inline-import: keep
     from ragtime.desktop_providers import ProviderRequest  # inline-import: keep
     from ragtime.indexer.models import AppSettings  # inline-import: keep
@@ -52,7 +59,19 @@ def _validate_provider(provider: dict[str, Any]) -> None:
     if settings.default_theme_pack not in ("default", "modern", "serif", "vscode"):
         raise ValueError("Invalid desktop theme")
     scoped = f"{settings.llm_provider}::{model}"
-    if (settings.default_chat_model, settings.allowed_chat_models) not in ((None, []), (scoped, [scoped])):
+    if extended:
+        allowed = settings.allowed_chat_models
+        if len(allowed) != len(set(allowed)):
+            raise ValueError("Invalid saved selection")
+        for identifier in allowed:
+            name, separator, model_id = identifier.partition("::")
+            if not separator or name not in LLM_PROVIDER_NAMES or not model_id or model_id != model_id.strip() or not model_id.isprintable():
+                raise ValueError("Invalid saved selection")
+        if (settings.default_chat_model, allowed) != (None, []) and (
+            settings.default_chat_model != scoped or scoped not in allowed
+        ):
+            raise ValueError("Invalid saved selection")
+    elif (settings.default_chat_model, settings.allowed_chat_models) not in ((None, []), (scoped, [scoped])):
         raise ValueError("Invalid saved selection")
 
     local = ProviderRequest(provider="ollama", base_url=settings.llm_ollama_base_url)
@@ -60,13 +79,27 @@ def _validate_provider(provider: dict[str, Any]) -> None:
     if (url.scheme, url.hostname, url.port or 80) != (settings.llm_ollama_protocol, settings.llm_ollama_host, settings.llm_ollama_port):
         raise ValueError("Inconsistent local endpoint")
     compatible = provider["openai_compatible_base_url"]
-    if settings.llm_provider not in ("openai", "anthropic", "ollama", "openai_compatible"):
+    if settings.llm_provider not in (LLM_PROVIDER_NAMES if extended else _OLD_PROVIDERS):
         raise ValueError("Unsupported desktop provider")
+    if extended and settings.llm_provider == "openai_compatible" and len(settings.allowed_chat_models) > 1 and canonical_openai_root(compatible):
+        raise ValueError("Invalid saved selection")
     if (compatible or settings.llm_provider == "openai_compatible") and not canonical_openai_root(compatible):
         try:
             ProviderRequest(provider="openai_compatible", base_url=compatible)
         except HTTPException:
             raise ValueError("Invalid compatible endpoint") from None
+    if extended:
+        for name, default_port in _LOCAL_DEFAULTS.items():
+            prefix = f"llm_{name}_"
+            values = tuple(provider[prefix + part] for part in ("protocol", "host", "port", "base_url"))
+            placeholder = ("http", "host.docker.internal", default_port, f"http://host.docker.internal:{default_port}")
+            if settings.llm_provider != name and values == placeholder:
+                continue
+            endpoint = ProviderRequest(provider=name, base_url=values[3])
+            parsed = urlsplit(endpoint.base_url)
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            if (parsed.scheme, parsed.hostname, port) != values[:3]:
+                raise ValueError("Inconsistent local endpoint")
     for identifier, limit in settings.openai_compatible_model_limits.items():
         if (
             not identifier.strip()
@@ -154,6 +187,7 @@ class BackupService:
             "--no-privileges",
             "--no-password",
             "--table=public.app_settings",
+            "--exclude-table-data=public.app_settings",
             "--table=public.users",
             "--file",
             str(destination),
@@ -173,7 +207,7 @@ class BackupService:
     def _write_portable_data(self, url: str, data: Path) -> None:
         export_history(url, self.profile, data / "history.json")
         with psycopg.Connection[DictRow].connect(url, row_factory=dict_row) as db:
-            settings = db.execute(f"SELECT {', '.join(_SETTINGS)} FROM app_settings WHERE id='default'").fetchone()
+            settings = db.execute(f"SELECT {', '.join(_PORTABLE_SETTINGS)} FROM app_settings WHERE id='default'").fetchone()
             if not settings:
                 raise ValueError("No local provider settings")
             (data / "provider.json").write_text(json.dumps(settings), encoding="utf-8")
@@ -196,11 +230,19 @@ class BackupService:
         provider = json.loads((data / "provider.json").read_bytes())
         if not isinstance(provider, dict):
             raise ValueError("Invalid provider settings")
+        extended = set(provider) == set(_PORTABLE_SETTINGS)
         if set(provider) == set(_LEGACY_SETTINGS):
             provider.update(openai_api_key="", anthropic_api_key="", openai_compatible_model_limits={})
-        elif set(provider) != set(_SETTINGS):
+        elif not extended and set(provider) != set(_SETTINGS):
             raise ValueError("Unsupported settings version")
-        _validate_provider(provider)
+        _validate_provider(provider, extended=extended)
+        from ragtime.desktop_models import canonical_openai_root  # inline-import: keep
+
+        legacy_alias = provider["llm_provider"] == "openai_compatible" and canonical_openai_root(provider["openai_compatible_base_url"])
+        requires_reverification = extended and not legacy_alias
+        if requires_reverification:
+            provider["default_chat_model"] = None
+            provider["allowed_chat_models"] = []
         for field in ("openai_compatible_api_key", "openai_api_key", "anthropic_api_key"):
             provider[field] = wrap(self.key, unwrap(key, provider[field]))
         provider["openai_compatible_model_limits"] = Jsonb(provider["openai_compatible_model_limits"])
@@ -224,11 +266,13 @@ class BackupService:
                 stream.flush()
                 os.fsync(stream.fileno())
         with history_import(url, batch, data / "history.json", require_empty=True) as (db, count):
-            assignments = sql.SQL(", ").join(sql.SQL("{}=%s").format(sql.Identifier(field)) for field in _SETTINGS)
-            result = db.execute(sql.SQL("UPDATE app_settings SET {} WHERE id='default'").format(assignments), [provider[field] for field in _SETTINGS])
+            fields = _PORTABLE_SETTINGS if extended else _SETTINGS
+            assignments = sql.SQL(", ").join(sql.SQL("{}=%s").format(sql.Identifier(field)) for field in fields)
+            result = db.execute(sql.SQL("UPDATE app_settings SET {} WHERE id='default'").format(assignments), [provider[field] for field in fields])
             if result.rowcount != 1:
                 raise ValueError("No local provider settings")
-            _recover_openai(db)
+            if not requires_reverification:
+                _recover_openai(db)
             if records:
                 batch.add(staged, "connections.json", _publish_connections)
         return count

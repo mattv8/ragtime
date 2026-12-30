@@ -176,13 +176,10 @@ from ragtime.core.ollama import (
 )
 from ragtime.core.ollama import list_models as ollama_list_models
 from ragtime.core.openai_codex_auth import (
-    OPENAI_CODEX_CLIENT_ID,
     OPENAI_CODEX_DEFAULT_BASE_URL,
-    OPENAI_CODEX_ISSUER,
     OPENAI_CODEX_MODELS_CLIENT_VERSION,
     OPENAI_CODEX_MODELS_ENDPOINT,
     ensure_openai_codex_token_fresh,
-    extract_openai_codex_account_id,
 )
 from ragtime.core.openai_compatible import (
     CompatibleProviderError,
@@ -199,6 +196,11 @@ from ragtime.core.openai_compatible import (
 from ragtime.core.openrouter_credits import get_openrouter_credit_status
 from ragtime.core.performance import timed_operation, track_operation
 from ragtime.core.profiles import desktop_launch
+from ragtime.core.provider_device_flow import (
+    DeviceFlowError,
+    GithubCopilotDeviceFlow,
+    OpenAICodexDeviceFlow,
+)
 from ragtime.core.scheduling import normalize_timezone_name
 from ragtime.core.security import (
     get_current_user,
@@ -662,11 +664,11 @@ def _sanitize_http_api_error_message(exc: Exception, *, fallback: str) -> str:
 GITHUB_COPILOT_CLIENT_ID = os.getenv("GITHUB_COPILOT_CLIENT_ID", "Iv1.b507a08c87ecfe98")
 GITHUB_MODELS_CATALOG_URL = "https://models.github.ai/catalog/models"
 MODELS_DEV_API_URL = "https://models.dev/api.json"
-OAUTH_POLLING_SAFETY_MARGIN_SECONDS = 3
-
 # In-memory pending OAuth device requests (request_id -> request state)
 _copilot_device_requests: dict[str, dict[str, Any]] = {}
 _openai_codex_device_requests: dict[str, dict[str, Any]] = {}
+_copilot_device_flow = GithubCopilotDeviceFlow(client_id=GITHUB_COPILOT_CLIENT_ID, pending=_copilot_device_requests)
+_openai_codex_device_flow = OpenAICodexDeviceFlow(pending=_openai_codex_device_requests)
 _claude_code_login_sessions: dict[str, ClaudeCodeLoginSession] = {}
 
 router = APIRouter(prefix="/indexes", tags=["Indexer"])
@@ -10054,12 +10056,16 @@ async def _validate_conversation_model_selection(
     normalized_provider = normalize_provider_name(provider)
     normalized_model = model_id.strip().lstrip("/")
     if desktop_launch() is not None:
-        # Desktop setup verified this model; the chat request reports key, quota and connection failures.
-        if (
-            normalized_provider not in ("openai", "anthropic", "ollama", "openai_compatible")
-            or settings.default_chat_model != f"{normalized_provider}::{normalized_model}"
-        ):
-            raise HTTPException(status_code=400, detail={"code": "model_unavailable", "message": "Choose this model in Settings > AI provider first."})
+        from ragtime import desktop_models
+
+        snapshot = await desktop_models.snapshot(rag)
+        runtime_settings = snapshot._app_settings or {}
+        legacy_mismatch = "_desktop_verified_models" not in runtime_settings and (
+            normalized_provider != normalize_provider_name(runtime_settings.get("llm_provider", "openai"))
+            or normalized_model != runtime_settings.get("llm_model")
+        )
+        if legacy_mismatch or not snapshot._desktop_model_admitted(normalized_provider, normalized_model):
+            raise HTTPException(status_code=400, detail={"code": "model_unavailable", "message": "Reconnect the provider or choose a verified model in Settings > AI Models."})
         return
     result = await _fetch_llm_models_for_provider(
         normalized_provider,
@@ -10110,10 +10116,10 @@ async def _validate_conversation_model_before_send(
 
     normalized_provider = normalize_provider_name(provider)
     if desktop_launch() is not None:
-        # An older chat continues with the saved model, never the provider it started with.
-        if not settings.default_chat_model:
-            raise HTTPException(status_code=400, detail={"code": "model_unavailable", "message": "Choose this model in Settings > AI provider first."})
-        return settings.default_chat_model
+        await _validate_conversation_model_selection(provider=normalized_provider, model_id=model_id, settings=settings)
+        if "::" not in stored_model and model_id != str(getattr(settings, "llm_model", "") or "").strip():
+            raise HTTPException(status_code=400, detail={"code": "model_unavailable", "message": "Reconnect the provider or choose a verified model in Settings > AI Models."})
+        return stored_model
     allowed_models = [str(value).strip() for value in (getattr(settings, "allowed_chat_models", None) or []) if str(value).strip()]
     if allowed_models and not _identifier_in_allowed_models(f"{normalized_provider}::{model_id}", allowed_models):
         fallback_model = await _resolve_owner_fallback_model(
@@ -10176,7 +10182,7 @@ def _generation_failure_message(error: Exception) -> str:
     detail = getattr(error, "detail", None)
     if desktop_launch() is not None:
         if isinstance(error, HTTPException) and isinstance(detail, dict) and detail.get("code") == "model_unavailable":
-            return "Choose this model in Settings > AI provider first."
+            return str(detail.get("message") or "Reconnect the provider or choose a verified model in Settings > AI Models.")
         return "The request could not be completed. Please try again."
     if detail:
         return str(detail)
@@ -10343,23 +10349,6 @@ def _identifier_in_allowed_models(identifier: str, allowed_models: List[str]) ->
     return False
 
 
-def _normalize_github_domain(url_or_domain: str) -> str:
-    """Normalize enterprise URL/domain to plain host."""
-    value = (url_or_domain or "").strip()
-    if not value:
-        return ""
-    value = re.sub(r"^https?://", "", value, flags=re.IGNORECASE)
-    return value.rstrip("/")
-
-
-def _copilot_base_url_for_domain(domain: str) -> str:
-    """Resolve Copilot API base URL for github.com vs enterprise domains."""
-    normalized = _normalize_github_domain(domain)
-    if not normalized or normalized == "github.com":
-        return COPILOT_DEFAULT_BASE_URL
-    return f"https://copilot-api.{normalized}"
-
-
 # Re-export for backward compatibility within this module.
 _exchange_github_token_for_copilot_token = exchange_github_token_for_copilot_token
 
@@ -10518,90 +10507,14 @@ async def start_copilot_device_flow(
     _user: User = Depends(require_admin),
 ):
     """Start GitHub Copilot OAuth device flow and return verification code."""
-    deployment_type = (request.deployment_type or "github.com").strip().lower()
-    if deployment_type not in {"github.com", "enterprise"}:
-        raise HTTPException(
-            status_code=400,
-            detail="deployment_type must be 'github.com' or 'enterprise'",
-        )
-
-    domain = "github.com"
-    enterprise_url = None
-    if deployment_type == "enterprise":
-        domain = _normalize_github_domain(request.enterprise_url or "")
-        if not domain:
-            raise HTTPException(
-                status_code=400,
-                detail="enterprise_url is required for enterprise deployment",
-            )
-        enterprise_url = domain
-
-    device_code_url = f"https://{domain}/login/device/code"
-
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            headers = {
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "User-Agent": "ragtime",
-            }
-
-            # GitHub OAuth Apps do not always accept `models:read` in device flow.
-            # Try broader scope first, then gracefully fall back to read:user.
-            response = await client.post(
-                device_code_url,
-                headers=headers,
-                json={
-                    "client_id": GITHUB_COPILOT_CLIENT_ID,
-                    "scope": "read:user models:read",
-                },
-            )
-            if response.status_code == 400:
-                logger.warning("GitHub device flow rejected models:read scope; retrying with read:user")
-                response = await client.post(
-                    device_code_url,
-                    headers=headers,
-                    json={
-                        "client_id": GITHUB_COPILOT_CLIENT_ID,
-                        "scope": "read:user",
-                    },
-                )
-            response.raise_for_status()
-            data = response.json()
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"GitHub device flow request failed ({e.response.status_code})",
-        ) from e
-    except Exception as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Failed to start GitHub device flow: {str(e)}",
-        ) from e
-
-    request_id = secrets.token_urlsafe(24)
-    interval = max(int(data.get("interval", 5)), 1)
-    expires_in = max(int(data.get("expires_in", 900)), 60)
-    _copilot_device_requests[request_id] = {
-        "device_code": data.get("device_code", ""),
-        "domain": domain,
-        "deployment_type": deployment_type,
-        "enterprise_url": enterprise_url,
-        "interval": interval,
-        "expires_at": datetime.now(timezone.utc) + timedelta(seconds=expires_in),
-    }
-
-    return CopilotDeviceStartResponse(
-        success=True,
-        request_id=request_id,
-        verification_uri=data.get("verification_uri", "https://github.com/login/device"),
-        verification_uri_complete=data.get("verification_uri_complete"),
-        user_code=data.get("user_code", ""),
-        interval=interval,
-        expires_in=expires_in,
-        deployment_type=deployment_type,
-        enterprise_url=enterprise_url,
-    )
+        payload = await _copilot_device_flow.start(
+            deployment_type=request.deployment_type,
+            enterprise_url=request.enterprise_url,
+        )
+    except DeviceFlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail) from e
+    return CopilotDeviceStartResponse(**payload)
 
 
 @router.post(
@@ -10614,133 +10527,15 @@ async def poll_copilot_device_flow(
     _user: User = Depends(require_admin),
 ):
     """Poll GitHub Copilot OAuth device flow and persist token on success."""
-    state = _copilot_device_requests.get(request.request_id)
-    if not state:
-        raise HTTPException(status_code=404, detail="Device authorization request not found")
-
-    now = datetime.now(timezone.utc)
-    if now >= state["expires_at"]:
-        _copilot_device_requests.pop(request.request_id, None)
-        return CopilotDevicePollResponse(
-            success=False,
-            status="expired",
-            message="Device authorization code expired. Start again.",
-        )
-
-    access_token_url = f"https://{state['domain']}/login/oauth/access_token"
-
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            response = await client.post(
-                access_token_url,
-                headers={
-                    "Accept": "application/json",
-                    "Content-Type": "application/json",
-                    "User-Agent": "ragtime",
-                },
-                json={
-                    "client_id": GITHUB_COPILOT_CLIENT_ID,
-                    "device_code": state["device_code"],
-                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                },
-            )
-            if not response.is_success:
-                return CopilotDevicePollResponse(
-                    success=False,
-                    status="failed",
-                    message=f"GitHub OAuth token request failed ({response.status_code}).",
-                )
-            data = response.json()
-    except Exception as e:
-        return CopilotDevicePollResponse(
-            success=False,
-            status="failed",
-            message=f"GitHub OAuth polling failed: {str(e)}",
+        payload = await _copilot_device_flow.poll(
+            request.request_id,
+            repository=repository,
+            exchange_token=_exchange_github_token_for_copilot_token,
         )
-
-    access_token = data.get("access_token")
-    if access_token:
-        oauth_expires_in = data.get("expires_in")
-        oauth_expires_at = None
-        if isinstance(oauth_expires_in, (int, float)) and int(oauth_expires_in) > 0:
-            oauth_expires_at = datetime.now(timezone.utc) + timedelta(seconds=int(oauth_expires_in))
-
-        # Capture the OAuth refresh_token (ghr_*) if present.  GitHub Apps
-        # with token expiration enabled return this alongside the access_token.
-        # It can be used to obtain a new ghu_* after the original expires.
-        oauth_refresh_token = (data.get("refresh_token") or "").strip()
-
-        # Prefer Copilot bearer tokens for model/chat APIs.
-        # Keep the raw OAuth token in refresh_token so we can re-exchange later.
-        copilot_access_token = access_token
-        copilot_expires_at = oauth_expires_at
-        try:
-            exchanged_token, exchanged_expires_at = await _exchange_github_token_for_copilot_token(access_token)
-            copilot_access_token = exchanged_token
-            copilot_expires_at = exchanged_expires_at or oauth_expires_at
-        except Exception as exchange_error:
-            logger.warning(
-                "GitHub->Copilot token exchange failed; using OAuth token directly: %s",
-                exchange_error,
-            )
-
-        base_url = _copilot_base_url_for_domain(state["domain"])
-        settings_update: dict = {
-            "github_copilot_access_token": copilot_access_token,
-            # Keep OAuth token for future exchange refresh attempts.
-            "github_copilot_refresh_token": access_token,
-            "github_copilot_token_expires_at": copilot_expires_at,
-            "github_copilot_enterprise_url": state.get("enterprise_url"),
-            "github_copilot_base_url": base_url,
-        }
-        if oauth_refresh_token:
-            settings_update["github_copilot_oauth_refresh_token"] = oauth_refresh_token
-        await repository.update_settings(settings_update)
-        invalidate_settings_cache()
-        _copilot_device_requests.pop(request.request_id, None)
-        return CopilotDevicePollResponse(
-            success=True,
-            status="connected",
-            message="GitHub Copilot connected successfully.",
-        )
-
-    oauth_error = data.get("error")
-    if oauth_error == "authorization_pending":
-        retry_after = max(
-            int(state.get("interval", 5)) + OAUTH_POLLING_SAFETY_MARGIN_SECONDS,
-            1,
-        )
-        return CopilotDevicePollResponse(
-            success=True,
-            status="pending",
-            message="Waiting for authorization in browser...",
-            retry_after_seconds=retry_after,
-        )
-
-    if oauth_error == "slow_down":
-        new_interval = int(data.get("interval") or state.get("interval", 5)) + 5
-        state["interval"] = max(new_interval, 1)
-        retry_after = state["interval"] + OAUTH_POLLING_SAFETY_MARGIN_SECONDS
-        return CopilotDevicePollResponse(
-            success=True,
-            status="pending",
-            message="GitHub requested slower polling; retrying...",
-            retry_after_seconds=retry_after,
-        )
-
-    if oauth_error:
-        _copilot_device_requests.pop(request.request_id, None)
-        return CopilotDevicePollResponse(
-            success=False,
-            status="failed",
-            message=f"GitHub OAuth failed: {oauth_error}",
-        )
-
-    return CopilotDevicePollResponse(
-        success=False,
-        status="failed",
-        message="GitHub OAuth did not return a token.",
-    )
+    except DeviceFlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail) from e
+    return CopilotDevicePollResponse(**payload)
 
 
 @router.get(
@@ -10774,49 +10569,10 @@ async def start_openai_codex_device_flow(
 ):
     """Start OpenAI Codex OAuth device flow and return verification code."""
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            response = await client.post(
-                f"{OPENAI_CODEX_ISSUER}/api/accounts/deviceauth/usercode",
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": "ragtime",
-                },
-                json={"client_id": OPENAI_CODEX_CLIENT_ID},
-            )
-            response.raise_for_status()
-            data = response.json()
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"OpenAI Codex device flow request failed ({e.response.status_code})",
-        ) from e
-    except Exception as e:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Failed to start OpenAI Codex device flow: {str(e)}",
-        ) from e
-
-    request_id = secrets.token_urlsafe(24)
-    interval = max(int(data.get("interval") or 5), 1)
-    expires_in = max(int(data.get("expires_in") or data.get("expiresIn") or 900), 60)
-    user_code = str(data.get("user_code") or data.get("userCode") or "").strip()
-    _openai_codex_device_requests[request_id] = {
-        "device_auth_id": data.get("device_auth_id") or data.get("deviceAuthId") or "",
-        "user_code": user_code,
-        "interval": interval,
-        "expires_at": datetime.now(timezone.utc) + timedelta(seconds=expires_in),
-    }
-
-    verification_uri = f"{OPENAI_CODEX_ISSUER}/codex/device"
-    return OpenAICodexDeviceStartResponse(
-        success=True,
-        request_id=request_id,
-        verification_uri=verification_uri,
-        verification_uri_complete=verification_uri,
-        user_code=user_code,
-        interval=interval,
-        expires_in=expires_in,
-    )
+        payload = await _openai_codex_device_flow.start()
+    except DeviceFlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail) from e
+    return OpenAICodexDeviceStartResponse(**payload)
 
 
 @router.post(
@@ -10829,97 +10585,11 @@ async def poll_openai_codex_device_flow(
     _user: User = Depends(require_admin),
 ):
     """Poll OpenAI Codex OAuth device flow and persist tokens on success."""
-    state = _openai_codex_device_requests.get(request.request_id)
-    if not state:
-        raise HTTPException(status_code=404, detail="Device authorization request not found")
-
-    now = datetime.now(timezone.utc)
-    if now >= state["expires_at"]:
-        _openai_codex_device_requests.pop(request.request_id, None)
-        return OpenAICodexDevicePollResponse(success=False, status="expired", message="Device authorization code expired. Start again.")
-
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            token_probe = await client.post(
-                f"{OPENAI_CODEX_ISSUER}/api/accounts/deviceauth/token",
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": "ragtime",
-                },
-                json={
-                    "device_auth_id": state["device_auth_id"],
-                    "user_code": state["user_code"],
-                },
-            )
-
-            if token_probe.status_code in {403, 404}:
-                retry_after = int(state.get("interval", 5)) + OAUTH_POLLING_SAFETY_MARGIN_SECONDS
-                return OpenAICodexDevicePollResponse(
-                    success=True,
-                    status="pending",
-                    message="Waiting for authorization in browser...",
-                    retry_after_seconds=retry_after,
-                )
-            if not token_probe.is_success:
-                _openai_codex_device_requests.pop(request.request_id, None)
-                return OpenAICodexDevicePollResponse(
-                    success=False,
-                    status="failed",
-                    message=f"OpenAI Codex OAuth polling failed ({token_probe.status_code}).",
-                )
-
-            probe_data = token_probe.json()
-            authorization_code = str(probe_data.get("authorization_code") or "").strip()
-            code_verifier = str(probe_data.get("code_verifier") or "").strip()
-            if not authorization_code or not code_verifier:
-                return OpenAICodexDevicePollResponse(success=False, status="failed", message="OpenAI Codex OAuth response was incomplete.")
-
-            token_response = await client.post(
-                f"{OPENAI_CODEX_ISSUER}/oauth/token",
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                data={
-                    "grant_type": "authorization_code",
-                    "code": authorization_code,
-                    "redirect_uri": f"{OPENAI_CODEX_ISSUER}/deviceauth/callback",
-                    "client_id": OPENAI_CODEX_CLIENT_ID,
-                    "code_verifier": code_verifier,
-                },
-            )
-            token_response.raise_for_status()
-            tokens = token_response.json()
-    except httpx.HTTPStatusError as e:
-        _openai_codex_device_requests.pop(request.request_id, None)
-        return OpenAICodexDevicePollResponse(success=False, status="failed", message=f"OpenAI Codex token exchange failed ({e.response.status_code}).")
-    except Exception as e:
-        return OpenAICodexDevicePollResponse(success=False, status="failed", message=f"OpenAI Codex OAuth polling failed: {str(e)}")
-
-    access_token = str(tokens.get("access_token") or "").strip()
-    refresh_token = str(tokens.get("refresh_token") or "").strip()
-    if not access_token or not refresh_token:
-        return OpenAICodexDevicePollResponse(success=False, status="failed", message="OpenAI Codex OAuth did not return usable tokens.")
-
-    expires_in = int(tokens.get("expires_in") or 3600)
-    try:
-        await repository.update_settings(
-            {
-                "openai_codex_access_token": access_token,
-                "openai_codex_refresh_token": refresh_token,
-                "openai_codex_token_expires_at": datetime.now(timezone.utc) + timedelta(seconds=max(expires_in, 60)),
-                "openai_codex_account_id": extract_openai_codex_account_id(tokens),
-                "openai_codex_base_url": OPENAI_CODEX_DEFAULT_BASE_URL,
-            }
-        )
-    except Exception as e:
-        logger.exception("Failed to persist OpenAI Codex OAuth tokens")
-        _openai_codex_device_requests.pop(request.request_id, None)
-        return OpenAICodexDevicePollResponse(
-            success=False,
-            status="failed",
-            message="OpenAI Codex OAuth succeeded, but Ragtime could not save the connection. Please try connecting again.",
-        )
-    invalidate_settings_cache()
-    _openai_codex_device_requests.pop(request.request_id, None)
-    return OpenAICodexDevicePollResponse(success=True, status="connected", message="OpenAI Codex connected successfully.")
+        payload = await _openai_codex_device_flow.poll(request.request_id, repository=repository)
+    except DeviceFlowError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.detail) from e
+    return OpenAICodexDevicePollResponse(**payload)
 
 
 @router.get(
@@ -13403,7 +13073,7 @@ async def _find_compaction_split_index_for_context(
         settings = view._app_settings or {}
         provider = provider or settings.get("llm_provider")
         if not provider or settings.get("default_chat_model") != f"{provider}::{model_id}":
-            raise HTTPException(400, {"code": "model_unavailable", "message": "Select a model in Settings > AI provider."})
+            raise HTTPException(400, {"code": "model_unavailable", "message": "Select a model in Settings > AI Models."})
         try:
             context_limit = await view._resolve_chat_context_limit(provider, model_id)
         except Exception as exc:

@@ -6,6 +6,7 @@ import os
 import ssl
 import unittest
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -44,10 +45,43 @@ from tests.desktop_provider_fakes import (
     unconfirmed_replies,
 )
 from tests.generation_policy_test_support import enabled_generation_policy
+from tests.test_desktop_providers import CatalogDatabase, CatalogSettings
 
 ROOT = "/desktop/provider"
 CASES = (("openai", CLASSIC, "/v1/chat/completions"), ("openai", REASONING, "/v1/responses"), ("anthropic", CLAUDE, "/v1/messages"))
 TOOLS = [{"name": "lookup", "description": "Look up data", "parameters": {"type": "object", "properties": {}}}]
+
+
+class StartupSettings(SimpleNamespace):
+    def model_dump(self) -> dict[str, Any]:
+        return vars(self).copy()
+
+
+class StartupTransaction:
+    """Synthetic startup transaction: locked settings, and no verified-model catalog row (legacy fallback)."""
+
+    def __init__(self, settings: StartupSettings) -> None:
+        self.settings = settings
+        self.active = False
+        self.queries: list[str] = []
+
+    async def query_raw(self, query: str, *args: Any) -> list[dict[str, Any]]:
+        assert self.active
+        self.queries.append(query)
+        return [] if "desktop_verified_models" in query else [{"id": "default"}]
+
+
+class StartupDatabase:
+    def __init__(self, transaction: StartupTransaction) -> None:
+        self.transaction = transaction
+
+    @asynccontextmanager
+    async def tx(self) -> AsyncIterator[StartupTransaction]:
+        self.transaction.active = True
+        try:
+            yield self.transaction
+        finally:
+            self.transaction.active = False
 
 
 class HostedModelTests(unittest.IsolatedAsyncioTestCase):
@@ -57,7 +91,10 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
         await self.enterAsyncContext(self.server.serve())
         self.saved = SimpleNamespace(llm_provider="ollama", llm_model="", openai_compatible_api_key="previous", openai_compatible_model_limits={})
         self.enterContext(patch.object(providers.repository, "get_settings", return_value=self.saved))
-        self.enterContext(patch.object(providers.repository, "update_settings", side_effect=lambda data: vars(self.saved).update(data)))
+        update = self.enterContext(patch.object(providers.repository, "update_settings", side_effect=lambda data: vars(self.saved).update(data)))
+        self.enterContext(patch.object(providers, "get_db", return_value=CatalogDatabase(self.saved, update)))
+        self.enterContext(patch.object(providers, "_SettingsTransaction", CatalogSettings))
+        self.enterContext(patch.object(providers.desktop_provider_catalog, "desktop_launch", return_value=SimpleNamespace(encryption_key="synthetic-profile-key")))
         self.rag = components.RAGComponents()
         self.enterContext(patch.object(providers, "rag", self.rag))
         # Another suite may have left the process-wide key mismatch flag set.
@@ -87,14 +124,11 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
                 {"configured": True, "provider": provider, "model": model, "base_url": None, "needs": None, "context_limit": context, "has_key": True},
             )
             self.assertEqual(saved.json(), (await self.client.get(ROOT)).json())
-            self.assertEqual(self.saved.openai_compatible_api_key, "")
-            self.assertEqual(self.saved.openai_api_key, KEY if provider == "openai" else "")
-            self.assertEqual(self.saved.anthropic_api_key, KEY if provider == "anthropic" else "")
-            self.assertEqual(
-                self.saved.openai_compatible_model_limits,
-                {model: {"context_limit": context, "max_output_tokens": 512 if model == CLASSIC else 1024}} if context else {},
-            )
-            for body in ({"provider": provider, "api_key": ""}, {"provider": "anthropic" if provider == "openai" else "openai"}):
+            self.assertEqual(self.saved.openai_compatible_api_key, "previous")
+            self.assertEqual(self.saved.openai_api_key, KEY)
+            self.assertEqual(getattr(self.saved, "anthropic_api_key", ""), KEY if provider == "anthropic" else "")
+            self.assertEqual(self.saved.openai_compatible_model_limits, {})
+            for body in ({"provider": provider, "api_key": ""},):
                 before = len(self.server.requests)
                 response = await self.client.post(ROOT + "/test", json=body)
                 self.assertEqual(response.status_code, 422)
@@ -139,12 +173,12 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.status_code, 422)
                 self.assertEqual(result.json()["detail"]["code"], "model_unavailable")
                 self.rag._app_settings = {"anthropic_api_key": KEY}
-                with self.assertRaisesRegex(components.ChatContextWindowExceededError, "Settings > AI provider"):
+                with self.assertRaisesRegex(components.ChatContextWindowExceededError, "Settings > AI Models"):
                     await self.rag._resolve_chat_context_limit("anthropic", CLAUDE)
 
     async def test_ollama_unknown_size_does_not_contact_catalog(self) -> None:
         with patch.object(self.rag, "_resolve_local_context_limit", return_value=None):
-            with self.assertRaisesRegex(components.ChatContextWindowExceededError, "Settings > AI provider"):
+            with self.assertRaisesRegex(components.ChatContextWindowExceededError, "Settings > AI Models"):
                 await self.rag._resolve_chat_context_limit("ollama", "local")
         self.assertFalse(self.server.requests)
 
@@ -179,8 +213,16 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
         for scoped in (f"openai::{REASONING}", f"anthropic::{CLAUDE}", "openai_compatible::chat", "ollama::local"):
             provider, model = scoped.split("::")
             settings = SimpleNamespace(llm_provider=provider, llm_model=model, default_chat_model=scoped, allowed_chat_models=[scoped])
+            self.rag._app_settings = {
+                "llm_provider": provider,
+                "llm_model": model,
+                "default_chat_model": scoped,
+                "allowed_chat_models": [scoped],
+                "_desktop_verified_models": {scoped: 32000},
+            }
             with (
                 patch.object(routes, "desktop_launch", return_value=object()),
+                patch.object(routes, "rag", self.rag),
                 patch.object(routes.repository, "get_settings", AsyncMock(return_value=settings)),
                 patch.object(routes, "_fetch_llm_models_for_provider", AsyncMock(side_effect=AssertionError("server discovery"))),
             ):
@@ -188,19 +230,49 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(HTTPException) as raised:
                     await routes._validate_conversation_model_selection(provider=provider, model_id="other")
                 self.assertEqual(raised.exception.status_code, 400)
+                self.assertEqual(raised.exception.detail["code"], "model_unavailable")
 
     async def test_older_chat_continues_with_the_saved_model(self) -> None:
-        settings = SimpleNamespace(llm_provider="anthropic", llm_model=CLAUDE, default_chat_model=f"anthropic::{CLAUDE}", allowed_chat_models=[])
+        scoped = f"anthropic::{CLAUDE}"
+        settings = SimpleNamespace(llm_provider="anthropic", llm_model=CLAUDE, default_chat_model=scoped, allowed_chat_models=[scoped])
+        self.rag._app_settings = {
+            "llm_provider": "anthropic",
+            "llm_model": CLAUDE,
+            "default_chat_model": scoped,
+            "allowed_chat_models": [scoped, "anthropic::unverified"],
+            "_desktop_verified_models": {scoped: 32000},
+        }
         with (
             patch.object(routes, "desktop_launch", return_value=object()),
+            patch.object(routes, "rag", self.rag),
             patch.object(routes.repository, "get_settings", AsyncMock(return_value=settings)),
+            patch.object(routes, "_fetch_llm_models_for_provider", AsyncMock(side_effect=AssertionError("server discovery"))),
         ):
-            for stored in (f"openai::{CLASSIC}", "openai_compatible::gone", CLASSIC):
-                self.assertEqual(await routes._validate_conversation_model_before_send(stored), f"anthropic::{CLAUDE}")
-            settings.default_chat_model = None
+            # An admitted saved model continues unchanged, scoped or bare.
+            self.assertEqual(await routes._validate_conversation_model_before_send(scoped), scoped)
+            self.assertEqual(await routes._validate_conversation_model_before_send(CLAUDE), CLAUDE)
+            # Removed, unverified, and different-provider selections are refused, never redirected.
+            for stored in (f"openai::{CLASSIC}", "openai_compatible::gone", "anthropic::unverified", CLASSIC):
+                with self.subTest(stored=stored), self.assertRaises(HTTPException) as raised:
+                    await routes._validate_conversation_model_before_send(stored)
+                self.assertEqual(raised.exception.status_code, 400)
+                self.assertEqual(raised.exception.detail["code"], "model_unavailable")
+
+        # Without a verified catalog only the original default is admitted; a cleared default refuses it.
+        legacy = {"llm_provider": "ollama", "llm_model": "local", "default_chat_model": "ollama::local", "allowed_chat_models": []}
+        self.rag._app_settings = legacy
+        ollama = SimpleNamespace(llm_provider="ollama", llm_model="local", default_chat_model="ollama::local", allowed_chat_models=[])
+        with (
+            patch.object(routes, "desktop_launch", return_value=object()),
+            patch.object(routes, "rag", self.rag),
+            patch.object(routes.repository, "get_settings", AsyncMock(return_value=ollama)),
+        ):
+            self.assertEqual(await routes._validate_conversation_model_before_send("ollama::local"), "ollama::local")
+            legacy["default_chat_model"] = None
             with self.assertRaises(HTTPException) as raised:
-                await routes._validate_conversation_model_before_send(f"openai::{CLASSIC}")
+                await routes._validate_conversation_model_before_send("ollama::local")
             self.assertEqual(raised.exception.status_code, 400)
+            self.assertEqual(raised.exception.detail["code"], "model_unavailable")
 
     async def test_complete_tool_call_that_ends_with_stop_is_released(self) -> None:
         self.server.limit = "stop"
@@ -366,9 +438,11 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
             await proceed.wait()
             return SimpleNamespace(max_tokens=256)
 
+        startup = StartupTransaction(StartupSettings(**new))
         with (
             patch.object(components, "get_app_settings", return_value=new),
             patch.object(components, "get_tool_configs", return_value=[]),
+            patch.object(components, "get_db", AsyncMock(return_value=StartupDatabase(startup))),
             patch.object(self.rag, "_refresh_system_prompts"),
             patch.object(self.rag, "_build_llm", side_effect=delayed),
             patch.object(self.rag, "_create_agent"),
@@ -385,6 +459,7 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
         after = await self.rag._get_request_scoped_llm(None)
         self.assertEqual(after.provider, "anthropic")
         self.assertIsNot(after.llm, previous)
+        self.assertTrue(any("app_settings" in query and "FOR SHARE" in query for query in startup.queries))
 
     async def test_save_race_routes_chat_titles_and_compaction_to_exact_saved_destination(self) -> None:
         openai = {"provider": "openai", "model": CLASSIC, "api_key": KEY}
@@ -423,10 +498,11 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await self.client.put(ROOT, json=before)).status_code, 200)
                     building, proceed = asyncio.Event(), asyncio.Event()
 
-                    async def pause(updates: dict[str, Any]) -> None:
-                        await persist(updates)
+                    async def pause(*args: Any) -> Any:
+                        result = await persist(*args)
                         building.set()
                         await proceed.wait()
+                        return result
 
                     with patch.object(providers, "_persist", pause):
                         save = asyncio.create_task(self.client.put(ROOT, json=after))
@@ -455,10 +531,11 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
         written, publish = asyncio.Event(), asyncio.Event()
         persist = providers._persist
 
-        async def pause(updates: dict[str, Any]) -> None:
-            await persist(updates)
+        async def pause(*args: Any) -> Any:
+            result = await persist(*args)
             written.set()
             await publish.wait()
+            return result
 
         with patch.object(providers, "rag", self.rag), patch.object(providers, "_persist", pause):
             lifetime = self.app.router.lifespan_context(self.app)
@@ -1160,9 +1237,9 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
         missing = await self.client.put(ROOT, json=config)
         self.assertEqual(missing.json()["detail"]["code"], "context_size_required")
         self.assertEqual((await self.client.put(ROOT, json={**config, "context_limit": 20000})).status_code, 200)
-        client = await self.build("openai", CLASSIC)
+        client = self.rag.llm
         self.assertEqual(await self.rag._resolve_chat_context_limit("openai", CLASSIC), 20000)
-        with self.assertRaisesRegex(components.ChatContextWindowExceededError, "Settings > AI provider"):
+        with self.assertRaisesRegex(components.ChatContextWindowExceededError, "Settings > AI Models"):
             await self.rag._resolve_chat_context_limit("openai", "missing")
         await self.collect(client, [HumanMessage("private message")])
         _, path, _, body = self.server.requests[-1]
@@ -1411,3 +1488,15 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
                 resolution = components.RequestLLMResolution(client, provider, "chat")
                 event = self.rag._provider_error_stream_event(httpx.ConnectError("fixture"), resolution)
                 self.assertEqual((event or {}).get("code"), "unavailable" if provider == "openai_compatible" else None)
+def test_openai_limits_ignore_compatible_limits_when_verified_snapshot_exists():
+    from ragtime.desktop_models import _openai_limits
+
+    settings = {
+        "_desktop_verified_models": {"openai::shared": 8192},
+        "openai_compatible_model_limits": {
+            "shared": {"context_limit": 4096, "max_output_tokens": 512},
+        },
+    }
+    model = _openai_limits(settings, "shared", {})
+    assert model.context_limit == 8192
+    assert model.max_output_tokens is None

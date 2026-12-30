@@ -41,12 +41,23 @@
 
 #desktop-provider-options {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
   gap: var(--space-sm);
   border: 0;
   padding: 0;
   min-width: 0;
   margin: var(--space-sm) 0;
+}
+
+#desktop-provider-options [role='group'] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: var(--space-xs) var(--space-sm);
+  min-width: 0;
+}
+
+#desktop-provider-options [role='group'] > p {
+  grid-column: 1 / -1;
+  font-weight: 600;
 }
 
 #desktop-provider-options label {
@@ -141,7 +152,7 @@
 }
 
 @media (max-height: 460px) {
-  #desktop-provider-options {
+  #desktop-provider-options [role='group'] {
     grid-template-columns: 1fr;
   }
 

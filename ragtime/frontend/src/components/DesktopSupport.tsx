@@ -243,18 +243,21 @@ export function DesktopSupport({
       {!failed && (
         <details id="desktop-keyboard-help">
           <summary>{trayOffered ? 'Keyboard shortcuts and tray' : 'Keyboard shortcuts'}</summary>
-          <p>
-            {modifier}+N starts a chat. {modifier}+, opens Settings. {modifier}+W closes the window.
-          </p>
-          <p>Hold {modifier} and press + or − to zoom, or 0 to reset.</p>
-          <p>By default, Enter adds a line and Ctrl+Enter sends the message.</p>
-          {trayOffered && (
-            <p>
-              With the system tray enabled, closing the window keeps Ragtime running. Quit from the
-              tray to stop it.
-            </p>
-          )}
-          {os === 'Linux' && <p>Closing the window quits Ragtime.</p>}
+          <ul id="desktop-shortcut-list">
+            <li>
+              {modifier}+N starts a chat. {modifier}+, opens Settings. {modifier}+W closes the
+              window.
+            </li>
+            <li>Hold {modifier} and press + or − to zoom, or 0 to reset.</li>
+            <li>By default, Enter adds a line and Ctrl+Enter sends the message.</li>
+            {trayOffered && (
+              <li>
+                With the system tray enabled, closing the window keeps Ragtime running. Quit from
+                the tray to stop it.
+              </li>
+            )}
+            {os === 'Linux' && <li>Closing the window quits Ragtime.</li>}
+          </ul>
         </details>
       )}
     </section>

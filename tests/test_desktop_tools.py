@@ -8,6 +8,224 @@ from unittest.mock import AsyncMock, patch
 
 
 class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mcp_revision_conflicts_and_local_queue_stamps(self) -> None:
+        from fastapi import HTTPException
+
+        from ragtime.desktop_tools import DesktopTools, ToolChoice, chat_tools, select_chat_tools
+
+        item = "mcp:server:lookup"
+        mcp = SimpleNamespace(
+            revision=0,
+            choices=lambda: {item: "Search"},
+            list=lambda: [SimpleNamespace(id="server", name="Search", tools=[SimpleNamespace(name="lookup")])],
+        )
+        folders = SimpleNamespace(list_folders=AsyncMock(return_value=[]))
+        tools = DesktopTools("owner", cast(Any, folders), cast(Any, SimpleNamespace(list=lambda: [{"id": "local", "name": "Local"}])))
+        tools.mcp = mcp
+        with patch("ragtime.desktop_tools._session", new_callable=AsyncMock, return_value=tools):
+            view = await chat_tools(cast(Any, None), "chat")
+            self.assertEqual(view["mcp_revision"], 0)
+            for choice in (ToolChoice(ids=[item]), ToolChoice(ids=[item], mcp_revision=1)):
+                with self.assertRaises(HTTPException) as error:
+                    await select_chat_tools(cast(Any, None), "chat", choice)
+                self.assertEqual(error.exception.status_code, 409)
+                self.assertEqual(error.exception.detail["mcp_revision"], 0)
+            await select_chat_tools(cast(Any, None), "chat", ToolChoice(ids=[item], mcp_revision=0))
+            await select_chat_tools(cast(Any, None), "local", ToolChoice(ids=["connection:local"]))
+            local_stamp = tools.queue_stamp("local")
+            empty_stamp = tools.queue_stamp("empty")
+            affected_stamp = tools.queue_stamp("chat")
+            mcp.revision += 1
+            self.assertTrue(tools.can_dispatch("local", local_stamp))
+            self.assertTrue(tools.can_dispatch("empty", empty_stamp))
+            self.assertFalse(tools.can_dispatch("chat", affected_stamp))
+            with self.assertRaises(HTTPException) as error:
+                await select_chat_tools(cast(Any, None), "chat", ToolChoice(ids=[item], mcp_revision=0))
+            self.assertEqual(error.exception.status_code, 409)
+            self.assertEqual(error.exception.detail["selected"], [])
+            await select_chat_tools(cast(Any, None), "local", ToolChoice(ids=[]))
+
+    async def test_mcp_revision_change_during_selection_is_rejected(self) -> None:
+        from fastapi import HTTPException
+
+        from ragtime.desktop_tools import DesktopTools, ToolChoice, select_chat_tools
+
+        entered, resume = asyncio.Event(), asyncio.Event()
+        item = "mcp:server:lookup"
+        mcp = SimpleNamespace(
+            revision=0, choices=lambda: {item: "Search"},
+            list=lambda: [SimpleNamespace(id="server", name="Search", tools=[SimpleNamespace(name="lookup")])],
+        )
+        folders = SimpleNamespace(list_folders=AsyncMock(return_value=[]))
+        tools = DesktopTools("owner", cast(Any, folders), cast(Any, SimpleNamespace(list=lambda: [])))
+        tools.mcp = mcp
+        original = tools.choices
+
+        async def paused_choices():
+            options = await original()
+            if not entered.is_set():
+                entered.set()
+                await resume.wait()
+            return options
+
+        with patch("ragtime.desktop_tools._session", new_callable=AsyncMock, return_value=tools), patch.object(tools, "choices", paused_choices):
+            pending = asyncio.create_task(select_chat_tools(cast(Any, None), "chat", ToolChoice(ids=[item], mcp_revision=0)))
+            await asyncio.wait_for(entered.wait(), 5)
+            mcp.revision += 1
+            resume.set()
+            with self.assertRaises(HTTPException) as error:
+                await pending
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(error.exception.detail["mcp_revision"], 1)
+        self.assertEqual(error.exception.detail["selected"], [])
+
+    async def test_mcp_admission_rechecked_after_paused_setup_before_dispatch(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        entered, resume = asyncio.Event(), asyncio.Event()
+        item = "mcp:server:lookup"
+
+        class Mcp:
+            revision = 0
+            dispatched = False
+
+            def choices(self):
+                return {item: "Search"}
+
+            def description(self, item):
+                return "Search"
+
+            async def call(self, item, arguments, *, admitted):
+                entered.set()
+                await resume.wait()
+                if not admitted():
+                    raise ValueError("revoked")
+                self.dispatched = True
+                return {}
+
+        folders = SimpleNamespace(list_folders=AsyncMock(return_value=[]))
+        tools = DesktopTools("owner", cast(Any, folders), cast(Any, SimpleNamespace(list=lambda: [])))
+        tools.mcp = Mcp()
+        await tools.select("chat", [item], mcp_revision=0)
+        tool = (await tools.for_chat("owner", "chat"))[0]
+        pending = asyncio.create_task(tool.ainvoke({"arguments": {}}))
+        await asyncio.wait_for(entered.wait(), 5)
+        tools.mcp.revision += 1
+        resume.set()
+        await pending
+        self.assertFalse(tools.mcp.dispatched)
+
+    async def test_mcp_grants_view_resyncs_after_catalog_await(self) -> None:
+        from ragtime.desktop_tools import DesktopTools, chat_tools
+
+        item = "mcp:server:lookup"
+        entered, resume = asyncio.Event(), asyncio.Event()
+        mcp = SimpleNamespace(
+            revision=0,
+            choices=lambda: {item: "Search"},
+            list=lambda: [SimpleNamespace(id="server", name="Search", tools=[SimpleNamespace(name="lookup")])],
+        )
+        folders = SimpleNamespace(list_folders=AsyncMock(return_value=[]))
+        tools = DesktopTools("owner", cast(Any, folders), cast(Any, SimpleNamespace(list=lambda: [])))
+        tools.mcp = mcp
+        await tools.select("chat", [item], mcp_revision=0)
+        original = tools.choices
+
+        async def paused_choices():
+            choices = await original()
+            if not entered.is_set():
+                entered.set()
+                await resume.wait()
+            return choices
+
+        with patch("ragtime.desktop_tools._session", new_callable=AsyncMock, return_value=tools), patch.object(tools, "choices", paused_choices):
+            pending = asyncio.create_task(chat_tools(cast(Any, None), "chat"))
+            await asyncio.wait_for(entered.wait(), 5)
+            mcp.revision += 1
+            resume.set()
+            view = await pending
+        self.assertEqual(view["mcp_revision"], 1)
+        self.assertEqual(view["selected"], [])
+
+    async def test_mcp_grants_are_chat_scoped_and_invalidated_on_revision(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        class Mcp:
+            revision = 0
+            calls = 0
+
+            def choices(self):
+                return {"mcp:server:lookup": "Search: lookup"}
+
+            def list(self):
+                return [SimpleNamespace(id="server", name="Search", tools=[SimpleNamespace(name="lookup")])]
+
+            def description(self, item):
+                return "Source: Search. Lookup records."
+
+            async def call(self, item, arguments, *, admitted):
+                self.calls += 1
+                assert admitted()
+                return {"item": item, "arguments": arguments}
+
+        folders = SimpleNamespace(list_folders=AsyncMock(return_value=[]))
+        tools = DesktopTools("owner", cast(Any, folders), cast(Any, SimpleNamespace(list=lambda: [])))
+        tools.mcp = Mcp()
+        item = "mcp:server:lookup"
+        self.assertIn(item, await tools.choices())
+        await tools.select("chat", [item], mcp_revision=0)
+        self.assertEqual(await tools.for_chat("other", "chat"), [])
+        self.assertEqual(await tools.for_chat("owner", "another"), [])
+        tool = (await tools.for_chat("owner", "chat"))[0]
+        self.assertIn('"value": 3', await tool.ainvoke({"arguments": {"value": 3}}))
+        stamp = tools.queue_stamp("chat")
+        tools.mcp.revision += 1
+        self.assertFalse(tools.can_dispatch("chat", stamp))
+        self.assertEqual(await tool.ainvoke({"arguments": {}}), "Access was revoked.")
+        self.assertEqual(await tools.for_chat("owner", "chat"), [])
+        await tools.select("chat", [item], mcp_revision=1)
+        self.assertEqual((await tools.for_chat("owner", "chat"))[0].name, tool.name)
+
+    async def test_mcp_call_rechecks_grant_and_sources_are_public(self) -> None:
+        from ragtime.desktop_tools import DesktopTools, chat_tools
+
+        entered, resume = asyncio.Event(), asyncio.Event()
+        item = "mcp:server:tool:variant"
+
+        class Mcp:
+            revision = 0
+
+            def choices(self):
+                return {item: "Server: tool:variant"}
+
+            def list(self):
+                return [SimpleNamespace(id="server", name="Server", tools=[SimpleNamespace(name="tool:variant")])]
+
+            def description(self, item):
+                return "Source: Server"
+
+            async def call(self, item, arguments, *, admitted):
+                assert admitted()
+                entered.set()
+                await resume.wait()
+                if not admitted():
+                    raise ValueError("revoked")
+                return {"secret": "must not escape"}
+
+        folders = SimpleNamespace(list_folders=AsyncMock(return_value=[]))
+        tools = DesktopTools("owner", cast(Any, folders), cast(Any, SimpleNamespace(list=lambda: [])))
+        tools.mcp = Mcp()
+        await tools.select("chat", [item], mcp_revision=0)
+        with patch("ragtime.desktop_tools._session", new_callable=AsyncMock, return_value=tools):
+            response = await chat_tools(cast(Any, None), "chat")
+        self.assertEqual(response["sources"], {item: "Server"})
+        tool = (await tools.for_chat("owner", "chat"))[0]
+        pending = asyncio.create_task(tool.ainvoke({"arguments": {}}))
+        await asyncio.wait_for(entered.wait(), 5)
+        await tools.select("chat", [])
+        resume.set()
+        self.assertNotIn("must not escape", await pending)
+
     async def _folder_result_after_change(self, *, remove: bool) -> str:
         from ragtime.desktop_folders import DesktopFolders
         from ragtime.desktop_tools import DesktopTools

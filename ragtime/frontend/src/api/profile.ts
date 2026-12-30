@@ -1,3 +1,5 @@
+import { desktopProviderIds } from '@/desktopProviders';
+
 const views = ['chat', 'indexer', 'tools', 'settings'] as const;
 const capabilities = [
   'chat',
@@ -5,9 +7,10 @@ const capabilities = [
   'branches',
   'folders',
   'connections',
+  // Legacy: company history from older profiles stays accepted.
   'company',
+  'mcp',
 ] as const;
-const providers = ['openai', 'anthropic', 'ollama', 'openai_compatible'] as const;
 const connections = ['postgres', 'mysql', 'mssql', 'http', 'ssh', 'odoo'] as const;
 export type DesktopView = (typeof views)[number];
 
@@ -42,7 +45,7 @@ export function parseProfile(data: unknown) {
     platform,
     views: visible,
     capabilities: allowedList(profile.capabilities, capabilities),
-    providers: allowedList(profile.providers, providers),
+    providers: allowedList(profile.providers, desktopProviderIds),
     toolModes: allowedList(
       profile.toolModes,
       platform === 'win32' ? ([...connections, 'solidworks', 'pdm'] as const) : connections,

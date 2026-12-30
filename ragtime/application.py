@@ -19,19 +19,28 @@ from pydantic import BaseModel, ConfigDict
 from ragtime.core.database import db_lifespan, get_db
 from ragtime.core.encryption import encryption_key_mismatch_detected
 from ragtime.core.generation_policy import generation_context
+from ragtime.core.model_providers import LLM_PROVIDER_NAMES
 from ragtime.core.profiles import PROFILE_VERSION, LaunchContext, desktop_database_url, desktop_launch
 from ragtime.core.security import get_current_user, get_current_user_optional
+from ragtime.desktop_agent_settings import router as agent_settings_router
+from ragtime.desktop_claude_auth import DesktopClaudeAuth
+from ragtime.desktop_claude_auth import router as claude_auth_router
 from ragtime.desktop_company import router as company_router
 from ragtime.desktop_connections import Connections
 from ragtime.desktop_connections import router as connections_router
 from ragtime.desktop_data import recover_openai_profile
 from ragtime.desktop_data import router as data_router
 from ragtime.desktop_db_types import AuthProvider, User, UserRole
+from ragtime.desktop_device_auth import desktop_device_auth_lifetime
+from ragtime.desktop_device_auth import router as device_auth_router
 from ragtime.desktop_folder_drafts import draft_router
 from ragtime.desktop_folders import DesktopFolders
 from ragtime.desktop_folders import router as folder_router
 from ragtime.desktop_generations import saved_device
 from ragtime.desktop_git_sources import DesktopGitSources, git_draft_router, git_router
+from ragtime.desktop_mcp import McpConnections
+from ragtime.desktop_mcp_routes import McpOperations
+from ragtime.desktop_mcp_routes import router as mcp_router
 from ragtime.desktop_tools import DesktopTools
 from ragtime.desktop_tools import router as tools_router
 from ragtime.desktop_transport import DesktopTransport
@@ -187,6 +196,9 @@ async def _desktop_lifespan(app: FastAPI) -> AsyncIterator[None]:
         context = desktop_launch()
         if context is None:
             raise RuntimeError("Desktop profile was not initialized")
+        # Registers this profile as the only Claude executable resolver before any startup resolution.
+        claude = DesktopClaudeAuth(context.profile_root)
+        app.state.claude_code_auth = claude
         app.state.folders = DesktopFolders(
             context.profile_root,
             context.payload_root,
@@ -199,6 +211,8 @@ async def _desktop_lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.git_sources = DesktopGitSources(context.profile_root, app.state.folders)
         app.state.folders.attach_git_sources(app.state.git_sources)
         stack.push_async_callback(app.state.git_sources.close)
+        # Pushed after the profile store so it stops logins before the store closes; chats stop earlier still.
+        stack.push_async_callback(claude.close)
         storage = app.state.storage_session
         app.state.desktop_owner = await _initialize_owner(existing=storage is not None and storage.mode != "first")
         app.state.transfer_lock = asyncio.Lock()
@@ -212,6 +226,13 @@ async def _desktop_lifespan(app: FastAPI) -> AsyncIterator[None]:
             context.profile_root,
             git_sources=app.state.git_sources,
         )
+        mcp = McpConnections(context.profile_root)
+        stack.callback(mcp.close)
+        operations = McpOperations(mcp)
+        stack.push_async_callback(operations.close)
+        app.state.mcp_operations = operations
+        app.state.desktop_tools.mcp = mcp
+        await stack.enter_async_context(desktop_device_auth_lifetime(app))
         outbound = await stack.enter_async_context(httpx.AsyncClient(timeout=20, trust_env=False, follow_redirects=False))
         app.state.desktop_tools.company = CompanyConnection(outbound, context.profile_root)
         rag.desktop_tools = app.state.desktop_tools
@@ -368,8 +389,8 @@ def create_desktop_app(
             "version": PROFILE_VERSION,
             "platform": sys.platform,
             "views": ["chat", "indexer", "tools", "settings"],
-            "capabilities": ["chat", "attachments", "branches", "folders", "connections", "company"],
-            "providers": ["ollama", "openai_compatible", "openai", "anthropic"],
+            "capabilities": ["chat", "attachments", "branches", "folders", "connections", "company", "mcp"],
+            "providers": list(LLM_PROVIDER_NAMES),
             "toolModes": ["postgres", "mysql", "mssql", "http", "ssh", "odoo"] + (["solidworks", "pdm"] if sys.platform == "win32" else []),
             "notices": [],
             "defaults": {"themePack": "modern", "webglBackground": False},
@@ -410,12 +431,17 @@ def create_desktop_app(
 
     _attach_shared_chat(app)
     app.include_router(provider_router)
+    # Claude's fixed-path routes come first: the generic device router matches any /{provider} segment.
+    app.include_router(claude_auth_router)
+    app.include_router(device_auth_router)
+    app.include_router(agent_settings_router)
     app.include_router(folder_router)
     app.include_router(draft_router)
     app.include_router(git_router)
     app.include_router(git_draft_router)
     app.include_router(connections_router)
     app.include_router(company_router)
+    app.include_router(mcp_router)
     app.include_router(data_router)
     app.include_router(tools_router)
     if sys.platform == "win32":

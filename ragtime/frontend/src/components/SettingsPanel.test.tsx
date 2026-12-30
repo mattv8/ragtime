@@ -2014,7 +2014,7 @@ describe('SettingsPanel', () => {
     openSpy.mockRestore();
   }, 10000);
 
-  it('reports a blocked OpenAI Codex popup without advancing the wizard', async () => {
+  it('keeps the OpenAI Codex device code panel visible when the popup is blocked', async () => {
     apiMock.startOpenAICodexDeviceFlow.mockResolvedValueOnce({
       request_id: 'codex-request-3',
       user_code: 'CODEX-CODE',
@@ -2032,18 +2032,17 @@ describe('SettingsPanel', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /Authorize|Reauthorize/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'Copy device code' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open OpenAI Authorization' }));
 
     expect((await screen.findByRole('alert')).textContent || '').toMatch(/popup/i);
     expect(toastErrorSpy).toHaveBeenCalled();
-    expect(screen.getByText('Step 2: Open the authorization page')).toBeTruthy();
-    expect(screen.queryByText('Step 3: Complete authorization in OpenAI')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Open OpenAI Authorization' })).toBeTruthy();
+    expect(screen.getByText('Waiting for authorization')).toBeTruthy();
 
     openSpy.mockRestore();
   });
 
-  it('advances the OpenAI Codex wizard when the authorization popup opens successfully', async () => {
+  it('shows the OpenAI Codex waiting state when the authorization popup opens successfully', async () => {
     const popup = { opener: window, location: { href: '' } } as unknown as Window;
     const openSpy = vi.spyOn(window, 'open').mockImplementation((url) => {
       if (url === '') {
@@ -2061,11 +2060,10 @@ describe('SettingsPanel', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /Authorize|Reauthorize/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'Copy device code' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open OpenAI Authorization' }));
 
     await waitFor(() => {
-      expect(screen.getByText('Step 3: Complete authorization in OpenAI')).toBeTruthy();
+      expect(screen.getByText('Waiting for authorization')).toBeTruthy();
     });
     expect(screen.queryByRole('alert')).toBeNull();
     expect(toastErrorSpy).not.toHaveBeenCalled();
@@ -2202,7 +2200,7 @@ describe('SettingsPanel', () => {
     },
   );
 
-  it('reports a blocked GitHub Copilot popup without advancing the wizard', async () => {
+  it('keeps the GitHub Copilot device code panel visible when the popup is blocked', async () => {
     const openSpy = vi.spyOn(window, 'open').mockReturnValueOnce(null);
     const clipboard = { writeText: vi.fn().mockResolvedValue(undefined) };
     Object.defineProperty(navigator, 'clipboard', {
@@ -2214,20 +2212,19 @@ describe('SettingsPanel', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Authorize' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Copy device code' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open GitHub Authorization' }));
 
     expect((await screen.findByRole('alert')).textContent || '').toMatch(/popup/i);
     expect(toastErrorSpy).toHaveBeenCalledWith(
       'GitHub Copilot authorization popup was blocked. Allow popups and try again.',
     );
-    expect(screen.getByText('Step 2: Open the authorization page')).toBeTruthy();
-    expect(screen.queryByText('Step 3: Complete authorization in GitHub')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Open GitHub Authorization' })).toBeTruthy();
+    expect(screen.getByText('Waiting for authorization')).toBeTruthy();
 
     openSpy.mockRestore();
   });
 
-  it('advances the GitHub Copilot wizard when the authorization popup opens successfully', async () => {
+  it('shows the GitHub Copilot waiting state when the authorization popup opens successfully', async () => {
     const popup = { opener: window, location: { href: '' } } as unknown as Window;
     const openSpy = vi.spyOn(window, 'open').mockImplementation((url) => {
       if (url === '') {
@@ -2245,11 +2242,10 @@ describe('SettingsPanel', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Authorize' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Copy device code' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open GitHub Authorization' }));
 
     await waitFor(() => {
-      expect(screen.getByText('Step 3: Complete authorization in GitHub')).toBeTruthy();
+      expect(screen.getByText('Waiting for authorization')).toBeTruthy();
     });
     expect(screen.queryByRole('alert')).toBeNull();
     expect(toastErrorSpy).not.toHaveBeenCalled();

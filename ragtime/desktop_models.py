@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 
 from ragtime.core import model_limits, openai_compatible
 from ragtime.core.logging import get_logger
+from ragtime.core.model_providers import LLM_PROVIDER_NAMES
 from ragtime.core.openai_compatible_client import CompatibleChatOpenAI, _request_hook, compatible_chat_options
 from ragtime.core.provider_errors import classify_provider_error
 
@@ -639,7 +640,7 @@ async def compatible_model(settings: dict[str, Any], model: str) -> ProviderMode
                     "max_output_tokens": row.max_output_tokens or saved.get("max_output_tokens"),
                 }
             )
-    raise openai_compatible.CompatibleProviderError("model_not_found", "Select a listed model in Settings > AI provider.")
+    raise openai_compatible.CompatibleProviderError("model_not_found", "Select a listed model in Settings > AI Models.")
 
 
 async def _anthropic_models(key: str, *, refresh: bool = False) -> list[ProviderModel]:
@@ -662,7 +663,45 @@ async def _anthropic_models(key: str, *, refresh: bool = False) -> list[Provider
     return models
 
 
-async def discover(provider: str, url: str, key: str) -> ProviderModels:
+class _UnconfiguredSettings:
+    """Stand-in when no settings are supplied: every field reads as empty, so the supplied arguments decide."""
+
+    def __getattr__(self, name: str) -> str:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return ""
+
+
+def _provider_model(row: Any) -> ProviderModel | None:
+    model_id = str(getattr(row, "id", "") or "").strip()
+    if not model_id:
+        return None
+    name = str(getattr(row, "name", "") or "").strip() or model_id
+    return ProviderModel(
+        id=model_id,
+        name=name,
+        context_limit=_positive(getattr(row, "context_limit", None)),
+        max_output_tokens=_positive(getattr(row, "max_output_tokens", None)),
+    )
+
+
+async def _family_models(provider: str, url: str, key: str, *, settings: Any) -> ProviderModels:
+    from ragtime.indexer.routes import _fetch_llm_models_for_provider  # inline-import: keep
+
+    response = await _fetch_llm_models_for_provider(
+        provider,
+        settings=cast(Any, settings if settings is not None else _UnconfiguredSettings()),
+        api_key=key,
+        base_url=url,
+        force_refresh=True,
+    )
+    if response is None or not response.success:
+        raise openai_compatible.CompatibleProviderError("unavailable", "Could not load models for this provider. Check the connection and settings.")
+    models = [model for model in (_provider_model(row) for row in response.models) if model is not None]
+    return ProviderModels(models=models, needs_context_size=any(not model.context_limit for model in models))
+
+
+async def discover(provider: str, url: str, key: str, *, settings: Any = None) -> ProviderModels:
     if provider == "ollama":
         async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
             response = await client.get(f"{url}/api/tags")
@@ -673,6 +712,8 @@ async def discover(provider: str, url: str, key: str) -> ProviderModels:
         return ProviderModels(models=await _compatible_models(url, key, refresh=True), needs_context_size=True)
     if provider == "anthropic":
         return ProviderModels(models=await _anthropic_models(key, refresh=True))
+    if provider != "openai" and provider in LLM_PROVIDER_NAMES:
+        return await _family_models(provider, url, key, settings=settings)
     rows = await _pages(OPENAI_API_ROOT, {"Authorization": f"Bearer {key}"}, "after")
     catalog = await _catalog(refresh=True)
     models = [_openai_model(row["id"], catalog.get(row["id"], {})) for row in rows if _chat_model(row["id"], catalog.get(row["id"], {}))]
@@ -696,6 +737,9 @@ async def hosted_limits(settings: dict[str, Any], provider: str, model: str) -> 
 
 def _openai_limits(settings: dict[str, Any], model: str, row: dict[str, Any]) -> ProviderModel:
     info = _openai_model(model, row)
+    if "_desktop_verified_models" in settings:
+        info.context_limit = info.context_limit or _positive((settings["_desktop_verified_models"] or {}).get(f"openai::{model}"))
+        return info
     saved = (settings.get("openai_compatible_model_limits") or {}).get(model, {})
     info.context_limit = info.context_limit or _positive(saved.get("context_limit"))
     info.max_output_tokens = info.max_output_tokens or _positive(saved.get("max_output_tokens"))
@@ -759,10 +803,10 @@ def failure_code(error: BaseException) -> str:
 
 
 _CHAT_MESSAGES = {
-    "authentication": "Check your key in Settings > AI provider.",
+    "authentication": "Check your key in Settings > AI Models.",
     "payment_required": "Check your AI provider's available credit.",
     "rate_limited": "The AI provider is rate limited. Try again shortly.",
-    "unavailable": "Check your connection and Settings > AI provider.",
+    "unavailable": "Check your connection and Settings > AI Models.",
     "provider_error": "The AI provider had a problem. Try again shortly.",
 }
 
@@ -770,7 +814,7 @@ _CHAT_MESSAGES = {
 def chat_failure(error: BaseException) -> tuple[str, str] | None:
     if isinstance(error, openai_compatible.CompatibleProviderError):
         code = failure_code(error) if error.__cause__ else error.code
-        return code, _CHAT_MESSAGES.get(code, "Check the model in Settings > AI provider.")
+        return code, _CHAT_MESSAGES.get(code, "Check the model in Settings > AI Models.")
     return None
 
 

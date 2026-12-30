@@ -11,7 +11,6 @@ import asyncio
 import contextlib
 import os
 import random
-import shutil
 import signal
 import subprocess
 import tempfile
@@ -23,13 +22,15 @@ from enum import Enum
 
 from ragtime.core.claude_code import (
     _PROCESS_TERMINATE_GRACE_SECONDS,
-    CLAUDE_CODE_COMMAND,
-    CLAUDE_CODE_OAUTH_TOKEN_ENV,
+    ClaudeCodeExecutableLookup,
     StoredClaudeCodeLogin,
+    _environment_oauth_token,
     _is_supported_claude_code_version,
     _run_claude_command,
     build_claude_code_subscription_env,
     read_stored_claude_code_login,
+    resolve_claude_code_command,
+    revalidate_claude_code_command,
 )
 from ragtime.core.logging import get_logger
 
@@ -42,6 +43,9 @@ _REFRESH_TIMEOUT_SECONDS = 120.0
 _PROCESS_POLL_INTERVAL_SECONDS = 0.1
 _refresh_tasks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Task[ClaudeCodeTokenState]] = weakref.WeakKeyDictionary()
 _supported_command: str | None = None
+_supported_identity: tuple[int, ...] | None = None
+# Bumped on every forget; a version probe that started before a bump may not publish its verdict.
+_supported_generation = 0
 _failures = 0
 _cooldown_until = 0.0
 _ended_logged = False
@@ -94,17 +98,32 @@ def _record_state(state: ClaudeCodeTokenState, login: StoredClaudeCodeLogin | No
         _cooldown_until = time.monotonic() + delay * random.uniform(0.5, 1.0)
 
 
+def forget_supported_cli() -> None:
+    """Drop the cached CLI version check and invalidate in-flight probes started before now."""
+    global _supported_command, _supported_identity, _supported_generation
+    _supported_command = None
+    _supported_identity = None
+    _supported_generation += 1
+
+
 async def _supported_cli() -> str | None:
-    global _supported_command
-    command = shutil.which(CLAUDE_CODE_COMMAND)
+    global _supported_command, _supported_identity
+    lookup = resolve_claude_code_command()
+    command = lookup.command
     if not command:
         return None
-    if _supported_command == command:
+    if _supported_command == command and _supported_identity == lookup.identity:
         return command
+    generation = _supported_generation
     result = await _run_claude_command(command, "--version", timeout=5.0)
     if result.timed_out or result.error or result.returncode != 0 or not _is_supported_claude_code_version(result.output):
         return None
+    # Publish only if the same executable is still approved and no re-approval happened mid-probe.
+    checked = revalidate_claude_code_command(lookup)
+    if checked.command is None or generation != _supported_generation:
+        return None
     _supported_command = command
+    _supported_identity = lookup.identity
     return command
 
 
@@ -185,8 +204,14 @@ def _stop_unsupervised_refresh(process: subprocess.Popen[bytes]) -> None:
         process.wait(timeout=_PROCESS_TERMINATE_GRACE_SECONDS)
 
 
-def _spawn_refresh(command: str) -> _RefreshChild | None:
+def _spawn_refresh(command: str, prior: ClaudeCodeExecutableLookup | None = None) -> _RefreshChild | None:
     global _refresh_child
+    if prior is not None and prior.identity is not None:
+        # Host-approved executables only: re-check immediately before Popen: the support probe awaited, so the file may have changed.
+        checked = revalidate_claude_code_command(prior)
+        if checked.command is None:
+            return None
+        command = checked.command
     environment = build_claude_code_subscription_env()
     environment.update({"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32", "CLAUDE_CODE_MAX_RETRIES": "1"})
     with _refresh_child_lock:
@@ -234,14 +259,14 @@ def _spawn_refresh(command: str) -> _RefreshChild | None:
         return child
 
 
-async def _refresh(command: str) -> ClaudeCodeTokenState:
+async def _refresh(command: str, prior: ClaudeCodeExecutableLookup | None = None) -> ClaudeCodeTokenState:
     before = read_stored_claude_code_login()
     state = _login_state(before)
     if state is not None:
         return state
     assert before is not None
     logger.info("Claude Code access token needs refresh")
-    child = _spawn_refresh(command)
+    child = _spawn_refresh(command, prior)
     if child is None:
         return ClaudeCodeTokenState.TRANSIENT
     if not await _wait_for_refresh(child, _REFRESH_TIMEOUT_SECONDS + 2 * _PROCESS_TERMINATE_GRACE_SECONDS + 1.0):
@@ -267,11 +292,15 @@ async def _refresh(command: str) -> ClaudeCodeTokenState:
 async def _refresh_single_flight() -> ClaudeCodeTokenState:
     login = None
     try:
+        prior = resolve_claude_code_command()
         command = await _supported_cli()
         if command:
             login = read_stored_claude_code_login()
-            state = await _refresh(command)
+            state = await _refresh(command, prior)
             login = read_stored_claude_code_login()
+        elif prior.identity is not None and prior.command is not None:
+            # A host-approved executable that stopped verifying (changed mid-probe) is retryable, not absent.
+            state = ClaudeCodeTokenState.TRANSIENT
         else:
             state = ClaudeCodeTokenState.NOT_APPLICABLE
     except Exception:
@@ -306,7 +335,7 @@ async def ensure_claude_code_token_fresh(wait_timeout: float | None = None) -> C
     refresh itself keeps running. ``None`` waits until it finishes.
     """
     try:
-        if os.getenv(CLAUDE_CODE_OAUTH_TOKEN_ENV, "").strip():
+        if _environment_oauth_token():
             return ClaudeCodeTokenState.NOT_APPLICABLE
         login = read_stored_claude_code_login()
         state = _login_state(login)

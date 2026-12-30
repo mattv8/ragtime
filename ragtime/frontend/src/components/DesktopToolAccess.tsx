@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { invokeDesktop as invoke } from '@/api/desktopTransport';
 import { apiFetch } from '@/api/client';
 
 interface Grants {
   options: Record<string, string>;
   selected: string[];
+  sources?: Record<string, string>;
+  mcp_revision?: number | null;
 }
 
 const toolsChanged = 'ragtime-desktop-tools-changed';
@@ -17,7 +18,7 @@ function ChatGrants({ conversationId }: { conversationId: string }) {
   const active = useRef<AbortController | null>(null);
   const path = `/desktop/tools/${encodeURIComponent(conversationId)}`;
   const request = useCallback(
-    async (ids?: string[]) => {
+    async (ids?: string[], mcpRevision?: number | null) => {
       const current = ++generation.current;
       active.current?.abort();
       const controller = new AbortController();
@@ -32,7 +33,12 @@ function ChatGrants({ conversationId }: { conversationId: string }) {
           ...(ids && {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ids }),
+            body: JSON.stringify({
+              ids,
+              ...(ids.some((id) => id.startsWith('mcp:')) && mcpRevision !== undefined
+                ? { mcp_revision: mcpRevision }
+                : {}),
+            }),
           }),
         });
         if (!response.ok) throw new Error();
@@ -43,7 +49,9 @@ function ChatGrants({ conversationId }: { conversationId: string }) {
         setGrants(undefined);
         setError(
           ids
-            ? 'Could not confirm access. Use local and company tools in separate chats.'
+            ? ids.some((id) => id.startsWith('mcp:'))
+              ? 'Could not confirm access. The available tools may have changed; reload and choose again.'
+              : 'Could not confirm access. Use local and company tools in separate chats.'
             : 'Could not load tools for this chat.',
         );
       } finally {
@@ -69,7 +77,7 @@ function ChatGrants({ conversationId }: { conversationId: string }) {
       <>
         <p role="alert">{error}</p>
         <button type="button" className="btn btn-sm" onClick={() => void request()}>
-          Retry
+          {error.includes('reload') ? 'Reload tools' : 'Retry'}
         </button>
       </>
     );
@@ -79,28 +87,49 @@ function ChatGrants({ conversationId }: { conversationId: string }) {
     return (
       <p role="status">No tools available. Add a connection or choose a local resource in Tools.</p>
     );
+  const groups = new Map<string, { name: string; sourceId?: string; entries: typeof options }>();
+  for (const option of options) {
+    const sourceId = /^mcp:([^:]+):/.exec(option[0])?.[1];
+    const key = sourceId ? `mcp:${sourceId}` : 'local';
+    const name = sourceId ? grants.sources?.[option[0]] || `MCP server ${sourceId}` : 'Local tools';
+    const group = groups.get(key) || { name, sourceId, entries: [] };
+    group.entries.push(option);
+    groups.set(key, group);
+  }
   return (
     <>
-      {options.map(([id, name]) => {
-        const selected = grants.selected.includes(id);
-        return (
-          <label key={id} data-desktop-grant={id} data-selected={selected}>
-            <input
-              type="checkbox"
-              disabled={pending}
-              checked={selected}
-              onChange={() =>
-                void request(
-                  selected
-                    ? grants.selected.filter((entry) => entry !== id)
-                    : [...grants.selected, id],
-                )
-              }
-            />
-            {selected ? <strong>{name}</strong> : name}
-          </label>
-        );
-      })}
+      {[...groups].map(([key, group]) => (
+        <fieldset key={key} data-desktop-tool-source={group.sourceId || 'local'}>
+          <legend>
+            {group.sourceId && 'MCP: '}
+            {group.name}
+            {group.sourceId &&
+              [...groups.values()].filter((item) => item.name === group.name).length > 1 &&
+              ` (${group.sourceId})`}
+          </legend>
+          {group.entries.map(([id, name]) => {
+            const selected = grants.selected.includes(id);
+            return (
+              <label key={id} data-desktop-grant={id} data-selected={selected}>
+                <input
+                  type="checkbox"
+                  disabled={pending}
+                  checked={selected}
+                  onChange={() =>
+                    void request(
+                      selected
+                        ? grants.selected.filter((entry) => entry !== id)
+                        : [...grants.selected, id],
+                      grants.mcp_revision,
+                    )
+                  }
+                />
+                {selected ? <strong>{name}</strong> : name}
+              </label>
+            );
+          })}
+        </fieldset>
+      ))}
       {pending && <p role="status">Updating access…</p>}
     </>
   );
@@ -121,151 +150,12 @@ export function DesktopToolAccess({
         <strong>{recipient || 'the chosen model'}</strong> and stay in this chat’s history.
         Permissions reset when you quit.
       </p>
+      <p>When an MCP tool runs, its server receives its arguments separately from the model.</p>
       {!conversationId ? (
         <p>Open or start a chat to choose tools.</p>
       ) : (
         <ChatGrants key={conversationId} conversationId={conversationId} />
       )}
-    </section>
-  );
-}
-
-interface CompanyStatus {
-  resource: string | null;
-  tools: string[];
-}
-
-export function DesktopCompany() {
-  const [resource, setResource] = useState('');
-  const [status, setStatus] = useState<CompanyStatus>();
-  const [retryDisconnect, setRetryDisconnect] = useState(false);
-  const [error, setError] = useState('');
-  const [pending, setPending] = useState(true);
-  const path = '/desktop/company';
-  useEffect(() => {
-    let active = true;
-    void apiFetch(path)
-      .then((response) => {
-        if (!response.ok) throw new Error();
-        return response.json();
-      })
-      .then((result) => {
-        if (active) setStatus(result);
-      })
-      .catch(() => {
-        if (active) setError('Could not check the company connection.');
-      })
-      .finally(() => {
-        if (active) setPending(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-  async function connect(action: 'connect' | 'refresh' | 'disconnect') {
-    if (pending) return;
-    setPending(true);
-    setError('');
-    try {
-      if (action === 'connect') {
-        setStatus(await invoke<CompanyStatus>('desktop_connect_company', { resource }));
-      } else {
-        if (action === 'disconnect') {
-          setRetryDisconnect(true);
-          setStatus(undefined);
-        }
-        const response = await apiFetch(action === 'refresh' ? `${path}/refresh` : path, {
-          method: action === 'refresh' ? 'POST' : 'DELETE',
-        });
-        if (!response.ok) throw new Error();
-        if (action === 'refresh') setStatus(await response.json());
-        else {
-          setStatus({ resource: null, tools: [] });
-          setResource('');
-          setRetryDisconnect(false);
-        }
-      }
-    } catch {
-      setError(
-        action === 'disconnect'
-          ? 'Could not confirm disconnection. Retry or check access in your company account.'
-          : 'Could not verify company access. Use a custom HTTPS /mcp/ route with user sign-in and PKCE enabled.',
-      );
-    } finally {
-      window.dispatchEvent(new Event(toolsChanged));
-      setPending(false);
-    }
-  }
-  return (
-    <section id="desktop-company-account" className="card">
-      <h2>Connect to Ragtime</h2>
-      <p>
-        Your browser handles sign-in. Ordinary chat prompts go to your selected model, not to your
-        company. Your company receives tool arguments. Results are saved in local chat history and
-        sent to your chosen model. Connect only if your company permits this.
-      </p>
-      {retryDisconnect ? (
-        <button
-          type="button"
-          className="btn btn-secondary"
-          disabled={pending}
-          onClick={() => void connect('disconnect')}
-        >
-          Retry disconnect
-        </button>
-      ) : status?.resource ? (
-        <>
-          <p>{status.resource}</p>
-          <p>{status.tools.length} read tools available. Choose tools in a chat before use.</p>
-          <ul id="desktop-company-tools">
-            {status.tools.map((name) => (
-              <li key={name} data-company-tool={name}>
-                {name}
-              </li>
-            ))}
-          </ul>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={pending}
-            onClick={() => void connect('refresh')}
-          >
-            Refresh
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={pending}
-            onClick={() => void connect('disconnect')}
-          >
-            Disconnect
-          </button>
-        </>
-      ) : (
-        <form
-          id="desktop-company-signin"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void connect('connect');
-          }}
-        >
-          <label>
-            Company route
-            <input
-              type="url"
-              required
-              placeholder="https://example.org/mcp/catalog"
-              value={resource}
-              onChange={(event) => setResource(event.target.value)}
-            />
-          </label>
-          <button type="submit" className="btn btn-primary" disabled={pending || !resource}>
-            Sign in with browser
-          </button>
-        </form>
-      )}
-      {pending && <p role="status">Checking access…</p>}
-      {error && <p role="alert">{error}</p>}
     </section>
   );
 }

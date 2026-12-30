@@ -6,11 +6,7 @@ import {
 import { useState } from 'react';
 import '@/styles/desktop-data.css';
 
-// Matches UNAVAILABLE in desktop/src-tauri/src/updates.rs.
-const NO_UPDATE_PUBLISHER = 'This build has no trusted update publisher';
-
 type Operation = 'backup' | 'restore' | 'export' | 'import';
-type Update = { version: string; size: number };
 type Notice = { message: string; error?: boolean };
 const minimumLength = 12;
 
@@ -23,20 +19,28 @@ function Feedback({ notice }: { notice?: Notice }) {
   );
 }
 
-export function DesktopData() {
+interface DesktopDataProps {
+  /** Locks transfers while another desktop task, such as an update, holds the app. */
+  disabled?: boolean;
+  /** Reports true from the start of a transfer until it completes, and stays true after restore. */
+  onBusyChange?: (busy: boolean) => void;
+}
+
+export function DesktopData({ disabled = false, onBusyChange }: DesktopDataProps = {}) {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [restored, setRestored] = useState(false);
   const [transferNotice, setTransferNotice] = useState<Notice>();
-  const [updateNotice, setUpdateNotice] = useState<Notice>();
-  const [update, setUpdate] = useState<Update | null>(null);
-  const locked = busy || restored;
+  const locked = busy || restored || disabled;
   const passwordReady = Array.from(password).length >= minimumLength;
 
   async function transfer(operation: Operation) {
     const encrypted = operation === 'backup' || operation === 'restore';
     if (locked || (encrypted && !passwordReady)) return;
     setBusy(true);
+    onBusyChange?.(true);
+    // A restore keeps the lock until the app restarts, so the finally block must not release it.
+    let stayBusy = false;
     setPassword('');
     setTransferNotice({ message: 'Choose a file in the system dialog to continue…' });
     try {
@@ -60,6 +64,7 @@ export function DesktopData() {
       };
       setTransferNotice({ message: messages[operation] });
       if (operation === 'restore') {
+        stayBusy = true;
         setRestored(true);
         window.dispatchEvent(new Event('ragtime-desktop-restored'));
       }
@@ -74,51 +79,7 @@ export function DesktopData() {
       });
     } finally {
       setBusy(false);
-    }
-  }
-
-  async function checkUpdate() {
-    if (locked) return;
-    setBusy(true);
-    setUpdate(null);
-    setUpdateNotice({ message: 'Checking for updates…' });
-    try {
-      const available = await invoke<Update | null>('desktop_check_update');
-      setUpdate(available);
-      setUpdateNotice({
-        message: available
-          ? `Version ${available.version} · ${available.size.toLocaleString('en-US')} bytes`
-          : 'No update available.',
-      });
-    } catch (error) {
-      setUpdateNotice(
-        error === NO_UPDATE_PUBLISHER
-          ? {
-              message:
-                'Updates are unavailable in this build. To get a new version, download Ragtime again from where you got it.',
-            }
-          : { error: true, message: 'Could not check for updates. Try again later.' },
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function installUpdate() {
-    if (locked || !update) return;
-    setBusy(true);
-    setPassword('');
-    setUpdateNotice({ message: 'Backing up your data before restarting…' });
-    try {
-      await invoke('desktop_install_update');
-      setUpdateNotice({ message: 'Restarting Ragtime…' });
-    } catch {
-      setUpdate(null);
-      setUpdateNotice({
-        error: true,
-        message: 'Could not install the update. Check for updates again.',
-      });
-      setBusy(false);
+      if (!stayBusy) onBusyChange?.(false);
     }
   }
 
@@ -127,8 +88,9 @@ export function DesktopData() {
       <section id="desktop-backups" aria-labelledby="desktop-backups-title">
         <h2 id="desktop-backups-title">Encrypted backup</h2>
         <p>
-          Restore your provider settings, encrypted keys, saved connections, local chats, branches
-          and available attachments. Keep the password safe. You’ll need it to restore the backup.
+          A backup holds your provider settings, encrypted keys, saved connections, local chats,
+          branches and available attachments. Keep the password safe. You’ll need it to restore the
+          backup.
         </p>
         <p>
           Backups and chat exports skip company and vault chats, pending tasks, access grants and
@@ -140,17 +102,18 @@ export function DesktopData() {
         </p>
         <p>Restore only into a new, empty local profile. Restart Ragtime before using it again.</p>
         <label htmlFor="desktop-backup-password">Backup password</label>
-        <div id="desktop-backup-actions">
-          <input
-            id="desktop-backup-password"
-            type="password"
-            autoComplete="off"
-            minLength={minimumLength}
-            aria-describedby="desktop-password-hint"
-            value={password}
-            disabled={locked}
-            onChange={(event) => setPassword(event.target.value)}
-          />
+        <input
+          id="desktop-backup-password"
+          type="password"
+          autoComplete="off"
+          minLength={minimumLength}
+          aria-describedby="desktop-password-hint"
+          value={password}
+          disabled={locked}
+          onChange={(event) => setPassword(event.target.value)}
+        />
+        <p id="desktop-password-hint">Use at least {minimumLength} characters.</p>
+        <div id="desktop-backup-actions" role="group" aria-label="Backup actions">
           <button
             type="button"
             className="btn btn-sm"
@@ -161,14 +124,13 @@ export function DesktopData() {
           </button>
           <button
             type="button"
-            className="btn btn-sm"
+            className="btn btn-sm btn-secondary"
             disabled={locked || !passwordReady}
             onClick={() => void transfer('restore')}
           >
             Restore backup
           </button>
         </div>
-        <p id="desktop-password-hint">Use at least {minimumLength} characters.</p>
       </section>
       <section id="desktop-chat-transfer" aria-labelledby="desktop-chat-transfer-title">
         <h2 id="desktop-chat-transfer-title">Chat files</h2>
@@ -177,7 +139,7 @@ export function DesktopData() {
           and attachments, but exclude company and vault chats, saved secrets, tasks and live access
           grants. Anyone with the file can read the conversations.
         </p>
-        <div id="desktop-chat-actions">
+        <div id="desktop-chat-actions" role="group" aria-label="Chat file actions">
           <button
             type="button"
             className="btn btn-sm"
@@ -197,34 +159,6 @@ export function DesktopData() {
         </div>
       </section>
       <Feedback notice={transferNotice} />
-      <section id="desktop-updates" aria-labelledby="desktop-updates-title">
-        <h2 id="desktop-updates-title">App updates</h2>
-        <button
-          type="button"
-          className="btn btn-sm"
-          disabled={locked}
-          onClick={() => void checkUpdate()}
-        >
-          Check for updates
-        </button>
-        <Feedback notice={updateNotice} />
-        {update && (
-          <div id="desktop-update-choice">
-            <p>
-              Finish any work first. Ragtime will back up your data before restarting to install the
-              update.
-            </p>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={locked}
-              onClick={() => void installUpdate()}
-            >
-              Restart now
-            </button>
-          </div>
-        )}
-      </section>
     </div>
   );
 }

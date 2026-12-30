@@ -6,6 +6,30 @@ fn identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+fn mcp_server_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn provider_id(value: &str) -> bool {
+    matches!(
+        value,
+        "openai"
+            | "anthropic"
+            | "openrouter"
+            | "ollama"
+            | "llama_cpp"
+            | "lmstudio"
+            | "omlx"
+            | "openai_compatible"
+            | "github_copilot"
+            | "openai_codex"
+            | "claude_code"
+    )
+}
+
 fn query_allowed(query: &str) -> bool {
     query.len() <= 4096
         && query.split('&').all(|pair| {
@@ -57,6 +81,22 @@ pub fn admitted(method: &str, path: &str) -> bool {
         ("GET" | "PATCH", ["", "auth", "me"]) => true,
         ("GET" | "PUT", ["", "desktop", "provider"]) => true,
         ("POST", ["", "desktop", "provider", "test"]) => true,
+        ("GET", ["", "desktop", "provider", "catalog"]) => true,
+        ("PATCH", ["", "desktop", "provider", "preferences"]) => true,
+        ("DELETE", ["", "desktop", "provider", provider]) => provider_id(provider),
+        ("GET", ["", "desktop", "provider-auth", "claude_code", "status"]) => true,
+        ("PUT", ["", "desktop", "provider-auth", "claude_code", "executable"]) => true,
+        (
+            "POST",
+            ["", "desktop", "provider-auth", "claude_code", "start" | "complete" | "cancel"],
+        ) => true,
+        ("GET", ["", "desktop", "provider-auth", "github_copilot" | "openai_codex", "status"]) => {
+            true
+        }
+        (
+            "POST",
+            ["", "desktop", "provider-auth", "github_copilot" | "openai_codex", "start" | "poll" | "cancel" | "clear"],
+        ) => true,
         ("GET", ["", "desktop", "folders"]) => true,
         ("POST", ["", "desktop", "folders", "search" | "preview"]) => true,
         ("POST", ["", "desktop", "folders", id, "scan" | "cancel" | "analyze"]) => identifier(id),
@@ -112,6 +152,12 @@ pub fn admitted(method: &str, path: &str) -> bool {
         }
         ("GET", ["", "indexes", "tasks", id] | ["", "indexes", "tasks", id, "stream"])
         | ("POST", ["", "indexes", "tasks", id, "cancel"]) => identifier(id),
+        ("GET" | "POST", ["", "desktop", "mcp", "servers"]) => true,
+        ("POST", ["", "desktop", "mcp", "servers", "test"]) => true,
+        ("GET" | "DELETE", ["", "desktop", "mcp", "servers", "test", id]) => identifier(id),
+        ("PUT" | "DELETE", ["", "desktop", "mcp", "servers", id]) => mcp_server_id(id),
+        ("POST", ["", "desktop", "mcp", "servers", id, "refresh"]) => mcp_server_id(id),
+        ("GET" | "PUT", ["", "desktop", "agent-settings"]) => true,
         _ => false,
     }
 }

@@ -1,12 +1,21 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/api/client';
 import {
+  desktopProviderGroupLabels,
+  desktopProviderGroups,
+  desktopProviderIds,
   hostedProvider,
   providerNames,
   providerSentenceStart,
   providerSubjects,
   type Provider,
+  type DesktopProviderGroup,
 } from '@/desktopProviders';
+import {
+  DesktopProviderSignIn,
+  type DesktopSignInProvider,
+  type DesktopSignInReadiness,
+} from './settings/DesktopProviderSignIn';
 import '../styles/desktop-model-setup.css';
 
 export type ProviderDestination = {
@@ -22,11 +31,24 @@ type Target = 'key' | 'url' | 'check' | 'model' | 'size' | 'save' | 'switch-open
 type Problem = { message: string; target?: Target };
 
 const ollamaAddress = 'http://127.0.0.1:11434';
-const help = {
+const defaultAddresses: Partial<Record<Provider, string>> = {
+  ollama: ollamaAddress,
+  llama_cpp: 'http://127.0.0.1:8080',
+  lmstudio: 'http://127.0.0.1:1234',
+  omlx: 'http://127.0.0.1:8000',
+};
+const help: Record<Provider, string> = {
   openai: 'GPT models. Needs an API key from platform.openai.com.',
   anthropic: 'Claude models. Needs an API key from platform.claude.com.',
   ollama: 'Free models that run here. Ollama must be installed and running.',
   openai_compatible: 'LM Studio, llama.cpp, OpenRouter or any server with an OpenAI-style API.',
+  openrouter: 'Connect to OpenRouter with an API key.',
+  llama_cpp: 'Connect to a running llama.cpp server.',
+  lmstudio: 'Connect to a running LM Studio server.',
+  omlx: 'Connect to a running oMLX server.',
+  github_copilot: 'Sign in with GitHub Copilot.',
+  openai_codex: 'Sign in with OpenAI Codex.',
+  claude_code: 'Sign in with Claude Code.',
 };
 
 function endpoint(provider: Provider, value: string) {
@@ -53,9 +75,14 @@ function privacyNote(provider: Provider, address: string) {
     case 'ollama':
       return 'Ragtime sends messages only to Ollama at this address. They stay on this computer unless you choose an Ollama cloud model.';
     case 'openai_compatible':
+    case 'llama_cpp':
+    case 'lmstudio':
+    case 'omlx':
       return endpoint(provider, address) === 'local'
         ? 'Ragtime sends messages only to the server at this address. They stay on this computer unless that server passes them on.'
         : 'Your messages, any file text Ragtime adds to them, and your key go to this server. Only use a server you trust.';
+    default:
+      return `Your messages and any file text Ragtime adds to them go to ${providerSubjects[provider]} under your account.`;
   }
 }
 
@@ -63,6 +90,26 @@ function providerProblem(provider: Provider, code: unknown, model?: string): Pro
   const hosted = hostedProvider(provider);
   const ollama = provider === 'ollama';
   const name = providerSentenceStart(provider);
+  if (desktopProviderGroups[provider] === 'subscription') {
+    if (code === 'credentials' || code === 'key_required' || code === 'invalid_settings') {
+      return {
+        target: 'check',
+        message: `${name} could not be verified. Check your sign-in and try again.`,
+      };
+    }
+    if (code === 'unreachable') {
+      return {
+        target: 'check',
+        message: `Ragtime could not reach ${name}. Check your connection and try again.`,
+      };
+    }
+    if (code === 'subscription_unavailable') {
+      return {
+        target: 'check',
+        message: `${name} sign-in needs to be verified before saving. Sign in and try again.`,
+      };
+    }
+  }
   switch (code) {
     case 'key_required':
       return {
@@ -181,10 +228,13 @@ export function DesktopModelSetup({
   initial,
   context = 'chat',
   onConnected,
+  onDisconnected,
 }: {
   initial?: ProviderDestination;
   context?: 'chat' | 'settings';
   onConnected: (displayName: string, destination: ProviderDestination) => void;
+  /** Called after a subscription sign-in is disconnected from its sign-in panel. */
+  onDisconnected?: () => void;
 }) {
   const [provider, setProvider] = useState<Provider>(initial?.provider ?? 'openai');
   const [url, setUrl] = useState(initial?.base_url ?? '');
@@ -195,13 +245,19 @@ export function DesktopModelSetup({
   const [error, setError] = useState<Problem>();
   const [saved, setSaved] = useState('');
   const [pending, setPending] = useState<'check' | 'save' | null>(null);
+  // Readiness comes only from the sign-in child; it is tagged with its provider so a stale report never applies.
+  const [signIn, setSignIn] = useState<DesktopSignInReadiness | null>(null);
   const saving = pending === 'save';
   const hosted = hostedProvider(provider);
   const local = provider === 'ollama';
+  const subscription = desktopProviderGroups[provider] === 'subscription';
+  const subscriptionReady = subscription && signIn?.provider === provider && signIn.ready === true;
+  const acceptsKey = !subscription && !['ollama', 'llama_cpp'].includes(provider);
   const name = providerSubjects[provider];
   const address = url.trim();
   const sameDestination =
-    initial?.provider === provider && (hosted !== null || address === initial.base_url);
+    initial?.provider === provider &&
+    (subscription || hosted !== null || address === initial.base_url);
   const hasKey = sameDestination && initial.has_key;
   const recovery = initial?.needs === 'openai_key' && provider === 'openai';
   const keyNoteId = recovery ? 'desktop-provider-recovery' : 'desktop-key-note';
@@ -209,6 +265,19 @@ export function DesktopModelSetup({
   const needsSize = list?.needs_context_size && selected?.context_limit === null;
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
+  // Stable: the sign-in child keeps its reporter across renders, and each report
+  // clears discovery results because the auth identity may have changed.
+  const handleSignInReadiness = useCallback((readiness: DesktopSignInReadiness) => {
+    request.current?.abort();
+    request.current = null;
+    setPending(null);
+    setList(undefined);
+    setModel('');
+    setSize('');
+    setError(undefined);
+    setSaved('');
+    setSignIn(readiness);
+  }, []);
   useLayoutEffect(() => {
     if (list) focusControl('desktop-model');
   }, [list]);
@@ -240,6 +309,7 @@ export function DesktopModelSetup({
 
   function changeEndpoint(next: Provider, nextUrl: string) {
     resetResults();
+    setSignIn(null);
     setProvider(next);
     setUrl(nextUrl);
     setKey('');
@@ -262,7 +332,8 @@ export function DesktopModelSetup({
     if (request.current) return;
     const checking = action === 'check';
     if (checking) resetResults();
-    if (!hosted && !endpoint(provider, address)) {
+    if (subscription && !subscriptionReady) return;
+    if (!subscription && !hosted && !endpoint(provider, address)) {
       setError({
         target: 'url',
         message: local
@@ -293,8 +364,8 @@ export function DesktopModelSetup({
     setError(undefined);
     const connection = {
       provider,
-      base_url: hosted ? undefined : address,
-      api_key: !local && key.trim() ? key.trim() : undefined,
+      base_url: hosted || subscription ? undefined : address,
+      api_key: acceptsKey && key.trim() ? key.trim() : undefined,
     };
     async function send(method: 'POST' | 'PUT') {
       const response = await apiFetch(
@@ -402,123 +473,142 @@ export function DesktopModelSetup({
       )}
       <fieldset id="desktop-provider-options" disabled={saving}>
         <legend>Where should Ragtime send your questions?</legend>
-        {(Object.keys(help) as Provider[]).map((id) => (
-          <label data-provider-option={id} key={id}>
-            <input
-              type="radio"
-              autoFocus={context === 'chat' && !recovery && provider === id}
-              name="desktop-provider"
-              value={id}
-              checked={provider === id}
-              aria-describedby={`desktop-provider-help-${id}`}
-              onChange={() =>
-                changeEndpoint(
-                  id,
-                  initial?.provider === id
-                    ? (initial.base_url ?? '')
-                    : id === 'ollama'
-                      ? ollamaAddress
-                      : '',
-                )
-              }
-            />
-            <span>
-              {id === 'openai_compatible' ? 'Other compatible server' : providerNames[id]}
-              <span aria-hidden="true" className="help" id={`desktop-provider-help-${id}`}>
-                {help[id]}
-              </span>
-            </span>
-          </label>
+        {(['api_key', 'local', 'subscription'] as DesktopProviderGroup[]).map((group) => (
+          <div
+            id={`desktop-provider-group-${group}`}
+            role="group"
+            aria-label={`Providers: ${desktopProviderGroupLabels[group]}`}
+            key={group}
+          >
+            <p id={`desktop-provider-group-label-${group}`}>{desktopProviderGroupLabels[group]}</p>
+            {desktopProviderIds
+              .filter((id) => desktopProviderGroups[id] === group)
+              .map((id) => (
+                <label data-provider-option={id} key={id}>
+                  <input
+                    type="radio"
+                    autoFocus={context === 'chat' && !recovery && provider === id}
+                    name="desktop-provider"
+                    value={id}
+                    checked={provider === id}
+                    aria-describedby={`desktop-provider-help-${id}`}
+                    onChange={() =>
+                      changeEndpoint(
+                        id,
+                        initial?.provider === id
+                          ? (initial.base_url ?? '')
+                          : (defaultAddresses[id] ?? ''),
+                      )
+                    }
+                  />
+                  <span>
+                    {id === 'openai_compatible' ? 'Other compatible server' : providerNames[id]}
+                    <span aria-hidden="true" className="help" id={`desktop-provider-help-${id}`}>
+                      {help[id]}
+                    </span>
+                  </span>
+                </label>
+              ))}
+          </div>
         ))}
       </fieldset>
-      <form
-        id="desktop-provider-connection"
-        noValidate
-        onSubmit={(event) => {
-          event.preventDefault();
-          void submit('check');
-        }}
-      >
-        {!hosted && (
-          <div className="form-group">
-            <label htmlFor="desktop-provider-url">
-              {local ? 'Ollama address' : 'Server address'}
-            </label>
-            <input
-              id="desktop-provider-url"
-              type="url"
-              value={url}
-              disabled={saving}
-              autoComplete="off"
-              spellCheck={false}
-              {...field('url', 'desktop-address-help desktop-provider-note')}
-              onChange={(event) => changeEndpoint(provider, event.target.value)}
-            />
-            <p id="desktop-address-help">
-              {local
-                ? 'Change this only if you run Ollama on another port.'
-                : 'For example http://localhost:1234/v1 for LM Studio, or the address your service gives you.'}
-            </p>
-            {feedback('url')}
-          </div>
-        )}
-        {!local && (
-          <div className="form-group">
-            <label htmlFor="desktop-provider-key">
-              {hosted ? 'API key' : 'API key (only if the server needs one)'}
-            </label>
-            <input
-              id="desktop-provider-key"
-              type="password"
-              autoComplete="off"
-              value={key}
-              disabled={saving}
-              autoFocus={context === 'chat' && recovery}
-              {...field('key', keyNoteId)}
-              onChange={(event) => {
-                resetResults();
-                setKey(event.target.value);
-              }}
-            />
-            <p id={keyNoteId}>
-              {recovery
-                ? `Your OpenAI connection moved to the new OpenAI choice. Paste your OpenAI API key to keep using ${initial.model}. Your chats are safe.`
-                : hasKey
-                  ? `A key is saved for ${hosted ? name : 'this server'}. Leave this empty to keep it, or paste a new key to replace it.`
-                  : 'Your key is encrypted on this computer and protected by your system key store.'}
-            </p>
-            {feedback('key')}
-          </div>
-        )}
-        <p id="desktop-provider-note">{privacyNote(provider, address)}</p>
-        <button
-          id="desktop-provider-check"
-          type="submit"
-          className="btn btn-sm btn-secondary"
-          disabled={saving}
-          aria-disabled={!!pending}
-          {...field('check')}
+      {subscription && (
+        <DesktopProviderSignIn
+          provider={provider as DesktopSignInProvider}
+          onReadinessChange={handleSignInReadiness}
+          onDisconnected={onDisconnected}
+        />
+      )}
+      {(!subscription || subscriptionReady) && (
+        <form
+          id="desktop-provider-connection"
+          noValidate
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit('check');
+          }}
         >
-          {pending === 'check' ? 'Finding models…' : 'Show models'}
-        </button>
-        {feedback('check')}
-        {feedback('switch-openai')}
-        {error?.target === 'switch-openai' && (
+          {!hosted && !subscription && (
+            <div className="form-group">
+              <label htmlFor="desktop-provider-url">
+                {local ? 'Ollama address' : 'Server address'}
+              </label>
+              <input
+                id="desktop-provider-url"
+                type="url"
+                value={url}
+                disabled={saving}
+                autoComplete="off"
+                spellCheck={false}
+                {...field('url', 'desktop-address-help desktop-provider-note')}
+                onChange={(event) => changeEndpoint(provider, event.target.value)}
+              />
+              <p id="desktop-address-help">
+                {local
+                  ? 'Change this only if you run Ollama on another port.'
+                  : 'For example http://localhost:1234/v1 for LM Studio, or the address your service gives you.'}
+              </p>
+              {feedback('url')}
+            </div>
+          )}
+          {acceptsKey && (
+            <div className="form-group">
+              <label htmlFor="desktop-provider-key">
+                {hosted ? 'API key' : 'API key (only if the server needs one)'}
+              </label>
+              <input
+                id="desktop-provider-key"
+                type="password"
+                autoComplete="off"
+                value={key}
+                disabled={saving}
+                autoFocus={context === 'chat' && recovery}
+                {...field('key', keyNoteId)}
+                onChange={(event) => {
+                  resetResults();
+                  setKey(event.target.value);
+                }}
+              />
+              <p id={keyNoteId}>
+                {recovery
+                  ? `Your OpenAI connection moved to the new OpenAI choice. Paste your OpenAI API key to keep using ${initial.model}. Your chats are safe.`
+                  : hasKey
+                    ? `A key is saved for ${hosted ? name : 'this server'}. Leave this empty to keep it, or paste a new key to replace it.`
+                    : 'Your key is encrypted on this computer and protected by your system key store.'}
+              </p>
+              {feedback('key')}
+            </div>
+          )}
+          <p id="desktop-provider-note">{privacyNote(provider, address)}</p>
           <button
-            type="button"
-            className="btn btn-sm"
-            id="desktop-provider-switch-openai"
-            onClick={() => {
-              resetResults();
-              setProvider('openai');
-              setUrl('');
-              focusControl('desktop-provider-key');
-            }}
+            id="desktop-provider-check"
+            type="submit"
+            className="btn btn-sm btn-secondary"
+            disabled={saving}
+            aria-disabled={!!pending}
+            {...field('check')}
           >
-            Switch to OpenAI
+            {pending === 'check' ? 'Finding models…' : 'Show models'}
           </button>
-        )}
-      </form>
+          {feedback('check')}
+          {feedback('switch-openai')}
+          {error?.target === 'switch-openai' && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              id="desktop-provider-switch-openai"
+              onClick={() => {
+                resetResults();
+                setProvider('openai');
+                setUrl('');
+                focusControl('desktop-provider-key');
+              }}
+            >
+              Switch to OpenAI
+            </button>
+          )}
+        </form>
+      )}
       {list && (
         <div id="desktop-model-selection">
           <div className="form-group">

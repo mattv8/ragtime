@@ -41,6 +41,13 @@
   margin: var(--space-sm) 0;
 }
 
+#desktop-shortcut-list {
+  display: grid;
+  gap: var(--space-xs);
+  margin: var(--space-sm) 0;
+  padding-inline-start: var(--space-md);
+}
+
 #desktop-support textarea {
   display: block;
   width: 100%;

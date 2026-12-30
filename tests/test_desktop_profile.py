@@ -41,7 +41,7 @@ assert ("POST", "/indexes/conversations/{conversation_id}/messages/background") 
 assert ("GET", "/indexes/tasks/{task_id}/stream") in routes
 assert ("POST", "/indexes/tasks/{task_id}/cancel") in routes
 for _, path in routes:
-    assert not any(segment in path for segment in ("share-links", "/v1", "/mcp", "/userspace", "/members", "/login", "/mfa", "/workspaces")), path
+    assert not any(segment in path.removeprefix("/desktop/mcp/servers") for segment in ("share-links", "/v1", "/mcp", "/userspace", "/members", "/login", "/mfa", "/workspaces")), path
 for module in (
     "ragtime.userspace.service",
     "ragtime.userspace.runtime_service",

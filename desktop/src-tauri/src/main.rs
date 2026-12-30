@@ -11,6 +11,7 @@ mod profiles;
 mod recovery;
 mod resources;
 mod secrets;
+mod startup;
 mod supervisor;
 mod update_policy;
 mod updates;
@@ -20,7 +21,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
     path::PathBuf,
     sync::{
@@ -29,7 +30,7 @@ use std::{
     },
 };
 use supervisor::{DesktopService, ShutdownFailure};
-use tauri::{ipc::Channel, AppHandle, Manager, State};
+use tauri::{ipc::Channel, AppHandle, Emitter, Manager, State};
 use tokio::sync::{oneshot, Mutex, OwnedMutexGuard};
 
 const MAX_BODY: usize = 32 * 1024 * 1024;
@@ -64,9 +65,42 @@ struct Desktop {
     closing: AtomicBool,
     prompting: AtomicBool,
     tray: AtomicBool,
+    menu_actions: std::sync::Mutex<VecDeque<String>>,
+    startup_change: std::sync::Mutex<()>,
 }
 
 type Shared = Arc<Desktop>;
+
+impl Desktop {
+    fn queue_menu_action(&self, action: &str) {
+        let mut actions = self.menu_actions.lock().unwrap_or_else(|e| e.into_inner());
+        if actions.len() == 64 {
+            actions.pop_front();
+        }
+        actions.push_back(action.to_owned());
+    }
+
+    fn take_menu_actions(&self) -> Vec<String> {
+        self.menu_actions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    fn has_menu_actions(&self) -> bool {
+        !self
+            .menu_actions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+}
+
+#[tauri::command]
+fn desktop_take_menu_actions(state: State<'_, Shared>) -> Vec<String> {
+    state.take_menu_actions()
+}
 
 enum AfterStop {
     Continue,
@@ -1258,6 +1292,38 @@ fn show_main<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
 }
 
+fn desktop_menu_action(app: &AppHandle, id: &str) {
+    match id {
+        "show" => show_main(app),
+        "quit" => request_exit(app, false),
+        "about" | "check-updates" | "settings" => {
+            show_main(app);
+            app.state::<Shared>().queue_menu_action(id);
+            let _ = app.emit("ragtime-desktop-menu", id);
+        }
+        _ => (),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_app_menu(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    let menu = Menu::default(app)?;
+    let items = menu.items()?;
+    let application = items
+        .first()
+        .and_then(|item| item.as_submenu())
+        .ok_or(tauri::Error::WindowNotFound)?;
+    application.remove_at(0)?;
+    let about = MenuItem::with_id(app, "about", "About Ragtime", true, None::<&str>)?;
+    let updates =
+        MenuItem::with_id(app, "check-updates", "Check for Updates", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings", true, Some("CmdOrCtrl+,"))?;
+    application.insert_items(&[&about, &updates, &settings], 0)?;
+    app.set_menu(menu)?;
+    Ok(())
+}
+
 const TRAY_UNAVAILABLE: &str = "The system tray is unavailable";
 
 fn closes_to_tray(state: &Shared) -> bool {
@@ -1283,6 +1349,9 @@ fn desktop_tray(app: AppHandle, state: State<'_, Shared>, enabled: bool) -> Resu
     };
     const ERROR: &str = TRAY_UNAVAILABLE;
     if !enabled {
+        if state.tray.load(Ordering::Acquire) {
+            show_main(&app);
+        }
         state.tray.store(false, Ordering::Release);
         app.remove_tray_by_id("ragtime");
         return Ok(());
@@ -1290,18 +1359,21 @@ fn desktop_tray(app: AppHandle, state: State<'_, Shared>, enabled: bool) -> Resu
     if app.tray_by_id("ragtime").is_none() {
         let show = MenuItem::with_id(&app, "show", "Show Ragtime", true, None::<&str>)
             .map_err(|_| ERROR)?;
+        let about = MenuItem::with_id(&app, "about", "About Ragtime", true, None::<&str>)
+            .map_err(|_| ERROR)?;
+        let updates =
+            MenuItem::with_id(&app, "check-updates", "Check for Updates", true, None::<&str>)
+                .map_err(|_| ERROR)?;
+        let settings = MenuItem::with_id(&app, "settings", "Settings", true, None::<&str>)
+            .map_err(|_| ERROR)?;
         let quit = MenuItem::with_id(&app, "quit", "Quit Ragtime", true, None::<&str>)
             .map_err(|_| ERROR)?;
-        let menu = Menu::with_items(&app, &[&show, &quit]).map_err(|_| ERROR)?;
+        let menu =
+            Menu::with_items(&app, &[&show, &about, &updates, &settings, &quit]).map_err(|_| ERROR)?;
         TrayIconBuilder::with_id("ragtime")
             .icon(app.default_window_icon().ok_or(ERROR)?.clone())
             .tooltip("Ragtime")
             .menu(&menu)
-            .on_menu_event(|app, event| match event.id().as_ref() {
-                "show" => show_main(app),
-                "quit" => request_exit(app, false),
-                _ => (),
-            })
             .build(&app)
             .map_err(|_| ERROR)?;
     }
@@ -1466,6 +1538,11 @@ fn build_desktop_with_context<R: tauri::Runtime>(
             show_main(app);
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .arg("--ragtime-login")
+                .build(),
+        )
         .manage(Arc::new(Desktop::default()))
         .build(context)
 }
@@ -1488,7 +1565,7 @@ fn shipped_configuration_initializes_plugins_and_main_window() {
         );
         assert!(update_policy::verify("", b"unsigned", "").is_err());
     }
-    window::create(app.handle()).expect("the configured main window must be creatable");
+    window::create(app.handle(), true).expect("the configured main window must be creatable");
     assert!(app.get_webview_window("main").is_some());
     tauri_plugin_single_instance::destroy(&app);
 }
@@ -1660,6 +1737,21 @@ mod startup_tests {
     use super::*;
 
     #[test]
+    fn menu_actions_are_bounded_and_drained_in_order() {
+        let state: Shared = Default::default();
+        for _ in 0..70 {
+            state.queue_menu_action("settings");
+        }
+        let pending = state.take_menu_actions();
+        assert_eq!(pending.len(), 64);
+        assert!(pending.iter().all(|action| action == "settings"));
+        state.queue_menu_action("about");
+        state.queue_menu_action("check-updates");
+        assert_eq!(state.take_menu_actions(), vec!["about", "check-updates"]);
+        assert!(state.take_menu_actions().is_empty());
+    }
+
+    #[test]
     fn closing_only_hides_the_window_where_a_tray_icon_can_bring_it_back() {
         let state: Shared = Default::default();
         assert!(!closes_to_tray(&state));
@@ -1740,6 +1832,9 @@ fn main() {
             desktop_retry,
             desktop_zoom,
             desktop_tray,
+            desktop_take_menu_actions,
+            startup::desktop_startup_status,
+            startup::desktop_set_startup,
             desktop_restart,
             desktop_pick_folder,
             desktop_pick_folder_draft,
@@ -1752,6 +1847,7 @@ fn main() {
             desktop_request,
             desktop_cancel
         ])
+        .on_menu_event(|app, event| desktop_menu_action(app, event.id().as_ref()))
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
@@ -1764,6 +1860,8 @@ fn main() {
             }
         })
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            install_app_menu(app.handle())?;
             // On Linux Tauri creates persistent WebKit storage during window
             // construction. Only the native dialog may run before admission.
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1773,8 +1871,16 @@ fn main() {
                     return Ok(());
                 }
             }
-            window::create(app.handle())
+            #[cfg(not(target_os = "linux"))]
+            let hidden = startup::should_start_hidden(app.handle())
+                && desktop_tray(app.handle().clone(), app.state::<Shared>(), true).is_ok();
+            #[cfg(target_os = "linux")]
+            let hidden = false;
+            window::create(app.handle(), !hidden)
                 .unwrap_or_else(|error| startup_failure("open the main window", error));
+            if hidden && app.state::<Shared>().has_menu_actions() {
+                show_main(app.handle());
+            }
             tauri::async_runtime::spawn(launch(
                 app.handle().clone(),
                 app.state::<Shared>().inner().clone(),

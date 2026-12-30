@@ -34,8 +34,11 @@ interface AvailableModelsContextValue {
     AvailableModelsResponse,
     'default_model' | 'current_model' | 'discovered_model_identifiers' | 'allowed_models'
   > | null;
-  /** Trigger a (re)fetch. Safe to call multiple times; concurrent calls are coalesced. */
-  refresh: () => void;
+  /**
+   * Trigger a (re)fetch. Safe to call multiple times; concurrent calls are coalesced.
+   * `force` bypasses the manual refresh cooldown.
+   */
+  refresh: (force?: boolean) => void;
   /**
    * Await a settled available-models cycle and return the latest state snapshot.
    * This allows callers to serialize work after model discovery completes.
@@ -63,6 +66,8 @@ export function AvailableModelsProvider({ children }: { children: ReactNode }) {
   const inflightRef = useRef(false);
   // Flag any refresh() calls that arrived while a fetch was running.
   const pendingRefreshRef = useRef(false);
+  // Whether a queued refresh() must bypass the manual cooldown when it runs.
+  const pendingForceRef = useRef(false);
   // Timer for follow-up polls while backend refresh/model discovery is in progress.
   const pollTimeoutRef = useRef<number | null>(null);
   // Last successful fetch timestamp (used to coalesce rapid manual refresh calls).
@@ -111,15 +116,17 @@ export function AvailableModelsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const doFetch = useCallback(
-    async (reason: 'manual' | 'poll' = 'manual') => {
+    async (reason: 'manual' | 'poll' = 'manual', force = false) => {
       if (inflightRef.current) {
         pendingRefreshRef.current = true;
+        pendingForceRef.current = pendingForceRef.current || force;
         return;
       }
 
       // Coalesce rapid manual refresh calls (e.g. StrictMode mount + immediate UI-triggered refresh).
       if (
         reason === 'manual' &&
+        !force &&
         models.length > 0 &&
         Date.now() - lastSuccessfulFetchAtRef.current < MODEL_MANUAL_REFRESH_COOLDOWN_MS
       ) {
@@ -128,6 +135,7 @@ export function AvailableModelsProvider({ children }: { children: ReactNode }) {
 
       inflightRef.current = true;
       pendingRefreshRef.current = false;
+      pendingForceRef.current = false;
 
       // Cancel any previous in-flight request.
       abortRef.current?.abort();
@@ -185,16 +193,21 @@ export function AvailableModelsProvider({ children }: { children: ReactNode }) {
         // If another refresh was requested while we were fetching, run it now.
         if (pendingRefreshRef.current) {
           pendingRefreshRef.current = false;
-          void doFetch('manual');
+          const pendingForce = pendingForceRef.current;
+          pendingForceRef.current = false;
+          void doFetch('manual', pendingForce);
         }
       }
     },
     [models.length],
   );
 
-  const refresh = useCallback(() => {
-    void doFetch('manual');
-  }, [doFetch]);
+  const refresh = useCallback(
+    (force = false) => {
+      void doFetch('manual', force);
+    },
+    [doFetch],
+  );
 
   const awaitReady = useCallback(() => {
     // Fast path: if already settled, resolve immediately.

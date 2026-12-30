@@ -6,6 +6,43 @@ import { DesktopModelSetup } from './DesktopModelSetup';
 
 vi.mock('@/api/client', () => ({ apiFetch: vi.fn() }));
 
+// Sign-in readiness comes only from the child; the mock reports it on mount and when connected.
+const signIn = vi.hoisted(() => ({
+  ready: false,
+  reporters: new Map<string, (report: { provider: string; ready: boolean }) => void>(),
+}));
+vi.mock('./settings/DesktopProviderSignIn', async () => {
+  const { useEffect } = await import('react');
+  return {
+    DesktopProviderSignIn: ({
+      provider,
+      onConnected,
+      onReadinessChange,
+    }: {
+      provider: string;
+      onConnected?: () => void;
+      onReadinessChange?: (report: { provider: string; ready: boolean }) => void;
+    }) => {
+      useEffect(() => {
+        if (!onReadinessChange) return;
+        signIn.reporters.set(provider, onReadinessChange);
+        onReadinessChange({ provider, ready: signIn.ready });
+      }, [provider, onReadinessChange]);
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            onReadinessChange?.({ provider, ready: true });
+            onConnected?.();
+          }}
+        >
+          Connect {provider}
+        </button>
+      );
+    },
+  };
+});
+
 const request = vi.mocked(apiFetch);
 const models = [
   { id: 'one', name: 'Model One', context_limit: null },
@@ -23,9 +60,147 @@ const edit = (label: RegExp, value: string) =>
 afterEach(() => {
   cleanup();
   request.mockReset();
+  signIn.ready = false;
+  signIn.reporters.clear();
 });
 
 describe('DesktopModelSetup', () => {
+  it.each([
+    ['OpenRouter', 'openrouter', undefined, true],
+    ['llama.cpp', 'llama_cpp', 'http://127.0.0.1:8080', false],
+    ['LM Studio', 'lmstudio', 'http://127.0.0.1:1234', true],
+    ['oMLX', 'omlx', 'http://127.0.0.1:8000', true],
+  ])(
+    'verifies and saves %s with the correct connection fields',
+    async (label, provider, url, keyAllowed) => {
+      const connected = vi.fn();
+      request
+        .mockResolvedValueOnce(Response.json({ models: [models[1]], needs_context_size: false }))
+        .mockResolvedValueOnce(
+          Response.json({ provider, base_url: url ?? null, configured: true, model: 'two' }),
+        );
+      render(<DesktopModelSetup onConnected={connected} />);
+      choose(new RegExp(`^${label.replace('.', '\\.')}$`));
+      if (keyAllowed) edit(/^API key/, 'secret');
+      else expect(screen.queryByLabelText(/^API key/)).toBeNull();
+      check();
+      await screen.findByRole('option', { name: 'Model Two' });
+      expect(body(0)).toEqual({
+        provider,
+        ...(url ? { base_url: url } : {}),
+        ...(keyAllowed ? { api_key: 'secret' } : {}),
+      });
+      fireEvent.click(button('Save'));
+      await waitFor(() => expect(connected).toHaveBeenCalled());
+      expect(body(1)).toMatchObject({ ...body(0), model: 'two' });
+    },
+  );
+
+  it('offers LM Studio an optional API key and omits it when left blank', async () => {
+    request.mockResolvedValueOnce(
+      Response.json({ models: [models[1]], needs_context_size: false }),
+    );
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^LM Studio$/);
+    expect(screen.getByLabelText('API key (only if the server needs one)')).toBeDefined();
+    check();
+    await screen.findByRole('option', { name: 'Model Two' });
+    expect(body(0)).toEqual({ provider: 'lmstudio', base_url: 'http://127.0.0.1:1234' });
+    expect(body(0)).not.toHaveProperty('api_key');
+  });
+
+  it('explains how to verify a subscription that the server reports as unavailable', async () => {
+    signIn.ready = true;
+    request.mockResolvedValueOnce(failure('subscription_unavailable'));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    check();
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toMatch(/sign-in needs to be verified before saving/);
+    expect(alert.textContent).toMatch(/Sign in and try again/);
+    expect(alert.textContent).not.toMatch(/API key|Server address/);
+    expect(document.activeElement?.id).toBe('desktop-provider-check');
+  });
+
+  it('hides discovery until subscription sign-in succeeds', () => {
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    expect(screen.queryByRole('button', { name: 'Show models' })).toBeNull();
+    fireEvent.click(button('Connect github_copilot'));
+    expect(button('Show models')).toBeDefined();
+  });
+
+  it('issues no status request of its own; readiness comes from the sign-in child', () => {
+    signIn.ready = true;
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    expect(button('Show models')).toBeDefined();
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('ignores a readiness report from a previous provider after switching', () => {
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    const copilotReport = signIn.reporters.get('github_copilot');
+    choose(/^OpenAI Codex$/);
+    act(() => copilotReport?.({ provider: 'github_copilot', ready: true }));
+    expect(screen.queryByRole('button', { name: 'Show models' })).toBeNull();
+    fireEvent.click(button('Connect openai_codex'));
+    expect(button('Show models')).toBeDefined();
+  });
+
+  it('clears discovered models when the sign-in readiness changes', async () => {
+    signIn.ready = true;
+    request.mockResolvedValueOnce(Response.json({ models, needs_context_size: false }));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    fireEvent.click(await screen.findByRole('button', { name: 'Show models' }));
+    await screen.findByRole<HTMLSelectElement>('combobox');
+    act(() =>
+      signIn.reporters.get('github_copilot')?.({ provider: 'github_copilot', ready: false }),
+    );
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Show models' })).toBeNull();
+  });
+
+  it('retains the previously selected subscription model after discovery', async () => {
+    signIn.ready = true;
+    request.mockResolvedValueOnce(Response.json({ models, needs_context_size: false }));
+    render(
+      <DesktopModelSetup
+        initial={{ provider: 'github_copilot', base_url: null, model: 'two' }}
+        onConnected={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Show models' }));
+    expect((await screen.findByRole<HTMLSelectElement>('combobox')).value).toBe('two');
+  });
+
+  it.each([
+    ['GitHub Copilot', 'github_copilot'],
+    ['OpenAI Codex', 'openai_codex'],
+    ['Claude Code', 'claude_code'],
+  ])(
+    'discovers and saves for already connected %s without credentials in requests',
+    async (label, provider) => {
+      signIn.ready = true;
+      const connected = vi.fn();
+      request
+        .mockResolvedValueOnce(Response.json({ models: [models[0]], needs_context_size: true }))
+        .mockResolvedValueOnce(
+          Response.json({ configured: true, provider, model: 'one', base_url: null }),
+        );
+      render(<DesktopModelSetup onConnected={connected} />);
+      choose(new RegExp(`^${label}$`));
+      fireEvent.click(await screen.findByRole('button', { name: 'Show models' }));
+      await screen.findByLabelText(/Context size/);
+      edit(/Context size/, '8192');
+      expect(body(0)).toEqual({ provider });
+      fireEvent.click(button('Save'));
+      await waitFor(() => expect(connected).toHaveBeenCalled());
+      expect(body(1)).toEqual({ provider, model: 'one', context_limit: 8192 });
+    },
+  );
   it('shows the saved provider destination in settings without retrieving its key', () => {
     render(
       <DesktopModelSetup
@@ -97,12 +272,7 @@ describe('DesktopModelSetup', () => {
     request.mockResolvedValueOnce(Response.json({ models }));
     render(<DesktopModelSetup onConnected={vi.fn()} />);
     const radios = screen.getAllByRole<HTMLInputElement>('radio');
-    expect(radios.map((r) => r.value)).toEqual([
-      'openai',
-      'anthropic',
-      'ollama',
-      'openai_compatible',
-    ]);
+    expect(radios).toHaveLength(11);
     expect(
       radios.every(
         (r) => document.getElementById(r.getAttribute('aria-describedby')!)?.textContent,

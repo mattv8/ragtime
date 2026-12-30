@@ -1,12 +1,14 @@
 import { Component, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { listen } from '@tauri-apps/api/event';
 import { api, apiFetch } from '@/api/client';
 import { beginDesktopActivation, bindDesktopLaunch } from '@/api/desktopTransport';
 import { parseProfile, type DesktopView, type ProfileView } from '@/api/profile';
 import { sessionLifecycle } from '@/auth/sessionLifecycle';
 import { ChatPanel, type DesktopProviderError } from '@/components/ChatPanel';
 import {
+  desktopProviderGroups,
   hostedProvider,
   providerNames,
   providerSentenceStart,
@@ -14,23 +16,26 @@ import {
   type Provider,
 } from '@/desktopProviders';
 import { DesktopConnections } from '@/components/DesktopConnections';
+import { DesktopToolAccess } from '@/components/DesktopToolAccess';
 import { DesktopData } from '@/components/DesktopData';
 import { DesktopEngineering } from '@/components/DesktopEngineering';
-import { DesktopCompany, DesktopToolAccess } from '@/components/DesktopToolAccess';
 import { DesktopFolders } from '@/components/DesktopFolders';
 import { DesktopModelSetup, type ProviderDestination } from '@/components/DesktopModelSetup';
+import { DesktopAiModels } from '@/components/settings/DesktopAiModels';
 import { DesktopSupport } from '@/components/DesktopSupport';
+import { DesktopUpdates } from '@/components/DesktopUpdates';
 import { DesktopWindowControls } from '@/components/DesktopWindowControls';
+import { DesktopAppearance } from '@/components/settings/DesktopAppearance';
+import { DesktopAgentBehavior } from '@/components/settings/DesktopAgentBehavior';
+import { DesktopMcpServers } from '@/components/settings/DesktopMcpServers';
+import {
+  DesktopSettings,
+  type DesktopSettingsRequest,
+} from '@/components/settings/DesktopSettings';
+import { DesktopStartup, useDesktopStartup } from '@/components/settings/DesktopStartup';
 import { desktopPlatform } from '@/desktopWindow';
 import { AvailableModelsProvider, useAvailableModels } from '@/contexts/AvailableModelsContext';
-import {
-  getStoredColorMode,
-  isThemePackId,
-  resolveThemePackId,
-  setColorMode,
-  setThemePack,
-  THEME_PACKS,
-} from '@/theme';
+import { getStoredColorMode, resolveThemePackId, setColorMode, setThemePack } from '@/theme';
 import type { User } from '@/types';
 import '@/styles/global.css';
 import '@/styles/desktop.css';
@@ -60,38 +65,50 @@ export type Lifecycle = {
 
 function providerFailureMessage(failure: DesktopProviderError, provider: Provider) {
   const hosted = hostedProvider(provider);
+  const subscription = desktopProviderGroups[provider] === 'subscription';
   const name = providerSentenceStart(provider);
   switch (failure) {
     case 'offline':
-      if (hosted)
+      if (hosted || subscription)
         return `Ragtime could not reach ${name}. Check your internet connection, then send again.`;
       return provider === 'ollama'
         ? 'Ollama is not answering. Start Ollama, then send again.'
         : 'The model server is not answering. Check that it is running, then send again.';
     case 'credentials':
+      if (subscription)
+        return `${name} did not accept your sign-in. Sign in again in Settings > AI Models, then send again.`;
       return hosted
-        ? `${name} did not accept your API key. Paste a new key in Settings > AI provider.`
-        : 'The server did not accept the key. Check it in Settings > AI provider.';
+        ? `${name} did not accept your API key. Paste a new key in Settings > AI Models.`
+        : 'The server did not accept the key. Check it in Settings > AI Models.';
     case 'quota':
+      if (subscription)
+        return `Your ${name} account has no usage left. Check your plan, then send again.`;
       return hosted
         ? `Your ${name} account has no credit left. Add credit at ${hosted.billing}, then send again.`
         : 'Your account with this server has no credit left. Add credit with that service, then send again.';
     case 'rate_limited':
       return `${name} is limiting requests. Wait a minute, then send again.`;
     case 'other':
-      return `${name} could not reply. Send again, or choose another model in Settings > AI provider.`;
+      return `${name} could not reply. Send again, or choose another model in Settings > AI Models.`;
   }
 }
 
-function focusProviderSetting(failure: DesktopProviderError) {
+function focusProviderSetting(failure: DesktopProviderError, provider: Provider) {
+  const settings = document.getElementById('desktop-provider-settings');
+  const signIn =
+    desktopProviderGroups[provider] === 'subscription'
+      ? settings?.querySelector<HTMLElement>(`#desktop-provider-sign-in-${provider} button`)
+      : null;
   const field =
     failure === 'credentials'
-      ? document.getElementById('desktop-provider-key')
+      ? settings?.querySelector<HTMLElement>('#desktop-provider-key')
       : failure === 'offline' || failure === 'other'
-        ? document.getElementById('desktop-provider-url')
+        ? settings?.querySelector<HTMLElement>('#desktop-provider-url')
         : null;
   (
-    field ?? document.querySelector<HTMLInputElement>('#desktop-provider-options :checked')
+    signIn ??
+    field ??
+    settings?.querySelector<HTMLInputElement>('#desktop-provider-options :checked')
   )?.focus();
 }
 type Session = {
@@ -100,6 +117,7 @@ type Session = {
   model: string | null;
   destination?: ProviderDestination;
 };
+let desktopZoomQueue: Promise<void> = Promise.resolve();
 const labels: Record<DesktopView, string> = {
   chat: 'Chat',
   indexer: 'Indexer',
@@ -120,7 +138,7 @@ async function bootstrap(): Promise<Session> {
     profile: view,
     owner,
     model: config.configured ? config.model : null,
-    destination: config.configured || config.needs === 'openai_key' ? config : undefined,
+    destination: config.provider ? config : undefined,
   };
 }
 
@@ -139,21 +157,103 @@ function Workbench({
   const [active, setActive] = useState<DesktopView>('chat');
   const [configured, setConfigured] = useState<{
     session: Session;
-    model: string;
-    destination: ProviderDestination;
+    model: string | null;
+    destination?: ProviderDestination;
   }>();
   const { model, destination } = configured?.session === session ? configured : session;
   const [visitedTools, setVisitedTools] = useState(false);
-  const [tray, setTray] = useState(() => localStorage.getItem('desktop-tray') === 'true');
   const platform = lifecycle.platform;
-  const trayOffered = platform === 'macos' || platform === 'windows';
-  const zoom = useRef(1);
+  const startup = useDesktopStartup(platform, activity?.launch_id);
+  const zoomKey = `desktop-zoom:${owner.id}`;
+  const [zoom, setZoom] = useState(() => {
+    const value = Number(localStorage.getItem(zoomKey));
+    return value >= 80 && value <= 200 ? value : 100;
+  });
+  const desiredZoom = useRef(zoom);
+  const confirmedZoom = useRef(zoom);
+  const zoomRequest = useRef(0);
+  const [settingsRequest, setSettingsRequest] = useState<DesktopSettingsRequest>();
   const recipient = destination && model ? providerNames[destination.provider] : undefined;
   const [statusOpen, setStatusOpen] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [notice, setNotice] = useState('');
   const [theme, setTheme] = useState(() => resolveThemePackId(owner.theme_pack, 'modern'));
   const [mode, setMode] = useState(getStoredColorMode);
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateVersion, setUpdateVersion] = useState<string | null>(null);
+  const [checkRequest, setCheckRequest] = useState(0);
+  const [settingsVisited, setSettingsVisited] = useState(false);
+  // Counts filter-focus requests; the effect focuses after Settings has committed and is visible.
+  const [settingsFocusRequest, setSettingsFocusRequest] = useState(0);
+  // Counts native status-popover focus requests; the effect focuses after the popover is visible.
+  const [statusFocusRequest, setStatusFocusRequest] = useState(0);
+  const settingsActive = active === 'settings' && !reconnecting;
+  useEffect(() => {
+    if (active === 'settings') setSettingsVisited(true);
+  }, [active]);
+  useEffect(() => {
+    if (settingsFocusRequest === 0) return;
+    document.querySelector<HTMLInputElement>('#desktop-settings-toolbar input')?.focus();
+  }, [settingsFocusRequest]);
+  useEffect(() => {
+    if (statusFocusRequest === 0) return;
+    document.getElementById('desktop-status-popover')?.focus();
+  }, [statusFocusRequest]);
+  useEffect(() => {
+    // A launch that leaves takes its DesktopData or DesktopUpdates operation with it.
+    setTransferBusy(false);
+    setUpdateBusy(false);
+  }, [activity?.launch_id]);
+  useEffect(() => {
+    if (lifecycle.state !== 'ready' || reconnecting) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    let queue: Promise<void> = Promise.resolve();
+    function handle(action: unknown) {
+      if (action === 'about') {
+        setStatusOpen(true);
+        setStatusFocusRequest((value) => value + 1);
+      } else if (action === 'check-updates') {
+        setStatusOpen(true);
+        setCheckRequest((value) => value + 1);
+        // Focus the popover, not the check button: a started check disables that button.
+        setStatusFocusRequest((value) => value + 1);
+      } else if (action === 'settings') {
+        document
+          .querySelector<HTMLButtonElement>('#chat-workbench-header [title="Exit full screen"]')
+          ?.click();
+        setStatusOpen(false);
+        setFullscreen(false);
+        setActive('settings');
+      }
+    }
+    // The event is only a wake signal; the native queue holds the actual actions.
+    // Each wake drains after the previous one so arrivals are handled in order.
+    function drain() {
+      queue = queue
+        .then(async () => {
+          if (cancelled) return;
+          const actions = await invoke<string[]>('desktop_take_menu_actions');
+          if (Array.isArray(actions)) actions.forEach(handle);
+        })
+        .catch(() => {});
+    }
+    void listen('ragtime-desktop-menu', drain)
+      .then((dispose) => {
+        if (cancelled) {
+          dispose();
+          return;
+        }
+        unlisten = dispose;
+        drain();
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [lifecycle.state, reconnecting]);
   useEffect(() => {
     setTheme(resolveThemePackId(session.owner.theme_pack, session.profile.defaults.themePack));
     setProviderFailure(null);
@@ -169,8 +269,44 @@ function Workbench({
     },
     [historyKey],
   );
+  // Bumped when the session or launch changes and on unmount; stale selection reads are dropped.
+  const selectionGeneration = useRef(0);
+  useEffect(() => {
+    selectionGeneration.current += 1;
+  }, [session, activity?.launch_id]);
+  useEffect(
+    () => () => {
+      selectionGeneration.current += 1;
+    },
+    [],
+  );
+  // Shared by refreshSelection and connected: the newest selection write or read wins.
+  const selectionSequence = useRef(0);
+  const refreshSelection = useCallback(async () => {
+    const generation = selectionGeneration.current;
+    const sequence = ++selectionSequence.current;
+    try {
+      const response = await apiFetch('/desktop/provider');
+      if (!response.ok) return;
+      const config = await response.json();
+      if (generation !== selectionGeneration.current || sequence !== selectionSequence.current)
+        return;
+      setConfigured({
+        session,
+        model: config.configured ? config.model : null,
+        destination: config.provider ? config : undefined,
+      });
+      if (config.configured) setProviderFailure(null);
+      refresh(true);
+      window.dispatchEvent(new Event('ragtime-desktop-tools-changed'));
+    } catch {
+      // Keep the current selection when the local service cannot be read.
+    }
+  }, [refresh, session]);
   const connected = (name: string, selected: ProviderDestination) => {
-    refresh();
+    // Invalidates any refreshSelection still in flight, so an older read cannot overwrite this save.
+    ++selectionSequence.current;
+    refresh(true);
     setConfigured({ session, model: name, destination: selected });
     setProviderFailure(null);
     setNotice(
@@ -178,35 +314,51 @@ function Workbench({
     );
     window.dispatchEvent(new Event('ragtime-desktop-tools-changed'));
   };
-  useEffect(() => {
-    if (!platform) return;
-    if (!trayOffered) {
-      localStorage.removeItem('desktop-tray');
-      return;
-    }
-    if (!tray && localStorage.getItem('desktop-tray') !== 'true') return;
-    void invoke('desktop_tray', { enabled: tray })
-      .then(() => {
-        localStorage.setItem('desktop-tray', String(tray));
-      })
-      .catch(() => {
-        setTray(false);
-        localStorage.removeItem('desktop-tray');
-        setNotice('The system tray is unavailable.');
+  const changeZoom = useCallback(
+    (value: number) => {
+      const percent = Math.max(80, Math.min(200, Math.round(value)));
+      const request = ++zoomRequest.current;
+      desiredZoom.current = percent;
+      setZoom(percent);
+      desktopZoomQueue = desktopZoomQueue.then(async () => {
+        const scale = percent / 100;
+        try {
+          await invoke('desktop_zoom', { scale });
+          confirmedZoom.current = percent;
+          localStorage.setItem(zoomKey, String(percent));
+          document.documentElement.style.setProperty('--desktop-native-inset', `${80 / scale}px`);
+          document.documentElement.style.setProperty(
+            '--desktop-caption-button-width',
+            `${46 / scale}px`,
+          );
+        } catch {
+          if (zoomRequest.current === request) {
+            desiredZoom.current = confirmedZoom.current;
+            setZoom(confirmedZoom.current);
+            setNotice('Zoom is unavailable.');
+          }
+        }
       });
-  }, [tray, platform, trayOffered]);
+    },
+    [zoomKey],
+  );
+  useEffect(() => {
+    const stored = Number(localStorage.getItem(zoomKey));
+    changeZoom(stored >= 80 && stored <= 200 ? stored : 100);
+  }, [changeZoom, zoomKey]);
   useEffect(() => {
     function dismiss(event: Event) {
       if (
         event.target instanceof Element &&
-        !event.target.closest('#desktop-status-chip, #desktop-status-popover')
+        !event.target.closest('#desktop-status-chip, #desktop-status-popover, #desktop-update-chip')
       ) {
         setStatusOpen(false);
       }
     }
     function shortcut(event: KeyboardEvent) {
       if (reconnecting) return;
-      if (event.key === 'Escape' && document.getElementById('desktop-status-popover')) {
+      const popover = document.getElementById('desktop-status-popover');
+      if (event.key === 'Escape' && popover && !popover.hidden) {
         setStatusOpen(false);
         document.getElementById('desktop-status-chip')?.focus();
       }
@@ -219,18 +371,7 @@ function Workbench({
       if (activity?.pending) return;
       if (['+', '=', '-', '0'].includes(event.key)) {
         event.preventDefault();
-        const change = event.key === '-' ? -0.1 : 0.1;
-        const scale = event.key === '0' ? 1 : Math.max(0.8, Math.min(2, zoom.current + change));
-        zoom.current = scale;
-        void invoke('desktop_zoom', { scale })
-          .then(() => {
-            document.documentElement.style.setProperty('--desktop-native-inset', `${80 / scale}px`);
-            document.documentElement.style.setProperty(
-              '--desktop-caption-button-width',
-              `${46 / scale}px`,
-            );
-          })
-          .catch(() => setNotice('Zoom is unavailable.'));
+        changeZoom(event.key === '0' ? 100 : desiredZoom.current + (event.key === '-' ? -10 : 10));
         return;
       }
       if (event.key === ',') {
@@ -241,7 +382,9 @@ function Workbench({
             ?.click();
         setStatusOpen(false);
         setFullscreen(false);
+        setSettingsVisited(true);
         setActive('settings');
+        setSettingsFocusRequest((value) => value + 1);
       }
       if (event.key.toLowerCase() === 'n') {
         event.preventDefault();
@@ -278,11 +421,12 @@ function Workbench({
       document.removeEventListener('pointerdown', dismiss);
       document.removeEventListener('focusin', dismiss);
     };
-  }, [fullscreen, activity?.pending, reconnecting]);
+  }, [fullscreen, activity?.pending, reconnecting, changeZoom]);
+  const failureProvider = destination?.provider ?? 'openai_compatible';
   const setup = !reconnecting && (
     <DesktopModelSetup
       key={activity?.launch_id}
-      context={active === 'settings' ? 'settings' : 'chat'}
+      context="chat"
       initial={destination}
       onConnected={connected}
     />
@@ -336,7 +480,10 @@ function Workbench({
       </button>
       <div id="workbench-shell-stack">
         <nav id="workbench-topnav" className="topnav" aria-label="Ragtime" hidden={fullscreen}>
-          <span className="topnav-brand">Ragtime</span>
+          <span className="topnav-brand">
+            Ragtime
+            {lifecycle.version && <span className="topnav-version">{lifecycle.version}</span>}
+          </span>
           <select
             id="desktop-view-switcher"
             aria-label="Current view"
@@ -373,6 +520,18 @@ function Workbench({
             ))}
           </div>
           <div className="topnav-actions" data-workbench-surface="topnav-actions">
+            {updateVersion && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                id="desktop-update-chip"
+                aria-haspopup="dialog"
+                aria-controls="desktop-status-popover"
+                onClick={() => setStatusOpen(true)}
+              >
+                Update {updateVersion}
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-secondary btn-sm"
@@ -383,45 +542,54 @@ function Workbench({
             >
               {stateLabel}
             </button>
-            {statusOpen && (
-              <aside id="desktop-status-popover" className="card">
-                <strong>Ragtime Desktop {lifecycle.version}</strong>
-                <span>
-                  {reconnecting
-                    ? 'Reconnecting to local storage. Your draft stays here.'
-                    : 'Local service ready.'}
-                </span>
-                {!reconnecting && activity?.chat && <span>Chat in progress</span>}
-                <span>{model ? `Model: ${model}` : 'Choose a model to start chatting.'}</span>
-                {recipient && <span>Messages go to: {recipient}</span>}
-                {destination?.provider === 'openai_compatible' && (
-                  <span>Address: {destination.base_url}</span>
-                )}
-                {recipient && <span>Model availability is checked when you send.</span>}
-                <span>History is stored on this computer.</span>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-secondary"
-                  onClick={() => {
-                    setStatusOpen(false);
-                    setActive('settings');
-                  }}
-                >
-                  Settings
-                </button>
-              </aside>
-            )}
+            <aside
+              id="desktop-status-popover"
+              className="card"
+              role="dialog"
+              aria-labelledby="desktop-status-popover-title"
+              hidden={!statusOpen}
+              tabIndex={-1}
+            >
+              <strong id="desktop-status-popover-title">Ragtime Desktop {lifecycle.version}</strong>
+              <span>
+                {reconnecting
+                  ? 'Reconnecting to local storage. Your draft stays here.'
+                  : 'Local service ready.'}
+              </span>
+              {!reconnecting && activity?.chat && <span>Chat in progress</span>}
+              <span>{model ? `Model: ${model}` : 'Choose a model to start chatting.'}</span>
+              {recipient && <span>Messages go to: {recipient}</span>}
+              {destination?.provider === 'openai_compatible' && (
+                <span>Address: {destination.base_url}</span>
+              )}
+              {recipient && <span>Model availability is checked when you send.</span>}
+              <span>History is stored on this computer.</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                style={{ justifySelf: 'start' }}
+                onClick={() => {
+                  setStatusOpen(false);
+                  setSettingsVisited(true);
+                  setActive('settings');
+                  setSettingsFocusRequest((value) => value + 1);
+                }}
+              >
+                Settings
+              </button>
+              <DesktopUpdates
+                checkRequest={checkRequest}
+                onAvailable={setUpdateVersion}
+                onBusyChange={setUpdateBusy}
+                disabled={transferBusy}
+              />
+            </aside>
           </div>
         </nav>
         {(notice || providerFailure) && (
           <div id="desktop-notice-slot" role={providerFailure ? 'alert' : 'status'}>
             <span>
-              {providerFailure
-                ? providerFailureMessage(
-                    providerFailure,
-                    destination?.provider ?? 'openai_compatible',
-                  )
-                : notice}
+              {providerFailure ? providerFailureMessage(providerFailure, failureProvider) : notice}
             </span>
             {providerFailure && (
               <button
@@ -429,10 +597,18 @@ function Workbench({
                 className="btn btn-sm btn-secondary"
                 onClick={() => {
                   setActive('settings');
-                  requestAnimationFrame(() => focusProviderSetting(providerFailure));
+                  setSettingsRequest((previous) => ({
+                    id: 'llm-providers',
+                    request: (previous?.request ?? 0) + 1,
+                  }));
+                  requestAnimationFrame(() =>
+                    requestAnimationFrame(() =>
+                      focusProviderSetting(providerFailure, failureProvider),
+                    ),
+                  );
                 }}
               >
-                AI provider settings
+                AI Models settings
               </button>
             )}
             <button
@@ -499,87 +675,86 @@ function Workbench({
               )}
             </div>
           )}
-          {active === 'settings' && !reconnecting && (
+          {settingsVisited && (
             <div
               id="workbench-settings-route"
-              key={activity?.launch_id}
+              key={activity?.launch_id ? `settings:${activity.launch_id}` : 'settings'}
+              hidden={!settingsActive}
               data-workbench-route-root="settings"
             >
-              <section id="desktop-appearance" className="card">
-                <h2>Appearance</h2>
-                {trayOffered && (
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={tray}
-                      onChange={(event) => setTray(event.target.checked)}
-                    />
-                    Keep running in the system tray when I close the window
-                  </label>
-                )}
-                <label>
-                  Theme
-                  <select
-                    value={theme}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      if (!isThemePackId(value)) return;
-                      setTheme(value);
-                      setThemePack(value);
-                      void apiFetch('/auth/me', {
-                        method: 'PATCH',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ theme_pack: value }),
-                      })
-                        .then((response) => {
-                          if (!response.ok) setNotice('The theme could not be saved.');
-                        })
-                        .catch(() => setNotice('The theme could not be saved.'));
-                    }}
-                  >
-                    {THEME_PACKS.map((pack) => (
-                      <option key={pack.id} value={pack.id}>
-                        {pack.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Color mode
-                  <select
-                    value={mode}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      if (value === 'system' || value === 'light' || value === 'dark') {
-                        setMode(value);
-                        setColorMode(value);
-                      }
-                    }}
-                  >
-                    <option value="system">System</option>
-                    <option value="dark">Dark</option>
-                    <option value="light">Light</option>
-                  </select>
-                </label>
-              </section>
-              <section id="desktop-provider-settings" className="card">
-                <h2 id="desktop-provider-settings-title">AI provider</h2>
-                {model && (
-                  <>
-                    <p>Model: {model}</p>
-                    <p>Messages go to: {recipient}</p>
-                  </>
-                )}
-                {setup}
-              </section>
-              {profile.capabilities.includes('company') && <DesktopCompany />}
-              <DesktopData />
-              <DesktopSupport
-                version={lifecycle.version ?? ''}
-                platform={lifecycle.platform ?? profile.platform}
-                recovered={lifecycle.recovered}
-                recoveries={lifecycle.recoveries}
-                step={reconnecting ? 'reconnecting' : 'ready'}
+              <DesktopSettings
+                requestedSection={settingsRequest}
+                sections={{
+                  'llm-providers': {
+                    content: (
+                      <div id="desktop-provider-settings">
+                        {model && (
+                          <p>
+                            Model: {model} · Messages go to: {recipient}
+                          </p>
+                        )}
+                        {settingsActive && (
+                          <DesktopAiModels
+                            key={activity?.launch_id}
+                            initial={destination}
+                            onConnected={connected}
+                            onSelectionChanged={refreshSelection}
+                          />
+                        )}
+                      </div>
+                    ),
+                  },
+                  'mcp-servers': {
+                    content: profile.capabilities.includes('mcp') ? (
+                      <DesktopMcpServers />
+                    ) : (
+                      <p className="muted">MCP servers are not available in this app.</p>
+                    ),
+                  },
+                  appearance: {
+                    content: (
+                      <DesktopAppearance
+                        theme={theme}
+                        mode={mode}
+                        zoom={zoom}
+                        onThemeChange={(value) => {
+                          setTheme(value);
+                          setThemePack(value);
+                          void apiFetch('/auth/me', {
+                            method: 'PATCH',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ theme_pack: value }),
+                          })
+                            .then((response) => {
+                              if (!response.ok) setNotice('The theme could not be saved.');
+                            })
+                            .catch(() => setNotice('The theme could not be saved.'));
+                        }}
+                        onModeChange={(value) => {
+                          setMode(value);
+                          setColorMode(value);
+                        }}
+                        onZoomChange={changeZoom}
+                      />
+                    ),
+                  },
+                  startup: { content: <DesktopStartup startup={startup} /> },
+                  'agent-behavior': { content: <DesktopAgentBehavior /> },
+                  data: {
+                    content: <DesktopData disabled={updateBusy} onBusyChange={setTransferBusy} />,
+                  },
+                  help: {
+                    content: (
+                      <DesktopSupport
+                        version={lifecycle.version ?? ''}
+                        platform={lifecycle.platform ?? profile.platform}
+                        recovered={lifecycle.recovered}
+                        recoveries={lifecycle.recoveries}
+                        step={reconnecting ? 'reconnecting' : 'ready'}
+                      />
+                    ),
+                  },
+                }}
               />
             </div>
           )}

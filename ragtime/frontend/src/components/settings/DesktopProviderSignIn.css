@@ -1,0 +1,44 @@
+.desktop-provider-sign-in-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+.desktop-claude-executable-title {
+  margin-bottom: var(--space-sm);
+  font-weight: 700;
+}
+
+.desktop-claude-executable-path {
+  display: block;
+  margin-top: var(--space-sm);
+}
+
+.desktop-claude-executable-input {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin-top: var(--space-xs);
+  padding: var(--space-xs) var(--space-sm);
+  background: var(--color-input-bg);
+  color: var(--color-text-primary);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+}
+
+.desktop-claude-executable-confirm {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  margin-top: var(--space-sm);
+}
+
+.desktop-claude-executable-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+  margin-top: var(--space-md);
+}

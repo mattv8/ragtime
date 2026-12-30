@@ -1,18 +1,20 @@
 import type { ReactNode } from 'react';
 import type { SettingsAccordionSectionId } from './settingsAccordionState';
 
-interface SettingsAccordionSectionProps {
-  id: SettingsAccordionSectionId;
+interface SettingsAccordionSectionProps<TId extends string> {
+  id: TId;
   title: ReactNode;
   open: boolean;
-  onToggle: (id: SettingsAccordionSectionId) => void;
+  onToggle: (id: TId) => void;
   status?: ReactNode;
   className?: string;
   highlightId?: string;
   children: ReactNode;
 }
 
-export function SettingsAccordionSection(props: SettingsAccordionSectionProps): JSX.Element {
+export function SettingsAccordionSection<TId extends string = SettingsAccordionSectionId>(
+  props: SettingsAccordionSectionProps<TId>,
+): JSX.Element {
   const { id, title, open, onToggle, status, className = '', highlightId, children } = props;
   const bodyId = `settings-accordion-body-${id}`;
 

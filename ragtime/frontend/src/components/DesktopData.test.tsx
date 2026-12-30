@@ -29,7 +29,6 @@ it('requires twelve characters and clears the password even on picker cancellati
   fireEvent.change(field, { target: { value: password } });
   fireEvent.click(button('Export backup'));
   fireEvent.click(button('Export chats'));
-  expect(button('Check for updates').disabled).toBe(true);
   expect(native).toHaveBeenCalledTimes(1);
   expect(native).toHaveBeenCalledWith('desktop_data_transfer', {
     launchId,
@@ -80,28 +79,6 @@ it('never sends the backup password with chats and distinguishes failure from a 
   ]);
 });
 
-it('offers installation only after a successful manual check and reports install failure', async () => {
-  native
-    .mockRejectedValueOnce(new Error())
-    .mockResolvedValueOnce(null)
-    .mockResolvedValueOnce({ version: '2.3.4', size: 1234 })
-    .mockRejectedValueOnce(new Error());
-  render(<DesktopData />);
-  const check = button('Check for updates');
-  fireEvent.click(check);
-  await screen.findByRole('alert');
-  fireEvent.click(check);
-  await screen.findByText(/no update/i);
-  expect(screen.queryByRole('button', { name: /restart/i })).toBeNull();
-  fireEvent.click(check);
-  await screen.findByText(/2\.3\.4.*1,234 bytes/);
-  expect(native.mock.calls).toEqual(Array(3).fill(['desktop_check_update', { launchId }]));
-  fireEvent.click(button('Restart now'));
-  expect(native).toHaveBeenLastCalledWith('desktop_install_update', { launchId });
-  await screen.findByRole('alert');
-  expect(check.disabled).toBe(false);
-});
-
 it('never announces an old restore result to the replacement session', async () => {
   let finish!: (value: unknown) => void;
   native.mockReturnValueOnce(
@@ -126,23 +103,20 @@ it('never announces an old restore result to the replacement session', async () 
   }
 });
 
-it('explains a build without updates instead of suggesting a retry', async () => {
-  native
-    .mockRejectedValueOnce('This build has no trusted update publisher')
-    .mockRejectedValueOnce('The update could not be verified');
+it('places the password hint under the field, before the backup actions', () => {
   render(<DesktopData />);
-  const check = button('Check for updates');
-  expect(native).not.toHaveBeenCalled();
-  fireEvent.click(check);
-  expect(
-    await screen.findByText(
-      'Updates are unavailable in this build. To get a new version, download Ragtime again from where you got it.',
-    ),
-  ).toBeTruthy();
-  expect(screen.queryByRole('alert')).toBeNull();
-  await act(async () => fireEvent.click(check));
-  expect((await screen.findByRole('alert')).textContent).toMatch(/try again later/i);
-  expect(screen.queryByText(/^Updates are unavailable in this build\./)).toBeNull();
+  const field = document.getElementById('desktop-backup-password') as HTMLElement;
+  const hint = document.getElementById('desktop-password-hint') as HTMLElement;
+  const actions = document.getElementById('desktop-backup-actions') as HTMLElement;
+  expect(field.compareDocumentPosition(hint) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(hint.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(button('Restore backup').className).toContain('btn-secondary');
+});
+
+it('does not render update controls', () => {
+  render(<DesktopData />);
+  expect(screen.queryByRole('button', { name: /check for updates/i })).toBeNull();
+  expect(document.getElementById('desktop-updates')).toBeNull();
 });
 
 const pickerUnavailable = 'Could not open the file window. Restart Ragtime and try again.';
@@ -172,4 +146,59 @@ it.each([
   fireEvent.change(screen.getByLabelText('Backup password'), { target: { value: password } });
   fireEvent.click(button(name));
   expect((await screen.findByRole('alert')).textContent).toBe(message);
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+it('reports busy from the start of a transfer until it completes', async () => {
+  const pending = deferred<unknown>();
+  native.mockReturnValueOnce(pending.promise);
+  const onBusyChange = vi.fn();
+  render(<DesktopData onBusyChange={onBusyChange} />);
+  fireEvent.click(button('Export chats'));
+  expect(onBusyChange.mock.calls).toEqual([[true]]);
+  expect(button('Import chats').disabled).toBe(true);
+  await act(async () => pending.resolve({ ok: true, imported: null }));
+  await screen.findByText('Chats exported.');
+  expect(onBusyChange.mock.calls).toEqual([[true], [false]]);
+  expect(button('Import chats').disabled).toBe(false);
+});
+
+it('stays busy and locked after a restore until the app restarts', async () => {
+  native.mockResolvedValueOnce({ ok: true, imported: 2 });
+  const onBusyChange = vi.fn();
+  render(<DesktopData onBusyChange={onBusyChange} />);
+  fireEvent.change(screen.getByLabelText('Backup password'), { target: { value: password } });
+  fireEvent.click(button('Restore backup'));
+  await screen.findByText(/backup restored.*restart/i);
+  expect(onBusyChange.mock.calls).toEqual([[true]]);
+  expect(button('Export chats').disabled).toBe(true);
+  expect(button('Import chats').disabled).toBe(true);
+  expect(button('Export backup').disabled).toBe(true);
+});
+
+it('blocks every transfer while another task disables it', () => {
+  render(<DesktopData disabled />);
+  expect(screen.getByLabelText('Backup password').hasAttribute('disabled')).toBe(true);
+  expect(button('Export chats').disabled).toBe(true);
+  expect(button('Import chats').disabled).toBe(true);
+  expect(native).not.toHaveBeenCalled();
+});
+
+it('does not release the lock when unmounted mid-transfer, only on completion', async () => {
+  const pending = deferred<unknown>();
+  native.mockReturnValueOnce(pending.promise);
+  const onBusyChange = vi.fn();
+  const { unmount } = render(<DesktopData onBusyChange={onBusyChange} />);
+  fireEvent.click(button('Export chats'));
+  unmount();
+  expect(onBusyChange.mock.calls).toEqual([[true]]);
+  await act(async () => pending.resolve({ ok: true, imported: null }));
+  expect(onBusyChange.mock.calls).toEqual([[true], [false]]);
 });

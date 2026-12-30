@@ -20,6 +20,8 @@ keyring = { version = "3", features = ["apple-native", "windows-native", "sync-s
 rfd = "0.15"
 open = "5"
 tauri-plugin-updater = "2"
+tauri-plugin-autostart = "2"
+tempfile = "3"
 minisign-verify = "0.3.2"
 
 # No tray on Linux: its libraries are GPL. The Tauri CLI ignores the platform of a

@@ -223,6 +223,18 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
   margin-inline-start: auto;
 }
 
+#desktop-workbench .topnav-brand {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-xs);
+}
+
+#desktop-workbench .topnav-version {
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 400;
+}
+
 #desktop-content > :not(#workbench-chat-route) {
   overflow: auto;
   max-height: 100%;
@@ -230,23 +242,12 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
   padding-block: var(--space-sm);
 }
 
-#desktop-appearance,
 #desktop-notice-slot {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--space-md);
-}
-
-#desktop-appearance label,
-#desktop-notice-slot {
   gap: var(--space-sm);
   justify-content: space-between;
-}
-
-#desktop-appearance label {
-  display: inline-flex;
-  align-items: center;
 }
 
 #desktop-notice-slot {
@@ -254,19 +255,11 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
   min-height: 32px;
 }
 
-#desktop-chat-access label,
-#desktop-company-signin,
-#desktop-company-signin label {
+#desktop-chat-access label {
   display: flex;
   align-items: center;
   gap: var(--space-sm);
   flex-wrap: wrap;
-}
-
-#desktop-company-signin label,
-#desktop-company-signin input {
-  flex: 1;
-  min-width: 0;
 }
 
 #desktop-workbench :focus-visible {

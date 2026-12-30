@@ -82,3 +82,135 @@ fn desktop_indexer_routes_are_scoped_to_review_and_sources() {
         assert!(!permissions::admitted(method, path), "{method} {path}");
     }
 }
+
+#[test]
+fn desktop_settings_routes_are_admitted() {
+    let operation_id = "AbC-123_xyz0AbC-123_xyz0AbC-12";
+    let server_id = "0123456789abcdef0123456789abcdef";
+    for (method, path) in [
+        ("GET", "/desktop/provider/catalog".to_owned()),
+        ("PATCH", "/desktop/provider/preferences".to_owned()),
+        ("DELETE", "/desktop/provider/openai".to_owned()),
+        ("DELETE", "/desktop/provider/claude_code".to_owned()),
+        ("DELETE", "/desktop/provider/llama_cpp".to_owned()),
+        ("DELETE", "/desktop/provider/openai_compatible".to_owned()),
+        (
+            "GET",
+            "/desktop/provider-auth/claude_code/status".to_owned(),
+        ),
+        (
+            "PUT",
+            "/desktop/provider-auth/claude_code/executable".to_owned(),
+        ),
+        (
+            "POST",
+            "/desktop/provider-auth/claude_code/start".to_owned(),
+        ),
+        (
+            "POST",
+            "/desktop/provider-auth/claude_code/complete".to_owned(),
+        ),
+        (
+            "POST",
+            "/desktop/provider-auth/claude_code/cancel".to_owned(),
+        ),
+        (
+            "GET",
+            "/desktop/provider-auth/github_copilot/status".to_owned(),
+        ),
+        (
+            "GET",
+            "/desktop/provider-auth/openai_codex/status".to_owned(),
+        ),
+        (
+            "POST",
+            "/desktop/provider-auth/github_copilot/start".to_owned(),
+        ),
+        (
+            "POST",
+            "/desktop/provider-auth/github_copilot/poll".to_owned(),
+        ),
+        (
+            "POST",
+            "/desktop/provider-auth/github_copilot/cancel".to_owned(),
+        ),
+        (
+            "POST",
+            "/desktop/provider-auth/github_copilot/clear".to_owned(),
+        ),
+        (
+            "POST",
+            "/desktop/provider-auth/openai_codex/start".to_owned(),
+        ),
+        (
+            "POST",
+            "/desktop/provider-auth/openai_codex/poll".to_owned(),
+        ),
+        (
+            "POST",
+            "/desktop/provider-auth/openai_codex/cancel".to_owned(),
+        ),
+        (
+            "POST",
+            "/desktop/provider-auth/openai_codex/clear".to_owned(),
+        ),
+        ("GET", "/desktop/mcp/servers".to_owned()),
+        ("POST", "/desktop/mcp/servers".to_owned()),
+        ("POST", "/desktop/mcp/servers/test".to_owned()),
+        ("GET", format!("/desktop/mcp/servers/test/{operation_id}")),
+        (
+            "DELETE",
+            format!("/desktop/mcp/servers/test/{operation_id}"),
+        ),
+        ("PUT", format!("/desktop/mcp/servers/{server_id}")),
+        ("DELETE", format!("/desktop/mcp/servers/{server_id}")),
+        ("POST", format!("/desktop/mcp/servers/{server_id}/refresh")),
+        ("GET", "/desktop/agent-settings".to_owned()),
+        ("PUT", "/desktop/agent-settings".to_owned()),
+    ] {
+        assert!(permissions::admitted(method, &path), "{method} {path}");
+    }
+}
+
+#[test]
+fn desktop_settings_routes_reject_unknown_providers_and_wrong_shapes() {
+    let server_path = "/desktop/mcp/servers/0123456789abcdef0123456789abcdef";
+    let refresh_path = format!("{server_path}/refresh");
+    for (method, path) in [
+        ("DELETE", "/desktop/provider/unknown"),
+        ("DELETE", "/desktop/provider/test"),
+        ("GET", "/desktop/provider-auth/unknown/status"),
+        ("POST", "/desktop/provider/catalog"),
+        ("GET", "/desktop/provider/openai"),
+        ("POST", "/desktop/mcp/servers/test/abc"),
+        ("PUT", "/desktop/provider-auth/github_copilot/executable"),
+        ("PUT", "/desktop/provider-auth/claude_code/start"),
+        ("DELETE", "/desktop/provider-auth/claude_code/status"),
+        ("DELETE", "/desktop/agent-settings"),
+        ("POST", "/desktop/agent-settings"),
+        ("POST", "/desktop/mcp/servers/abc/call"),
+        ("GET", "/desktop/mcp/servers/abc"),
+        ("GET", "/desktop/mcp/servers/abc/refresh"),
+        ("POST", "/desktop/mcp/servers/test/abc/extra"),
+        ("PATCH", "/desktop/mcp/servers/test"),
+        ("POST", server_path),
+        ("PATCH", refresh_path.as_str()),
+        ("GET", refresh_path.as_str()),
+        ("GET", "/desktop/mcp/servers/test/abc?workspace_id=xyz"),
+        ("GET", "/desktop/provider/catalog?workspace_id=xyz"),
+        ("GET", "/desktop/agent-settings?foo=bar"),
+        ("PUT", "/desktop/mcp/servers/abc?workspace_id=xyz"),
+        ("PUT", "/desktop/mcp/servers/test"),
+        ("DELETE", "/desktop/mcp/servers/test"),
+        ("POST", "/desktop/mcp/servers/test/refresh"),
+        ("PUT", "/desktop/mcp/servers/abc-123"),
+        ("DELETE", "/desktop/mcp/servers/abc-123"),
+        ("POST", "/desktop/mcp/servers/abc-123/refresh"),
+        (
+            "PUT",
+            "/desktop/mcp/servers/0123456789ABCDEF0123456789ABCDEF",
+        ),
+    ] {
+        assert!(!permissions::admitted(method, path), "{method} {path}");
+    }
+}

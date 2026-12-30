@@ -1966,6 +1966,11 @@ class IndexerRepository:
 
     async def update_settings(self, updates: dict) -> AppSettings:
         """Update application settings with provided fields."""
+        await self.write_settings(updates)
+        return await self.get_settings()
+
+    async def write_settings(self, updates: dict) -> None:
+        """Persist application settings; returns once the write commits, without a read-back."""
         db = await self._get_db()
 
         # A credential is bound to its normalized compatible API root. API
@@ -2276,7 +2281,7 @@ class IndexerRepository:
                 update_data["githubCopilotEnterpriseUrl"] = enterprise_value
 
         if not update_data:
-            return await self.get_settings()
+            return
 
         # Ensure default settings exist
         await self.get_settings()
@@ -2287,7 +2292,6 @@ class IndexerRepository:
         )
 
         logger.info(f"Updated settings: {list(update_data.keys())}")
-        return await self.get_settings()
 
     async def rotate_openai_codex_tokens_if_refresh_token_matches(
         self,

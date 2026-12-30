@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Lock, LockOpen, Info, ExternalLink, KeyRound, Pencil } from 'lucide-react';
+import { Lock, LockOpen, Info, KeyRound, Pencil } from 'lucide-react';
 import { api } from '@/api';
 import { generateCredentialValue } from '@/utils/credentialGenerator';
 import type {
@@ -105,6 +105,7 @@ import { AgentBehaviorSettingsSection } from './settings/AgentBehaviorSettingsSe
 import { ContentProtectionSettingsSection } from './settings/ContentProtectionSettingsSection';
 import { McpSettingsSection } from './settings/McpSettingsSection';
 import { MasterToggle } from './settings/MasterToggle';
+import { AuthorizationCodePanel, DeviceCodeAuthPanel } from './settings/ProviderSignInPanels';
 import { ServerBackupRestoreSettingsSection } from './settings/ServerBackupRestoreSettingsSection';
 import { IndexingResourcesSettings } from './settings/IndexingResourcesSettings';
 import { SearchSettings } from './settings/SearchSettings';
@@ -946,9 +947,7 @@ export function SettingsPanel({
   const [copilotDeviceCode, setCopilotDeviceCode] = useState<string>('');
   const [copilotVerificationUri, setCopilotVerificationUri] = useState<string>('');
   const [copilotRequestId, setCopilotRequestId] = useState<string | null>(null);
-  const [copilotCodeCopied, setCopilotCodeCopied] = useState(false);
   const [copilotWizardVisible, setCopilotWizardVisible] = useState(false);
-  const [copilotWizardStep, setCopilotWizardStep] = useState<1 | 2 | 3>(1);
   const [copilotAuthMode, setCopilotAuthMode] = useState<'oauth' | 'pat'>('oauth');
   const copilotPollTimerRef = useRef<number | null>(null);
   const copilotPollGenerationRef = useRef(0);
@@ -960,9 +959,7 @@ export function SettingsPanel({
   const [openAiCodexDeviceCode, setOpenAiCodexDeviceCode] = useState<string>('');
   const [openAiCodexVerificationUri, setOpenAiCodexVerificationUri] = useState<string>('');
   const [openAiCodexRequestId, setOpenAiCodexRequestId] = useState<string | null>(null);
-  const [openAiCodexCodeCopied, setOpenAiCodexCodeCopied] = useState(false);
   const [openAiCodexWizardVisible, setOpenAiCodexWizardVisible] = useState(false);
-  const [openAiCodexWizardStep, setOpenAiCodexWizardStep] = useState<1 | 2 | 3>(1);
   const openAiCodexPollTimerRef = useRef<number | null>(null);
   const openAiCodexPollGenerationRef = useRef(0);
 
@@ -1459,9 +1456,7 @@ export function SettingsPanel({
               setCopilotRequestId(null);
               setCopilotDeviceCode('');
               setCopilotVerificationUri('');
-              setCopilotCodeCopied(false);
               setCopilotWizardVisible(false);
-              setCopilotWizardStep(1);
               await refreshCopilotStatus({ quiet: true });
               toast.success('GitHub Copilot connected successfully');
               const selectedProvider = formData.llm_provider || 'openai';
@@ -1476,9 +1471,7 @@ export function SettingsPanel({
             setCopilotRequestId(null);
             setCopilotDeviceCode('');
             setCopilotVerificationUri('');
-            setCopilotCodeCopied(false);
             setCopilotWizardVisible(false);
-            setCopilotWizardStep(1);
             reportLlmModelsFailure(
               normalizeProviderPayloadMessage(
                 response.message,
@@ -1491,9 +1484,7 @@ export function SettingsPanel({
             setCopilotRequestId(null);
             setCopilotDeviceCode('');
             setCopilotVerificationUri('');
-            setCopilotCodeCopied(false);
             setCopilotWizardVisible(false);
-            setCopilotWizardStep(1);
             const status =
               typeof err === 'object' && err !== null && 'status' in err
                 ? (err as { status?: number }).status
@@ -1526,9 +1517,7 @@ export function SettingsPanel({
     setLlmModelsError(null);
     setCopilotConnecting(true);
     clearCopilotPollTimer();
-    setCopilotCodeCopied(false);
     setCopilotWizardVisible(false);
-    setCopilotWizardStep(1);
 
     try {
       const response = await api.startCopilotDeviceFlow({ deployment_type: 'github.com' });
@@ -1545,7 +1534,6 @@ export function SettingsPanel({
       setCopilotDeviceCode(response.user_code);
       setCopilotVerificationUri(response.verification_uri);
       setCopilotWizardVisible(true);
-      setCopilotWizardStep(1);
       const pollGeneration = copilotPollGenerationRef.current + 1;
       copilotPollGenerationRef.current = pollGeneration;
       await pollCopilotDeviceFlow(response.request_id, response.interval || 5, pollGeneration);
@@ -1553,7 +1541,6 @@ export function SettingsPanel({
       setCopilotConnecting(false);
       setCopilotRequestId(null);
       setCopilotWizardVisible(false);
-      setCopilotWizardStep(1);
       reportLlmModelsFailure(
         normalizeProviderFailureMessage(err, 'Failed to start GitHub Copilot authorization'),
       );
@@ -1566,9 +1553,7 @@ export function SettingsPanel({
     setCopilotRequestId(null);
     setCopilotDeviceCode('');
     setCopilotVerificationUri('');
-    setCopilotCodeCopied(false);
     setCopilotWizardVisible(false);
-    setCopilotWizardStep(1);
     try {
       await api.clearCopilotAuth();
       await refreshCopilotStatus({ quiet: true });
@@ -1589,27 +1574,29 @@ export function SettingsPanel({
 
   const handleCopilotDeviceCodeCopied = useCallback(() => {
     toast.success('Device code copied');
-    setCopilotCodeCopied(true);
-    window.setTimeout(() => setCopilotCodeCopied(false), 2000);
   }, [toast]);
 
   const handleCopilotDeviceCodeCopyError = useCallback(() => {
     setLlmModelsError('Unable to copy device code. Please copy it manually.');
   }, []);
 
+  const cancelCopilotDeviceFlow = useCallback(() => {
+    clearCopilotPollTimer();
+    setCopilotConnecting(false);
+    setCopilotRequestId(null);
+    setCopilotDeviceCode('');
+    setCopilotVerificationUri('');
+    setCopilotWizardVisible(false);
+  }, [clearCopilotPollTimer]);
+
   const openCopilotAuthorizationPage = useCallback(() => {
     if (!copilotVerificationUri) {
       return;
     }
-    if (
-      !openAuthorizationPopup(
-        copilotVerificationUri,
-        'GitHub Copilot authorization popup was blocked. Allow popups and try again.',
-      )
-    ) {
-      return;
-    }
-    setCopilotWizardStep(3);
+    openAuthorizationPopup(
+      copilotVerificationUri,
+      'GitHub Copilot authorization popup was blocked. Allow popups and try again.',
+    );
   }, [copilotVerificationUri, openAuthorizationPopup]);
 
   const fetchOpenAiCodexModels = useCallback(
@@ -1688,9 +1675,7 @@ export function SettingsPanel({
               setOpenAiCodexRequestId(null);
               setOpenAiCodexDeviceCode('');
               setOpenAiCodexVerificationUri('');
-              setOpenAiCodexCodeCopied(false);
               setOpenAiCodexWizardVisible(false);
-              setOpenAiCodexWizardStep(1);
               await refreshOpenAiCodexStatus({ quiet: true });
               toast.success('OpenAI Codex connected successfully');
               const selectedProvider = formData.llm_provider || 'openai';
@@ -1705,9 +1690,7 @@ export function SettingsPanel({
             setOpenAiCodexRequestId(null);
             setOpenAiCodexDeviceCode('');
             setOpenAiCodexVerificationUri('');
-            setOpenAiCodexCodeCopied(false);
             setOpenAiCodexWizardVisible(false);
-            setOpenAiCodexWizardStep(1);
             reportLlmModelsFailure(
               normalizeProviderPayloadMessage(
                 response.message,
@@ -1720,9 +1703,7 @@ export function SettingsPanel({
             setOpenAiCodexRequestId(null);
             setOpenAiCodexDeviceCode('');
             setOpenAiCodexVerificationUri('');
-            setOpenAiCodexCodeCopied(false);
             setOpenAiCodexWizardVisible(false);
-            setOpenAiCodexWizardStep(1);
             const status =
               typeof err === 'object' && err !== null && 'status' in err
                 ? (err as { status?: number }).status
@@ -1755,9 +1736,7 @@ export function SettingsPanel({
     setLlmModelsError(null);
     setOpenAiCodexConnecting(true);
     clearOpenAiCodexPollTimer();
-    setOpenAiCodexCodeCopied(false);
     setOpenAiCodexWizardVisible(false);
-    setOpenAiCodexWizardStep(1);
 
     try {
       const response = await api.startOpenAICodexDeviceFlow({ deployment_type: 'openai.com' });
@@ -1774,7 +1753,6 @@ export function SettingsPanel({
       setOpenAiCodexDeviceCode(response.user_code);
       setOpenAiCodexVerificationUri(response.verification_uri);
       setOpenAiCodexWizardVisible(true);
-      setOpenAiCodexWizardStep(1);
       const pollGeneration = openAiCodexPollGenerationRef.current + 1;
       openAiCodexPollGenerationRef.current = pollGeneration;
       await pollOpenAiCodexDeviceFlow(response.request_id, response.interval || 5, pollGeneration);
@@ -1782,7 +1760,6 @@ export function SettingsPanel({
       setOpenAiCodexConnecting(false);
       setOpenAiCodexRequestId(null);
       setOpenAiCodexWizardVisible(false);
-      setOpenAiCodexWizardStep(1);
       reportLlmModelsFailure(
         normalizeProviderFailureMessage(err, 'Failed to start OpenAI Codex authorization'),
       );
@@ -1795,9 +1772,7 @@ export function SettingsPanel({
     setOpenAiCodexRequestId(null);
     setOpenAiCodexDeviceCode('');
     setOpenAiCodexVerificationUri('');
-    setOpenAiCodexCodeCopied(false);
     setOpenAiCodexWizardVisible(false);
-    setOpenAiCodexWizardStep(1);
     try {
       await api.clearOpenAICodexAuth();
       await refreshOpenAiCodexStatus({ quiet: true });
@@ -1818,27 +1793,29 @@ export function SettingsPanel({
 
   const handleOpenAiCodexDeviceCodeCopied = useCallback(() => {
     toast.success('Device code copied');
-    setOpenAiCodexCodeCopied(true);
-    window.setTimeout(() => setOpenAiCodexCodeCopied(false), 2000);
   }, [toast]);
 
   const handleOpenAiCodexDeviceCodeCopyError = useCallback(() => {
     setLlmModelsError('Unable to copy device code. Please copy it manually.');
   }, []);
 
+  const cancelOpenAiCodexDeviceFlow = useCallback(() => {
+    clearOpenAiCodexPollTimer();
+    setOpenAiCodexConnecting(false);
+    setOpenAiCodexRequestId(null);
+    setOpenAiCodexDeviceCode('');
+    setOpenAiCodexVerificationUri('');
+    setOpenAiCodexWizardVisible(false);
+  }, [clearOpenAiCodexPollTimer]);
+
   const openOpenAiCodexAuthorizationPage = useCallback(() => {
     if (!openAiCodexVerificationUri) {
       return;
     }
-    if (
-      !openAuthorizationPopup(
-        openAiCodexVerificationUri,
-        'OpenAI Codex authorization popup was blocked. Allow popups and try again.',
-      )
-    ) {
-      return;
-    }
-    setOpenAiCodexWizardStep(3);
+    openAuthorizationPopup(
+      openAiCodexVerificationUri,
+      'OpenAI Codex authorization popup was blocked. Allow popups and try again.',
+    );
   }, [openAiCodexVerificationUri, openAuthorizationPopup]);
 
   const refreshClaudeCodeStatus = useCallback(
@@ -6715,7 +6692,6 @@ export function SettingsPanel({
                             setCopilotConnecting(false);
                             setCopilotRequestId(null);
                             setCopilotWizardVisible(false);
-                            setCopilotWizardStep(1);
                             resetLlmModelsState();
                           }}
                         />
@@ -6789,116 +6765,18 @@ export function SettingsPanel({
                     copilotRequestId &&
                     copilotDeviceCode &&
                     copilotVerificationUri && (
-                      <div className="settings-auth-wizard" id="copilot-auth-wizard">
-                        <div style={{ fontWeight: 700, marginBottom: '0.5rem' }}>
-                          GitHub Authorization
-                        </div>
-                        {copilotWizardStep === 1 && (
-                          <div>
-                            <div>
-                              <strong>Step 1: Copy your device code</strong>
-                            </div>
-                            <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '0.5rem',
-                                marginTop: '0.45rem',
-                                flexWrap: 'wrap',
-                              }}
-                            >
-                              <code
-                                style={{
-                                  fontSize: '1.1rem',
-                                  fontWeight: 700,
-                                  letterSpacing: '0.08em',
-                                  padding: '0.35rem 0.55rem',
-                                }}
-                              >
-                                {copilotDeviceCode}
-                              </code>
-                              <InlineCopyButton
-                                copyText={copilotDeviceCode}
-                                className="copilot-device-copy-btn"
-                                title="Copy device code"
-                                ariaLabel="Copy device code"
-                                copiedTitle="Device code copied"
-                                copiedAriaLabel="Device code copied"
-                                iconSize={16}
-                                feedbackMs={2000}
-                                onCopySuccess={handleCopilotDeviceCodeCopied}
-                                onCopyError={handleCopilotDeviceCodeCopyError}
-                              />
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => setCopilotWizardStep(2)}
-                                disabled={!copilotCodeCopied}
-                                style={{ marginLeft: '0.25rem' }}
-                              >
-                                Continue
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {copilotWizardStep === 2 && (
-                          <div>
-                            <div>
-                              <strong>Step 2: Open the authorization page</strong>
-                            </div>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-secondary"
-                              onClick={openCopilotAuthorizationPage}
-                              style={{
-                                marginTop: '0.45rem',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '0.4rem',
-                                fontSize: '1.05rem',
-                                fontWeight: 700,
-                              }}
-                            >
-                              Open GitHub Authorization
-                              <ExternalLink size={16} />
-                            </button>
-                            <div className="muted" style={{ marginTop: '0.45rem' }}>
-                              {copilotVerificationUri}
-                            </div>
-                            <div style={{ marginTop: '0.65rem' }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-secondary"
-                                onClick={() => setCopilotWizardStep(1)}
-                              >
-                                Back
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {copilotWizardStep === 3 && (
-                          <div>
-                            <div>
-                              <strong>Step 3: Complete authorization in GitHub</strong>
-                            </div>
-                            <div className="muted" style={{ marginTop: '0.45rem' }}>
-                              After you approve access in GitHub, Ragtime will connect
-                              automatically.
-                            </div>
-                            <div style={{ marginTop: '0.65rem' }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-secondary"
-                                onClick={openCopilotAuthorizationPage}
-                              >
-                                Reopen Authorization Page
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
+                      <DeviceCodeAuthPanel
+                        id="copilot-auth-wizard"
+                        title="GitHub Authorization"
+                        providerName="GitHub"
+                        deviceCode={copilotDeviceCode}
+                        verificationUri={copilotVerificationUri}
+                        openLabel="Open GitHub Authorization"
+                        onCopySuccess={handleCopilotDeviceCodeCopied}
+                        onCopyError={handleCopilotDeviceCodeCopyError}
+                        onOpenAuthorization={openCopilotAuthorizationPage}
+                        onCancel={cancelCopilotDeviceFlow}
+                      />
                     )}
                   {llmModelsError && formData.llm_provider === 'github_copilot' && (
                     <p className="field-error" role="alert">
@@ -6955,116 +6833,18 @@ export function SettingsPanel({
                     openAiCodexRequestId &&
                     openAiCodexDeviceCode &&
                     openAiCodexVerificationUri && (
-                      <div className="settings-auth-wizard" id="openai-codex-auth-wizard">
-                        <div style={{ fontWeight: 700, marginBottom: '0.5rem' }}>
-                          OpenAI Codex Authorization
-                        </div>
-                        {openAiCodexWizardStep === 1 && (
-                          <div>
-                            <div>
-                              <strong>Step 1: Copy your device code</strong>
-                            </div>
-                            <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '0.5rem',
-                                marginTop: '0.45rem',
-                                flexWrap: 'wrap',
-                              }}
-                            >
-                              <code
-                                style={{
-                                  fontSize: '1.1rem',
-                                  fontWeight: 700,
-                                  letterSpacing: '0.08em',
-                                  padding: '0.35rem 0.55rem',
-                                }}
-                              >
-                                {openAiCodexDeviceCode}
-                              </code>
-                              <InlineCopyButton
-                                copyText={openAiCodexDeviceCode}
-                                className="copilot-device-copy-btn"
-                                title="Copy device code"
-                                ariaLabel="Copy device code"
-                                copiedTitle="Device code copied"
-                                copiedAriaLabel="Device code copied"
-                                iconSize={16}
-                                feedbackMs={2000}
-                                onCopySuccess={handleOpenAiCodexDeviceCodeCopied}
-                                onCopyError={handleOpenAiCodexDeviceCodeCopyError}
-                              />
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => setOpenAiCodexWizardStep(2)}
-                                disabled={!openAiCodexCodeCopied}
-                                style={{ marginLeft: '0.25rem' }}
-                              >
-                                Continue
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {openAiCodexWizardStep === 2 && (
-                          <div>
-                            <div>
-                              <strong>Step 2: Open the authorization page</strong>
-                            </div>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-secondary"
-                              onClick={openOpenAiCodexAuthorizationPage}
-                              style={{
-                                marginTop: '0.45rem',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '0.4rem',
-                                fontSize: '1.05rem',
-                                fontWeight: 700,
-                              }}
-                            >
-                              Open OpenAI Authorization
-                              <ExternalLink size={16} />
-                            </button>
-                            <div className="muted" style={{ marginTop: '0.45rem' }}>
-                              {openAiCodexVerificationUri}
-                            </div>
-                            <div style={{ marginTop: '0.65rem' }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-secondary"
-                                onClick={() => setOpenAiCodexWizardStep(1)}
-                              >
-                                Back
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {openAiCodexWizardStep === 3 && (
-                          <div>
-                            <div>
-                              <strong>Step 3: Complete authorization in OpenAI</strong>
-                            </div>
-                            <div className="muted" style={{ marginTop: '0.45rem' }}>
-                              After you approve access in OpenAI, Ragtime will connect
-                              automatically.
-                            </div>
-                            <div style={{ marginTop: '0.65rem' }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-secondary"
-                                onClick={openOpenAiCodexAuthorizationPage}
-                              >
-                                Reopen Authorization Page
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
+                      <DeviceCodeAuthPanel
+                        id="openai-codex-auth-wizard"
+                        title="OpenAI Codex Authorization"
+                        providerName="OpenAI"
+                        deviceCode={openAiCodexDeviceCode}
+                        verificationUri={openAiCodexVerificationUri}
+                        openLabel="Open OpenAI Authorization"
+                        onCopySuccess={handleOpenAiCodexDeviceCodeCopied}
+                        onCopyError={handleOpenAiCodexDeviceCodeCopyError}
+                        onOpenAuthorization={openOpenAiCodexAuthorizationPage}
+                        onCancel={cancelOpenAiCodexDeviceFlow}
+                      />
                     )}
                   {llmModelsError && formData.llm_provider === 'openai_codex' && (
                     <p className="field-error" role="alert">
@@ -7119,59 +6899,30 @@ export function SettingsPanel({
                     </button>
                   </div>
                   {claudeCodeWizardVisible && claudeCodeRequestId && claudeCodeAuthorizationUrl && (
-                    <div className="settings-auth-wizard" id="claude-code-auth-wizard">
-                      <div style={{ fontWeight: 700, marginBottom: '0.5rem' }}>
-                        Claude Code Authorization
-                      </div>
-                      <div className="muted" style={{ marginBottom: '0.65rem' }}>
-                        Complete sign-in in the Claude browser tab. After you authorize, Claude will
-                        display an authorization code. Copy that code and paste it here.
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-secondary"
-                        onClick={openClaudeCodeAuthorizationPage}
-                      >
-                        Reopen Claude Authorization
-                        <ExternalLink size={14} />
-                      </button>
-                      <input
-                        type="text"
-                        value={claudeCodeCallbackCode}
-                        onChange={(event) => {
-                          const value = event.target.value;
-                          setClaudeCodeCallbackCode(value);
-                          // Auto-complete when a valid-looking code is pasted (format: base64#base64, ~88 chars with #)
-                          const trimmed = value.trim();
-                          if (
-                            trimmed.length >= 80 &&
-                            trimmed.includes('#') &&
-                            !claudeCodeConnecting
-                          ) {
-                            completeClaudeCodeAuth(trimmed);
-                          }
-                        }}
-                        placeholder="Paste authorization code (e.g. SBYLRk...#OlMEg...)"
-                        style={{ marginTop: '0.65rem' }}
-                        disabled={claudeCodeConnecting}
-                      />
-                      <div
-                        style={{
-                          marginTop: '0.65rem',
-                          display: 'flex',
-                          gap: '0.5rem',
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-secondary"
-                          onClick={cancelClaudeCodeAuth}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
+                    <AuthorizationCodePanel
+                      id="claude-code-auth-wizard"
+                      title="Claude Code Authorization"
+                      description="Complete sign-in in the Claude browser tab. After you authorize, Claude will display an authorization code. Copy that code and paste it here."
+                      reopenLabel="Reopen Claude Authorization"
+                      code={claudeCodeCallbackCode}
+                      placeholder="Paste authorization code (e.g. SBYLRk...#OlMEg...)"
+                      busy={claudeCodeConnecting}
+                      onReopen={openClaudeCodeAuthorizationPage}
+                      onCodeChange={(value) => {
+                        setClaudeCodeCallbackCode(value);
+                        // Auto-complete when a valid-looking code is pasted (format: base64#base64, ~88 chars with #)
+                        const trimmed = value.trim();
+                        if (
+                          trimmed.length >= 80 &&
+                          trimmed.includes('#') &&
+                          !claudeCodeConnecting
+                        ) {
+                          completeClaudeCodeAuth(trimmed);
+                        }
+                      }}
+                      onSubmit={completeClaudeCodeAuth}
+                      onCancel={cancelClaudeCodeAuth}
+                    />
                   )}
                   {claudeCodeAuthStatus &&
                     (() => {

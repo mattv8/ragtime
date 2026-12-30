@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { api, apiFetch } from '@/api/client';
 import { DesktopApp } from './DesktopApp';
 import { StrictMode } from 'react';
@@ -12,6 +13,7 @@ import { cwd } from 'node:process';
 import { join } from 'node:path';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: () => true }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({
     minimize: minimizeWindow,
@@ -32,6 +34,40 @@ vi.mock('@/contexts/AvailableModelsContext', () => ({
   AvailableModelsProvider: ({ children }: { children: React.ReactNode }) => children,
   useAvailableModels: () => ({ refresh: vi.fn() }),
 }));
+vi.mock('@/components/settings/DesktopMcpServers', () => ({
+  DesktopMcpServers: () => <div id="desktop-mcp-test" />,
+}));
+const aiModelsCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+vi.mock('@/components/settings/DesktopAiModels', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/settings/DesktopAiModels')>();
+  return {
+    ...actual,
+    DesktopAiModels: (props: React.ComponentProps<typeof actual.DesktopAiModels>) => {
+      aiModelsCalls.push(props as unknown as Record<string, unknown>);
+      return (
+        <>
+          <actual.DesktopAiModels {...props} />
+          <button type="button" onClick={() => props.onSelectionChanged?.()}>
+            Selection changed
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              props.onConnected?.('Saved model', {
+                configured: true,
+                provider: 'openrouter',
+                model: 'saved',
+                has_key: true,
+              } as never)
+            }
+          >
+            Connect saved model
+          </button>
+        </>
+      );
+    },
+  };
+});
 vi.mock('@/components/ChatPanel', () => ({
   ChatPanel: ({
     desktopReconnecting,
@@ -154,7 +190,189 @@ it('switches the active view using the compact view selector', async () => {
   expect(document.getElementById('workbench-settings-route')).toBeTruthy();
 });
 
-function fixture(tray: string | null = null) {
+it('focuses the settings filter from the preferences shortcut', async () => {
+  fixture();
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  fireEvent.keyDown(document, { key: ',', metaKey: true });
+  await waitFor(() =>
+    expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Filter settings' })),
+  );
+});
+
+it('mounts only the active route model setup after visiting settings', async () => {
+  fixture();
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  expect(document.querySelectorAll('#desktop-provider-options')).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  expect(document.querySelectorAll('#desktop-provider-options')).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button', { name: 'Chat' }));
+  expect(document.querySelectorAll('#desktop-provider-options')).toHaveLength(1);
+});
+
+it('serializes rapid zoom changes and persists the latest applied value', async () => {
+  fixture();
+  let finish!: () => void;
+  const first = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  native.mockImplementation(async (name, args) => {
+    if (name === 'desktop_status') return status;
+    if (name === 'desktop_zoom' && (args as { scale: number }).scale === 1.1) return first;
+  });
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  fireEvent.keyDown(document, { key: '+', metaKey: true });
+  fireEvent.keyDown(document, { key: '+', metaKey: true });
+  await waitFor(() => expect(native).toHaveBeenCalledWith('desktop_zoom', { scale: 1.1 }));
+  expect(native).not.toHaveBeenCalledWith('desktop_zoom', { scale: 1.2 });
+  await act(async () => finish());
+  await waitFor(() => expect(native).toHaveBeenCalledWith('desktop_zoom', { scale: 1.2 }));
+  await waitFor(() =>
+    expect(localStorage.setItem).toHaveBeenLastCalledWith('desktop-zoom:owner', '120'),
+  );
+  expect(document.documentElement.style.getPropertyValue('--desktop-native-inset')).toBe(
+    `${80 / 1.2}px`,
+  );
+});
+
+it('restores the owner zoom and does not persist a failed change', async () => {
+  fixture();
+  vi.mocked(localStorage.getItem).mockImplementation((key) =>
+    key === 'desktop-zoom:owner' ? '140' : null,
+  );
+  native.mockImplementation(async (name, args) => {
+    if (name === 'desktop_status') return status;
+    if (name === 'desktop_zoom' && (args as { scale: number }).scale === 1.5) throw Error('failed');
+  });
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  await waitFor(() => expect(native).toHaveBeenCalledWith('desktop_zoom', { scale: 1.4 }));
+  fireEvent.keyDown(document, { key: '+', metaKey: true });
+  await screen.findByText('Zoom is unavailable.');
+  expect(localStorage.setItem).not.toHaveBeenCalledWith('desktop-zoom:owner', '150');
+  expect(document.documentElement.style.getPropertyValue('--desktop-native-inset')).toBe(
+    `${80 / 1.4}px`,
+  );
+});
+
+it('does not disable the native tray when startup is hidden', async () => {
+  fixture('false');
+  native.mockImplementation(async (name) => {
+    if (name === 'desktop_status') return status;
+    if (name === 'desktop_startup_status') return { at_login: true, hidden: true };
+  });
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByRole('button', { name: /startup/i }));
+  const hidden = screen.getByLabelText('Start hidden in the tray') as HTMLInputElement;
+  await waitFor(() => expect(hidden.checked).toBe(true));
+  expect((screen.getByLabelText('Show tray icon') as HTMLInputElement).checked).toBe(true);
+  expect(native).not.toHaveBeenCalledWith('desktop_tray', { enabled: false });
+  expect(localStorage.setItem).toHaveBeenCalledWith('desktop-tray', 'true');
+});
+
+it('clears hidden startup before disabling the tray', async () => {
+  fixture('true');
+  native.mockImplementation(async (name, args) => {
+    if (name === 'desktop_status') return status;
+    if (name === 'desktop_startup_status') return { at_login: true, hidden: true };
+    if (name === 'desktop_set_startup') return (args as { preferences: unknown }).preferences;
+  });
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByRole('button', { name: /startup/i }));
+  const tray = screen.getByLabelText('Show tray icon') as HTMLInputElement;
+  await waitFor(() => expect(tray.checked && !tray.disabled).toBe(true));
+  fireEvent.click(tray);
+  await waitFor(() => expect(tray.checked).toBe(false));
+  const calls = native.mock.calls.map(([name]) => name);
+  expect(calls.indexOf('desktop_set_startup')).toBeLessThan(calls.indexOf('desktop_tray'));
+  expect(native).toHaveBeenCalledWith('desktop_set_startup', {
+    preferences: { at_login: true, hidden: false },
+  });
+  expect(native).toHaveBeenCalledWith('desktop_tray', { enabled: false });
+});
+
+it('restores the next owner zoom after the previous owner request settles', async () => {
+  fixture();
+  vi.mocked(localStorage.getItem).mockImplementation((key) =>
+    key === 'desktop-zoom:owner' ? '110' : key === 'desktop-zoom:other' ? '150' : null,
+  );
+  let finish!: () => void;
+  const first = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  native.mockImplementation(async (name, args) => {
+    if (name === 'desktop_status') return status;
+    if (name === 'desktop_zoom' && (args as { scale: number }).scale === 1.1) return first;
+  });
+  const view = render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  await waitFor(() => expect(native).toHaveBeenCalledWith('desktop_zoom', { scale: 1.1 }));
+  view.unmount();
+  vi.mocked(api.getCurrentUser).mockResolvedValue({ id: 'other' } as Awaited<
+    ReturnType<typeof api.getCurrentUser>
+  >);
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  expect(native).not.toHaveBeenCalledWith('desktop_zoom', { scale: 1.5 });
+  await act(async () => finish());
+  await waitFor(() => expect(native).toHaveBeenCalledWith('desktop_zoom', { scale: 1.5 }));
+  await waitFor(() =>
+    expect(localStorage.setItem).toHaveBeenLastCalledWith('desktop-zoom:other', '150'),
+  );
+});
+
+it('drains queued native menu actions on each wake without trusting the payload', async () => {
+  fixture();
+  let queued = ['settings'];
+  native.mockImplementation(async (name) => {
+    if (name === 'desktop_status') return status;
+    if (name === 'desktop_take_menu_actions') return queued.splice(0);
+    if (name === 'desktop_check_update') return null;
+    return undefined;
+  });
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  await waitFor(() =>
+    expect(document.getElementById('workbench-settings-route')?.hasAttribute('hidden')).toBe(false),
+  );
+  const wake = vi.mocked(listen).mock.lastCall?.[1] as (event: unknown) => void;
+  queued = ['check-updates', 'about'];
+  await act(async () => wake({ payload: 'ignored' }));
+  expect(document.getElementById('desktop-status-popover')?.hasAttribute('hidden')).toBe(false);
+  await waitFor(() =>
+    expect(native.mock.calls.some(([name]) => name === 'desktop_check_update')).toBe(true),
+  );
+  expect(native.mock.calls.filter(([name]) => name === 'desktop_take_menu_actions')).toHaveLength(
+    2,
+  );
+});
+
+it('offers an available update in the top bar and keeps its status in the popover', async () => {
+  fixture();
+  native.mockImplementation(async (name) => {
+    if (name === 'desktop_status') return status;
+    if (name === 'desktop_take_menu_actions') return ['check-updates'];
+    if (name === 'desktop_check_update') return { version: '2.0.0', size: 2048 };
+    return undefined;
+  });
+  render(<DesktopApp />);
+  await screen.findByRole('button', { name: 'Update 2.0.0' });
+  expect(document.getElementById('desktop-status-popover')?.hasAttribute('hidden')).toBe(false);
+  expect(screen.getByText(/Ragtime 2\.0\.0 is available/)).toBeTruthy();
+});
+
+function fixture(
+  tray: string | null = null,
+  capabilities: string[] = ['chat'],
+  views = ['chat', 'settings'],
+  provider: Record<string, unknown> = { configured: false },
+) {
   vi.stubGlobal('localStorage', {
     getItem: vi.fn((key: string) => (key === 'desktop-tray' ? tray : null)),
     setItem: vi.fn(),
@@ -170,17 +388,159 @@ function fixture(tray: string | null = null) {
         ? {
             version: 1,
             platform: 'darwin',
-            views: ['chat', 'settings'],
-            capabilities: ['chat'],
+            views,
+            capabilities,
             providers: ['ollama'],
             toolModes: [],
             notices: [],
             defaults: { themePack: 'modern', webglBackground: false },
           }
-        : { configured: false },
+        : path === '/desktop/provider'
+          ? provider
+          : { configured: false },
     ),
   );
 }
+
+it('nests the version inside the brand so the topnav keeps its layout', async () => {
+  fixture();
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  expect(document.querySelector('#workbench-topnav > .topnav-version')).toBeNull();
+  expect(
+    document.querySelector('#workbench-topnav .topnav-brand .topnav-version')?.textContent,
+  ).toBe('1.0.0');
+});
+
+it('focuses the settings filter on the first preferences shortcut without a frame delay', async () => {
+  fixture();
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  expect(document.getElementById('workbench-settings-route')).toBeNull();
+  fireEvent.keyDown(document, { key: ',', metaKey: true });
+  expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Filter settings' }));
+});
+
+it('prefills the restored provider destination while keeping no model active', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], {
+    configured: false,
+    provider: 'openrouter',
+    model: 'm1',
+    has_key: false,
+  });
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  aiModelsCalls.length = 0;
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  await waitFor(() => expect(aiModelsCalls.length).toBeGreaterThan(0));
+  expect(aiModelsCalls[aiModelsCalls.length - 1]?.initial).toMatchObject({
+    provider: 'openrouter',
+    model: 'm1',
+  });
+  expect(document.getElementById('desktop-status-chip')?.textContent).toBe('No model');
+});
+
+it('re-reads the saved provider when the AI model selection changes', async () => {
+  const provider: Record<string, unknown> = {
+    configured: true,
+    provider: 'openrouter',
+    model: 'm1',
+    has_key: true,
+  };
+  fixture(null, ['chat'], ['chat', 'settings'], provider);
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  await waitFor(() =>
+    expect(document.getElementById('desktop-status-chip')?.textContent).toBe('Ready'),
+  );
+  Object.assign(provider, { configured: false, provider: null, model: null, has_key: false });
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByText('Selection changed'));
+  await waitFor(() =>
+    expect(document.getElementById('desktop-status-chip')?.textContent).toBe('No model'),
+  );
+  expect(
+    vi.mocked(apiFetch).mock.calls.filter(([path]) => path === '/desktop/provider').length,
+  ).toBeGreaterThanOrEqual(2);
+});
+
+it('keeps focus in the status popover when a native update check disables its button', async () => {
+  fixture();
+  const queued = ['check-updates'];
+  native.mockImplementation(async (name) => {
+    if (name === 'desktop_status') return status;
+    if (name === 'desktop_take_menu_actions') return queued.splice(0);
+    if (name === 'desktop_check_update') return new Promise(() => {});
+    return undefined;
+  });
+  render(<DesktopApp />);
+  await waitFor(() =>
+    expect(native.mock.calls.some(([name]) => name === 'desktop_check_update')).toBe(true),
+  );
+  await waitFor(() =>
+    expect(document.activeElement).toBe(document.getElementById('desktop-status-popover')),
+  );
+});
+
+it('moves focus into the status popover after Escape and a native check-updates request', async () => {
+  fixture();
+  let queued: string[] = [];
+  native.mockImplementation(async (name) => {
+    if (name === 'desktop_status') return status;
+    if (name === 'desktop_take_menu_actions') return queued.splice(0);
+    if (name === 'desktop_check_update') return new Promise(() => {});
+    return undefined;
+  });
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  const chip = document.getElementById('desktop-status-chip') as HTMLButtonElement;
+  fireEvent.click(chip);
+  expect(document.getElementById('desktop-status-popover')?.hasAttribute('hidden')).toBe(false);
+  chip.focus();
+  fireEvent.keyDown(document, { key: 'Escape' });
+  expect(document.getElementById('desktop-status-popover')?.hasAttribute('hidden')).toBe(true);
+  expect(document.activeElement).toBe(chip);
+  queued = ['check-updates'];
+  const wake = vi.mocked(listen).mock.lastCall?.[1] as (event: unknown) => void;
+  await act(async () => wake({ payload: 'ignored' }));
+  await waitFor(() =>
+    expect(document.activeElement).toBe(document.getElementById('desktop-status-popover')),
+  );
+  expect(document.getElementById('desktop-status-popover')?.hasAttribute('hidden')).toBe(false);
+});
+
+it('ignores an older selection read that finishes after a newer save', async () => {
+  fixture(null, ['chat'], ['chat', 'settings']);
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  const previous = vi.mocked(apiFetch).getMockImplementation()!;
+  let holdSelection = false;
+  let releaseStale: ((response: Response) => void) | undefined;
+  vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
+    path === '/desktop/provider' && holdSelection
+      ? new Promise<Response>((resolve) => {
+          releaseStale = resolve;
+        })
+      : previous(path, ...args),
+  );
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  holdSelection = true;
+  fireEvent.click(screen.getByText('Selection changed'));
+  await waitFor(() => expect(releaseStale).toBeTypeOf('function'));
+  fireEvent.click(screen.getByText('Connect saved model'));
+  expect(document.getElementById('desktop-status-chip')?.textContent).toBe('Ready');
+  await act(async () => {
+    releaseStale?.(
+      Response.json({ configured: false, provider: null, model: null, has_key: false }),
+    );
+  });
+  expect(document.getElementById('desktop-status-chip')?.textContent).toBe('Ready');
+});
 
 afterEach(() => {
   cleanup();
@@ -273,7 +633,16 @@ it.each(['original', 'replacement'])(
     expect(screen.getByRole('textbox', { name: 'Draft' })).toBe(draft);
     expect(draft.value).toBe('Keep this unsent');
     expect(api.getCurrentUser).toHaveBeenCalledTimes(2);
-    expect(native.mock.calls.every(([command]) => command === 'desktop_status')).toBe(true);
+    expect(
+      native.mock.calls.every(([command]) =>
+        [
+          'desktop_status',
+          'desktop_take_menu_actions',
+          'desktop_startup_status',
+          'desktop_zoom',
+        ].includes(command as string),
+      ),
+    ).toBe(true);
   },
 );
 
@@ -656,8 +1025,57 @@ it.each([
     render(<DesktopApp />);
     fireEvent.click(await screen.findByRole('button', { name: action }));
     expect(screen.getByRole('alert').textContent).toMatch(message);
-    fireEvent.click(screen.getByRole('button', { name: 'AI provider settings' }));
+    fireEvent.click(screen.getByRole('button', { name: 'AI Models settings' }));
     await waitFor(() => expect(document.activeElement?.closest(`#${target}`)).toBeTruthy());
+  },
+);
+
+it.each(['claude_code', 'openai_codex'] as const)(
+  'asks a %s subscription to sign in again and focuses its sign-in control',
+  async (provider) => {
+    fixture();
+    native.mockResolvedValue(status);
+    const previous = vi.mocked(apiFetch).getMockImplementation()!;
+    vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
+      path === '/desktop/provider'
+        ? Response.json({
+            configured: true,
+            provider,
+            model: 'model',
+            base_url: null,
+            has_key: false,
+          })
+        : path.startsWith('/desktop/provider-auth/')
+          ? Response.json({ connected: false, installed: true })
+          : previous(path, ...args),
+    );
+    render(<DesktopApp />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Reject key' }));
+    const alert = screen.getByRole('alert').textContent ?? '';
+    expect(alert).toMatch(/sign in/i);
+    expect(alert).not.toMatch(/API key/);
+    fireEvent.click(screen.getByRole('button', { name: 'AI Models settings' }));
+    await waitFor(() =>
+      expect(document.activeElement?.closest(`#desktop-provider-sign-in-${provider}`)).toBeTruthy(),
+    );
+  },
+);
+
+it.each([
+  ['absent', ['chat'], false],
+  ['advertised', ['chat', 'mcp'], true],
+] as const)(
+  'mounts MCP servers only when the capability is %s',
+  async (_label, capabilities, mounted) => {
+    fixture(null, [...capabilities]);
+    native.mockResolvedValue(status);
+    render(<DesktopApp />);
+    await screen.findByLabelText('Draft');
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(document.getElementById('desktop-mcp-test') !== null).toBe(mounted);
+    expect(screen.queryByText('MCP servers are not available in this app.') !== null).toBe(
+      !mounted,
+    );
   },
 );
 
@@ -734,6 +1152,7 @@ it('opens a replacement in Settings with only its newly bootstrapped endpoint', 
   }));
   render(<DesktopApp />);
   fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
   fireEvent.change(screen.getByLabelText(/^API key/), {
     target: { value: 'discard-before-rebinding' },
   });
@@ -741,6 +1160,7 @@ it('opens a replacement in Settings with only its newly bootstrapped endpoint', 
   await act(async () => {
     window.dispatchEvent(new Event('focus'));
   });
+  fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
   expect((screen.getByLabelText('Server address') as HTMLInputElement).value).toBe(
     'https://replacement.invalid/v1',
   );
@@ -849,26 +1269,27 @@ it('keeps the composer mounted during a single reconnect and uses native HTTPS h
 
 async function openSettings(platform: string | undefined, tray: string | null = null) {
   fixture(tray);
-  native.mockImplementation(async (command) =>
-    command === 'desktop_status' ? { ...status, platform } : undefined,
-  );
+  native.mockImplementation(async (command) => {
+    if (command === 'desktop_status') return { ...status, platform };
+    if (command === 'desktop_startup_status') return { at_login: true, hidden: false };
+  });
   render(<DesktopApp />);
   fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByRole('button', { name: /startup/i }));
 }
 
 it('hides the tray switch on Linux and never asks the shell for a tray', async () => {
   await openSettings('linux');
-  await waitFor(() => expect(localStorage.removeItem).toHaveBeenCalledWith('desktop-tray'));
-  expect(screen.queryByLabelText(/system tray/i)).toBeNull();
-  expect(screen.getByRole('heading', { name: 'Appearance' })).toBeTruthy();
+  await waitFor(() => expect(native).toHaveBeenCalledWith('desktop_startup_status'));
+  expect(screen.queryByLabelText('Show tray icon')).toBeNull();
   expect(native.mock.calls.some(([command]) => command === 'desktop_tray')).toBe(false);
 });
 
-it('removes a stored tray choice on Linux quietly, with no notice', async () => {
+it('leaves the stored tray choice on Linux untouched', async () => {
   await openSettings('linux', 'true');
-  await waitFor(() => expect(localStorage.removeItem).toHaveBeenCalledWith('desktop-tray'));
+  await waitFor(() => expect(native).toHaveBeenCalledWith('desktop_startup_status'));
   expect(native.mock.calls.some(([command]) => command === 'desktop_tray')).toBe(false);
-  expect(screen.queryByText('The system tray is unavailable.')).toBeNull();
+  expect(localStorage.removeItem).not.toHaveBeenCalledWith('desktop-tray');
   expect(localStorage.setItem).not.toHaveBeenCalledWith('desktop-tray', expect.anything());
 });
 
@@ -879,26 +1300,27 @@ it('leaves the stored tray choice and the shell alone until the platform is know
   expect(localStorage.removeItem).not.toHaveBeenCalledWith('desktop-tray');
 });
 
-it.each(['macos', 'windows'])(
-  'keeps the tray switch on %s and switches the tray on from the stored choice',
-  async (platform) => {
-    await openSettings(platform, 'true');
-    const tray = (await screen.findByLabelText(/system tray/i)) as HTMLInputElement;
-    expect(tray.checked).toBe(true);
-    await waitFor(() => expect(native).toHaveBeenCalledWith('desktop_tray', { enabled: true }));
-    expect(localStorage.removeItem).not.toHaveBeenCalledWith('desktop-tray');
-  },
-);
+it.each(['macos', 'windows'])('restores the stored tray choice on %s', async (platform) => {
+  await openSettings(platform, 'true');
+  const tray = (await screen.findByLabelText('Show tray icon')) as HTMLInputElement;
+  await waitFor(() => expect(tray.disabled).toBe(false));
+  expect(tray.checked).toBe(true);
+  await waitFor(() => expect(native).toHaveBeenCalledWith('desktop_tray', { enabled: true }));
+  expect(localStorage.removeItem).not.toHaveBeenCalledWith('desktop-tray');
+});
 
 it('shows the tray notice on macOS when the shell cannot provide a tray', async () => {
   fixture('true');
   native.mockImplementation(async (command) => {
     if (command === 'desktop_status') return status;
+    if (command === 'desktop_startup_status') return { at_login: true, hidden: false };
     if (command === 'desktop_tray') throw new Error('unavailable');
   });
   render(<DesktopApp />);
   fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByRole('button', { name: /startup/i }));
+  const tray = screen.getByLabelText('Show tray icon') as HTMLInputElement;
   expect(await screen.findByText('The system tray is unavailable.')).toBeTruthy();
-  expect((screen.getByLabelText(/system tray/i) as HTMLInputElement).checked).toBe(false);
+  expect(tray.checked).toBe(false);
   expect(localStorage.removeItem).toHaveBeenCalledWith('desktop-tray');
 });

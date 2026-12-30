@@ -9,7 +9,7 @@ use tauri::{
     WebviewWindowBuilder,
 };
 
-pub fn create<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+pub fn create<R: tauri::Runtime>(app: &AppHandle<R>, show: bool) -> tauri::Result<()> {
     let config = app
         .config()
         .app
@@ -32,7 +32,7 @@ pub fn create<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             let _ = window.set_size(saved.inner);
         }
     }
-    if config.visible {
+    if config.visible && show {
         window.show()?;
     }
     Ok(())

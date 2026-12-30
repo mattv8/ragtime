@@ -1,0 +1,90 @@
+/* Desktop Appearance settings. Every rule is scoped to #desktop-appearance so
+   nothing outside this section changes. Colors, spacing, and type come from the
+   active theme pack tokens. */
+
+#desktop-appearance {
+  display: grid;
+  gap: var(--space-md);
+  min-width: 0;
+}
+
+#desktop-appearance h3 {
+  margin: 0;
+  color: var(--color-text-strong);
+  font-size: var(--text-lg);
+  font-weight: 600;
+}
+
+#desktop-appearance .form-group {
+  margin-bottom: 0;
+  min-width: 0;
+}
+
+#desktop-appearance .desktop-appearance-label {
+  display: block;
+  margin-bottom: var(--space-xs);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+#desktop-appearance .desktop-appearance-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+#desktop-appearance .desktop-appearance-options .btn {
+  min-height: 32px;
+  padding: var(--space-xs) var(--space-md);
+  color: var(--color-text-primary);
+  background: var(--color-widget);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+#desktop-appearance .desktop-appearance-options .btn:hover:not(:disabled) {
+  background: var(--color-surface-hover);
+}
+
+#desktop-appearance .desktop-appearance-options .btn[aria-pressed='true'] {
+  color: var(--color-text-primary);
+  background: var(--color-primary-light);
+  border-color: var(--color-primary);
+}
+
+#desktop-appearance .desktop-appearance-options .btn:disabled {
+  color: var(--color-text-muted);
+  background: var(--color-widget);
+  border-color: var(--color-border);
+  cursor: not-allowed;
+}
+
+#desktop-appearance .desktop-appearance-options .btn:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+#desktop-appearance .desktop-appearance-zoom-button {
+  min-width: 2.25rem;
+  padding-inline: var(--space-sm);
+}
+
+#desktop-appearance .desktop-appearance-zoom-value {
+  min-width: 4ch;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+@media (pointer: coarse) {
+  #desktop-appearance .desktop-appearance-options .btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}

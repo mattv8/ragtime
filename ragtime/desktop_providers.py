@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from copy import copy
+from dataclasses import dataclass, field
 from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
@@ -16,10 +18,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
 
-from ragtime import desktop_models
+from ragtime import desktop_device_auth, desktop_models, desktop_provider_catalog, desktop_subscription_models
 from ragtime.core.app_settings import invalidate_settings_cache
 from ragtime.core.database import get_db
 from ragtime.core.encryption import encryption_key_mismatch_detected
+from ragtime.core.model_providers import LLM_PROVIDER_NAMES, MODEL_PROVIDERS
 from ragtime.desktop_models import HOSTED, ProviderModels, discover, failure_code, openai_address
 from ragtime.indexer.repository import IndexerRepository, repository
 from ragtime.rag import rag
@@ -27,7 +30,23 @@ from ragtime.rag import rag
 if TYPE_CHECKING:
     from ragtime.indexer.routes import AvailableModelsResponse
 
-Provider = Literal["ollama", "openai_compatible", "openai", "anthropic"]
+Provider = str
+_SUBSCRIPTION_PROVIDERS = frozenset({"openai_codex", "claude_code", "github_copilot"})
+_SUBSCRIPTION_FIELDS = {
+    "github_copilot": (
+        "github_copilot_access_token", "github_copilot_refresh_token",
+        "github_copilot_oauth_refresh_token", "github_copilot_token_expires_at",
+        "github_copilot_enterprise_url", "github_copilot_base_url",
+    ),
+    "openai_codex": (
+        "openai_codex_access_token", "openai_codex_refresh_token",
+        "openai_codex_token_expires_at", "openai_codex_account_id", "openai_codex_base_url",
+    ),
+}
+
+
+def _settings_dict(settings: Any) -> dict[str, Any]:
+    return settings.model_dump() if hasattr(settings, "model_dump") else vars(settings).copy()
 
 _ERRORS = {
     "invalid_settings": "Check the provider settings.",
@@ -35,13 +54,15 @@ _ERRORS = {
     "key_required": "Enter an API key for this provider.",
     "context_size_required": "Enter the model's documented context size.",
     "model_unavailable": "Select a model returned by this provider.",
-    "credentials": "Check your API key in Settings > AI provider.",
+    "credentials": "Check your API key in Settings > AI Models.",
     "quota": "Check your AI provider's available credit.",
     "rate_limited": "The provider is rate limited. Try again shortly.",
     "unreachable": "Check your connection and the provider address.",
-    "provider_error": "Unable to use this provider. Check Settings > AI provider.",
+    "provider_error": "Unable to use this provider. Check Settings > AI Models.",
     "settings_changed": "The AI provider settings changed during this save. Check them and save again.",
     "key_store": "Unable to store the API key securely. Check your desktop key store.",
+    "subscription_unavailable": "This subscription provider requires verification before it can be saved.",
+    "disconnect_partial": "Claude Code was disconnected from Ragtime, but the saved credential file could not be removed. Check the profile directory.",
 }
 
 _SAVE_ATTEMPTS = 3
@@ -123,9 +144,16 @@ class ProviderRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_endpoint(self) -> ProviderRequest:
+        if self.provider not in LLM_PROVIDER_NAMES:
+            raise ValueError("Unknown provider")
         if self.api_key.get_secret_value().startswith("enc::"):
             raise ValueError("Expected an unencrypted key")
-        if self.provider in HOSTED:
+        descriptor = MODEL_PROVIDERS[self.provider]
+        if self.provider in _SUBSCRIPTION_PROVIDERS and "api_key" in self.model_fields_set:
+            raise ValueError("Subscription credentials are managed separately")
+        if descriptor.llm_api_key_field is None and self.provider != "lmstudio" and self.api_key.get_secret_value():
+            raise ValueError("Provider does not accept an API key")
+        if descriptor.llm_connection is None:
             if "base_url" in self.model_fields_set:
                 raise ValueError("Hosted providers have a fixed API root")
             return self
@@ -145,7 +173,7 @@ class ProviderRequest(BaseModel):
         if self.provider == "ollama":
             if path or self.api_key.get_secret_value():
                 raise ValueError("Ollama requires a local server root without credentials")
-        elif not path.endswith("/v1"):
+        elif self.provider == "openai_compatible" and not path.endswith("/v1"):
             raise ValueError("Enter the full /v1 API root")
         self.base_url = self.base_url.rstrip("/")
         return self
@@ -166,19 +194,36 @@ class ProviderSelection(BaseModel):
     has_key: bool = False
 
 
-async def _request_key(config: ProviderRequest) -> str:
+class ProviderPreferences(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    default_model: str = Field(min_length=1, max_length=512)
+    allowed_models: list[str] = Field(min_length=1, max_length=2048)
+
+
+@dataclass
+class _CheckedProvider:
+    catalog: ProviderModels
+    api_key: str = ""
+    subscription_identity: str | None = None
+    snapshot_fields: dict[str, Any] = field(default_factory=dict)
+
+
+async def _request_key(config: ProviderRequest, settings: Any = None) -> str:
     key = config.api_key.get_secret_value()
-    if "api_key" not in config.model_fields_set and config.provider != "ollama":
-        saved = await repository.get_settings()
-        if saved.llm_provider == config.provider:
-            if config.provider in HOSTED:
-                key = getattr(saved, f"{config.provider}_api_key", "")
-            else:
-                previous = urlsplit(saved.openai_compatible_base_url or "")
-                requested = urlsplit(config.base_url)
-                if previous._replace(netloc=previous.netloc.lower(), path=previous.path.rstrip("/")) == requested._replace(netloc=requested.netloc.lower()):
-                    key = saved.openai_compatible_api_key
-    if config.provider in HOSTED and not key.strip():
+    descriptor = MODEL_PROVIDERS[config.provider]
+    key_field = ("lmstudio_api_key" if config.provider == "lmstudio" else descriptor.llm_api_key_field) if config.provider not in _SUBSCRIPTION_PROVIDERS else None
+    if "api_key" not in config.model_fields_set and key_field:
+        saved = settings if settings is not None else await repository.get_settings()
+        connection = descriptor.llm_connection
+        if connection is None:
+            key = getattr(saved, key_field, "") or ""
+        else:
+            previous = urlsplit(getattr(saved, connection.base_url_field, "") or "")
+            requested = urlsplit(config.base_url)
+            if previous._replace(netloc=previous.netloc.lower(), path=previous.path.rstrip("/")) == requested._replace(netloc=requested.netloc.lower(), path=requested.path.rstrip("/")):
+                key = getattr(saved, key_field, "") or ""
+    if config.provider in (*HOSTED, "openrouter") and not key.strip():
         raise _error("key_required")
     return key
 
@@ -193,25 +238,48 @@ async def _read_selection() -> ProviderSelection:
     settings = await repository.get_settings()
     provider = settings.llm_provider
     model = settings.llm_model
-    if provider not in (*HOSTED, "ollama", "openai_compatible") or not model:
+    if provider not in LLM_PROVIDER_NAMES or not model:
         return ProviderSelection()
-    if provider == "openai_compatible" and openai_address(settings.openai_compatible_base_url):
-        return ProviderSelection(provider="openai", model=model, needs="openai_key")
     scoped = f"{provider}::{model}"
-    if settings.default_chat_model != scoped or settings.allowed_chat_models != [scoped]:
+    disabled = getattr(settings, "default_chat_model", "") is None and not getattr(settings, "allowed_chat_models", [])
+    if disabled:
+        descriptor = MODEL_PROVIDERS[provider]
+        endpoint = getattr(settings, descriptor.llm_connection.base_url_field, "") if descriptor.llm_connection else ""
+        try:
+            parsed = urlsplit(endpoint or "")
+            safe_endpoint = endpoint if parsed.hostname and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment else None
+        except ValueError:
+            safe_endpoint = None
+        key_field = "lmstudio_api_key" if provider == "lmstudio" else descriptor.llm_api_key_field
+        return ProviderSelection(provider=provider, model=model, base_url=safe_endpoint, has_key=bool(key_field and provider not in _SUBSCRIPTION_PROVIDERS and getattr(settings, key_field, "")))
+    if not disabled and provider == "openai_compatible" and openai_address(settings.openai_compatible_base_url):
+        return ProviderSelection(provider="openai", model=model, needs="openai_key")
+    if not disabled and (settings.default_chat_model != scoped or scoped not in settings.allowed_chat_models):
         return ProviderSelection()
     fields = {"provider": provider}
-    if provider not in HOSTED:
-        fields["base_url"] = settings.llm_ollama_base_url if provider == "ollama" else settings.openai_compatible_base_url
+    descriptor = MODEL_PROVIDERS[provider]
+    if descriptor.llm_connection:
+        fields["base_url"] = getattr(settings, descriptor.llm_connection.base_url_field, "")
     try:
         config = ProviderRequest.model_validate(fields)
     except ValidationError:
         return ProviderSelection()
-    limits = (settings.openai_compatible_model_limits or {}).get(model)
+    limits = (settings.openai_compatible_model_limits or {}).get(model) if provider == "openai_compatible" else None
     context_limit = limits.get("context_limit") if isinstance(limits, dict) else getattr(limits, "context_limit", None)
-    has_key = bool(getattr(settings, f"{provider}_api_key", ""))
+    verified = (rag._app_settings or {}).get("_desktop_verified_models")
+    if provider == "openai" and isinstance(verified, dict):
+        context_limit = verified.get(scoped)
+    key_field = "lmstudio_api_key" if provider == "lmstudio" else descriptor.llm_api_key_field
+    has_key = bool(key_field and provider not in _SUBSCRIPTION_PROVIDERS and getattr(settings, key_field, ""))
+    sub_valid = False
+    if provider in _SUBSCRIPTION_PROVIDERS:
+        try:
+            desktop_subscription_models.identity_for_snapshot(provider, _settings_dict(settings))
+            sub_valid = True
+        except ValueError:
+            pass
     return ProviderSelection(
-        configured=provider not in HOSTED or has_key,
+        configured=not disabled and (sub_valid if provider in _SUBSCRIPTION_PROVIDERS else (provider not in (*HOSTED, "openrouter") or has_key)),
         provider=config.provider,
         base_url=config.base_url or None,
         model=model,
@@ -220,10 +288,36 @@ async def _read_selection() -> ProviderSelection:
     )
 
 
-async def _check(config: ProviderRequest) -> tuple[ProviderModels, str]:
+async def _check(config: ProviderRequest) -> _CheckedProvider:
+    if config.provider in _SUBSCRIPTION_PROVIDERS:
+        snapshot = _settings_dict(await repository.get_settings())
+        try:
+            desktop_subscription_models.identity_for_snapshot(config.provider, snapshot)
+        except ValueError:
+            raise _error("credentials", 502) from None
+        try:
+            verified = await desktop_subscription_models.discover(config.provider, snapshot)
+        except ValueError as exc:
+            changed = getattr(desktop_subscription_models, "SubscriptionIdentityChangedError", None)
+            if changed is not None and isinstance(exc, changed):
+                raise _error("settings_changed", 409) from None
+            try:
+                desktop_subscription_models.identity_for_snapshot(config.provider, snapshot)
+            except ValueError:
+                raise _error("credentials", 502) from None
+            raise _error("provider_error", 502) from None
+        return _CheckedProvider(
+            verified.models, subscription_identity=verified.identity,
+            snapshot_fields={field: snapshot.get(field) for field in _SUBSCRIPTION_FIELDS.get(config.provider, ())},
+        )
     try:
         key = await _request_key(config)
-        return await discover(config.provider, config.base_url, key), key
+        if config.provider in (*HOSTED, "ollama", "openai_compatible"):
+            return _CheckedProvider(await discover(config.provider, config.base_url, key), api_key=key)
+        settings = copy(await repository.get_settings())
+        if config.provider in {"lmstudio", "omlx"}:
+            setattr(settings, f"{config.provider}_api_key", key)
+        return _CheckedProvider(await discover(config.provider, config.base_url, key, settings=settings), api_key=key)
     except HTTPException:
         raise
     except Exception as exc:
@@ -234,8 +328,7 @@ async def _check(config: ProviderRequest) -> tuple[ProviderModels, str]:
 
 @router.post("/test")
 async def test_provider(config: ProviderRequest) -> ProviderModels:
-    catalog, _ = await _check(config)
-    return catalog
+    return (await _check(config)).catalog
 
 
 class _SettingsTransaction(IndexerRepository):
@@ -247,32 +340,121 @@ class _SettingsTransaction(IndexerRepository):
         return self.tx
 
 
-async def _persist(updates: dict[str, Any]) -> None:
-    if updates["llm_provider"] == "openai":
-        previous = await repository.get_settings()
-        if previous.llm_provider == "openai_compatible" and openai_address(previous.openai_compatible_base_url) and previous.llm_model == updates["llm_model"]:
-            db = await get_db()
-            async with db.tx() as tx:
-                await tx.query_raw("SELECT id FROM app_settings WHERE id='default' FOR UPDATE")
-                settings = _SettingsTransaction(tx)
-                locked = await settings.get_settings()
-                await settings.update_settings(updates)
-                if (
-                    locked.llm_provider == "openai_compatible"
-                    and locked.llm_model == updates["llm_model"]
-                    and openai_address(locked.openai_compatible_base_url)
-                    and (not locked.openai_compatible_api_key or desktop_models.canonical_openai_root(locked.openai_compatible_base_url))
-                ):
-                    old = f"openai_compatible::{locked.llm_model}"
-                    await tx.execute_raw("UPDATE conversations SET model=$1 WHERE model=$2", updates["default_chat_model"], old)
-                    await tx.execute_raw("UPDATE users SET default_chat_model=$1 WHERE default_chat_model=$2", updates["default_chat_model"], old)
-            return
-    await repository.update_settings(updates)
+def _connection_fields(settings: Any, provider: str) -> tuple[str, str]:
+    descriptor = MODEL_PROVIDERS[provider]
+    endpoint = getattr(settings, descriptor.llm_connection.base_url_field, "") or "" if descriptor.llm_connection else ""
+    key_field = "lmstudio_api_key" if provider == "lmstudio" else descriptor.llm_api_key_field
+    key = getattr(settings, key_field, "") or "" if key_field else ""
+    return endpoint, key
+
+
+def _valid_catalog(entries: dict[str, Any], settings: Any) -> dict[str, Any]:
+    valid = {}
+    for provider, entry in entries.items():
+        if provider in _SUBSCRIPTION_PROVIDERS:
+            try:
+                expected = desktop_subscription_models.identity_for_snapshot(provider, _settings_dict(settings))
+            except ValueError:
+                continue
+            identity = entry.get("identity")
+            if isinstance(identity, str) and hmac.compare_digest(identity, expected):
+                valid[provider] = entry
+            continue
+        endpoint, key = _connection_fields(settings, provider)
+        if provider in (*HOSTED, "openrouter") and not key.strip():
+            continue
+        if desktop_provider_catalog.identity_matches(entry["identity"], provider, endpoint, key):
+            valid[provider] = entry
+    return valid
+
+
+async def read_verified_state(tx: Any, settings: Any) -> tuple[dict[str, int], dict[str, str]] | None:
+    """Return identity-checked contexts and identities, or None for an unmigrated catalog."""
+    rows = await tx.query_raw("SELECT id FROM desktop_verified_models WHERE id = 1 FOR SHARE")
+    if not rows:
+        return None
+    entries = _valid_catalog(await desktop_provider_catalog.load(tx), settings)
+    return (
+        {model: limit for entry in entries.values() for model, limit in entry["models"].items()},
+        {provider: entry["identity"] for provider, entry in entries.items()},
+    )
+
+
+async def read_verified_models(tx: Any, settings: Any) -> dict[str, int] | None:
+    state = await read_verified_state(tx, settings)
+    return state[0] if state is not None else None
+
+
+async def _persist(config: SaveProviderRequest, checked: _CheckedProvider, updates: dict[str, Any], verified: dict[str, int]) -> tuple[dict[str, int], dict[str, Any]]:
+    db = await get_db()
+    async with db.tx() as tx:
+        await tx.query_raw("SELECT id FROM app_settings WHERE id='default' FOR UPDATE")
+        settings = _SettingsTransaction(tx)
+        locked = await settings.get_settings()
+        if config.provider in _SUBSCRIPTION_PROVIDERS:
+            try:
+                identity = desktop_subscription_models.identity_for_snapshot(config.provider, _settings_dict(locked))
+            except ValueError:
+                raise _error("settings_changed", 409) from None
+            if checked.subscription_identity is None or not hmac.compare_digest(identity, checked.subscription_identity):
+                raise _error("settings_changed", 409)
+        else:
+            saved_key = await _request_key(config, locked)
+            if saved_key != checked.api_key:
+                if not saved_key:
+                    raise _error("key_required")
+                raise _SavedKeyChanged
+            identity = desktop_provider_catalog.connection_identity(config.provider, config.base_url, checked.api_key)
+        entries = _valid_catalog(await desktop_provider_catalog.load(tx), locked)
+        existing = entries.get(config.provider)
+        models = dict(existing["models"]) if existing and existing["identity"] == identity else {}
+        models.update(verified)
+        entries[config.provider] = {"identity": identity, "models": models}
+        all_models = {model: limit for entry in entries.values() for model, limit in entry["models"].items()}
+        connection_settings = {}
+        for provider in entries:
+            descriptor = MODEL_PROVIDERS[provider]
+            key_field = "lmstudio_api_key" if provider == "lmstudio" else descriptor.llm_api_key_field
+            fields = [key_field]
+            fields.extend(_SUBSCRIPTION_FIELDS.get(provider, ()))
+            if descriptor.llm_connection:
+                connection = descriptor.llm_connection
+                fields.extend((connection.base_url_field, connection.host_field, connection.port_field, connection.protocol_field))
+            for field in fields:
+                if field and hasattr(locked, field):
+                    connection_settings[field] = getattr(locked, field)
+        allowed = [model for model in (getattr(locked, "allowed_chat_models", None) or []) if model in all_models]
+        selected = updates["default_chat_model"]
+        if selected not in allowed:
+            allowed.append(selected)
+        updates["allowed_chat_models"] = allowed
+        if config.provider == "openai_compatible":
+            previous_limits = getattr(locked, "openai_compatible_model_limits", None) or {}
+            updates["openai_compatible_model_limits"] = {
+                **(previous_limits if existing and existing["identity"] == identity else {}),
+                **updates.get("openai_compatible_model_limits", {}),
+            }
+        await settings.update_settings(updates)
+        await desktop_provider_catalog.save(tx, entries)
+        if (
+            config.provider == "openai"
+            and locked.llm_provider == "openai_compatible"
+            and locked.llm_model == config.model
+            and openai_address(locked.openai_compatible_base_url)
+            and (not locked.openai_compatible_api_key or desktop_models.canonical_openai_root(locked.openai_compatible_base_url))
+        ):
+            old = f"openai_compatible::{locked.llm_model}"
+            await tx.execute_raw("UPDATE conversations SET model=$1 WHERE model=$2", selected, old)
+            await tx.execute_raw("UPDATE users SET default_chat_model=$1 WHERE default_chat_model=$2", selected, old)
+    connection_settings["_desktop_verified_identities"] = {provider: entry["identity"] for provider, entry in entries.items()}
+    return all_models, connection_settings
 
 
 async def _prepare_client(updates: dict[str, Any]) -> Any:
     staged = copy(rag)
     staged._app_settings = {**(rag._app_settings or {}), **updates}
+    if "_desktop_verified_models" not in updates:
+        staged._app_settings.pop("_desktop_verified_models", None)
     staged.desktop_context = None
     provider, model = updates["llm_provider"], updates["llm_model"]
     maximum = await staged._resolve_llm_max_tokens(provider, model)
@@ -286,17 +468,22 @@ class _SavedKeyChanged(Exception):
     """Another save replaced the key that this one was reusing."""
 
 
-async def _commit_selection(app: FastAPI, config: SaveProviderRequest, key: str, updates: dict[str, Any], staged: Any) -> None:
+async def _check_subscription_identity(provider: str, identity: str | None) -> None:
+    try:
+        live = _settings_dict(await repository.get_settings())
+        current = desktop_subscription_models.identity_for_snapshot(provider, live)
+    except ValueError:
+        raise _error("settings_changed", 409) from None
+    if current != identity:
+        raise _error("settings_changed", 409)
+
+
+async def _commit_selection(app: FastAPI, config: SaveProviderRequest, checked: _CheckedProvider, updates: dict[str, Any], staged: Any) -> None:
     async with desktop_models.selection_lock:
         if getattr(app.state, "provider_stopping", False) or getattr(app.state, "quiescing", False):
             raise RuntimeError("Desktop is stopping")
-        saved_key = await _request_key(config)
-        if saved_key != key:
-            if not saved_key:
-                raise _error("key_required")
-            raise _SavedKeyChanged
-        settings = {**(rag._app_settings or {}), **updates}
-        await _persist(updates)
+        verified, connections = await _persist(config, checked, updates, staged.verified_models)
+        settings = {**(rag._app_settings or {}), **connections, **updates, "_desktop_verified_models": verified}
         # No await between the committed write and publishing the complete snapshot.
         rag._app_settings, rag.llm, rag.desktop_context = settings, staged.llm, staged.desktop_context
         rag.agent_executor = rag.agent_executor_ui = None
@@ -306,8 +493,8 @@ async def _commit_selection(app: FastAPI, config: SaveProviderRequest, key: str,
             rag.desktop_tools.clear()
 
 
-async def _finish_commit(app: FastAPI, config: SaveProviderRequest, key: str, updates: dict[str, Any], staged: Any) -> None:
-    commit = asyncio.create_task(_commit_selection(app, config, key, updates, staged))
+async def _finish_commit(app: FastAPI, config: SaveProviderRequest, checked: _CheckedProvider, updates: dict[str, Any], staged: Any) -> None:
+    commit = asyncio.create_task(_commit_selection(app, config, checked, updates, staged))
     interrupted = False
     try:
         while not commit.done():
@@ -324,18 +511,19 @@ async def _finish_commit(app: FastAPI, config: SaveProviderRequest, key: str, up
 @router.put("")
 async def save_provider(config: SaveProviderRequest, request: Request) -> ProviderSelection:
     for attempt in range(_SAVE_ATTEMPTS):
-        catalog, key = await _check(config)
-        if attempt and not key:
+        checked = await _check(config)
+        if attempt and not checked.api_key:
             # The saved key this save was reusing is gone. Never fall back to saving without one.
             raise _error("key_required")
         try:
-            return await _save_checked(request.app, config, catalog, key)
+            return await _save_checked(request.app, config, checked)
         except _SavedKeyChanged:
             continue
     raise _error("settings_changed", 409)
 
 
-async def _save_checked(app: FastAPI, config: SaveProviderRequest, catalog: ProviderModels, key: str) -> ProviderSelection:
+async def _save_checked(app: FastAPI, config: SaveProviderRequest, checked: _CheckedProvider) -> ProviderSelection:
+    catalog, key = checked.catalog, checked.api_key
     selected = next((row for row in catalog.models if row.id == config.model), None)
     if not selected or (config.provider == "anthropic" and not selected.context_limit):
         raise _error("model_unavailable")
@@ -353,26 +541,57 @@ async def _save_checked(app: FastAPI, config: SaveProviderRequest, catalog: Prov
         "llm_model": config.model,
         "default_chat_model": scoped,
         "allowed_chat_models": [scoped],
-        "openai_compatible_api_key": key if config.provider == "openai_compatible" else "",
-        "openai_api_key": key if config.provider == "openai" else "",
-        "anthropic_api_key": key if config.provider == "anthropic" else "",
-        "openai_compatible_base_url": config.base_url if config.provider == "openai_compatible" else "",
-        "openai_compatible_model_limits": {config.model: limits} if limits else {},
-        "openai_compatible_catalog_provider": "",
     }
-    if config.provider == "ollama":
+    if config.provider == "openai_compatible" and limits:
+        updates["openai_compatible_model_limits"] = {config.model: limits}
+    descriptor = MODEL_PROVIDERS[config.provider]
+    key_field = "lmstudio_api_key" if config.provider == "lmstudio" else descriptor.llm_api_key_field
+    if key_field and config.provider not in _SUBSCRIPTION_PROVIDERS:
+        updates[key_field] = key
+    if config.provider == "openai_compatible":
+        updates["openai_compatible_catalog_provider"] = ""
+    if descriptor.llm_connection:
         url = urlsplit(config.base_url)
-        updates.update(llm_ollama_base_url=config.base_url, llm_ollama_protocol=url.scheme, llm_ollama_host=url.hostname, llm_ollama_port=url.port or 80)
-    if key and encryption_key_mismatch_detected():
+        connection = descriptor.llm_connection
+        updates[connection.base_url_field] = config.base_url
+        if config.provider != "openai_compatible":
+            updates.update({connection.protocol_field: url.scheme, connection.host_field: url.hostname, connection.port_field: url.port or (443 if url.scheme == "https" else 80)})
+    if key and config.provider not in _SUBSCRIPTION_PROVIDERS and encryption_key_mismatch_detected():
         raise _error("key_store", 503)
     try:
-        staged = await _prepare_client(updates)
-        await _finish_commit(app, config, key, updates, staged)
+        context = selected.context_limit or config.context_limit
+        if not context and config.provider == "ollama":
+            context = await desktop_models.ollama_context(config.base_url, config.model)
+        if not context:
+            raise _error("context_size_required")
+        verified_models = {scoped: context} if context else {}
+        staged_updates = {**checked.snapshot_fields, **updates, "_desktop_verified_models": verified_models}
+        if checked.subscription_identity is not None:
+            staged_updates["_desktop_verified_identities"] = {config.provider: checked.subscription_identity}
+        if config.provider == "openai_compatible":
+            active = rag._app_settings or {}
+            requested_identity = desktop_provider_catalog.connection_identity(config.provider, config.base_url, key)
+            try:
+                active_identity = desktop_provider_catalog.connection_identity(
+                    config.provider, active.get("openai_compatible_base_url") or "", active.get("openai_compatible_api_key") or ""
+                )
+            except (TypeError, ValueError):
+                active_identity = None
+            if requested_identity != active_identity:
+                staged_updates["openai_compatible_model_limits"] = {config.model: limits} if limits else {}
+        if config.provider in _SUBSCRIPTION_PROVIDERS:
+            await _check_subscription_identity(config.provider, checked.subscription_identity)
+        staged = await _prepare_client(staged_updates)
+        staged.verified_models = verified_models
+        await _finish_commit(app, config, checked, updates, staged)
     except (HTTPException, _SavedKeyChanged):
         raise
     except Exception as exc:
         if isinstance(exc, ValueError) and str(exc) == "Encryption failed":
             raise _error("key_store", 503) from None
+        if config.provider in _SUBSCRIPTION_PROVIDERS:
+            await _check_subscription_identity(config.provider, checked.subscription_identity)
+            raise _error("subscription_unavailable", 409) from None
         raise _error("provider_error", 502) from None
     return ProviderSelection(
         configured=True,
@@ -380,14 +599,208 @@ async def _save_checked(app: FastAPI, config: SaveProviderRequest, catalog: Prov
         base_url=config.base_url or None,
         model=config.model,
         context_limit=limits.get("context_limit"),
-        has_key=bool(key),
+        has_key=bool(key) and config.provider not in _SUBSCRIPTION_PROVIDERS,
     )
+
+
+async def _catalog_response(settings: Any, verified: dict[str, int], *, allowed_only: bool) -> AvailableModelsResponse:
+    from ragtime.indexer.routes import AvailableModel, AvailableModelsResponse, ProviderModelState  # inline-import: keep
+
+    allowed = [model for model in (getattr(settings, "allowed_chat_models", None) or []) if model in verified]
+    default = getattr(settings, "default_chat_model", None)
+    default = default if default in allowed else None
+    selected = {model: context for model, context in verified.items() if not allowed_only or model in allowed}
+    if allowed_only and default in selected:
+        selected = {default: selected[default], **{model: context for model, context in selected.items() if model != default}}
+    models = []
+    for scoped, context in selected.items():
+        provider, _, model = scoped.partition("::")
+        models.append(AvailableModel(id=model, name=model, provider=provider, context_limit=context))
+    return AvailableModelsResponse(
+        models=models,
+        default_model=default,
+        automatic_default_model=default,
+        current_model=default,
+        discovered_model_identifiers=list(verified),
+        allowed_models=allowed,
+        provider_states=[ProviderModelState(provider=provider, configured=True, connected=True, available=True) for provider in dict.fromkeys(row.provider for row in models)],
+    )
+
+
+@router.get("/catalog", response_model=None)
+async def provider_catalog() -> AvailableModelsResponse:
+    async with desktop_models.selection_lock:
+        db = await get_db()
+        async with db.tx() as tx:
+            await tx.query_raw("SELECT id FROM app_settings WHERE id='default' FOR SHARE")
+            settings = await _SettingsTransaction(tx).get_settings()
+            verified = await read_verified_models(tx, settings)
+        return await _catalog_response(settings, verified or {}, allowed_only=False)
+
+
+async def _commit_preferences(app: FastAPI, preferences: ProviderPreferences) -> AvailableModelsResponse:
+    async with desktop_models.selection_lock:
+        if getattr(app.state, "provider_stopping", False) or getattr(app.state, "quiescing", False):
+            raise _error("settings_changed", 409)
+        db = await get_db()
+        async with db.tx() as tx:
+            await tx.query_raw("SELECT id FROM app_settings WHERE id='default' FOR UPDATE")
+            repository_tx = _SettingsTransaction(tx)
+            locked = await repository_tx.get_settings()
+            state = await read_verified_state(tx, locked)
+            verified, identities = state if state is not None else (None, {})
+            allowed = preferences.allowed_models
+            if (not verified or len(set(allowed)) != len(allowed)
+                    or preferences.default_model not in allowed
+                    or any(model not in verified for model in allowed)):
+                raise _error("model_unavailable")
+            provider, _, model = preferences.default_model.partition("::")
+            values = locked.model_dump() if hasattr(locked, "model_dump") else vars(locked).copy()
+            updates = {
+                "llm_provider": provider,
+                "llm_model": model,
+                "default_chat_model": preferences.default_model,
+                "allowed_chat_models": allowed,
+            }
+            snapshot = {**values, **updates, "_desktop_verified_models": verified, "_desktop_verified_identities": identities}
+            staged = await _prepare_client(snapshot)
+            await repository_tx.update_settings(updates)
+        rag._app_settings, rag.llm, rag.desktop_context = snapshot, staged.llm, staged.desktop_context
+        rag.agent_executor = rag.agent_executor_ui = None
+        rag._request_prompt_cache.clear()
+        invalidate_settings_cache()
+        if rag.desktop_tools is not None:
+            rag.desktop_tools.clear()
+        for field, value in updates.items():
+            setattr(locked, field, value)
+        return await _catalog_response(locked, verified, allowed_only=False)
+
+
+@router.patch("/preferences", response_model=None)
+async def update_provider_preferences(preferences: ProviderPreferences, request: Request) -> AvailableModelsResponse:
+    commit = asyncio.create_task(_commit_preferences(request.app, preferences))
+    interrupted = False
+    try:
+        while not commit.done():
+            try:
+                await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                interrupted = True
+        return commit.result()
+    except HTTPException:
+        raise
+    except Exception:
+        raise _error("provider_error", 502) from None
+    finally:
+        if interrupted:
+            raise asyncio.CancelledError
+
+
+async def _commit_disconnect(app: FastAPI, provider: str) -> AvailableModelsResponse:
+    async with AsyncExitStack() as stack:
+        device_auth = getattr(app.state, "desktop_device_auth", None)
+        if provider in {"github_copilot", "openai_codex"} and hasattr(device_auth, "hold_for_disconnect"):
+            await stack.enter_async_context(device_auth.hold_for_disconnect(provider))
+        claude_auth = getattr(app.state, "claude_code_auth", None)
+        if provider == "claude_code" and hasattr(claude_auth, "hold_for_disconnect"):
+            await stack.enter_async_context(claude_auth.hold_for_disconnect())
+        async with desktop_models.selection_lock:
+            if getattr(app.state, "provider_stopping", False) or getattr(app.state, "quiescing", False):
+                raise _error("settings_changed", 409)
+            db = await get_db()
+            async with db.tx() as tx:
+                await tx.query_raw("SELECT id FROM app_settings WHERE id='default' FOR UPDATE")
+                repository_tx = _SettingsTransaction(tx)
+                locked = await repository_tx.get_settings()
+                entries = _valid_catalog(await desktop_provider_catalog.load(tx), locked)
+                entries.pop(provider, None)
+                if provider in {"github_copilot", "openai_codex"}:
+                    updates = dict(desktop_device_auth._CLEAR_FIELDS[provider])
+                elif provider == "openai_compatible":
+                    updates = {"openai_compatible_api_key": "", "openai_compatible_model_limits": {}}
+                else:
+                    descriptor = MODEL_PROVIDERS[provider]
+                    key_field = "lmstudio_api_key" if provider == "lmstudio" else descriptor.llm_api_key_field
+                    updates = {key_field: ""} if key_field and provider not in _SUBSCRIPTION_PROVIDERS else {}
+                verified = {model: limit for entry in entries.values() for model, limit in entry["models"].items()}
+                identities = {name: entry["identity"] for name, entry in entries.items()}
+                allowed = [model for model in (getattr(locked, "allowed_chat_models", None) or []) if model in verified]
+                updates["allowed_chat_models"] = allowed
+                staged_llm, staged_context = rag.llm, rag.desktop_context
+                if getattr(locked, "default_chat_model", None) not in allowed:
+                    for new_default in allowed:
+                        new_provider, _, new_model = new_default.partition("::")
+                        updates.update(llm_provider=new_provider, llm_model=new_model, default_chat_model=new_default)
+                        candidate = {**_settings_dict(locked), **updates, "_desktop_verified_models": verified, "_desktop_verified_identities": identities}
+                        try:
+                            staged = await _prepare_client(candidate)
+                            staged_llm, staged_context = staged.llm, staged.desktop_context
+                            break
+                        except Exception:
+                            updates.pop("llm_provider", None)
+                            updates.pop("llm_model", None)
+                    else:
+                        updates.update(default_chat_model=None)
+                        staged_llm = staged_context = None
+                snapshot = {**_settings_dict(locked), **updates, "_desktop_verified_models": verified, "_desktop_verified_identities": identities}
+                await repository_tx.update_settings(updates)
+                await desktop_provider_catalog.save(tx, entries)
+            remove_error = None
+            if provider == "claude_code" and hasattr(claude_auth, "remove_credentials"):
+                try:
+                    claude_auth.remove_credentials()
+                except OSError as exc:
+                    remove_error = exc
+            rag._app_settings, rag.llm, rag.desktop_context = snapshot, staged_llm, staged_context
+            rag.agent_executor = rag.agent_executor_ui = None
+            rag._request_prompt_cache.clear()
+            invalidate_settings_cache()
+            if rag.desktop_tools is not None:
+                rag.desktop_tools.clear()
+            if remove_error is not None:
+                raise _error("disconnect_partial", 500) from None
+            for field, value in updates.items():
+                setattr(locked, field, value)
+            return await _catalog_response(locked, verified, allowed_only=False)
+
+
+@router.delete("/{provider}", response_model=None)
+async def disconnect_provider(provider: str, request: Request) -> AvailableModelsResponse:
+    if provider not in LLM_PROVIDER_NAMES:
+        raise _error("invalid_settings", 404)
+    commit = asyncio.create_task(_commit_disconnect(request.app, provider))
+    interrupted = False
+    try:
+        while not commit.done():
+            try:
+                await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                interrupted = True
+        return commit.result()
+    except HTTPException:
+        raise
+    except Exception:
+        raise _error("provider_error", 502) from None
+    finally:
+        if interrupted:
+            raise asyncio.CancelledError
 
 
 async def desktop_available_models() -> AvailableModelsResponse:
     from ragtime.indexer.routes import AvailableModel, AvailableModelsResponse, ProviderModelState  # inline-import: keep
 
     async with desktop_models.selection_lock:
+        db = await get_db()
+        async with db.tx() as tx:
+            await tx.query_raw("SELECT id FROM app_settings WHERE id='default' FOR SHARE")
+            settings = await _SettingsTransaction(tx).get_settings()
+            catalog = await read_verified_models(tx, settings)
+        if catalog is not None:
+            response = await _catalog_response(settings, catalog, allowed_only=True)
+            if response.default_model:
+                response.default_model = response.default_model.partition("::")[2]
+                response.current_model = response.default_model
+            return response
         selection = await _read_selection()
         verified = rag.desktop_context
     if not selection.configured or not selection.provider or not selection.model:
