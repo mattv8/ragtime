@@ -1,5 +1,11 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+// @ts-expect-error Vitest runs in Node, but the frontend tsconfig omits Node types.
+import { readFileSync } from 'node:fs';
+// @ts-expect-error Vitest runs in Node, but the frontend tsconfig omits Node types.
+import { join } from 'node:path';
+// @ts-expect-error Vitest runs in Node, but the frontend tsconfig omits Node types.
+import { cwd } from 'node:process';
 import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -283,5 +289,14 @@ describe('DesktopSettings', () => {
     await waitFor(() => expect(isItemVisible('mcp-servers')).toBe(false));
 
     expect(screen.getByText('Clicks 1')).toBeTruthy();
+  });
+
+  it('matches the sticky filter toolbar background to the workbench canvas', () => {
+    const css = readFileSync(join(cwd(), 'src/styles/desktop-settings.css'), 'utf8');
+    const toolbarRule = css.match(/^#desktop-settings-toolbar\s*\{(?<body>[^}]*)\}/m);
+
+    expect(toolbarRule?.groups?.body).toContain(
+      'background: var(--color-workbench, var(--color-bg-primary));',
+    );
   });
 });

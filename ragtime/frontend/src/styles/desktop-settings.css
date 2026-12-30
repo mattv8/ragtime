@@ -22,7 +22,7 @@
   min-width: 0;
   padding-top: var(--space-sm);
   padding-bottom: var(--space-xs);
-  background: var(--color-panel);
+  background: var(--color-workbench, var(--color-bg-primary));
 }
 
 #desktop-settings .desktop-settings-search {
