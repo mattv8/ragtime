@@ -242,11 +242,38 @@ def _profile_clusters(profile: Path) -> set[tuple[int, int]]:
     return identities
 
 
-def _initdb_environment(private: Path) -> dict[str, str] | None:
+_STARTUP_STDERR_LIMIT = 4096
+_POSTGRES_FAILURE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("exec_lookup", ("could not locate matching postgres executable", "could not find own program executable", "invalid binary")),
+    ("admin_refused", ("administrative permissions is not permitted",)),
+    ("pkglib_missing", ("could not find share directory", "could not find lib directory")),
+    (
+        "tls",
+        (
+            "could not load server certificate",
+            "could not load private key",
+            "private key file",
+            "root certificate file",
+            "ssl context",
+            "ssl is not supported",
+        ),
+    ),
+    ("listen_socket", ("could not create any tcp/ip sockets", "could not bind ipv4 address", "could not create listen socket")),
+    ("shared_memory", ("shared memory",)),
+    ("hba", ("pg_hba.conf",)),
+    ("lock_file", ("postmaster.pid", "lock file")),
+    ("data_dir", ("data directory",)),
+    ("timezone", ("time zone", 'parameter "timezone"', 'parameter "log_timezone"')),
+    ("locale", ("invalid locale", 'parameter "lc_', "lc_messages", "lc_ctype", "lc_collate")),
+    ("config", ("unrecognized configuration parameter", "invalid value for parameter")),
+)
+
+
+def _postgres_environment(scratch: Path) -> dict[str, str] | None:
     if sys.platform != "win32":
         return None
-    # Windows initdb runs postgres through UCRT _popen(), which requires COMSPEC
-    # even when the native supervisor cleared the service environment to SystemRoot.
+    # Windows PostgreSQL binaries call UCRT _popen(), which requires COMSPEC even
+    # when the native supervisor cleared the service environment to SystemRoot.
     env = dict(os.environ)
     system_root = next((value.strip() for key, value in env.items() if key.upper() == "SYSTEMROOT" and value.strip()), "")
     if system_root:
@@ -257,8 +284,27 @@ def _initdb_environment(private: Path) -> dict[str, str] | None:
         if not any(key.upper() == name and value.strip() for key, value in env.items()):
             for key in [key for key in env if key.upper() == name]:
                 del env[key]
-            env[name] = str(private)
+            env[name] = str(scratch)
     return env
+
+
+def _drain_startup_stderr(fd: int, sink: bytearray) -> None:
+    with suppress(OSError), os.fdopen(fd, "rb", buffering=0) as stream:
+        while chunk := stream.read(4096):
+            remaining = _STARTUP_STDERR_LIMIT - len(sink)
+            if remaining > 0:
+                sink.extend(chunk[:remaining])
+
+
+def _classify_postgres_failure(stderr: bytes, returncode: int | None) -> str:
+    lowered = stderr.decode("latin-1", errors="ignore").lower()
+    category = "unclassified_stderr" if lowered.strip() else "no_stderr"
+    for token, markers in _POSTGRES_FAILURE_PATTERNS:
+        if any(marker in lowered for marker in markers):
+            category = token
+            break
+    code = f"exit {returncode}" if isinstance(returncode, int) and not isinstance(returncode, bool) else "exit unknown"
+    return f"{category}, {code}"
 
 
 @dataclass
@@ -308,7 +354,7 @@ class _Cluster:
                 f"--pwfile={password_file}",
                 "--encoding=UTF8",
                 "--locale=C",
-                env=_initdb_environment(Path(private)),
+                env=_postgres_environment(Path(private)),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -361,6 +407,10 @@ class _Cluster:
         await _worker(self.on_failure, _certificate, self.directory)
         now = time.monotonic()
         deadline = now + _START_TIMEOUT if deadline is None else max(deadline, now + _MIN_READY)
+        env = _postgres_environment(self.directory.parent)
+        captured = bytearray()
+        reader: threading.Thread | None = None
+        last_code: int | None = None
         for attempt in range(3):
             _check_parent(stop)
             if attempt and time.monotonic() >= deadline:
@@ -370,34 +420,61 @@ class _Cluster:
                 raise DesktopMigrationError("Unrecognized desktop database directory")
             # No asyncio child watcher: only this event loop polls/reaps the
             # postmaster. No suspension between spawn and taking responsibility.
-            process = subprocess.Popen(
-                [
-                    self.binary("postgres"),
-                    "-D",
-                    str(self.directory),
-                    "-h",
-                    "127.0.0.1",
-                    "-p",
-                    str(port),
-                    "-k",
-                    "",
-                    "-c",
-                    "ssl=on",
-                    "-c",
-                    "shared_buffers=32MB",
-                    "-c",
-                    "max_connections=24",
-                    "-c",
-                    "jit=off",
-                    "-c",
-                    "log_statement=none",
-                    "-c",
-                    "log_min_error_statement=panic",
-                ],
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
+            stderr: int = asyncio.subprocess.DEVNULL
+            write_fd: int | None = None
+            if attempt == 2:
+                captured.clear()
+                read_fd, write_fd = os.pipe()
+                stderr = write_fd
+                reader = threading.Thread(
+                    target=_drain_startup_stderr,
+                    args=(read_fd, captured),
+                    name="ragtime-postgres-stderr",
+                    daemon=True,
+                )
+                try:
+                    reader.start()
+                except BaseException:
+                    reader = None
+                    with suppress(OSError):
+                        os.close(read_fd)
+                    with suppress(OSError):
+                        os.close(write_fd)
+                    raise
+            try:
+                process = subprocess.Popen(
+                    [
+                        self.binary("postgres"),
+                        "-D",
+                        str(self.directory),
+                        "-h",
+                        "127.0.0.1",
+                        "-p",
+                        str(port),
+                        "-k",
+                        "",
+                        "-c",
+                        "ssl=on",
+                        "-c",
+                        "shared_buffers=32MB",
+                        "-c",
+                        "max_connections=24",
+                        "-c",
+                        "jit=off",
+                        "-c",
+                        "log_statement=none",
+                        "-c",
+                        "log_min_error_statement=panic",
+                    ],
+                    env=env,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=stderr,
+                )
+            finally:
+                if write_fd is not None:
+                    with suppress(OSError):
+                        os.close(write_fd)
             self.started()
             try:
                 while process.poll() is None:
@@ -420,9 +497,13 @@ class _Cluster:
                 with nullcontext() if isinstance(error, ParentStopped) else suppress(Exception, asyncio.CancelledError):
                     await self.stop(process)
                 raise
+            last_code = process.poll()
             self.exit_confirmed = await self.wait_leftovers(stop, identities) is not None
         _check_parent(stop)
-        raise DesktopMigrationError("Could not start the private PostgreSQL service")
+        if reader is not None:
+            reader.join(timeout=0.5)
+        detail = _classify_postgres_failure(bytes(captured), last_code)
+        raise DesktopMigrationError(f"Could not start the private PostgreSQL service - {detail}")
 
     async def _signal(self, process: subprocess.Popen[bytes], name: Literal["INT", "QUIT"], deadline: float) -> bool:
         if sys.platform != "win32":
@@ -434,6 +515,7 @@ class _Cluster:
             return False
         helper = subprocess.Popen(
             [self.binary("pg_ctl"), "kill", name, str(process.pid)],
+            env=_postgres_environment(self.directory.parent),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )

@@ -1,14 +1,30 @@
+import asyncio
+import importlib.util
 import os
 import secrets
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from ragtime import desktop_migrations
 from ragtime import desktop_storage as storage
+
+
+def _load_safe_recorded_error() -> Callable[[object], str]:
+    spec = importlib.util.spec_from_file_location("_desktop_ci_startup", Path(__file__).with_name("test_desktop_ci_startup.py"))
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Could not load test_desktop_ci_startup.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return cast(Callable[[object], str], module._safe_recorded_error)
+
+
+_safe_recorded_error = _load_safe_recorded_error()
 
 _NEEDS_ORDINARY_USER = unittest.skipIf(os.name == "posix" and os.geteuid() == 0, "Desktop storage refuses root")
 
@@ -346,6 +362,119 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
                 await cluster.initialize()
             assert spawn.await_args is not None
             self.assertIsNone(spawn.await_args.kwargs["env"])
+
+    async def test_windows_postmaster_and_pg_ctl_receive_canonical_comspec_and_private_temp(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            data = base / "postgres"
+            data.mkdir()
+            cluster = storage._Cluster(data, base, "x" * 32)
+            child = Mock(pid=123, returncode=None, poll=Mock(return_value=None))
+            helper = Mock(returncode=0, poll=Mock(return_value=0))
+            (data / "postmaster.pid").write_bytes(b"123\ncluster\n0\n5432\n\n\n\nready\n")
+
+            with (
+                patch.object(storage.sys, "platform", "win32"),
+                patch.dict(os.environ, {"SystemRoot": r"C:\Windows", "RAGTIME_DESKTOP_VERSION": "0.1.0"}, clear=True),
+                patch.object(storage.psutil, "process_iter", return_value=[]),
+                patch.object(storage, "_certificate"),
+                patch.object(storage, "_free_port", return_value=5432),
+                patch.object(storage.subprocess, "Popen", return_value=child) as spawn,
+            ):
+                self.assertEqual(await cluster.start(), (child, 5432))
+            assert spawn.call_args is not None
+            args, kwargs = spawn.call_args
+            self.assertTrue(args[0][0].endswith("postgres.exe"))
+            self.assertEqual(kwargs["stderr"], asyncio.subprocess.DEVNULL)
+            env = kwargs["env"]
+            self.assertEqual(env["COMSPEC"], r"C:\Windows\System32\cmd.exe")
+            self.assertEqual(env["TEMP"], str(base))
+            self.assertEqual(env["TMP"], str(base))
+
+            with (
+                patch.object(storage.sys, "platform", "win32"),
+                patch.dict(os.environ, {"SystemRoot": r"C:\Windows", "RAGTIME_DESKTOP_VERSION": "0.1.0"}, clear=True),
+                patch.object(storage.subprocess, "Popen", return_value=helper) as spawn,
+            ):
+                self.assertTrue(await cluster._signal(child, "INT", time.monotonic() + 5))
+            assert spawn.call_args is not None
+            args, kwargs = spawn.call_args
+            self.assertTrue(args[0][0].endswith("pg_ctl.exe"))
+            env = kwargs["env"]
+            self.assertEqual(env["COMSPEC"], r"C:\Windows\System32\cmd.exe")
+            self.assertEqual(env["TEMP"], str(base))
+            self.assertEqual(env["TMP"], str(base))
+
+            with (
+                patch.object(storage.sys, "platform", "linux"),
+                patch.object(storage.psutil, "process_iter", return_value=[]),
+                patch.object(storage, "_certificate"),
+                patch.object(storage, "_free_port", return_value=5432),
+                patch.object(storage.subprocess, "Popen", return_value=child) as spawn,
+            ):
+                self.assertEqual(await cluster.start(), (child, 5432))
+            assert spawn.call_args is not None
+            self.assertIsNone(spawn.call_args.kwargs["env"])
+            self.assertIsNone(storage._postgres_environment(base))
+
+    async def test_start_failure_classifies_final_attempt_stderr_without_leaking_paths_or_secrets(self) -> None:
+        secret = secrets.token_urlsafe(32)
+        seen_stderr: list[int] = []
+
+        def fake_popen(args: list[str], **kwargs: object) -> Mock:
+            stderr = kwargs["stderr"]
+            assert isinstance(stderr, int)
+            seen_stderr.append(stderr)
+            if len(seen_stderr) == 3:
+                payload = f'FATAL:  "D:\\rtci_secret\\pg\\bin\\postgres.exe": could not locate matching postgres executable\r\nsecret={secret}\r\n'
+                os.write(stderr, payload.encode("utf-8"))
+            return Mock(pid=123 + len(seen_stderr), returncode=1, poll=Mock(return_value=1))
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            data = base / "postgres"
+            data.mkdir()
+            cluster = storage._Cluster(data, base, "x" * 32)
+            with (
+                patch.object(storage.psutil, "process_iter", return_value=[]),
+                patch.object(storage, "_certificate"),
+                patch.object(storage, "_free_port", return_value=5432),
+                patch.object(storage.subprocess, "Popen", side_effect=fake_popen),
+                self.assertRaises(desktop_migrations.DesktopMigrationError) as caught,
+            ):
+                await cluster.start()
+
+        self.assertEqual(len(seen_stderr), 3)
+        self.assertEqual(seen_stderr[:2], [asyncio.subprocess.DEVNULL, asyncio.subprocess.DEVNULL])
+        self.assertGreaterEqual(seen_stderr[2], 0)
+        message = str(caught.exception)
+        self.assertEqual(message, "Could not start the private PostgreSQL service - exec_lookup, exit 1")
+        self.assertNotIn("rtci_secret", message)
+        self.assertNotIn("D:\\", message)
+        self.assertNotIn(secret, message)
+        self.assertEqual(_safe_recorded_error(message), message)
+
+        samples: list[tuple[bytes, int | None, str]] = [
+            (b"FATAL: could not load private key file", 1, "tls, exit 1"),
+            (b"FATAL: could not create any TCP/IP sockets", 1, "listen_socket, exit 1"),
+            (b"FATAL: could not create shared memory segment", 1, "shared_memory, exit 1"),
+            (b'FATAL: could not open file "pg_hba.conf"', 1, "hba, exit 1"),
+            (b'FATAL: lock file "postmaster.pid" already exists', 1, "lock_file, exit 1"),
+            (b'FATAL: data directory "D:\\secret" does not exist', 1, "data_dir, exit 1"),
+            (b'FATAL: invalid value for parameter "TimeZone"', 1, "timezone, exit 1"),
+            (b"FATAL: invalid locale settings", 1, "locale, exit 1"),
+            (b'FATAL: unrecognized configuration parameter "foo"', 1, "config, exit 1"),
+            (b"FATAL: execution of PostgreSQL by a user with administrative permissions is not permitted", 1, "admin_refused, exit 1"),
+            (b"FATAL: could not find share directory", 1, "pkglib_missing, exit 1"),
+            (b"some other unexpected failure D:\\secret", 3221225781, "unclassified_stderr, exit 3221225781"),
+            (b"", None, "no_stderr, exit unknown"),
+        ]
+        for raw, code, expected in samples:
+            with self.subTest(expected=expected):
+                detail = storage._classify_postgres_failure(raw, code)
+                self.assertEqual(detail, expected)
+                rendered = f"Could not start the private PostgreSQL service - {detail}"
+                self.assertEqual(_safe_recorded_error(rendered), rendered)
 
     async def test_unreadable_live_backend_is_waited_for_only_at_stop(self) -> None:
         import time
