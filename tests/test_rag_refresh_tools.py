@@ -8,6 +8,14 @@ from ragtime.indexer.tool_health import ToolHealthCheckResult
 from ragtime.main import _handle_tool_health_change
 from ragtime.rag.components import RAGComponents
 
+_FAISS_METADATA: dict[str, Any] = {
+    "name": "docs",
+    "enabled": True,
+    "chunk_count": 1,
+    "source_type": "upload",
+    "vector_store_type": "faiss",
+}
+
 
 class RagRefreshToolsTests(unittest.IsolatedAsyncioTestCase):
     async def test_refreshes_tools_without_reinitializing_indexes_or_llm(self) -> None:
@@ -70,6 +78,7 @@ class RagRefreshToolsTests(unittest.IsolatedAsyncioTestCase):
         rag = RAGComponents()
         rag._core_ready = True
         rag._embedding_model = object()
+        rag._index_metadata = [dict(_FAISS_METADATA)]
         rag._tool_configs = [
             {"id": "t1", "name": "t1", "tool_type": "postgres"},
             {"id": "t2", "name": "t2", "tool_type": "postgres"},
@@ -149,6 +158,7 @@ class RagRefreshToolsTests(unittest.IsolatedAsyncioTestCase):
     async def test_overlapping_loads_coalesce_into_one_follow_up(self) -> None:
         rag = RAGComponents()
         rag._embedding_model = object()
+        rag._index_metadata = [dict(_FAISS_METADATA)]
         started = [asyncio.Event(), asyncio.Event()]
         release = [asyncio.Event(), asyncio.Event()]
         rebuild_started = [asyncio.Event(), asyncio.Event()]
