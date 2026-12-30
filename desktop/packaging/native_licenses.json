@@ -1289,6 +1289,17 @@
     "windows-x64": [["Windows Implementation Libraries (WIL)", "1.0.250325.1", "MIT", ["{site}/onnxruntime/ThirdPartyNotices.txt"]]]
    }
   },
+  "onnxruntime-gpu@1.28.0": {
+   "reviewed": ["linux-x64", "windows-x64"],
+   "texts": ["{site}/onnxruntime/LICENSE", "{site}/onnxruntime/ThirdPartyNotices.txt"],
+   "includes": "onnxruntime@1.28.0",
+   "embedded": {
+    "all": [
+     ["CUTLASS", "4.4.2", "BSD-3-Clause", ["7bc733829f16663593865344541c6dcc433beb6b6b555c8f86a43e9b399993cf"]],
+     ["cuDNN Frontend", "1.24.0", "MIT", ["72252f605ac294801478d64458b0e260a39c956ff1223e1c97f7512220ff6443"]]
+    ]
+   }
+  },
   "packaging@25.0": {"licence": "Apache-2.0 OR BSD-2-Clause"},
   "pillow@10.4.0": {
    "reviewed": ["linux-x64", "macos-arm64", "windows-x64"],

@@ -15,12 +15,13 @@ import stat
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from ragtime import desktop_windows_files as windows
 from ragtime.desktop_documents import DESKTOP_SUFFIXES, document_text
+from ragtime.search.extraction import CODE_EXTENSIONS, is_excluded_path
 
 STORE_FILE_NAME = "folder-grants.json"
 STORE_VERSION = 1
@@ -35,6 +36,8 @@ _DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_N
 _FILE_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 _CORRUPT_STORE = "folder grant store is corrupt"
 _INVALID_PATH = "relative path is not allowed"
+_CODE_SUFFIXES = CODE_EXTENSIONS - DESKTOP_SUFFIXES
+_SearchMode = Literal["hybrid", "text"]
 
 
 class GrantError(RuntimeError):
@@ -56,6 +59,12 @@ class _Grant:
     root: Path
     identity: _Identity
     on_root_failure: Callable[[], None] | None = None
+    search_mode: _SearchMode = "hybrid"
+    include_code: bool = False
+
+    def __post_init__(self) -> None:
+        if self.search_mode not in ("hybrid", "text") or not isinstance(self.include_code, bool):
+            raise GrantError(_CORRUPT_STORE)
 
 
 class _Selection(NamedTuple):
@@ -85,12 +94,21 @@ class FolderGrants:
         self._profile_root = Path(profile_root).resolve()
         self._protected_roots = {self._profile_root, *(path.resolve() for path in protected_roots)}
         self._store_path = self._profile_root / STORE_FILE_NAME
-        self._lock = threading.Lock()
+        # A failed identity check during configure can call back into _forget_selection.
+        self._lock = threading.RLock()
         self._original_root = original_root
         self._saved_device = saved_device
         self._selected: dict[str, _Identity] = {}
 
-    def grant(self, path: Path, *, renew_id: str | None = None, expected: _Selection | None = None) -> str:
+    def grant(
+        self,
+        path: Path,
+        *,
+        renew_id: str | None = None,
+        expected: _Selection | None = None,
+        search_mode: _SearchMode = "hybrid",
+        include_code: bool = False,
+    ) -> str:
         try:
             root, identity = _pin_root(Path(path))
         except OSError as exc:
@@ -108,11 +126,10 @@ class FolderGrants:
             if os.name != "nt":
                 device = self._profile_device()
                 stored = _Identity(self._saved_device if self._saved_device and identity.dev == device else 0, identity.ino)
-            entry = _Grant(grant_id, root, stored)
             if renew_id:
-                grants = [entry if grant.id == renew_id else grant for grant in grants]
+                grants = [replace(grant, identity=stored) if grant.id == renew_id else grant for grant in grants]
             else:
-                grants.append(entry)
+                grants.append(_Grant(grant_id, root, stored, search_mode=search_mode, include_code=include_code))
             self._save(grants)
             self._selected[grant_id] = identity
         return grant_id
@@ -135,17 +152,46 @@ class FolderGrants:
         with self._lock:
             return [({"id": grant.id, "label": grant.root.name}, self._effective_grant(grant)) for grant in self._load()]
 
+    def options(self, grant_id: str) -> tuple[_SearchMode, bool]:
+        with self._lock:
+            grant = _find_grant(self._load(), grant_id)
+            return grant.search_mode, grant.include_code
+
+    def configure(self, grant_id: str, *, search_mode: _SearchMode | None = None, include_code: bool | None = None) -> None:
+        with self._lock:
+            grants = self._load()
+            grant = _find_grant(grants, grant_id)
+            updated = replace(
+                grant,
+                search_mode=grant.search_mode if search_mode is None else search_mode,
+                include_code=grant.include_code if include_code is None else include_code,
+            )
+            if updated == grant:
+                return
+            if updated.include_code and not grant.include_code:
+                self.check_grant(self._effective_grant(grant))
+            grants[grants.index(grant)] = updated
+            self._save(grants)
+
     def read_text(self, grant_id: str, relative_path: str) -> str:
-        parts = _relative_parts(relative_path)
         grant = self._active_grant(grant_id)
+        parts = _relative_parts(relative_path, grant)
         data = _read_relative(grant, parts)
         try:
+            if is_folder_code(relative_path):
+                if b"\x00" in data:
+                    raise GrantError("file is not readable source code")
+                return data.decode(TEXT_ENCODING)
             return document_text(parts[-1], data)
         except ValueError as exc:
             raise GrantError("file is not a readable desktop document") from exc
 
     def paths(self, grant_id: str) -> Iterator[str]:
-        return _walk_grant(self._active_grant(grant_id))
+        return (path for path, _ in self.inventory(grant_id))
+
+    def inventory(self, grant_id: str) -> Iterator[tuple[str, str]]:
+        grant = self._active_grant(grant_id)
+        return ((path, signature) for path, signature in _walk_grant(grant) if _allowed_path(path, grant))
 
     def _profile_device(self) -> int | None:
         try:
@@ -158,11 +204,11 @@ class FolderGrants:
             return grant
         selected = self._selected.get(grant.id)
         if selected is not None:
-            return _Grant(grant.id, grant.root, selected, lambda: self._forget_selection(grant.id, selected))
+            return replace(grant, identity=selected, on_root_failure=lambda: self._forget_selection(grant.id, selected))
         device = self._profile_device()
         if self._saved_device and grant.identity.dev == self._saved_device and device is not None:
-            return _Grant(grant.id, grant.root, _Identity(device, grant.identity.ino))
-        return _Grant(grant.id, grant.root, _Identity(-1, -1))
+            return replace(grant, identity=_Identity(device, grant.identity.ino))
+        return replace(grant, identity=_Identity(-1, -1))
 
     def _forget_selection(self, grant_id: str, identity: _Identity) -> None:
         with self._lock:
@@ -196,10 +242,7 @@ class FolderGrants:
 
     def _active_grant(self, grant_id: str) -> _Grant:
         with self._lock:
-            for grant in self._load():
-                if grant.id == grant_id:
-                    return self._effective_grant(grant)
-        raise GrantError("unknown or revoked folder grant")
+            return self._effective_grant(_find_grant(self._load(), grant_id))
 
     def _load(self) -> list[_Grant]:
         try:
@@ -226,8 +269,22 @@ class FolderGrants:
         _write_private_file(self._store_path, json.dumps(payload, sort_keys=True).encode(TEXT_ENCODING))
 
 
+def _find_grant(grants: list[_Grant], grant_id: str) -> _Grant:
+    for grant in grants:
+        if grant.id == grant_id:
+            return grant
+    raise GrantError("unknown or revoked folder grant")
+
+
 def _grant_entry(grant: _Grant) -> dict[str, object]:
-    return {"id": grant.id, "root": str(grant.root), "dev": grant.identity.dev, "ino": grant.identity.ino}
+    return {
+        "id": grant.id,
+        "root": str(grant.root),
+        "dev": grant.identity.dev,
+        "ino": grant.identity.ino,
+        "search_mode": grant.search_mode,
+        "include_code": grant.include_code,
+    }
 
 
 def _grant_from_entry(entry: object) -> _Grant:
@@ -236,7 +293,13 @@ def _grant_from_entry(entry: object) -> _Grant:
     grant_id, root, dev, ino = entry.get("id"), entry.get("root"), entry.get("dev"), entry.get("ino")
     if not (isinstance(grant_id, str) and isinstance(root, str) and isinstance(dev, int) and isinstance(ino, int)):
         raise GrantError(_CORRUPT_STORE)
-    return _Grant(grant_id, Path(root), _Identity(dev, ino))
+    return _Grant(
+        grant_id,
+        Path(root),
+        _Identity(dev, ino),
+        search_mode=entry.get("search_mode", "hybrid"),
+        include_code=entry.get("include_code", False),
+    )
 
 
 def _write_private_file(target: Path, data: bytes) -> None:
@@ -302,17 +365,22 @@ def _valid_component(name: str) -> bool:
     return bool(name) and not name.startswith(".") and not any(char in name for char in ":\\\x00")
 
 
-def _allowed_suffix(name: str) -> bool:
-    return PurePosixPath(name).suffix.lower() in DESKTOP_SUFFIXES
+def is_folder_code(path: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in _CODE_SUFFIXES
 
 
-def _relative_parts(relative_path: object) -> tuple[str, ...]:
+def _allowed_path(path: str, grant: _Grant) -> bool:
+    suffix = PurePosixPath(path).suffix.lower()
+    return (suffix in DESKTOP_SUFFIXES or (grant.include_code and suffix in _CODE_SUFFIXES)) and not is_excluded_path(path)
+
+
+def _relative_parts(relative_path: object, grant: _Grant) -> tuple[str, ...]:
     if not isinstance(relative_path, str) or not relative_path:
         raise GrantError(_INVALID_PATH)
     parts = tuple(relative_path.split("/"))
     if len(parts) > MAX_DEPTH + 1 or not all(_valid_component(part) for part in parts):
         raise GrantError(_INVALID_PATH)
-    if not _allowed_suffix(parts[-1]):
+    if not _allowed_path(relative_path, grant):
         raise GrantError("file type is not allowed")
     return parts
 
@@ -423,7 +491,7 @@ def _read_relative(grant: _Grant, parts: tuple[str, ...]) -> bytes:
         os.close(root_fd)
 
 
-def _walk_subdir(dir_fd: int, name: str, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[str]:
+def _walk_subdir(dir_fd: int, name: str, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[tuple[str, str]]:
     child = _open_dir_at(dir_fd, name)
     try:
         yield from _walk_dir(child, (*prefix, name), budget)
@@ -431,7 +499,7 @@ def _walk_subdir(dir_fd: int, name: str, prefix: tuple[str, ...], budget: _Entry
         os.close(child)
 
 
-def _walk_dir(dir_fd: int, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[str]:
+def _walk_dir(dir_fd: int, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[tuple[str, str]]:
     with os.scandir(dir_fd) as entries:
         names = [entry.name for entry in entries]
     for name in names:
@@ -442,11 +510,13 @@ def _walk_dir(dir_fd: int, prefix: tuple[str, ...], budget: _EntryBudget) -> Ite
         if stat.S_ISDIR(st.st_mode):
             if len(prefix) < MAX_DEPTH:
                 yield from _walk_subdir(dir_fd, name, prefix, budget)
-        elif stat.S_ISREG(st.st_mode) and _allowed_suffix(name):
-            yield "/".join((*prefix, name))
+        elif stat.S_ISREG(st.st_mode):
+            fields = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, stat.S_IMODE(st.st_mode))
+            signature = ":".join(map(str, fields)) if st.st_ino and None not in fields else ""
+            yield "/".join((*prefix, name)), signature
 
 
-def _walk_windows(directory: Path, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[str]:
+def _walk_windows(directory: Path, prefix: tuple[str, ...], budget: _EntryBudget) -> Iterator[tuple[str, str]]:
     with os.scandir(directory) as entries:
         for entry in entries:
             budget.take()
@@ -459,11 +529,12 @@ def _walk_windows(directory: Path, prefix: tuple[str, ...], budget: _EntryBudget
                 if node.directory:
                     if len(prefix) < MAX_DEPTH:
                         yield from _walk_windows(directory / name, (*prefix, name), budget)
-                elif _allowed_suffix(name):
-                    yield "/".join((*prefix, name))
+                else:
+                    # Pinned nodes lack change times and permission mode; never trust a partial signature.
+                    yield "/".join((*prefix, name)), ""
 
 
-def _walk_grant(grant: _Grant) -> Iterator[str]:
+def _walk_grant(grant: _Grant) -> Iterator[tuple[str, str]]:
     if os.name == "nt":
         try:
             with windows.pinned_root(grant.root, grant.identity):

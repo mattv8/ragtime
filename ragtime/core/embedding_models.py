@@ -14,6 +14,8 @@ import httpx
 from ragtime.core._provider_metadata_coercion import coerce_int as _coerce_provider_metadata_int
 from ragtime.core.logging import get_logger
 from ragtime.core.ollama import get_model_embedding_dimension
+from ragtime.search.inference import MAX_TOKENS as BUILTIN_MAX_TOKENS
+from ragtime.search.local import BUILTIN_PROVIDER
 
 logger = get_logger(__name__)
 
@@ -182,23 +184,6 @@ async def get_model_dimensions(model_id: str) -> int | None:
     return None
 
 
-def get_model_dimensions_sync(model_id: str, all_models: dict[str, EmbeddingModelInfo]) -> int | None:
-    """
-    Synchronous version - get dimensions from pre-fetched model data.
-
-    Args:
-        model_id: The model identifier
-        all_models: Pre-fetched embedding models dict
-
-    Returns:
-        The output vector size if known, None otherwise
-    """
-    model_info = all_models.get(model_id)
-    if model_info:
-        return model_info.output_vector_size
-    return None
-
-
 async def get_embedding_model_context_limit(
     model_name: str,
     provider: str,
@@ -209,6 +194,7 @@ async def get_embedding_model_context_limit(
     """
     Get the context/input token limit for an embedding model.
 
+    For the built-in model, uses the local tokenizer's truncation limit.
     For Ollama models, queries /api/show for context_length.
     For OpenAI/other models, uses models.dev limit metadata.
 
@@ -223,6 +209,9 @@ async def get_embedding_model_context_limit(
         Maximum input tokens for the model. Returns a safe default of 2048
         if the limit cannot be determined (conservative for most models).
     """
+    if provider == BUILTIN_PROVIDER:
+        return BUILTIN_MAX_TOKENS
+
     # Conservative default - most embedding models support at least 2048
     default_limit = 2048
 

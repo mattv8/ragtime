@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
@@ -53,15 +54,20 @@ def test_document_job_persists_and_hydrates_warnings() -> None:
     repository = IndexerRepository()
     job = IndexJob(id="job-1", name="index", config=IndexConfig(name="index"), source_type="upload")
     job.warnings.record("scans/page-1.png", "timeout")
-    index_job = SimpleNamespace(create=mock.AsyncMock(), update=mock.AsyncMock())
-    database = SimpleNamespace(indexjob=index_job)
+    index_job = SimpleNamespace(create=mock.AsyncMock(), update_many=mock.AsyncMock())
+    database = SimpleNamespace(indexjob=index_job, indexmetadata=mock.AsyncMock())
+    database.tx = lambda: nullcontext(database)
 
-    with mock.patch.object(repository, "_get_db", new=mock.AsyncMock(return_value=database)):
+    with (
+        mock.patch.object(repository, "_get_db", new=mock.AsyncMock(return_value=database)),
+        mock.patch("ragtime.search.ownership.lock_index_names"),
+        mock.patch("ragtime.search.ownership.check_index_owner"),
+    ):
         asyncio.run(repository.create_job(job))
         asyncio.run(repository.update_job(job))
 
     assert index_job.create.await_args.kwargs["data"]["warnings"].data == job.warnings.model_dump(mode="json")
-    assert index_job.update.await_args.kwargs["data"]["warnings"].data == job.warnings.model_dump(mode="json")
+    assert index_job.update_many.await_args.kwargs["data"]["warnings"].data == job.warnings.model_dump(mode="json")
 
     persisted = TypeAdapter(PrismaIndexJob).validate_python(
         dict(
@@ -107,12 +113,16 @@ def test_filesystem_job_persists_and_hydrates_warnings() -> None:
     service = FilesystemIndexerService()
     job = FilesystemIndexJob(id="job-1", tool_config_id="tool-1", index_name="index")
     job.warnings.record("scans/page-1.png", "output_exhausted")
-    filesystem_index_job = SimpleNamespace(create=mock.AsyncMock(), update=mock.AsyncMock())
+    filesystem_index_job = SimpleNamespace(create=mock.AsyncMock(), update_many=mock.AsyncMock(return_value=1))
     database = SimpleNamespace(filesystemindexjob=filesystem_index_job)
+    database.tx = lambda: nullcontext(database)
 
-    with mock.patch("ragtime.indexer.filesystem_service.get_db", new=mock.AsyncMock(return_value=database)):
+    with (
+        mock.patch("ragtime.indexer.filesystem_service.get_db", new=mock.AsyncMock(return_value=database)),
+        mock.patch("ragtime.indexer.filesystem_service._check_folder_owner"),
+    ):
         asyncio.run(service._create_job(job))
         asyncio.run(service._update_job(job))
 
     assert filesystem_index_job.create.await_args.kwargs["data"]["warnings"].data == job.warnings.model_dump(mode="json")
-    assert filesystem_index_job.update.await_args.kwargs["data"]["warnings"].data == job.warnings.model_dump(mode="json")
+    assert filesystem_index_job.update_many.await_args.kwargs["data"]["warnings"].data == job.warnings.model_dump(mode="json")

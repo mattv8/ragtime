@@ -24,6 +24,21 @@ from tests.test_db_fixtures import FakeDb, make_settings_row
 
 
 class WorkspaceCodeIndexServiceTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.enterContext(mock.patch("ragtime.userspace.service.UserSpaceService._list_workspace_mount_target_repo_paths", return_value=[]))
+        self.enterContext(mock.patch("ragtime.userspace.workspace_code_index_service.SearchStore.active", return_value=None))
+        self.enterContext(mock.patch("ragtime.userspace.workspace_code_index_service.get_app_settings", return_value={"embedding_provider": "ollama"}))
+
+    def _legacy_index_db(self) -> None:
+        db = mock.AsyncMock()
+        db.query_raw.return_value = [{"existing": True, "embedding_config_hash": "hash-1", "embedding_dimension": 1}]
+        db.tx = mock.Mock(return_value=mock.MagicMock(__aenter__=mock.AsyncMock(return_value=db)))
+        settings = SimpleNamespace(
+            get_embedding_config_hash=lambda: "hash-1", embedding_config_hash="hash-1", embedding_dimension=1, search_mode="hybrid", embedding_provider="ollama"
+        )
+        self.enterContext(mock.patch("ragtime.userspace.workspace_code_index_service.get_db", return_value=db))
+        self.enterContext(mock.patch.object(IndexerRepository, "get_settings", return_value=settings))
+
     async def test_collect_indexable_files_uses_only_canonical_workspace_files(self) -> None:
         from ragtime.userspace.workspace_code_index_service import WorkspaceCodeIndexService
 
@@ -195,6 +210,7 @@ class WorkspaceCodeIndexServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_index_file_does_not_mark_workspace_ready_mid_reindex(self) -> None:
         from ragtime.userspace.workspace_code_index_service import WorkspaceCodeIndexService
 
+        self._legacy_index_db()
         with tempfile.TemporaryDirectory() as tmpdir:
             files_root = Path(tmpdir)
             (files_root / "src").mkdir()
@@ -205,16 +221,14 @@ class WorkspaceCodeIndexServiceTests(unittest.IsolatedAsyncioTestCase):
                     return files_root
 
             class FakeBackend:
-                async def store_embeddings(self, *_args, **_kwargs):
+                async def _insert_rows(self, *_args, **_kwargs):
                     return None
 
             service = WorkspaceCodeIndexService(userspace_service=FakeUserSpaceService())
             service.ensure_state = mock.AsyncMock(return_value="userspace_workspace_1")  # type: ignore[method-assign]
             service._workspace_mount_prefixes = mock.AsyncMock(return_value=[])  # type: ignore[method-assign]
-            service.delete_file_from_index = mock.AsyncMock()  # type: ignore[method-assign]
             service._filesystem_indexer._load_and_chunk_file = mock.AsyncMock(return_value=["chunk"])  # type: ignore[method-assign]
             service._upsert_file_metadata = mock.AsyncMock()  # type: ignore[method-assign]
-            service._replace_symbols = mock.AsyncMock()  # type: ignore[method-assign]
             service._refresh_state_counts = mock.AsyncMock()  # type: ignore[method-assign]
 
             with (
@@ -222,11 +236,6 @@ class WorkspaceCodeIndexServiceTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch("ragtime.userspace.workspace_code_index_service.get_embeddings_model", mock.AsyncMock(return_value=object())),
                 mock.patch("ragtime.userspace.workspace_code_index_service.embed_documents_subbatched", mock.AsyncMock(return_value=[[0.1]])),
                 mock.patch("ragtime.userspace.workspace_code_index_service.get_pgvector_backend", return_value=FakeBackend()),
-                mock.patch.object(
-                    IndexerRepository,
-                    "get_settings",
-                    mock.AsyncMock(return_value=SimpleNamespace(get_embedding_config_hash=lambda: "hash-1")),
-                ),
             ):
                 result = await service.index_file("workspace-1", "src/app.py")
 
@@ -236,6 +245,7 @@ class WorkspaceCodeIndexServiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_file_that_cannot_be_processed_does_not_stop_the_workspace_index(self) -> None:
         from ragtime.userspace.workspace_code_index_service import WorkspaceCodeIndexService
 
+        self._legacy_index_db()
         with tempfile.TemporaryDirectory() as tmpdir:
             (Path(tmpdir) / "app.py").write_text("value = 1\n", encoding="utf-8")
             userspace = mock.Mock()
@@ -244,7 +254,6 @@ class WorkspaceCodeIndexServiceTests(unittest.IsolatedAsyncioTestCase):
             with (
                 mock.patch.object(service, "ensure_state", mock.AsyncMock(return_value="userspace_workspace_1")),
                 mock.patch.object(service, "_workspace_mount_prefixes", mock.AsyncMock(return_value=[])),
-                mock.patch.object(service, "delete_file_from_index", mock.AsyncMock()),
                 mock.patch.object(service._filesystem_indexer, "_load_and_chunk_file", mock.AsyncMock(side_effect=ValueError("cannot split"))),
                 mock.patch("ragtime.userspace.workspace_code_index_service.get_app_settings", mock.AsyncMock(return_value={})),
             ):
@@ -383,7 +392,7 @@ class WorkspaceCodeIndexServiceTests(unittest.IsolatedAsyncioTestCase):
                     return [{"id": "job-9"}]
                 return []
 
-            async def execute_raw(self, query: str):
+            async def execute_raw(self, query: str, *_args: Any):
                 self.executed.append(query)
                 return 1
 
@@ -1204,16 +1213,13 @@ class WorkspaceCodeIndexSettingsTests(unittest.IsolatedAsyncioTestCase):
         ):
             await repository.cleanup_orphaned_embeddings()
 
-        self.assertIn(
-            "DELETE FROM filesystem_embeddings WHERE index_name NOT LIKE 'userspace_workspace_%'",
-            fake_db.executed,
-        )
-        self.assertIn(
-            "DELETE FROM filesystem_file_metadata WHERE index_name NOT LIKE 'userspace_workspace_%'",
-            fake_db.executed,
-        )
-        self.assertNotIn("DELETE FROM filesystem_embeddings", fake_db.executed)
-        self.assertNotIn("DELETE FROM filesystem_file_metadata", fake_db.executed)
+        for table in ("filesystem_embeddings", "filesystem_file_metadata"):
+            with self.subTest(table=table):
+                prefix = f"DELETE FROM {table}"
+                deletes = [sql for sql in fake_db.executed if sql.startswith(prefix)]
+                self.assertTrue(deletes)
+                for sql in deletes:
+                    self.assertTrue(sql.startswith(f"{prefix} WHERE index_name NOT LIKE 'userspace_workspace_%'"), sql)
 
 
 class WorkspaceCodeIndexAdminRouteTests(unittest.IsolatedAsyncioTestCase):

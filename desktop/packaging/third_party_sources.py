@@ -88,7 +88,7 @@ application. {checks}
 COMPONENTS
 """
 _PREPARE_COMMAND = (
-    "from pathlib import Path; from desktop.packaging import build; o = Path('OUTPUT').resolve(); o.mkdir(parents=True); build.prepare('{target}', o)"
+    "from pathlib import Path; from desktop.packaging import build; o = Path('OUTPUT').resolve(); o.mkdir(parents=True); build.prepare('{target}', o{runtime})"
 )
 _BUNDLE_COMMAND = "from pathlib import Path; from desktop.packaging import build; o = Path('OUTPUT').resolve(); build.bundle('{target}', o, o / 'payload')"
 _PREREQUISITES = {
@@ -126,13 +126,13 @@ contain the path of your home folder. Add new names to that file.""",
 }
 
 
-def rebuild_instructions(target: str, commit: str) -> str:
+def rebuild_instructions(target: str, commit: str, runtime: str = "cpu") -> str:
     """Explain how to build and install Ragtime with a changed component."""
     return _INTRODUCTION.format(
         target=target,
         commit=commit,
         prerequisites=_PREREQUISITES[target],
-        prepare=_PREPARE_COMMAND.format(target=target),
+        prepare=_PREPARE_COMMAND.format(target=target, runtime=", 'cuda'" if runtime == "cuda" else ""),
         bundle=_BUNDLE_COMMAND.format(target=target),
         cases=_LINUX_CASES if target == "linux-x64" else "",
         checks=_CHECKS[target],
@@ -188,7 +188,8 @@ def build_sources(target: str, output: Path) -> str:
     archive.unlink(missing_ok=True)
     _download({file.sha256: file for component in components for file in component.files}, downloads)
     partial = output / f"{_ARCHIVE}.partial"
-    _write_archive(partial, _readme(target, components), components, downloads)
+    runtime = "cuda" if (output / "payload/cuda.txt").is_file() else "cpu"
+    _write_archive(partial, _readme(target, components, runtime), components, downloads)
     partial.replace(archive)
     with archive.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -261,9 +262,9 @@ def _fetch(file: SourceFile, downloads: Path) -> None:
     _acquire(source, downloads)
 
 
-def _readme(target: str, components: list[Component]) -> bytes:
+def _readme(target: str, components: list[Component], runtime: str) -> bytes:
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=_ROOT, text=True).strip()
-    sections = [rebuild_instructions(target, commit)]
+    sections = [rebuild_instructions(target, commit, runtime)]
     for component in components:
         lines = [f"{component.name} {component.version}", f"Licence: {component.licence}", f"Folder: {component.folder}"]
         if component.note:

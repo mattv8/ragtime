@@ -3,7 +3,9 @@ import math
 import sys
 import types
 import unittest
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from typing import Any
 from unittest import mock
 
 fake_copilot_auth = types.ModuleType("ragtime.core.copilot_auth")
@@ -23,6 +25,7 @@ from ragtime.rag.components import (
     wrap_tool_with_truncation,
 )
 from ragtime.rag.prompts import _USERSPACE_MODE_PROMPT_TEMPLATE, _USERSPACE_TURN_REMINDER_BASE, build_workspace_scm_setup_prompt
+from ragtime.search.contracts import SearchScope
 
 
 class UserSpaceUpsertToolValidationTests(unittest.IsolatedAsyncioTestCase):
@@ -549,13 +552,33 @@ class UserSpaceUpsertToolValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["tool"], "search_userspace_code")
         self.assertEqual(payload["status"], "ready")
         self.assertEqual(payload["results"], [{"path": "src/app.py"}])
-        search_workspace_code.assert_awaited_once_with(
-            workspace_id="workspace-1",
-            query="where is startup configured?",
-            mode="hybrid",
-            max_results=3,
-            max_chars_per_result=1200,
+        search_workspace_code.assert_awaited_once()
+        assert search_workspace_code.await_args is not None
+        delegated_kwargs: dict[str, Any] = dict(search_workspace_code.await_args.kwargs)
+        raw_reauthorize = delegated_kwargs.pop("reauthorize", None)
+        self.assertTrue(callable(raw_reauthorize))
+        self.assertEqual(
+            delegated_kwargs,
+            {
+                "workspace_id": "workspace-1",
+                "query": "where is startup configured?",
+                "mode": "hybrid",
+                "max_results": 3,
+                "max_chars_per_result": 1200,
+            },
         )
+        reauthorize: Callable[[SearchScope], Awaitable[bool]] = raw_reauthorize
+        with mock.patch(
+            "ragtime.rag.components.userspace_service.get_workspace",
+            new_callable=mock.AsyncMock,
+            side_effect=[object(), None],
+        ) as get_workspace:
+            self.assertFalse(await reauthorize(SearchScope("userspace", "workspace-2")))
+            self.assertFalse(await reauthorize(SearchScope("upload", "workspace-1")))
+            get_workspace.assert_not_awaited()
+            self.assertTrue(await reauthorize(SearchScope("userspace", "workspace-1")))
+            get_workspace.assert_awaited_once_with("workspace-1", "user-1")
+            self.assertFalse(await reauthorize(SearchScope("userspace", "workspace-1")))
 
 
 if __name__ == "__main__":

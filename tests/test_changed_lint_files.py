@@ -5,7 +5,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from importlib import import_module
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 _SCRIPT_PATH = Path(__file__).resolve().parents[1] / "docker" / "scripts" / "changed_lint_files.py"
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -25,6 +28,47 @@ def _decode_scope(scope: str) -> list[str]:
 
 class ChangedLintFilesCliTests(unittest.TestCase):
     maxDiff = None
+
+    def native_scopes(self, *paths: str) -> dict[str, str]:
+        with patch.object(sys, "path", [str(_SCRIPT_PATH.parent), *sys.path]):
+            selector = import_module("changed_lint_files")
+        with tempfile.TemporaryDirectory() as directory:
+            for name in paths:
+                file = Path(directory, name)
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            with (
+                patch.object(sys, "argv", [str(_SCRIPT_PATH), "--local"]),
+                patch.object(sys, "stdout", new_callable=StringIO) as output,
+                patch.object(selector, "_git_output", return_value=directory),
+                patch.object(selector, "_local_changed_paths", return_value=(set(paths), set(paths))),
+            ):
+                self.assertEqual(selector.main(), 0)
+                return _parse_output(output.getvalue())
+
+    def test_native_search_selects_nested_sources_and_only_the_image_scripts(self) -> None:
+        paths = [
+            "desktop/packaging/inputs.py",
+            "ragtime/search/inference/__init__.py",
+            "scripts/benchmark_native_search.py",
+            "tests/benchmarks/native_search/test_benchmark_native_search.py",
+            "tests/native_search/test_local.py",
+        ]
+        scopes = self.native_scopes(*paths, "scripts/unrelated.py", "desktop/packaging/unrelated.py")
+        self.assertEqual(_decode_scope(scopes["ruff_scope"]), paths)
+        self.assertEqual(scopes["mypy_scope"], "all")
+        self.assertEqual(scopes["eslint_scope"], "none")
+
+    def test_native_search_inputs_alone_invalidate_container_scope(self) -> None:
+        for path in (
+            "desktop/packaging/sources.json",
+            "desktop/packaging/inputs.py",
+            "desktop/packaging/locks/cuda/linux-x64.txt",
+            "desktop/packaging/license_texts/notice.txt",
+            "scripts/benchmark_native_search.py",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.native_scopes(path)["container_changed"], "true")
 
     def test_explicit_range_filters_paths_sorts_and_omits_deleted_files(self) -> None:
         with _GitRepo() as repo:

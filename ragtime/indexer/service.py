@@ -8,6 +8,7 @@ If the server restarts mid-job (e.g., hot-reload), jobs in 'pending' or
 
 import asyncio
 import functools
+import hashlib
 import json
 import os
 import re
@@ -16,11 +17,14 @@ import sqlite3
 import subprocess
 import uuid
 from collections import defaultdict
-from datetime import datetime
+from collections.abc import Mapping
+from contextlib import AsyncExitStack
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional
 
 import httpx
+import numpy as np
 from langchain_community.document_loaders import TextLoader
 from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document as LangChainDocument
@@ -31,11 +35,9 @@ from ragtime.config import settings
 from ragtime.core import ocr_contract, openrouter
 from ragtime.core.app_settings import get_app_settings, invalidate_settings_cache
 from ragtime.core.copilot_auth import ensure_copilot_token_fresh
+from ragtime.core.database import get_db
 from ragtime.core.datetimes import utc_now
-from ragtime.core.embedding_models import (
-    get_embedding_model_context_limit,
-    get_embedding_models,
-)
+from ragtime.core.embedding_models import get_embedding_model_context_limit
 from ragtime.core.file_constants import (
     MINIFIED_PATTERNS,
     PARSEABLE_DOCUMENT_EXTENSIONS,
@@ -64,12 +66,16 @@ from ragtime.indexer.chunking import (
 )
 from ragtime.indexer.document_parser import OCR_EXTENSIONS, extract_image_structured_async, extract_text_from_file_async, extract_text_from_file_process_safe
 from ragtime.indexer.embedding_errors import iter_exception_chain
-from ragtime.indexer.faiss_artifacts import prepare_faiss_artifact
-from ragtime.indexer.faiss_serialization import count_faiss_metadata
+from ragtime.indexer.faiss_artifacts import prepare_faiss_artifact, resolve_document_artifact_path
+from ragtime.indexer.faiss_refresh import embedding_model_key, finish_folder_io, generation_bytes
+from ragtime.indexer.faiss_serialization import count_faiss_metadata, safe_load_faiss
 from ragtime.indexer.file_utils import (
     build_authenticated_git_url,
     collect_files_recursive,
+    compute_file_hash,
+    estimated_file_dimension,
     extract_archive,
+    file_search_policy,
     find_source_dir,
     get_directory_size_bytes,
     get_matching_file_pattern,
@@ -77,16 +83,17 @@ from ragtime.indexer.file_utils import (
     git_clone_fraction_from_line,
     is_excluded_by_patterns,
     is_excluded_directory,
+    needs_vector_backend,
+    pending_file_embeddings,
+    promote_file_vectors,
     should_index_file_type,
 )
 from ragtime.indexer.indexing_pipeline import DEFAULT_BATCH_TEXT_BYTES, MAX_SOURCE_TEXT_BYTES, BoundedIndexingPipeline
-from ragtime.indexer.indexing_spool import IndexingSpool
+from ragtime.indexer.indexing_spool import EmbeddedBatch, IndexingSpool, SpoolRecord, SpoolTaskOutput
 from ragtime.indexer.job_warnings import IndexingWarnings
-from ragtime.indexer.llm_exclusions import get_smart_exclusion_suggestions
 from ragtime.indexer.memory_utils import (
     estimate_index_memory,
     estimate_memory_at_dimensions,
-    get_embedding_dimension,
 )
 from ragtime.indexer.models import (
     AnalyzeIndexRequest,
@@ -110,12 +117,25 @@ from ragtime.indexer.repository import repository
 from ragtime.indexer.resource_governor import ResourceRequest, resource_governor
 from ragtime.indexer.resource_workers import run_resource_task
 from ragtime.indexer.utils import safe_tool_name
+from ragtime.indexer.vector_backends import FILESYSTEM_STAGING_PREFIX, get_pgvector_backend
 from ragtime.indexer.vector_utils import (
     EMBEDDING_SUB_BATCH_SIZE,
     append_embedding_dimension_warning,
     embed_documents_subbatched,
     get_embeddings_model,
 )
+from ragtime.search.contracts import SearchGeneration, SearchScope
+from ragtime.search.extraction import extract_chunks, is_excluded_content, is_excluded_path
+from ragtime.search.indexing import IndexWriter, begin_index, records_for_chunks
+from ragtime.search.ownership import (
+    IndexOwnershipError,
+    check_index_owner,
+    check_unknown_document_delete,
+    lock_index_names,
+    retire_index_grants,
+)
+from ragtime.search.retrieval.legacy import LEGACY_RECOVERY, LegacyIdentity, legacy_embedding_identity, legacy_identity
+from ragtime.search.storage import SearchStore
 
 logger = get_logger(__name__)
 
@@ -124,6 +144,222 @@ ANALYZE_ONLY_GIT_TOKEN_METADATA_TTL_SECONDS = 24 * 60 * 60
 
 # Persistent storage for uploaded files
 UPLOAD_TMP_DIR = Path(settings.index_data_path) / "_tmp"
+
+
+def _lockable_display_alias(display_name: str | None) -> str | None:
+    if not display_name:
+        return None
+    key = safe_tool_name(display_name)
+    if not key or key == "workspace_code" or key.startswith(("userspace_", "filesystem_staging_")):
+        return None
+    return display_name
+
+
+async def _check_document_job(tx: Any, job: IndexJob, metadata: Any) -> None:
+    """Check the originally observed owner and the running job before publication."""
+    if not metadata or not metadata.id:
+        raise IndexOwnershipError("Document index no longer exists")
+    await lock_index_names(tx, job.name, getattr(metadata, "displayName", None) or job.name)
+    await check_index_owner(tx, job.name, job.source_type, owner_id=metadata.id, job_id=job.id, require_idle=True)
+    running = await tx.query_raw(
+        """
+        SELECT id FROM index_jobs WHERE id = $1 AND name = $2 AND source_type = $3
+          AND status IN ('pending', 'processing') AND phase <> 'cancelled' FOR UPDATE
+        """,
+        job.id,
+        job.name,
+        job.source_type,
+    )
+    if not running:
+        raise IndexOwnershipError("Document indexing job is no longer active")
+    if job.config.adopt_search_settings:
+        await repository.check_job_adoption(tx, job)
+
+
+async def _document_inventory(db: Any, generation: SearchGeneration) -> dict[str, tuple[str, int, bool]]:
+    rows = await db.query_raw(
+        """
+        SELECT f.path, min(r.metadata->>'source_hash') AS digest, count(*) AS chunks,
+               bool_or(r.metadata->>'pending_vectors' = 'true') AS pending
+        FROM native_search_scopes s
+        JOIN native_search_files f ON f.scope_id = s.id AND NOT f.staged
+        JOIN native_search_records r ON r.file_id = f.id
+        WHERE s.source = $1 AND s.index_id = $2 AND s.generation = $3
+        GROUP BY f.path
+        """,
+        generation.scope.source,
+        generation.scope.index_id,
+        generation.generation,
+    )
+    return {row["path"]: (row["digest"], int(row["chunks"]), bool(row.get("pending"))) for row in rows}
+
+
+def _chunk_native_document(spool: IndexingSpool, document: SpoolRecord, config: IndexConfig, start: int) -> int:
+    """Checkpoint source-relative structure alongside the exact text consumed by vector adapters."""
+    text = spool._file(document.text_path).read_text(encoding="utf-8")
+    task = spool.root / "tasks" / uuid.uuid4().hex
+    task.mkdir(parents=True)
+    manifest = task / "chunks.jsonl"
+    total = 0
+    if document.metadata.get("ocr_provider"):
+        # OCR segments already preserve table and classification boundaries.
+        chunks = [(text, document.metadata)]
+    else:
+        chunks = [
+            (chunk.content, document.metadata | chunk.metadata)
+            for chunk in extract_chunks(document.source, text, chunk_size=config.chunk_size, chunk_overlap=config.chunk_overlap)
+        ]
+    with manifest.open("w", encoding="utf-8") as lines:
+        for ordinal, (content, metadata) in enumerate(chunks, start=start):
+            identifier = spool.stable_id(document.source, document.ordinal, ordinal, content)
+            path = task / f"{identifier}.txt"
+            payload = content.encode("utf-8")
+            path.write_bytes(payload)
+            total += len(payload)
+            metadata = metadata | {"chunk_id": identifier, "chunk_index": ordinal}
+            record = SpoolRecord(identifier, document.source, document.ordinal, str(path.relative_to(spool.root)), metadata, len(payload))
+            lines.write(json.dumps(vars(record)) + "\n")
+    spool.accept_chunks(SpoolTaskOutput(str(manifest.relative_to(spool.root)), len(chunks), total, 0))
+    return len(chunks)
+
+
+async def _stage_native_documents(pipeline: BoundedIndexingPipeline, config: IndexConfig, progress: Any) -> None:
+    spool = pipeline.spool
+    offsets: dict[str, int] = defaultdict(int)
+    position = total = 0
+    while True:
+        batch, position = await asyncio.to_thread(spool.batch_after, "documents", position, max_documents=1, max_text_bytes=DEFAULT_BATCH_TEXT_BYTES)
+        if not batch:
+            break
+        if pipeline.cancelled():
+            raise asyncio.CancelledError()
+        document = batch.records[0]
+        request = resource_governor.estimate_request(job_id=pipeline.job_id, stage="chunking", text_bytes=document.text_bytes, record_count=1, cpu_slots=1)
+        async with resource_governor.acquire(request):
+            await asyncio.to_thread(spool.ensure_disk_space, document.text_bytes * 2)
+            count = await finish_folder_io(asyncio.to_thread(_chunk_native_document, spool, document, config, offsets[document.source]))
+        offsets[document.source] += count
+        total += count
+        await progress(1, total)
+
+
+async def _stage_native_records(pipeline: BoundedIndexingPipeline, writer: IndexWriter, hashes: dict[str, str], *, pending: bool) -> set[str]:
+    spool = pipeline.spool
+    position = 0
+    offsets: dict[str, int] = defaultdict(int)
+    while True:
+        batch, position = await asyncio.to_thread(spool.batch_after, "chunks", position, max_documents=100, max_text_bytes=DEFAULT_BATCH_TEXT_BYTES)
+        if not batch:
+            break
+        if pipeline.cancelled():
+            raise asyncio.CancelledError()
+        records = []
+        corrected_ordinals = []
+        for record in batch.records:
+            path = record.source
+            if path not in hashes:
+                continue
+            text = await asyncio.to_thread(spool._file(record.text_path).read_text, encoding="utf-8")
+            metadata = record.metadata | {"source_hash": hashes[path], "chunk_index": offsets[path], "pending_vectors": pending}
+            if record.metadata.get("chunk_index") != offsets[path]:
+                corrected_ordinals.append((json.dumps(record.metadata | {"chunk_index": offsets[path]}, sort_keys=True), record.record_id))
+            records.extend(records_for_chunks(path, [text], metadata=metadata, start_ordinal=offsets[path]))
+            offsets[path] += 1
+        if len(records) != sum(record.source in hashes for record in batch.records):
+            raise ValueError("Source record count does not match the prepared chunks")
+        if corrected_ordinals:
+            # Context-limit retries may split one original into multiple vectors.
+            # The FAISS builder reads the durable spool, not the SearchRecords.
+            await asyncio.to_thread(_correct_spool_ordinals, spool, corrected_ordinals)
+        if records:
+            await writer.stage(records)
+    return set(offsets)
+
+
+def _correct_spool_ordinals(spool: IndexingSpool, corrections: list[tuple[str, str]]) -> None:
+    with spool._connection as connection:
+        connection.executemany("UPDATE records SET metadata = ? WHERE stage = 'chunks' AND record_id = ?", corrections)
+
+
+def _retain_document_vectors(spool: IndexingSpool, path: Path, embeddings: Embeddings, retained: dict[str, int], dimension: int) -> None:
+    """Copy the immutable serving generation's unchanged rows without calling the model."""
+    previous = safe_load_faiss(path, embeddings)
+    if previous.index.d != dimension:
+        raise ValueError("Serving FAISS dimension differs from the active search identity")
+    counts: dict[str, int] = defaultdict(int)
+    batch: list[tuple[int, LangChainDocument]] = []
+
+    def append_batch() -> None:
+        directory = spool.root / "tasks" / uuid.uuid4().hex
+        directory.mkdir(parents=True)
+        manifest = directory / "chunks.jsonl"
+        vectors = directory / "vectors.f32"
+        records = []
+        with manifest.open("w", encoding="utf-8") as lines, vectors.open("wb") as output:
+            for row, document in batch:
+                source = document.metadata["source"]
+                ordinal = counts[source]
+                if document.metadata.get("chunk_index") != ordinal:
+                    raise ValueError("Serving FAISS ordinals differ from the search inventory")
+                counts[source] += 1
+                identifier = previous.index_to_docstore_id[row]
+                text = document.page_content.encode("utf-8")
+                text_path = directory / f"{row}.txt"
+                text_path.write_bytes(text)
+                record = SpoolRecord(identifier, source, ordinal, str(text_path.relative_to(spool.root)), document.metadata, len(text))
+                records.append(record)
+                lines.write(json.dumps(vars(record)) + "\n")
+                output.write(np.asarray(previous.index.reconstruct(row), dtype="<f4").tobytes())
+        spool.accept_chunks(SpoolTaskOutput(str(manifest.relative_to(spool.root)), len(records), sum(r.text_bytes for r in records), 0))
+        spool.accept_embeddings(EmbeddedBatch(tuple(records), str(vectors.relative_to(spool.root)), 0, len(records), dimension))
+        batch.clear()
+
+    for row, identifier in previous.index_to_docstore_id.items():
+        document = previous.docstore.search(identifier)
+        if not isinstance(document, LangChainDocument):
+            raise ValueError("Missing document in serving FAISS generation")
+        if document.metadata.get("source") in retained:
+            batch.append((row, document))
+        if len(batch) == 100:
+            append_batch()
+    if batch:
+        append_batch()
+    if counts != retained:
+        raise ValueError("Serving FAISS files differ from the search inventory")
+
+
+async def _stage_document_pgvector(spool: IndexingSpool, staging: str, dimension: int) -> None:
+    """Publish through the external vector backend, keeping a single source in memory."""
+    backend = get_pgvector_backend()
+    chunks: list[str] = []
+    metadata: list[dict[str, Any]] = []
+    vectors: list[list[float]] = []
+    source = ""
+
+    async def flush() -> None:
+        count = await backend.replace_file_embeddings(staging, source, chunks, vectors, {"source": source}, metadata)
+        if count != len(chunks):
+            raise ValueError("Incomplete document vector batch")
+        chunks.clear()
+        metadata.clear()
+        vectors.clear()
+
+    batches = spool.iter_embeddings(max_rows=100)
+    while batch := await asyncio.to_thread(next, batches, None):
+        if batch.dimensions != dimension:
+            raise ValueError("Embedding dimension differs from the index policy")
+        values: np.ndarray = await asyncio.to_thread(
+            np.fromfile, spool._file(batch.vectors_path), dtype="<f4", count=batch.rows * dimension, offset=batch.vector_offset_bytes
+        )
+        for record, vector in zip(batch.records, values.reshape((batch.rows, dimension)), strict=True):
+            if source and source != record.source:
+                await flush()
+            source = record.source
+            metadata.append(record.metadata | {"chunk_index": len(chunks)})
+            chunks.append(await asyncio.to_thread(spool._file(record.text_path).read_text, encoding="utf-8"))
+            vectors.append(vector.tolist())
+    if chunks:
+        await flush()
 
 
 def _safe_upload_filename(filename: str) -> str:
@@ -515,6 +751,7 @@ class IndexerService:
         # Clean up orphaned directories (always run, after job recovery)
         await self._cleanup_orphaned_tmp_dirs()
         await self._cleanup_orphaned_git_repos()
+        await self._cleanup_deleted_index_dirs()
 
         return recovered
 
@@ -581,8 +818,9 @@ class IndexerService:
         jobs = await repository.list_jobs()
         active_index_names = {j.name for j in jobs if j.status in (IndexStatus.PENDING, IndexStatus.PROCESSING)}
 
+        candidates: list[tuple[Path, Path]] = []
         for index_dir in self.index_base_path.iterdir():
-            if not index_dir.is_dir() or index_dir.name.startswith("_"):
+            if not index_dir.is_dir() or index_dir.name.startswith((".", "_")):
                 continue
 
             git_repo = index_dir / ".git_repo"
@@ -593,24 +831,70 @@ class IndexerService:
                 child.is_dir() and (child / "index.faiss").is_file() and (child / "index.pkl").is_file() for child in generations.iterdir()
             )
 
-            # If there's a git repo but no FAISS index, it might be orphaned
+            # If there's a git repo but no FAISS index, check whether it's still live before cleaning.
             if git_repo.exists() and not faiss_index.exists() and not has_completed_generation:
                 # Don't delete if there's an active job for this index
                 if index_dir.name in active_index_names:
                     logger.debug(f"Keeping .git_repo for {index_dir.name}: active job exists")
                     continue
+                candidates.append((index_dir, git_repo))
 
-                # Safe to clean up
-                logger.info(f"Cleaning orphaned git repo: {index_dir.name}/.git_repo (no FAISS index, no active job)")
-                await asyncio.to_thread(shutil.rmtree, git_repo, ignore_errors=True)
+        if not candidates:
+            return
 
-                # If the directory is now empty, remove it too
-                try:
-                    if index_dir.exists() and not any(index_dir.iterdir()):
-                        index_dir.rmdir()
-                        logger.info(f"Removed empty index directory: {index_dir.name}")
-                except OSError:
-                    pass  # Directory not empty or other issue
+        live_git_names = {
+            meta.name
+            for meta in await repository.list_index_metadata()
+            if meta.sourceType == "git" and ((meta.chunkCount or 0) > 0 or (meta.documentCount or 0) > 0)
+        }
+        scope_rows = await (await get_db()).query_raw(
+            "SELECT index_id FROM native_search_scopes WHERE source = $1 AND generation IS NOT NULL",
+            "git",
+        )
+        for row in scope_rows or ():
+            index_id = row.get("index_id")
+            if isinstance(index_id, str) and index_id:
+                live_git_names.add(index_id)
+
+        for index_dir, git_repo in candidates:
+            if index_dir.name in live_git_names:
+                logger.debug("Keeping .git_repo for %s: published or active native git index exists", index_dir.name)
+                continue
+
+            # Safe to clean up
+            logger.info(f"Cleaning orphaned git repo: {index_dir.name}/.git_repo (no FAISS index, no active job)")
+            await asyncio.to_thread(shutil.rmtree, git_repo, ignore_errors=True)
+
+            # If the directory is now empty, remove it too
+            try:
+                if index_dir.exists() and not any(index_dir.iterdir()):
+                    index_dir.rmdir()
+                    logger.info(f"Removed empty index directory: {index_dir.name}")
+            except OSError:
+                pass  # Directory not empty or other issue
+
+    async def _cleanup_deleted_index_dirs(self) -> None:
+        """Remove dot-prefixed directories left behind after a committed delete."""
+        if not self.index_base_path.exists():
+            return
+        for path in self.index_base_path.iterdir():
+            if path.name.startswith(".deleted-") and path.is_dir() and not path.is_symlink():
+                logger.info("Cleaning deleted index directory: %s", path.name)
+                await asyncio.to_thread(shutil.rmtree, path, ignore_errors=True)
+
+    async def _remove_index_directory(self, index_path: Path) -> None:
+        """Hide a deleted directory before removal so leftovers are never served or rediscovered."""
+        if not index_path.is_dir():
+            return
+        target = self.index_base_path / f".deleted-{uuid.uuid4().hex}"
+        try:
+            await asyncio.to_thread(index_path.rename, target)
+        except OSError:
+            target = index_path
+        try:
+            await finish_folder_io(asyncio.to_thread(shutil.rmtree, target))
+        except OSError as exc:
+            logger.warning("Failed to remove deleted index directory %s: %s", target.name, exc)
 
     async def discover_orphan_indexes(self) -> int:
         """
@@ -665,6 +949,23 @@ class IndexerService:
                 if not (faiss_file.exists() and pkl_file.exists()):
                     continue
 
+                # Check for legacy metadata file before registering; never resurrect unknown leftovers.
+                legacy_meta: dict[str, Any] = {}
+                meta_file = path / ".metadata.json"
+                if meta_file.exists():
+                    try:
+                        with open(meta_file, encoding="utf-8") as meta_f:
+                            parsed = json.load(meta_f)
+                        if isinstance(parsed, dict):
+                            legacy_meta = parsed
+                    except Exception:
+                        pass
+
+                source_type = legacy_meta.get("source_type")
+                if source_type not in ("upload", "git"):
+                    logger.warning("Skipping orphan index %s without valid upload/git metadata (source_type=%r)", path.name, source_type)
+                    continue
+
                 logger.info(f"Discovered orphan index: {path.name}")
 
                 # Try to extract document/chunk counts from pickle file.
@@ -681,28 +982,22 @@ class IndexerService:
                 # Calculate size in thread to avoid blocking event loop
                 size_bytes = await asyncio.to_thread(get_directory_size_bytes, path)
 
-                # Check for legacy metadata file
-                legacy_meta: dict[str, Any] = {}
-                meta_file = path / ".metadata.json"
-                if meta_file.exists():
-                    try:
-                        with open(meta_file, encoding="utf-8") as meta_f:
-                            legacy_meta = json.load(meta_f)
-                    except Exception:
-                        pass
-
                 # Create database metadata
-                await repository.upsert_index_metadata(
-                    name=path.name,
-                    path=str(path),
-                    document_count=doc_count,
-                    chunk_count=chunk_count,
-                    size_bytes=size_bytes,
-                    source_type=legacy_meta.get("source_type", "unknown"),
-                    source=legacy_meta.get("source"),
-                    config_snapshot=legacy_meta.get("config"),
-                    description=legacy_meta.get("description", ""),
-                )
+                try:
+                    await repository.upsert_index_metadata(
+                        name=path.name,
+                        path=str(path),
+                        document_count=doc_count,
+                        chunk_count=chunk_count,
+                        size_bytes=size_bytes,
+                        source_type=source_type,
+                        source=legacy_meta.get("source"),
+                        config_snapshot=legacy_meta.get("config"),
+                        description=legacy_meta.get("description", ""),
+                    )
+                except IndexOwnershipError as exc:
+                    logger.warning("Skipping conflicting orphan index %s: %s", path.name, exc)
+                    continue
 
                 discovered += 1
 
@@ -715,9 +1010,14 @@ class IndexerService:
         """Resume an interrupted job based on its source type."""
         logger.info(f"Resuming job {job.id} ({job.source_type}): {job.name}")
 
+        if job.config.adopt_search_settings:
+            metadata = await repository.get_index_metadata(job.name)
+            async with (await get_db()).tx() as tx:
+                await _check_document_job(tx, job, metadata)
+
         snapshot = await asyncio.to_thread(load_ocr_job_snapshot, UPLOAD_TMP_DIR / "indexing", job.id)
         if snapshot is not None:
-            job.config = IndexConfig.model_validate(job.config.model_dump() | snapshot.config_overrides)
+            job.config = IndexConfig.model_validate(job.config.job_snapshot() | snapshot.config_overrides)
 
         # Reset progress - we'll reprocess from scratch for simplicity
         job.status = IndexStatus.PENDING
@@ -930,10 +1230,6 @@ class IndexerService:
 
         return result_db
 
-    async def _append_embedding_dimension_warning(self, warnings: List[str]) -> None:
-        """Warn when configured embeddings exceed pgvector's 2000-dim index limit."""
-        await append_embedding_dimension_warning(warnings, logger_override=logger)
-
     async def get_job(self, job_id: str) -> Optional[IndexJob]:
         """Get a job by ID (checks cache first, then database)."""
         # Check in-memory cache for active jobs
@@ -1070,6 +1366,7 @@ class IndexerService:
         git_branch: str | None = None,
         git_token: str | None = None,
         analyze_only_git_token: bool = False,
+        job_id: str | None = None,
     ) -> None:
         """Create optimistic index_metadata so the index shows up in UI immediately.
 
@@ -1150,7 +1447,7 @@ class IndexerService:
 
         await repository.upsert_index_metadata(
             name=config.name,
-            path=str(index_path),
+            path=getattr(existing_metadata, "path", None) or str(index_path),
             document_count=document_count,
             chunk_count=chunk_count,
             size_bytes=size_bytes,
@@ -1162,6 +1459,7 @@ class IndexerService:
             git_token=metadata_token,
             preserve_git_token=preserve_git_token,
             vector_store_type=config.vector_store_type,
+            job_id=job_id,
         )
 
     async def _prune_stale_analyze_only_git_metadata(self) -> None:
@@ -1229,7 +1527,8 @@ class IndexerService:
             is_active = meta.name in active_index_names
 
             # Diagnose missing FAISS artifacts while retaining persisted rows for management.
-            if vector_store_type == VectorStoreType.FAISS and not is_optimistic and not is_active:
+            snapshot = getattr(meta, "configSnapshot", None) or {}
+            if vector_store_type == VectorStoreType.FAISS and not is_optimistic and not is_active and snapshot.get("semantic_available", True):
                 if not path.exists() or not path.is_dir():
                     logger.warning(f"Index {meta.name} in database but not on disk: {path}")
                 # Both files are required; a partial pair is not a usable index.
@@ -1258,6 +1557,7 @@ class IndexerService:
                 from ragtime.indexer.models import IndexConfigSnapshot, OcrMode
 
                 config_snapshot = IndexConfigSnapshot(
+                    search_mode=config_snapshot_data.get("search_mode"),
                     file_patterns=config_snapshot_data.get("file_patterns", ["**/*"]),
                     exclude_patterns=config_snapshot_data.get("exclude_patterns", []),
                     chunk_size=config_snapshot_data.get("chunk_size", 1000),
@@ -1276,12 +1576,13 @@ class IndexerService:
             # Keep /indexes request-time work cheap. Git history tooling maintains
             # the .git_repo clone independently, but we avoid running git commands
             # or recursive size scans here because this endpoint is hit frequently.
-            git_repo_path = path / ".git_repo"
+            git_repo_path = self.index_base_path / meta.name / ".git_repo"
             git_repo_size_mb = None
             has_git_history = source_type == "git" and git_repo_path.exists() and git_repo_path.is_dir()
 
             return IndexInfo(
                 name=meta.name,
+                search_mode=snapshot.get("search_mode"),
                 display_name=display_name,
                 path=str(path),
                 size_mb=round(size_bytes / (1024 * 1024), 2),
@@ -1320,23 +1621,29 @@ class IndexerService:
 
     async def delete_index(self, name: str) -> bool:
         """Delete an index by name (both files and metadata)."""
-        index_path = self.index_base_path / name
-        deleted_files = False
-
-        if index_path.exists() and index_path.is_dir():
-            # Use thread pool to avoid blocking event loop
-            # Large indexes with 100K+ files can take seconds to delete
-            await asyncio.to_thread(shutil.rmtree, index_path)
-            logger.info(f"Deleted index files: {name}")
-            deleted_files = True
-
-        # Also delete metadata from database
-        metadata_deleted = await repository.delete_index_metadata(name)
-
-        if metadata_deleted and not deleted_files:
-            logger.info(f"Deleted index metadata without files present: {name}")
-
-        return deleted_files or metadata_deleted
+        metadata = await repository.get_index_metadata(name)
+        if not metadata or metadata.sourceType not in ("upload", "git", "unknown"):
+            return False
+        async with (await get_db()).tx(timeout=timedelta(seconds=60)) as tx:
+            alias = _lockable_display_alias(getattr(metadata, "displayName", None))
+            if metadata.sourceType == "unknown":
+                aliases = [alias] if alias else []
+                await lock_index_names(tx, name, *aliases)
+                await check_unknown_document_delete(tx, name, owner_id=metadata.id)
+                await retire_index_grants(tx, *sorted({name, *aliases}))
+                await tx.execute_raw("DELETE FROM filesystem_embeddings WHERE index_name = $1", name)
+                await SearchStore(tx).delete(SearchScope("unknown", name))
+                if not await tx.indexmetadata.delete(where={"name": name}):
+                    raise IndexOwnershipError("Document metadata changed during deletion")
+            else:
+                await lock_index_names(tx, name, alias or name)
+                await check_index_owner(tx, name, metadata.sourceType, owner_id=metadata.id, require_idle=True)
+                await tx.filesystemembedding.delete_many(where={"indexName": name})
+                await SearchStore(tx).delete(SearchScope(metadata.sourceType, name))
+                if not await repository.delete_index_metadata(name, tx=tx):
+                    raise IndexOwnershipError("Document metadata changed during deletion")
+        await self._remove_index_directory(self.index_base_path / name)
+        return True
 
     async def _sample_commit_history(
         self,
@@ -1577,6 +1884,7 @@ class IndexerService:
                 ocr_mode=request.ocr_mode,
                 ocr_provider=request.ocr_provider.value if request.ocr_provider else None,
                 ocr_vision_model=request.ocr_vision_model,
+                search_mode=request.search_mode,
             )
 
             # Add commit history to the result
@@ -1609,6 +1917,7 @@ class IndexerService:
         ocr_mode: str = "disabled",
         ocr_provider: Optional[str] = None,
         ocr_vision_model: Optional[str] = None,
+        search_mode: str | None = None,
     ) -> IndexAnalysisResult:
         """
         Analyze an uploaded archive to estimate index size and suggest exclusions.
@@ -1663,6 +1972,7 @@ class IndexerService:
                 ocr_mode=ocr_mode,
                 ocr_provider=ocr_provider,
                 ocr_vision_model=ocr_vision_model,
+                search_mode=search_mode,
             )
 
         finally:
@@ -1680,6 +1990,7 @@ class IndexerService:
         ocr_mode: str = "disabled",
         ocr_provider: Optional[str] = None,
         ocr_vision_model: Optional[str] = None,
+        search_mode: str | None = None,
     ) -> IndexAnalysisResult:
         """
         Analyze a directory to estimate indexing results.
@@ -1804,17 +2115,11 @@ class IndexerService:
             else:
                 stats["estimated_chunks"] = stats["file_count"]
 
-        # Get smart exclusion suggestions (LLM if available, otherwise heuristics)
-        # Extract repo name from source_dir for context
-        repo_name = source_dir.name if source_dir.name != "repo" else source_dir.parent.name
+        from ragtime.indexer.llm_exclusions import get_smart_exclusion_suggestions
 
-        # Get smart suggestions (uses LLM if configured, falls back to heuristics)
-        # Pass full ext_stats so LLM can see file counts and estimated chunks
-        smart_exclusions, _used_llm = await get_smart_exclusion_suggestions(
-            ext_stats=dict(ext_stats),  # Convert defaultdict to regular dict
-            repo_name=repo_name,
-        )
-        suggested_exclusions.extend(smart_exclusions)
+        repo_name = source_dir.name if source_dir.name != "repo" else source_dir.parent.name
+        suggestions, _used_llm = await get_smart_exclusion_suggestions(ext_stats=dict(ext_stats), repo_name=repo_name, search_mode=search_mode)
+        suggested_exclusions.extend(suggestions)
 
         # Add warnings based on what we found
         # Separate truly unparseable from parseable documents and OCR-eligible images
@@ -1889,22 +2194,23 @@ class IndexerService:
                 f"Estimated index size is {estimated_index_size_mb:.0f}MB. Consider adding more exclusion patterns or reducing included file types.",
             )
 
-        # Warn if embedding dimensions exceed pgvector's index limit (applies to filesystem + doc indexing)
-        await self._append_embedding_dimension_warning(warnings)
-
         # Calculate memory estimates
         memory_estimate = None
         total_memory_with_existing_mb = None
 
         try:
             app_settings = await repository.get_settings()
-            embedding_models = await get_embedding_models()
-
-            embedding_dim = get_embedding_dimension(
-                model=app_settings.embedding_model,
-                embedding_models=embedding_models,
-                tracked_dim=getattr(app_settings, "embedding_dimension", None),
-            )
+            embedding_dim = None if search_mode == "text" else estimated_file_dimension(app_settings)
+            if search_mode != "text" and app_settings.search_mode != "text":
+                await append_embedding_dimension_warning(
+                    warnings,
+                    settings={
+                        "embedding_provider": app_settings.embedding_provider,
+                        "embedding_model": app_settings.embedding_model,
+                        "embedding_dimension": embedding_dim,
+                    },
+                    logger_override=logger,
+                )
 
             if embedding_dim:
                 # Estimate memory for this index
@@ -1917,7 +2223,7 @@ class IndexerService:
                 # Generate dimension comparison table
                 dim_breakdown = estimate_memory_at_dimensions(
                     num_chunks=total_estimated_chunks,
-                    embedding_models=embedding_models,
+                    embedding_models={},
                     avg_chunk_chars=chunk_size,
                 )
 
@@ -1987,6 +2293,7 @@ class IndexerService:
             config=config,
             source_type="upload",
             source=filename,
+            job_id=job.id,
         )
 
         # Cache for active processing
@@ -2067,6 +2374,7 @@ class IndexerService:
             config=config,
             source_type="upload",
             source=archive_path.name,
+            job_id=job.id,
         )
 
         # Cache for active processing
@@ -2094,7 +2402,7 @@ class IndexerService:
         if failed_job.config.ocr_mode is not OcrMode.DISABLED:
             return failed_job.config.model_copy(deep=True)
         snapshot = await asyncio.to_thread(load_ocr_job_snapshot, UPLOAD_TMP_DIR / "indexing", failed_job.id)
-        config_data = failed_job.config.model_dump()
+        config_data = failed_job.config.job_snapshot()
         if snapshot is not None:
             config_data |= snapshot.config_overrides
         return IndexConfig.model_validate(config_data)
@@ -2159,6 +2467,7 @@ class IndexerService:
             source=git_url,
             git_branch=branch,
             git_token=git_token,
+            job_id=job.id,
         )
 
         # Cache for active processing
@@ -2815,7 +3124,8 @@ class IndexerService:
                                 # Format: " path/to/file.ext | 42 ++++---"
                                 file_part = line.split(" | ")[0].strip()
                                 if file_part:
-                                    file_names.append(file_part)
+                                    if not is_excluded_path(file_part):
+                                        file_names.append(file_part)
                         elif line.strip():
                             # Before stat section, it's part of the commit body
                             body_lines.append(line)
@@ -2854,7 +3164,8 @@ class IndexerService:
                             "files_changed": files_changed,
                         },
                     )
-                    parsed_docs.append(doc)
+                    if not is_excluded_content(content):
+                        parsed_docs.append(doc)
 
                 return parsed_docs
 
@@ -2869,8 +3180,62 @@ class IndexerService:
         return documents
 
     async def _create_faiss_index(self, job: IndexJob, source_dir: Path, git_token: Optional[str] = None):
-        """Create FAISS index from source directory."""
+        """Keep the recovery entry point shared by legacy and native document jobs."""
+        app_settings = await repository.get_settings()
+        async with AsyncExitStack() as publication:
+            writer = None
+            existing = None
+            proof = None
+            inventory: dict[str, tuple[str, int, bool]] = {}
+            if hasattr(app_settings, "search_mode"):
+                existing = await repository.get_index_metadata(job.name)
+                scope = SearchScope(job.source_type, job.name)
+                db = await get_db()
+                async with db.tx() as tx:
+                    await _check_document_job(tx, job, existing)
+                store = SearchStore(db)
+                active = await store.active(scope)
+                adopt = job.config.adopt_search_settings
+                established = bool(existing and (existing.chunkCount or existing.documentCount))
+                if existing and established and not active and not adopt:
+                    proof = legacy_identity(
+                        app_settings,
+                        snapshot=existing.configSnapshot if isinstance(existing.configSnapshot, Mapping) else {},
+                        dimension=existing.embeddingDimension,
+                    )
+                    if proof is None or job.config.search_mode == "text":
+                        raise ValueError(LEGACY_RECOVERY)
+                policy = None if proof else await file_search_policy(app_settings, job.config, active, existing=established, adopt=adopt)
+                if policy:
+                    mode = policy.mode if adopt or not active else app_settings.search_mode
+                    app_settings = app_settings.model_copy(update={"search_mode": mode})
+                    writer = await publication.enter_async_context(
+                        await begin_index(store, scope, policy, rebuild=adopt or not active, search_mode=app_settings.search_mode)
+                    )
+                    policy = writer.generation.policy
+                    if active and not adopt:
+                        inventory = await _document_inventory(db, active)
+                    if policy.provider == "builtin":
+                        app_settings = app_settings.model_copy(update={"embedding_provider": policy.provider, "embedding_model": policy.model})
+            await self._index_documents(job, source_dir, git_token, app_settings, writer, inventory, publication, existing, proof)
+
+    async def _index_documents(
+        self,
+        job: IndexJob,
+        source_dir: Path,
+        git_token: str | None,
+        app_settings: AppSettings,
+        writer: IndexWriter | None,
+        inventory: dict[str, tuple[str, int, bool]],
+        publication: AsyncExitStack,
+        existing: Any,
+        proof: LegacyIdentity | None,
+    ) -> None:
         config = job.config
+        policy = writer.generation.policy if writer else None
+        use_vectors = not writer or needs_vector_backend(writer.generation.policy, writer.semantic_available)
+        use_faiss = use_vectors and (not writer or config.vector_store_type == VectorStoreType.FAISS)
+        adopt = config.adopt_search_settings
         job.phase = IndexJobPhase.SCANNING
         job.error_message = None
         await repository.update_job(job)
@@ -2882,16 +3247,16 @@ class IndexerService:
             config.exclude_patterns,
             max_file_size_bytes=config.max_file_size_kb * 1024,
             ocr_enabled=ocr_enabled,
+            strict=writer is not None,
         )
         job.total_files = len(files_with_sizes)
         job.processed_files = 0
         job.phase = IndexJobPhase.LOADING
         await repository.update_job(job)
-        app_settings = await repository.get_settings()
         ocr_snapshot = await asyncio.to_thread(load_ocr_job_snapshot, UPLOAD_TMP_DIR / "indexing", job.id)
         ocr_target: OcrTarget | None = None
         if ocr_snapshot is not None:
-            config = IndexConfig.model_validate(config.model_dump() | ocr_snapshot.config_overrides)
+            config = IndexConfig.model_validate(config.job_snapshot() | ocr_snapshot.config_overrides)
             job.config = config
             ocr_target = ocr_snapshot.target
         elif config.ocr_mode == OcrMode.VISION:
@@ -2912,6 +3277,8 @@ class IndexerService:
 
         chunking_use_tokens = bool(setting("chunking_use_tokens", True))
 
+        hashes: dict[str, str] = {}
+
         def source_snapshot() -> dict[str, Any]:
             files = [
                 {
@@ -2922,6 +3289,13 @@ class IndexerService:
                 for path, size in files_with_sizes
             ]
             snapshot: dict[str, Any] = {"files": files}
+            if writer:
+                for path, _ in files_with_sizes:
+                    key = path.relative_to(source_dir).as_posix()
+                    target = (ocr_target.to_snapshot(), ocr_snapshot.pipeline_fingerprint) if ocr_target and ocr_snapshot else None
+                    identity = (compute_file_hash(path), config.chunk_size, config.chunk_overlap, config.ocr_mode, target)
+                    hashes[key] = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+                snapshot["hashes"] = hashes
             if job.source_type == "git":
                 try:
                     snapshot["head"] = subprocess.check_output(["git", "-C", str(source_dir), "rev-parse", "HEAD"], text=True).strip()
@@ -2929,9 +3303,17 @@ class IndexerService:
                     snapshot["head"] = None
             return snapshot
 
+        snapshot_data = await asyncio.to_thread(source_snapshot)
+        commits = []
+        if writer and job.source_type == "git" and config.git_history_depth != 1:
+            commits = await self._index_git_history(source_dir, job.name, config.git_history_depth)
+            for commit in commits:
+                hashes[commit.metadata["source"]] = hashlib.sha256(commit.page_content.encode()).hexdigest()
+        retained = {path for path, (digest, _, pending) in inventory.items() if hashes.get(path) == digest and not (use_vectors and pending)}
+        changed_files = [path for path, _ in files_with_sizes if path.relative_to(source_dir).as_posix() not in retained]
         fingerprint = json.dumps(
             {
-                "config": config.model_dump(mode="json"),
+                "config": config.job_snapshot(),
                 "provider": setting("embedding_provider"),
                 "model": setting("embedding_model"),
                 "dimensions": setting("embedding_dimensions"),
@@ -2939,7 +3321,11 @@ class IndexerService:
                 "chunking_implementation": chunking_implementation_fingerprint(),
                 "ocr_target": ocr_target.to_snapshot() if ocr_target else None,
                 "ocr_pipeline_fingerprint": ocr_snapshot.pipeline_fingerprint if ocr_snapshot else None,
-                "source": await asyncio.to_thread(source_snapshot),
+                "source": snapshot_data,
+                "search_policy": hashlib.sha256(json.dumps(vars(policy), sort_keys=True).encode()).hexdigest() if policy else None,
+                "legacy_config_digest": proof.config_digest if proof else None,
+                "semantic_available": use_vectors,
+                "retained": sorted(retained),
             },
             sort_keys=True,
             default=str,
@@ -2950,7 +3336,7 @@ class IndexerService:
         effective_ocr_vision_model = ocr_target.model if ocr_target else None
         vision_base_url = ocr_target.base_url if ocr_target else None
 
-        async def load(path: Path) -> list[LangChainDocument]:
+        async def extract(path: Path) -> list[LangChainDocument]:
             if config.ocr_mode == OcrMode.VISION and path.suffix.lower() in OCR_EXTENSIONS:
                 if ocr_target is None:
                     raise ValueError(f"Vision OCR target is not configured for {path}")
@@ -3013,6 +3399,12 @@ class IndexerService:
                 text = await run_resource_task(request, parser, (str(path),), timeout_seconds=300.0)
             return [LangChainDocument(page_content=text)] if text else []
 
+        async def load(path: Path) -> list[LangChainDocument]:
+            documents = await extract(path)
+            if any(is_excluded_content(doc.page_content) for doc in documents):
+                return []
+            return documents
+
         async def loaded_progress(processed: int) -> None:
             job.processed_files = processed
             job.warnings = IndexingWarnings.model_validate(await asyncio.to_thread(spool.source_warning_summary))
@@ -3028,14 +3420,21 @@ class IndexerService:
 
         try:
             if not await asyncio.to_thread(spool.is_stage_complete, "documents"):
-                await pipeline.stage_documents((path for path, _ in files_with_sizes), source_dir, job.name, load, loaded_progress)
+                await pipeline.stage_documents(changed_files, source_dir, job.name, load, loaded_progress)
                 if job.source_type == "git" and config.git_history_depth != 1:
-                    await pipeline.stage_extra_documents(await self._index_git_history(source_dir, job.name, config.git_history_depth))
+                    if not writer:
+                        commits = await self._index_git_history(source_dir, job.name, config.git_history_depth)
+                    await pipeline.stage_extra_documents(doc for doc in commits if doc.metadata["source"] not in retained)
                 await asyncio.to_thread(spool.mark_stage_complete, "documents")
             job.warnings = IndexingWarnings.model_validate(await asyncio.to_thread(spool.source_warning_summary))
             await repository.update_job(job)
             summary = await asyncio.to_thread(spool.summary)
-            if not summary["document_count"]:
+            if inventory:
+                for ordinal in await asyncio.to_thread(spool.failed_source_ordinals):
+                    omitted = changed_files[ordinal].relative_to(source_dir).as_posix()
+                    if omitted in inventory:
+                        retained.add(omitted)
+            if not summary["document_count"] and not inventory:
                 raise ValueError("No indexable documents were loaded; check file patterns, exclusions, and OCR settings")
             job.processed_files = job.total_files
             job.total_chunks = summary["document_count"]
@@ -3043,57 +3442,123 @@ class IndexerService:
             job.phase = IndexJobPhase.CHUNKING
             await repository.update_job(job)
             if not await asyncio.to_thread(spool.is_stage_complete, "chunks"):
-                await pipeline.stage_chunks(
-                    chunk_size=config.chunk_size,
-                    chunk_overlap=config.chunk_overlap,
-                    use_tokens=chunking_use_tokens,
-                    max_documents=max(1, resource_governor.batch_document_limit()),
-                    progress=chunk_progress,
-                )
+                if writer:
+                    await _stage_native_documents(pipeline, config, chunk_progress)
+                else:
+                    await pipeline.stage_chunks(
+                        chunk_size=config.chunk_size,
+                        chunk_overlap=config.chunk_overlap,
+                        use_tokens=chunking_use_tokens,
+                        max_documents=max(1, resource_governor.batch_document_limit()),
+                        progress=chunk_progress,
+                    )
                 await asyncio.to_thread(spool.mark_stage_complete, "chunks")
             summary = await asyncio.to_thread(spool.summary)
             job.total_chunks = summary["chunk_count"]
             job.processed_chunks = summary["embedded_count"]
-            job.phase = IndexJobPhase.EMBEDDING
+            job.phase = IndexJobPhase.EMBEDDING if use_vectors else IndexJobPhase.FINALIZING
             await repository.update_job(job)
-            embeddings = await self._get_embeddings(app_settings)
-            context_limit = await get_embedding_model_context_limit(
-                model_name=setting("embedding_model"),
-                provider=setting("embedding_provider"),
-                ollama_base_url=setting("ollama_base_url"),
-                llama_cpp_base_url=setting("llama_cpp_base_url"),
-                lmstudio_base_url=setting("lmstudio_base_url"),
-            )
-            safe_token_limit = int(context_limit * get_embedding_safety_margin(setting("embedding_provider")))
-            if not await asyncio.to_thread(spool.is_stage_complete, "embeddings"):
-                await pipeline.stage_embeddings(
-                    embeddings,
-                    max_documents=max(1, resource_governor.batch_document_limit()),
-                    max_text_bytes=DEFAULT_BATCH_TEXT_BYTES,
-                    resource_job_id=job.id,
-                    safe_token_limit=safe_token_limit,
-                    chunk_overlap=config.chunk_overlap,
-                    progress=embedding_progress,
+            embeddings = None
+            if writer is None and proof is None:
+                raise ValueError(LEGACY_RECOVERY)
+            if proof:
+                embeddings = await self._get_embeddings(app_settings)
+                if not proof.matches(embeddings):
+                    raise ValueError(LEGACY_RECOVERY)
+                model_key = embedding_model_key(proof.config_hash, embeddings)
+                if summary["embedded_count"] and await asyncio.to_thread(spool.get_state, "legacy_model_key") != model_key:
+                    raise ValueError(LEGACY_RECOVERY)
+                await asyncio.to_thread(spool.set_state, "legacy_model_key", model_key)
+            if use_vectors and summary["chunk_count"] and not await asyncio.to_thread(spool.is_stage_complete, "embeddings"):
+                safe_token_limit = None
+                if (policy.provider if policy else setting("embedding_provider")) != "builtin":
+                    context_limit = await get_embedding_model_context_limit(
+                        model_name=setting("embedding_model"),
+                        provider=setting("embedding_provider"),
+                        ollama_base_url=setting("ollama_base_url"),
+                        llama_cpp_base_url=setting("llama_cpp_base_url"),
+                        lmstudio_base_url=setting("lmstudio_base_url"),
+                    )
+                    safe_token_limit = int(context_limit * get_embedding_safety_margin(setting("embedding_provider")))
+                try:
+                    embeddings = embeddings or await self._get_embeddings(app_settings)
+                    await pipeline.stage_embeddings(
+                        embeddings,
+                        max_documents=max(1, resource_governor.batch_document_limit()),
+                        max_text_bytes=DEFAULT_BATCH_TEXT_BYTES,
+                        resource_job_id=job.id,
+                        safe_token_limit=safe_token_limit,
+                        chunk_overlap=config.chunk_overlap,
+                        progress=embedding_progress,
+                    )
+                except Exception:
+                    if not policy or policy.provider != "builtin":
+                        raise
+                    logger.warning("Built-in semantic indexing unavailable; publishing searchable text")
+                    use_vectors = use_faiss = False
+                else:
+                    await asyncio.to_thread(spool.mark_stage_complete, "embeddings")
+            staging = None
+            removed: set[str] = set()
+            changed: set[str] = set()
+            if writer and policy:
+                changed = await _stage_native_records(
+                    pipeline,
+                    writer,
+                    {key: digest for key, digest in hashes.items() if key not in retained},
+                    pending=needs_vector_backend(policy, True) and not use_vectors,
                 )
-                await asyncio.to_thread(spool.mark_stage_complete, "embeddings")
+                removed = set(inventory) - retained - changed
+                if removed:
+                    await writer.remove(sorted(removed))
+                if use_vectors and not use_faiss:
+                    staging = f"{FILESYSTEM_STAGING_PREFIX}{uuid.uuid4().hex}"
+                    publication.push_async_callback(get_pgvector_backend().discard_staged_index, staging)
+                    await _stage_document_pgvector(spool, staging, policy.dimension)
+            index_root = self.index_base_path / job.name
+            reuse_artifact = use_faiss and retained and not changed and not removed
+            if use_faiss and retained and not reuse_artifact and existing and policy:
+                embeddings = embeddings or await self._get_embeddings(app_settings)
+                path = resolve_document_artifact_path(index_root, existing.path)
+                count = sum(item[1] for item in inventory.values())
+                estimate = estimate_index_memory(count, policy.dimension)
+                request = resource_governor.estimate_request(
+                    job_id=job.id,
+                    kind="index_load",
+                    stage="index_loading",
+                    steady_bytes=max(estimate["steady_memory_bytes"], await asyncio.to_thread(generation_bytes, path)),
+                    dimensions=policy.dimension,
+                    record_count=count,
+                )
+                async with resource_governor.acquire(request):
+                    await finish_folder_io(
+                        asyncio.to_thread(_retain_document_vectors, spool, path, embeddings, {key: inventory[key][1] for key in retained}, policy.dimension)
+                    )
             summary = await asyncio.to_thread(spool.summary)
-            job.processed_chunks = summary["embedded_count"]
-            job.total_chunks = summary["embedded_count"]
+            chunk_count = summary["chunk_count"]
+            if not use_faiss or reuse_artifact:
+                chunk_count += sum(inventory[path][1] for path in retained)
+            job.processed_chunks = job.total_chunks = chunk_count
             job.phase = IndexJobPhase.FINALIZING
             await repository.update_job(job)
             # The artifact worker opens its own readonly connection; it must
             # never race this attempt's single SQLite writer.
             await asyncio.to_thread(spool.close)
-            artifact = await prepare_faiss_artifact(job.id, self.index_base_path / job.name, spool.root)
+            artifact = None
+            if use_faiss and not reuse_artifact and chunk_count:
+                artifact = await prepare_faiss_artifact(job.id, index_root, spool.root)
+                if policy and artifact.dimensions != policy.dimension:
+                    raise ValueError("FAISS artifact dimension differs from the search policy")
+            keep_previous = reuse_artifact or (policy and policy.provider and policy.backend == "faiss" and not use_vectors and not adopt)
+            generation_path = str(artifact.generation_path) if artifact else existing.path if keep_previous and existing else str(index_root)
             journal = await asyncio.to_thread(IndexingSpool.open_existing, spool.root, readonly=False)
             try:
                 # This marker is durable before metadata publication, allowing
                 # startup reconciliation to distinguish a prepared artifact
                 # from the generation that actually became authoritative.
-                await asyncio.to_thread(journal.set_state, "prepared_generation", str(artifact.generation_path))
+                await asyncio.to_thread(journal.set_state, "prepared_generation", generation_path)
             finally:
                 await asyncio.to_thread(journal.close)
-            existing = await repository.get_index_metadata(job.name)
             description = config.description or (getattr(existing, "description", "") if existing else "")
             if not description:
                 sample_spool = await asyncio.to_thread(IndexingSpool.open_existing, spool.root)
@@ -3117,6 +3582,18 @@ class IndexerService:
                     index_name=job.name, documents=sample_documents, source_type=job.source_type, source=job.git_url or job.source_path
                 )
             snapshot = config.model_dump(mode="json")
+            if policy and writer:
+                snapshot["search_mode"] = policy.mode
+                snapshot["semantic_available"] = bool(artifact or reuse_artifact or (policy.backend == "pgvector" and writer.semantic_available))
+            elif proof and artifact and embeddings:
+                if proof.dimension is not None and artifact.dimensions != proof.dimension:
+                    raise ValueError(LEGACY_RECOVERY)
+                binding = legacy_embedding_identity(app_settings, embeddings, artifact.dimensions)
+                if binding is None:
+                    raise ValueError(LEGACY_RECOVERY)
+                snapshot.pop("search_mode", None)
+                snapshot["embedding_identity"] = binding
+                snapshot["embedding_model"] = binding["model"]
             if ocr_target:
                 if ocr_snapshot is None:
                     raise RuntimeError("OCR target is missing its pipeline snapshot")
@@ -3142,23 +3619,42 @@ class IndexerService:
                 ):
                     if key in existing_snapshot:
                         snapshot[key] = existing_snapshot[key]
-            await repository.upsert_index_metadata(
-                name=job.name,
-                path=str(artifact.generation_path),
-                document_count=artifact.document_count,
-                chunk_count=artifact.chunk_count,
-                size_bytes=artifact.size_bytes,
-                source_type=job.source_type,
-                source=job.git_url or job.source_path,
-                config_snapshot=snapshot,
-                description=description,
-                git_branch=job.git_branch if job.source_type == "git" else None,
-                git_token=git_token,
-                vector_store_type=config.vector_store_type,
-            )
+            if self._is_cancelled(job.id):
+                raise asyncio.CancelledError()
+            publish_records = True
+            if writer and inventory and not changed and not removed and not adopt:
+                store = SearchStore(await get_db())
+                active = await store.active(writer.generation.scope)
+                publish_records = bool(active and await pending_file_embeddings(store, active, writer.semantic_available))
+            async with (await get_db()).tx(timeout=timedelta(seconds=60)) as tx:
+                await _check_document_job(tx, job, existing)
+                if self._is_cancelled(job.id):
+                    raise asyncio.CancelledError()
+                if staging:
+                    await promote_file_vectors(tx, job.name, staging, removed, rebuild=adopt or not inventory)
+                elif adopt:
+                    await tx.execute_raw("DELETE FROM filesystem_embeddings WHERE index_name = $1", job.name)
+                await repository.upsert_index_metadata(
+                    name=job.name,
+                    path=generation_path,
+                    document_count=len(retained) + len(changed) if writer else summary["document_count"],
+                    chunk_count=chunk_count,
+                    size_bytes=artifact.size_bytes if artifact else existing.sizeBytes if reuse_artifact and existing else summary["text_bytes"],
+                    source_type=job.source_type,
+                    source=job.git_url or job.source_path,
+                    config_snapshot=snapshot,
+                    description=description,
+                    git_branch=job.git_branch if job.source_type == "git" else None,
+                    git_token=git_token,
+                    vector_store_type=config.vector_store_type,
+                    tx=tx,
+                    job_id=job.id,
+                )
+                if writer and publish_records:
+                    await writer.publish(tx=tx)
             journal = await asyncio.to_thread(IndexingSpool.open_existing, spool.root, readonly=False)
             try:
-                await asyncio.to_thread(journal.set_state, "published_generation", str(artifact.generation_path))
+                await asyncio.to_thread(journal.set_state, "published_generation", generation_path)
                 await asyncio.to_thread(journal.set_state, "published_index_name", job.name)
             finally:
                 await asyncio.to_thread(journal.close)

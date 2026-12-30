@@ -75,6 +75,7 @@ from ragtime.rag import rag
 from ragtime.solidworks.artifacts import cleanup_expired_artifacts
 
 if TYPE_CHECKING or desktop_launch() is None:
+    from ragtime.git_webhooks.repository import build_stored_git_index_config, stored_git_index_snapshot
     from ragtime.indexer.filesystem_service import filesystem_indexer
     from ragtime.indexer.service import indexer
 
@@ -891,8 +892,7 @@ class BackgroundTaskService:
 
             for metadata in git_indexes:
                 try:
-                    # Get config snapshot
-                    config_snapshot = metadata.configSnapshot
+                    config_snapshot = stored_git_index_snapshot(metadata)
                     if not isinstance(config_snapshot, dict):
                         continue
 
@@ -937,33 +937,10 @@ class BackgroundTaskService:
 
                     git_token = decrypt_secret(metadata.gitToken) if metadata.gitToken else None
 
-                    # Build config from snapshot
-                    from ragtime.indexer.models import IndexConfig, OcrMode, OcrProvider
-
-                    # Handle legacy enable_ocr field and convert to ocr_mode
-                    ocr_mode_str = config_snapshot.get("ocr_mode", "disabled")
-                    if ocr_mode_str == "disabled" and config_snapshot.get("enable_ocr", False):
-                        ocr_mode_str = "tesseract"  # Legacy compatibility
-
-                    config = IndexConfig(
+                    config = build_stored_git_index_config(
                         name=metadata.name,
-                        description=metadata.description or "",
-                        file_patterns=config_snapshot.get("file_patterns", ["**/*"]),
-                        exclude_patterns=config_snapshot.get(
-                            "exclude_patterns",
-                            ["**/test/**", "**/tests/**", "**/__pycache__/**"],
-                        ),
-                        chunk_size=config_snapshot.get("chunk_size", 1000),
-                        chunk_overlap=config_snapshot.get("chunk_overlap", 200),
-                        max_file_size_kb=config_snapshot.get("max_file_size_kb", 500),
-                        ocr_mode=OcrMode(ocr_mode_str),
-                        ocr_provider=(OcrProvider(config_snapshot["ocr_provider"]) if config_snapshot.get("ocr_provider") else None),
-                        ocr_vision_model=config_snapshot.get("ocr_vision_model"),
-                        git_clone_timeout_minutes=config_snapshot.get("git_clone_timeout_minutes", 5),
-                        git_history_depth=config_snapshot.get("git_history_depth", 1),
-                        reindex_interval_hours=interval_hours,
-                        reindex_start_minute=config_snapshot.get("reindex_start_minute"),
-                        reindex_timezone=config_snapshot.get("reindex_timezone"),
+                        description=metadata.description,
+                        config_snapshot=config_snapshot,
                     )
 
                     # Trigger re-indexing

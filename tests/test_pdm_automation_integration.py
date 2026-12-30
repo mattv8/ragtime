@@ -13,10 +13,11 @@ from prisma import Prisma
 
 from ragtime.core.encryption import encrypt_secret
 from ragtime.core.sql import sql_quote_literal
-from ragtime.indexer.models import ToolType
+from ragtime.indexer.models import AppSettings, ToolConfig, ToolType
 from ragtime.indexer.pdm_service import PdmIndexerService
 from ragtime.pdm_automation.repository import PdmAutomationRepository
 from ragtime.pdm_automation.service import PdmAutomationService
+from ragtime.search import job_intent
 
 
 @unittest.skipUnless(os.getenv("RAGTIME_TEST_DATABASE_URL"), "requires isolated PostgreSQL")
@@ -35,6 +36,10 @@ class PdmAutomationPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.db_patch = ExitStack()
         self.db_patch.enter_context(mock.patch("ragtime.indexer.pdm_service.get_db", mock.AsyncMock(return_value=self.db)))
+        tool = ToolConfig(id=self.tool_id, name="pdm-test", tool_type=ToolType.SOLIDWORKS_PDM, connection_config=self.config)
+        self.db_patch.enter_context(mock.patch.object(job_intent, "get_db", return_value=self.db))
+        self.db_patch.enter_context(mock.patch.object(job_intent.repository, "get_tool_config", return_value=tool))
+        self.db_patch.enter_context(mock.patch.object(job_intent.repository, "get_settings", return_value=AppSettings()))
         self.db_patch.enter_context(mock.patch("ragtime.pdm_automation.repository.get_db", mock.AsyncMock(return_value=self.db)))
         self.db_patch.enter_context(mock.patch.object(self.indexer, "_process_index", mock.AsyncMock()))
 
@@ -71,11 +76,7 @@ class PdmAutomationPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             ),
             indexer=self.indexer,
         )
-        with (
-            mock.patch("ragtime.pdm_automation.service.ensure_pgvector_extension", mock.AsyncMock(return_value=True)),
-            mock.patch("ragtime.pdm_automation.service.validate_embedding_provider", mock.AsyncMock(return_value=SimpleNamespace(valid=True))),
-        ):
-            await service._dispatch_tool(self.tool_id)
+        await service._dispatch_tool(self.tool_id)
         jobs = await self.db.query_raw(f"SELECT id FROM pdm_index_jobs WHERE tool_config_id={sql_quote_literal(self.tool_id)}")
         state = await self.db.query_raw(
             f"SELECT active_job_id,pending_webhook FROM pdm_automation_state WHERE tool_config_id={sql_quote_literal(self.tool_id)}"
@@ -97,14 +98,10 @@ class PdmAutomationPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         service = PdmAutomationService(repo=self.repo, tools=tools, indexer=self.indexer)
-        with (
-            mock.patch("ragtime.pdm_automation.service.ensure_pgvector_extension", mock.AsyncMock(return_value=True)),
-            mock.patch("ragtime.pdm_automation.service.validate_embedding_provider", mock.AsyncMock(return_value=SimpleNamespace(valid=True))),
-        ):
-            await asyncio.gather(
-                self.repo.accept_authenticated_webhook("hook", "secret", "event-1"),
-                service._dispatch_tool(self.tool_id),
-            )
+        await asyncio.gather(
+            self.repo.accept_authenticated_webhook("hook", "secret", "event-1"),
+            service._dispatch_tool(self.tool_id),
+        )
         jobs = await self.db.query_raw(f"SELECT id FROM pdm_index_jobs WHERE tool_config_id={sql_quote_literal(self.tool_id)}")
         state = await self.db.query_raw(
             f"SELECT pending_webhook,active_job_id FROM pdm_automation_state WHERE tool_config_id={sql_quote_literal(self.tool_id)}"
@@ -157,7 +154,7 @@ class PdmAutomationPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(state[0]["active_job_id"])
         self.assertIsNone(state[0]["last_error"])
 
-    async def test_event_during_slow_failed_preflight_remains_pending(self) -> None:
+    async def test_event_during_slow_failed_admission_remains_pending(self) -> None:
         await self.db.execute_raw(
             f"INSERT INTO pdm_automation_state(tool_config_id,webhook_id,webhook_secret,pending_webhook,pending_generation,first_pending_at,last_received_at) VALUES "
             f"({sql_quote_literal(self.tool_id)},'hook',{sql_quote_literal(encrypt_secret('secret'))},TRUE,1,NOW()-interval '61 seconds',NOW()-interval '61 seconds')"
@@ -168,17 +165,17 @@ class PdmAutomationPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
         )
         service = PdmAutomationService(repo=self.repo, tools=tools, indexer=self.indexer)
-        preflight_started = asyncio.Event()
+        admission_started = asyncio.Event()
         allow_failure = asyncio.Event()
 
-        async def slow_preflight(**_kwargs):
-            preflight_started.set()
+        async def slow_admission(*_args, **_kwargs):
+            admission_started.set()
             await allow_failure.wait()
-            return False
+            raise RuntimeError("admission failed")
 
-        with mock.patch("ragtime.pdm_automation.service.ensure_pgvector_extension", slow_preflight):
+        with mock.patch.object(self.indexer, "trigger_index", slow_admission):
             dispatch = asyncio.create_task(service._dispatch_tool(self.tool_id))
-            await preflight_started.wait()
+            await admission_started.wait()
             self.assertEqual(await self.repo.accept_authenticated_webhook("hook", "secret", "event-2"), "accepted")
             allow_failure.set()
             await dispatch
@@ -188,4 +185,4 @@ class PdmAutomationPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(state[0]["pending_webhook"])
         self.assertEqual(state[0]["pending_generation"], 2)
         self.assertIsNotNone(state[0]["last_attempt_at"])
-        self.assertEqual(state[0]["last_error"], "pgvector extension is not available.")
+        self.assertEqual(state[0]["last_error"], "Automatic PDM indexing could not start.")

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ToolWizard } from './ToolWizard';
 import { DEFAULT_PDM_CONNECTION_CONFIG } from './pdm/pdmDefaults';
-import type { ToolConfig } from '@/types';
+import type { PostgresConnectionConfig, ToolConfig } from '@/types';
 import { solidworksApi, type SolidworksConnectionConfig } from '../api/solidworks';
 import { api as clientApi } from '@/api/client';
 import type { SolidWorksHostPanelProps } from './SolidWorksHostPanel';
@@ -218,6 +218,7 @@ const apiMock = vi.hoisted(() => ({
   connectToNetwork: vi.fn(),
   discoverPostgresDatabases: vi.fn(),
   discoverMssqlDatabases: vi.fn(),
+  discoverPdmSchema: vi.fn(),
   discoverMysqlDatabases: vi.fn(),
   discoverInfluxdbBuckets: vi.fn(),
   generateSSHKeypair: vi.fn(),
@@ -227,8 +228,12 @@ const apiMock = vi.hoisted(() => ({
   createToolConfig: vi.fn(),
   startFilesystemAnalysis: vi.fn(),
   getFilesystemAnalysisJob: vi.fn(),
+  triggerFilesystemIndex: vi.fn(),
   triggerSchemaIndex: vi.fn(),
   triggerPdmIndex: vi.fn(),
+  getSchemaIndexStatus: vi.fn(),
+  getPdmIndexStatus: vi.fn(),
+  getFilesystemJobs: vi.fn(),
   getPdmWebhook: vi.fn(),
   enablePdmWebhook: vi.fn(),
   rotatePdmWebhookSecret: vi.fn(),
@@ -413,6 +418,12 @@ const existingHttpApiOAuthTool: ToolConfig = {
 };
 
 beforeEach(() => {
+  apiMock.discoverPdmSchema.mockReset().mockResolvedValue({
+    success: true,
+    file_extensions: ['.SLDPRT'],
+    variable_names: [],
+    document_count: 0,
+  });
   vi.spyOn(clientApi, 'listToolConfigs').mockResolvedValue([]);
   vi.spyOn(clientApi, 'getPdmIndexStatus').mockResolvedValue({
     document_count: 12,
@@ -487,7 +498,12 @@ beforeEach(() => {
   }));
   apiMock.listUsers.mockResolvedValue([]);
   apiMock.listAuthGroups.mockResolvedValue([]);
-  apiMock.getSettings.mockResolvedValue({ settings: {} });
+  apiMock.getSettings.mockResolvedValue({
+    settings: { search_mode: 'hybrid', embedding_provider: 'builtin' },
+  });
+  apiMock.getSchemaIndexStatus.mockResolvedValue({ current_job: null });
+  apiMock.getPdmIndexStatus.mockResolvedValue({ current_job: null });
+  apiMock.getFilesystemJobs.mockResolvedValue([]);
   apiMock.checkContainerCapabilities.mockResolvedValue({
     privileged: false,
     has_sys_admin: false,
@@ -509,7 +525,223 @@ afterEach(() => {
 });
 
 describe('ToolWizard', () => {
+  function openIndexedTool(type: 'postgres' | 'solidworks_pdm') {
+    const onSave = vi.fn();
+    apiMock.createToolConfig.mockResolvedValueOnce({
+      ...postgresContainerTool,
+      id: 'indexed-tool',
+      enabled: false,
+      tool_type: type,
+    });
+    render(
+      <ToolWizard existingTool={null} onClose={vi.fn()} onSave={onSave} defaultToolType={type} />,
+    );
+    const fill = (placeholder: string, value: string) =>
+      fireEvent.change(screen.getByPlaceholderText(placeholder), { target: { value } });
+    if (type === 'postgres') {
+      fill('db.example.com', 'db.test');
+      fill('postgres', 'reader');
+      fireEvent.click(screen.getByLabelText('Enable schema indexing'));
+    } else {
+      fill('server.database.windows.net', 'vault.test');
+      fill('sa or domain\\\\user', 'reader');
+      fill('********', 'fixture');
+      fill('PDM_Vault', 'Vault');
+    }
+    return onSave;
+  }
+
+  async function waitForConnectionReady() {
+    await waitFor(() =>
+      expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+  }
+
+  async function reviewIndexedTool() {
+    const next = () => fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitForConnectionReady();
+    next();
+    if (screen.queryByText(/Configure which documents and metadata to index/)) next();
+    fireEvent.change(screen.getByPlaceholderText('e.g., Production Database, Staging Odoo'), {
+      target: { value: 'Engineering' },
+    });
+    next();
+    next();
+    next();
+    return screen.getByRole('button', { name: 'Create Tool' });
+  }
+
+  it.each(['postgres', 'solidworks_pdm'] as const)(
+    'only activates and starts %s once after retrying failed access',
+    async (type) => {
+      const onSave = openIndexedTool(type);
+      const trigger = type === 'postgres' ? apiMock.triggerSchemaIndex : apiMock.triggerPdmIndex;
+      apiMock.updateToolAccessPolicy.mockRejectedValueOnce(new Error('Policy rejected'));
+      fireEvent.click(await reviewIndexedTool());
+      await screen.findByText('Policy rejected');
+      expect(apiMock.createToolConfig).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: false }),
+      );
+      expect(apiMock.updateToolConfig).not.toHaveBeenCalled();
+      expect(trigger).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
+      await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+      expect(apiMock.createToolConfig).toHaveBeenCalledOnce();
+      expect(apiMock.updateToolAccessPolicy).toHaveBeenCalledTimes(2);
+      expect(apiMock.updateToolConfig).toHaveBeenCalledExactlyOnceWith('indexed-tool', {
+        enabled: true,
+      });
+      expect(apiMock.updateToolAccessPolicy.mock.invocationCallOrder[1]).toBeLessThan(
+        apiMock.updateToolConfig.mock.invocationCallOrder[0],
+      );
+      expect(trigger).toHaveBeenCalledExactlyOnceWith('indexed-tool');
+      expect(apiMock.updateToolConfig.mock.invocationCallOrder[0]).toBeLessThan(
+        trigger.mock.invocationCallOrder[0],
+      );
+    },
+  );
+
+  it.each(['postgres', 'solidworks_pdm'] as const)(
+    'shows a saved receipt instead of retrying an unconfirmed %s start',
+    async (type) => {
+      const onSave = openIndexedTool(type);
+      const trigger = type === 'postgres' ? apiMock.triggerSchemaIndex : apiMock.triggerPdmIndex;
+      trigger.mockRejectedValueOnce(new Error('private endpoint'));
+      fireEvent.click(await reviewIndexedTool());
+      const done = await screen.findByRole('button', { name: 'Done' });
+      expect(screen.getByRole('status').textContent).toMatch(/jobs/i);
+      expect(screen.queryByText(/private endpoint/)).toBeNull();
+      expect(onSave).not.toHaveBeenCalled();
+      fireEvent.click(done);
+      expect(onSave).toHaveBeenCalledOnce();
+      expect(trigger).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('blocks new schema creation until failed defaults are retried', async () => {
+    const pending = createDeferredPromise<void>();
+    apiMock.getSettings.mockReturnValueOnce(pending.promise);
+    openIndexedTool('postgres');
+    const next = screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement;
+    expect(next.disabled).toBe(true);
+    expect(
+      (screen.getByRole('button', { name: 'Test Connection' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.click(screen.getByLabelText('Enable schema indexing'));
+    expect(next.disabled).toBe(false);
+    fireEvent.click(screen.getByLabelText('Enable schema indexing'));
+    await act(async () => pending.reject(new Error('private endpoint')));
+    expect(next.disabled).toBe(true);
+    expect(apiMock.createToolConfig).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole('button', { name: /retry/i }));
+    fireEvent.click(await reviewIndexedTool());
+    await waitFor(() => expect(apiMock.triggerSchemaIndex).toHaveBeenCalledOnce());
+    expect(apiMock.createToolConfig.mock.calls[0][0].connection_config.search_mode).toBe('hybrid');
+  });
+
+  it('keeps a deliberate text selection when external defaults arrive late', async () => {
+    const pending = createDeferredPromise<unknown>();
+    apiMock.getSettings.mockReturnValueOnce(pending.promise);
+    openIndexedTool('solidworks_pdm');
+    fireEvent.change(screen.getByLabelText('Search mode'), { target: { value: 'text' } });
+    const create = await reviewIndexedTool();
+    await act(async () =>
+      pending.resolve({ settings: { search_mode: 'hybrid', embedding_provider: 'openai' } }),
+    );
+    fireEvent.click(create);
+    await waitFor(() => expect(apiMock.triggerPdmIndex).toHaveBeenCalledOnce());
+    expect(apiMock.createToolConfig.mock.calls[0][0].connection_config.search_mode).toBe('text');
+  });
+
+  it('prevents folder analysis from creating a draft before defaults resolve', async () => {
+    apiMock.getSettings.mockReturnValueOnce(createDeferredPromise<void>().promise);
+    render(
+      <ToolWizard
+        existingTool={null}
+        defaultToolType="filesystem_indexer"
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(await screen.findByText('/workspace'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Select' }));
+    const analyze = screen.getByRole('button', { name: 'Analyze Filesystem' }) as HTMLButtonElement;
+    expect(analyze.disabled).toBe(true);
+    expect(apiMock.createToolConfig).not.toHaveBeenCalled();
+  });
+
+  it('enables text indexing on a saved SQL connection without duplicating the server job', async () => {
+    const onSave = vi.fn();
+    render(<ToolWizard existingTool={postgresContainerTool} onClose={vi.fn()} onSave={onSave} />);
+    fireEvent.click(await screen.findByLabelText('Enable schema indexing'));
+    fireEvent.change(screen.getByLabelText('Search mode'), { target: { value: 'text' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(apiMock.updateToolConfig).toHaveBeenCalledTimes(1);
+    expect(apiMock.updateToolAccessPolicy.mock.invocationCallOrder[0]).toBeLessThan(
+      apiMock.updateToolConfig.mock.invocationCallOrder[0],
+    );
+    expect(apiMock.updateToolConfig.mock.calls[0][1].connection_config).toMatchObject({
+      schema_index_enabled: true,
+      search_mode: 'text',
+    });
+    expect(apiMock.triggerSchemaIndex).not.toHaveBeenCalled();
+  });
+
+  it('does not offer a competing rebuild while a schema job is active', async () => {
+    apiMock.getSchemaIndexStatus.mockResolvedValueOnce({ status: 'indexing' });
+    const tool: ToolConfig = {
+      ...postgresContainerTool,
+      connection_config: {
+        ...postgresContainerTool.connection_config,
+        schema_index_enabled: true,
+      } as PostgresConnectionConfig,
+    };
+    render(<ToolWizard existingTool={tool} onClose={vi.fn()} onSave={vi.fn()} />);
+    await waitFor(() => expect(apiMock.getSchemaIndexStatus).toHaveBeenCalledWith(tool.id));
+    expect(
+      (screen.getByRole('button', { name: 'Change search settings' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
+    expect(apiMock.triggerSchemaIndex).not.toHaveBeenCalled();
+  });
+
+  it('rebuilds only the selected schema on deliberate adoption', async () => {
+    const tool: ToolConfig = {
+      ...postgresContainerTool,
+      connection_config: {
+        ...postgresContainerTool.connection_config,
+        schema_index_enabled: true,
+        search_mode: 'hybrid',
+      } as PostgresConnectionConfig,
+    };
+    render(<ToolWizard existingTool={tool} onClose={vi.fn()} onSave={vi.fn()} />);
+    const change = (await screen.findByRole('button', {
+      name: 'Change search settings',
+    })) as HTMLButtonElement;
+    await waitFor(() => expect(change.disabled).toBe(false));
+    fireEvent.click(change);
+    expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    fireEvent.change(screen.getByLabelText('Search mode'), { target: { value: 'text' } });
+    expect(apiMock.triggerSchemaIndex).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Rebuild index' }));
+    await waitFor(() =>
+      expect(apiMock.triggerSchemaIndex).toHaveBeenCalledWith(tool.id, true, 'text'),
+    );
+    expect(apiMock.updateToolConfig).not.toHaveBeenCalled();
+  });
+
   it('defaults new PDM tools to manual scheduling and indexes only the save create branch', async () => {
+    apiMock.getSettings.mockResolvedValue({
+      settings: { search_mode: 'text', embedding_provider: 'builtin' },
+    });
     apiMock.createToolConfig.mockResolvedValueOnce({
       ...postgresContainerTool,
       id: 'pdm-created',
@@ -539,6 +771,7 @@ describe('ToolWizard', () => {
       target: { value: 'pdm-password' },
     });
     fireEvent.change(screen.getByPlaceholderText('PDM_Vault'), { target: { value: 'PDM_Vault' } });
+    await waitForConnectionReady();
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await screen.findByText(/Configure which documents and metadata to index/);
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -561,11 +794,118 @@ describe('ToolWizard', () => {
       }),
     );
     expect(apiMock.triggerPdmIndex).toHaveBeenCalledWith('pdm-created');
+    expect(apiMock.triggerPdmIndex).toHaveBeenCalledTimes(1);
     const savedConfig = apiMock.createToolConfig.mock.calls[0][0].connection_config;
+    expect(savedConfig.search_mode).toBe('text');
     expect(savedConfig.file_extensions).toEqual(DEFAULT_PDM_CONNECTION_CONFIG.file_extensions);
     expect(savedConfig.file_extensions).not.toBe(DEFAULT_PDM_CONNECTION_CONFIG.file_extensions);
     expect(savedConfig.variable_names).toEqual(DEFAULT_PDM_CONNECTION_CONFIG.variable_names);
     expect(savedConfig.variable_names).not.toBe(DEFAULT_PDM_CONNECTION_CONFIG.variable_names);
+  });
+
+  it.each(['empty', 'rejected', 'failed'])(
+    'makes one automatic PDM discovery and permits explicit refresh (%s)',
+    async (outcome) => {
+      const empty = { success: true, file_extensions: [], variable_names: [], document_count: 0 };
+      const refresh = createDeferredPromise<typeof empty>();
+      if (outcome === 'rejected')
+        apiMock.discoverPdmSchema.mockRejectedValueOnce(new Error('unavailable'));
+      else
+        apiMock.discoverPdmSchema.mockResolvedValueOnce({ ...empty, success: outcome === 'empty' });
+      apiMock.discoverPdmSchema.mockReturnValueOnce(refresh.promise);
+      openIndexedTool('solidworks_pdm');
+      await waitForConnectionReady();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+      });
+      expect(apiMock.discoverPdmSchema.mock.calls.length).toBe(1);
+      fireEvent.click(screen.getByRole('button', { name: /(?:Retry|Refresh) Discovery/i }));
+      expect(apiMock.discoverPdmSchema.mock.calls.length).toBe(2);
+      await act(async () => refresh.resolve(empty));
+      expect(apiMock.discoverPdmSchema.mock.calls.length).toBe(2);
+    },
+  );
+
+  it('ignores a late PDM schema after returning to change the vault', async () => {
+    const first = createDeferredPromise<unknown>();
+    apiMock.discoverPdmSchema.mockReturnValueOnce(first.promise).mockResolvedValueOnce({
+      success: true,
+      file_extensions: ['.CURRENT'],
+      variable_names: [],
+      document_count: 0,
+    });
+    openIndexedTool('solidworks_pdm');
+    await waitForConnectionReady();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    fireEvent.change(screen.getByPlaceholderText('PDM_Vault'), { target: { value: 'Other' } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    });
+    await act(async () =>
+      first.resolve({
+        success: true,
+        file_extensions: ['.OLD'],
+        variable_names: [],
+        document_count: 0,
+      }),
+    );
+    expect(apiMock.discoverPdmSchema.mock.calls.length).toBe(2);
+    expect(document.body.textContent).toContain('.CURRENT');
+    expect(document.body.textContent).not.toContain('.OLD');
+  });
+
+  it('ignores a late PDM database list after editing its host', async () => {
+    const first = createDeferredPromise<unknown>();
+    apiMock.discoverMssqlDatabases.mockReturnValueOnce(first.promise);
+    openIndexedTool('solidworks_pdm');
+    await waitForConnectionReady();
+    fireEvent.click(screen.getByRole('button', { name: 'Discover' }));
+    fireEvent.change(screen.getByPlaceholderText('server.database.windows.net'), {
+      target: { value: 'other.test' },
+    });
+    await act(async () => first.resolve({ success: true, databases: ['OldVault'] }));
+    expect(screen.queryByRole('option', { name: 'OldVault' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Discover' }).hasAttribute('disabled')).toBe(false);
+  });
+
+  it('keeps PDM credentials and connection URLs out of review without changing the saved configuration', async () => {
+    const connection = {
+      host: 'https://fixture.invalid/hidden-host',
+      user: 'hidden-account',
+      password: 'hidden-password',
+      database: 'Vault',
+      ssh_tunnel_password: 'hidden-tunnel',
+      ssh_tunnel_key_content: 'hidden-key',
+      nested: { credentials: 'hidden-nested' },
+      connection_url: 'https://fixture.invalid/hidden-url',
+      file_extensions: ['.SLDPRT'],
+    };
+    apiMock.getPdmWebhook.mockResolvedValue({ enabled: false });
+    render(
+      <ToolWizard
+        existingTool={{
+          ...postgresContainerTool,
+          tool_type: 'solidworks_pdm',
+          connection_config: connection,
+        }}
+        onClose={vi.fn()}
+        onSave={vi.fn()}
+      />,
+    );
+    await waitForConnectionReady();
+    for (let step = 0; step < 4; step++)
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    const save = screen.getByRole('button', { name: 'Save Changes' });
+    expect(document.body.innerHTML.includes('hidden-')).toBe(false);
+    fireEvent.click(save);
+    await waitFor(() => expect(apiMock.updateToolConfig.mock.calls.length).toBe(1));
+    const submitted = apiMock.updateToolConfig.mock.calls[0][1].connection_config;
+    expect(
+      Object.entries(connection).every(
+        ([key, value]) => JSON.stringify(submitted[key]) === JSON.stringify(value),
+      ),
+    ).toBe(true);
   });
 
   it('does not index PDM again when saving an existing tool', async () => {
@@ -575,6 +915,7 @@ describe('ToolWizard', () => {
       name: 'Engineering PDM',
       tool_type: 'solidworks_pdm',
       connection_config: {
+        search_mode: 'text',
         host: 'pdm.example',
         user: 'pdm-user',
         password: 'saved',
@@ -609,6 +950,9 @@ describe('ToolWizard', () => {
       expect(apiMock.updateToolConfig).toHaveBeenCalledWith('pdm-existing', expect.anything()),
     );
     expect(apiMock.triggerPdmIndex).not.toHaveBeenCalled();
+    expect(apiMock.updateToolConfig.mock.calls[0][1].connection_config).not.toHaveProperty(
+      'search_mode',
+    );
   });
 
   it('defers new PDM webhook activation until after creation and waits for Done before saving', async () => {
@@ -780,6 +1124,7 @@ describe('ToolWizard', () => {
       target: { value: 'pdm-password' },
     });
     fireEvent.change(screen.getByPlaceholderText('PDM_Vault'), { target: { value: 'PDM_Vault' } });
+    await waitForConnectionReady();
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await screen.findByText(/Configure which documents and metadata to index/);
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -836,6 +1181,7 @@ describe('ToolWizard', () => {
   });
 
   it('retries failed deferred PDM webhook activation without creating the tool again', async () => {
+    apiMock.triggerPdmIndex.mockRejectedValueOnce(new Error('lost acknowledgement'));
     const onSave = vi.fn();
     apiMock.createToolConfig.mockResolvedValueOnce({
       ...postgresContainerTool,
@@ -894,6 +1240,7 @@ describe('ToolWizard', () => {
       target: { value: 'pdm-password' },
     });
     fireEvent.change(screen.getByPlaceholderText('PDM_Vault'), { target: { value: 'PDM_Vault' } });
+    await waitForConnectionReady();
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await screen.findByText(/Configure which documents and metadata to index/);
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
@@ -909,13 +1256,17 @@ describe('ToolWizard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
 
     await screen.findByText('Webhook enable failed');
+    expect(screen.getByRole('status').textContent).toMatch(/jobs/i);
     expect(apiMock.createToolConfig).toHaveBeenCalledTimes(1);
     expect(onSave).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry webhook' }));
     await waitFor(() => expect(apiMock.enablePdmWebhook).toHaveBeenCalledTimes(2));
     expect(apiMock.createToolConfig).toHaveBeenCalledTimes(1);
     expect(apiMock.updateToolConfig).toHaveBeenCalledWith('pdm-created', expect.anything());
+    expect(apiMock.triggerPdmIndex).toHaveBeenCalledTimes(1);
+    expect(apiMock.updateToolAccessPolicy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('status').textContent).toMatch(/jobs/i);
     expect(screen.getByTestId('pdm-webhook-activation-complete')).toBeTruthy();
   });
 
@@ -1017,13 +1368,18 @@ describe('ToolWizard', () => {
     expect(screen.getByText('ACL failed closed')).toBeTruthy();
   });
 
-  it('applies access policy to filesystem tools auto-created during analysis when saving later', async () => {
+  async function openFolderDraft() {
     apiMock.createToolConfig.mockResolvedValueOnce({
       ...postgresContainerTool,
       id: 'tool-filesystem-created',
       name: 'Workspace Files',
       tool_type: 'filesystem_indexer',
-      connection_config: { mount_type: 'docker_volume', base_path: '/workspace' },
+      enabled: false,
+      connection_config: {
+        mount_type: 'docker_volume',
+        base_path: '/workspace',
+        _filesystem_analysis_draft: true,
+      },
     });
     apiMock.startFilesystemAnalysis.mockResolvedValue({
       id: 'job-1',
@@ -1054,11 +1410,12 @@ describe('ToolWizard', () => {
       },
     });
 
-    render(
+    const onSave = vi.fn();
+    const view = render(
       <ToolWizard
         existingTool={null}
         onClose={vi.fn()}
-        onSave={vi.fn()}
+        onSave={onSave}
         defaultToolType="filesystem_indexer"
       />,
     );
@@ -1073,25 +1430,179 @@ describe('ToolWizard', () => {
 
     await waitFor(() => {
       expect(apiMock.createToolConfig).toHaveBeenCalledWith(
-        expect.objectContaining({ tool_type: 'filesystem_indexer' }),
-      );
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
-
-    await waitFor(() => {
-      expect(apiMock.updateToolAccessPolicy).toHaveBeenCalledWith(
-        'tool-filesystem-created',
         expect.objectContaining({
-          default_chat_access: 'deny',
-          default_workspace_access: 'deny',
+          tool_type: 'filesystem_indexer',
+          enabled: false,
+          skip_indexing: true,
         }),
       );
     });
+    expect(apiMock.triggerFilesystemIndex).not.toHaveBeenCalled();
+    return { ...view, onSave };
+  }
+
+  it('leaves a cancelled analysis draft disabled without activating or indexing it', async () => {
+    const { unmount, onSave } = await openFolderDraft();
+    unmount();
+    expect(apiMock.updateToolConfig).not.toHaveBeenCalled();
+    expect(apiMock.updateToolAccessPolicy).not.toHaveBeenCalled();
+    expect(apiMock.triggerFilesystemIndex).not.toHaveBeenCalled();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('waits for current defaults on a reopened draft without a saved mode', async () => {
+    const stale = createDeferredPromise<unknown>();
+    const current = createDeferredPromise<unknown>();
+    apiMock.getSettings.mockReturnValueOnce(stale.promise).mockReturnValueOnce(current.promise);
+    const draft = (id: string) => (
+      <ToolWizard
+        existingTool={{
+          ...postgresContainerTool,
+          id,
+          tool_type: 'filesystem_indexer',
+          enabled: false,
+          connection_config: {
+            mount_type: 'docker_volume',
+            base_path: '/workspace',
+            index_name: 'documents',
+            _filesystem_analysis_draft: true,
+          } as ToolConfig['connection_config'],
+        }}
+        onClose={vi.fn()}
+        onSave={vi.fn()}
+      />
+    );
+    const view = render(draft('old'));
+    view.rerender(draft('current'));
+    await act(async () =>
+      stale.resolve({ settings: { search_mode: 'text', embedding_provider: 'builtin' } }),
+    );
+    const mode = screen.getByLabelText('Search mode') as HTMLSelectElement;
+    expect(mode.value).toBe('');
+    expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    await act(async () =>
+      current.resolve({ settings: { search_mode: 'hybrid', embedding_provider: 'builtin' } }),
+    );
+    expect(mode.value).toBe('hybrid');
+    expect(apiMock.updateToolConfig).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    'only activates a reopened server draft on confirmation (draft: %s)',
+    async (draft) => {
+      const onSave = vi.fn();
+      const tool: ToolConfig = {
+        ...postgresContainerTool,
+        id: 'local-documents',
+        tool_type: 'filesystem_indexer',
+        enabled: false,
+        connection_config: {
+          mount_type: 'docker_volume',
+          base_path: '/workspace',
+          index_name: 'documents',
+          search_mode: 'text',
+          ...(draft && { _filesystem_analysis_draft: true }),
+        },
+      };
+      render(<ToolWizard existingTool={tool} onClose={vi.fn()} onSave={onSave} />);
+      const mode = (await screen.findByLabelText('Search mode')) as HTMLSelectElement;
+      expect(mode.value).toBe('text');
+      expect(mode.disabled).toBe(!draft);
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+      expect(apiMock.updateToolConfig).not.toHaveBeenCalled();
+      fireEvent.click(
+        await screen.findByRole('button', { name: draft ? 'Activate and index' : 'Save Changes' }),
+      );
+      await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+      const request = apiMock.updateToolConfig.mock.calls[0][1];
+      expect(request.connection_config).not.toHaveProperty('_filesystem_analysis_draft');
+      if (draft) {
+        expect(request.enabled).toBe(true);
+        expect(request.connection_config.search_mode).toBe('text');
+        expect(apiMock.triggerFilesystemIndex).toHaveBeenCalledWith(tool.id);
+      } else {
+        expect(request).not.toHaveProperty('enabled');
+        expect(apiMock.triggerFilesystemIndex).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  async function reviewFolderDraft() {
+    const view = await openFolderDraft();
+    fireEvent.change(screen.getByLabelText('Search mode'), { target: { value: 'text' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    return view;
+  }
+
+  it('does not activate an abandoned folder draft when its access save finishes late', async () => {
+    const { unmount } = await reviewFolderDraft();
+    const permission = createDeferredPromise<void>();
+    apiMock.updateToolAccessPolicy.mockReturnValueOnce(permission.promise);
+    fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
+    await waitFor(() => expect(apiMock.updateToolAccessPolicy).toHaveBeenCalledTimes(1));
+    unmount();
+    await act(async () => permission.resolve());
+    expect(apiMock.updateToolConfig).not.toHaveBeenCalled();
+    expect(apiMock.triggerFilesystemIndex).not.toHaveBeenCalled();
+  });
+
+  it('does not resubmit a saved draft when the indexing acknowledgement is lost', async () => {
+    const { onSave } = await reviewFolderDraft();
+    apiMock.triggerFilesystemIndex.mockRejectedValueOnce(new Error('private endpoint'));
+    fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
+    const done = await screen.findByRole('button', { name: 'Done' });
+    expect(screen.queryByRole('button', { name: 'Create Tool' })).toBeNull();
+    expect(screen.queryByText('private endpoint')).toBeNull();
+    fireEvent.click(done);
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(apiMock.triggerFilesystemIndex).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies access before activating a filesystem draft, reusing it after failed saves', async () => {
+    const { onSave } = await reviewFolderDraft();
+    apiMock.updateToolAccessPolicy.mockRejectedValueOnce(new Error('Access policy rejected'));
+    fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
+    await screen.findByText('Access policy rejected');
+    expect(apiMock.updateToolConfig).not.toHaveBeenCalled();
+    expect(apiMock.triggerFilesystemIndex).not.toHaveBeenCalled();
+    expect(onSave).not.toHaveBeenCalled();
+
+    apiMock.updateToolConfig.mockRejectedValueOnce(new Error('Configuration rejected'));
+    fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
+    await screen.findByText('Configuration rejected');
+    expect(apiMock.triggerFilesystemIndex).not.toHaveBeenCalled();
+    expect(onSave).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(apiMock.createToolConfig).toHaveBeenCalledTimes(1);
+    expect(apiMock.updateToolAccessPolicy).toHaveBeenCalledWith(
+      'tool-filesystem-created',
+      expect.objectContaining({
+        default_chat_access: 'deny',
+        default_workspace_access: 'deny',
+      }),
+    );
+    expect(apiMock.updateToolConfig).toHaveBeenCalledWith(
+      'tool-filesystem-created',
+      expect.objectContaining({
+        enabled: true,
+        connection_config: expect.objectContaining({ search_mode: 'text' }),
+      }),
+    );
+    expect(apiMock.triggerFilesystemIndex).toHaveBeenCalledTimes(1);
+    expect(apiMock.triggerFilesystemIndex).toHaveBeenCalledWith('tool-filesystem-created');
+    expect(apiMock.triggerFilesystemIndex.mock.invocationCallOrder[0]).toBeGreaterThan(
+      apiMock.updateToolAccessPolicy.mock.invocationCallOrder[0],
+    );
   });
   it('groups SSH host, port, and user in one compact row with a flat auth panel', () => {
     const { container } = render(

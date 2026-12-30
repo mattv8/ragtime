@@ -31,6 +31,13 @@ _OPEN_SOURCE = {
     "python/Lib/site-packages/onnxruntime/capi/onnxruntime.dll": "3d6bd02dc137b9a1dfdac045a52b147ffb920bb06ab812b08fc8e14279859855",
     "python/Lib/site-packages/onnxruntime/capi/onnxruntime_providers_shared.dll": "7ef797110a893f820db67a3f6cf38650110ccb3373567e3048fa8f3af1790040",
 }
+# All four MIT-licensed DLLs from the separately locked onnxruntime-gpu 1.28.0 wheel.
+_CUDA = {
+    "python/Lib/site-packages/onnxruntime/capi/onnxruntime.dll": "5f73a97a6ee66f44646ff37ac1f033a794e380d337fca960cc6e97b05ed0884a",
+    "python/Lib/site-packages/onnxruntime/capi/onnxruntime_providers_shared.dll": "da6f94aebca695e8afb8beb18e9d797bce6a92837821f199ea207a4c6b75fa9d",
+    "python/Lib/site-packages/onnxruntime/capi/onnxruntime_providers_cuda.dll": "0c61a2496e164000185b2b1f6a7de4b30b1f1c7d2ea2142e8f4143f5a8a2f395",
+    "python/Lib/site-packages/onnxruntime/capi/onnxruntime_providers_tensorrt.dll": "64b748465d50eff9231456660280c4263338b514636a8261da142aac5218fd7c",
+}
 _MICROSOFT_COMPANY = "Microsoft Corporation"
 _MICROSOFT_SIGNER = re.compile(r"^CN=Microsoft Corporation(,|$)")
 _VC_FAMILY = re.compile(r"^(vcruntime|msvcp|msvcr|vccorlib|concrt|vcomp|mfc)\d", re.IGNORECASE)
@@ -136,7 +143,7 @@ def _verify_pinned(relative: str, pin: _Pin, path: Path, record: dict[str, str])
         raise ValueError(f"SHA-256 mismatch for {detail}")
 
 
-def verify_windows_runtime(payload: Path) -> None:
+def verify_windows_runtime(payload: Path, *, runtime: str = "cpu") -> None:
     """Fail closed unless the pinned VC++ DLLs are exact, Microsoft-signed, and no other Microsoft runtime DLL is present."""
     root = payload.resolve(strict=True)
     if not root.is_dir():
@@ -145,12 +152,20 @@ def verify_windows_runtime(payload: Path) -> None:
         if not (root / relative).is_file():
             raise FileNotFoundError(root / relative)
     records = _inspect(_dlls(root))
+    if runtime not in {"cpu", "cuda"}:
+        raise ValueError("Unknown Windows search runtime")
+    allowed = _CUDA if runtime == "cuda" else _OPEN_SOURCE
+    if runtime == "cuda" and any(root / relative not in records for relative in _CUDA):
+        raise ValueError("Missing ONNX CUDA runtime DLL")
     for path, record in records.items():
         relative = path.relative_to(root).as_posix()
         pin = _PINNED.get(relative)
         if pin is not None:
             _verify_pinned(relative, pin, path, record)
-        elif relative in _OPEN_SOURCE and _sha256(path) == _OPEN_SOURCE[relative]:
-            continue
+        elif relative in allowed:
+            if _sha256(path) != allowed[relative]:
+                raise ValueError(f"Unexpected Microsoft runtime DLL: {relative}")
+        elif relative in _CUDA:
+            raise ValueError(f"Unselected CUDA runtime DLL: {relative}")
         elif _is_microsoft(record) or _VC_FAMILY.match(path.name):
             raise ValueError(f"Unexpected Microsoft runtime DLL: {relative}")

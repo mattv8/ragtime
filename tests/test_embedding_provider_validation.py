@@ -39,6 +39,21 @@ class _CapturingAsyncClient:
 
 
 class EmbeddingProviderValidationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_text_and_builtin_skip_external_validation(self) -> None:
+        for mode, provider in (("text", "openai"), ("hybrid", "builtin")):
+            settings = SimpleNamespace(search_mode=mode, embedding_provider=provider, embedding_model="")
+            with mock.patch("ragtime.indexer.repository.repository.get_settings", return_value=settings):
+                self.assertTrue((await validation.validate_embedding_provider()).valid)
+
+    async def test_automatic_validation_never_refreshes_or_probes_codex(self) -> None:
+        settings = SimpleNamespace(embedding_provider="openai_codex", embedding_model="fixture", openai_codex_access_token="fixture")
+        with (
+            mock.patch("ragtime.indexer.repository.repository.get_settings", return_value=settings),
+            mock.patch.object(validation, "ensure_openai_codex_token_fresh", return_value="") as refresh,
+        ):
+            self.assertTrue((await validation.validate_embedding_provider()).valid)
+        refresh.assert_not_called()
+
     async def test_registered_codex_provider_validates_selected_embedding_model(self) -> None:
         """Test that Codex embedding validation dispatches correctly and captures request."""
         settings = SimpleNamespace(
@@ -59,7 +74,7 @@ class EmbeddingProviderValidationTests(unittest.IsolatedAsyncioTestCase):
             ),
             mock.patch("ragtime.core.validation.httpx.AsyncClient", partial(_CapturingAsyncClient, captured, 200)),
         ):
-            result = await validation.validate_embedding_provider()
+            result = await validation.validate_embedding_provider(probe=True)
 
         self.assertTrue(result.valid)
         self.assertEqual(captured["url"], "https://api.openai.com/v1/embeddings")
@@ -91,7 +106,7 @@ class EmbeddingProviderValidationTests(unittest.IsolatedAsyncioTestCase):
                 new=mock.AsyncMock(return_value=""),
             ),
         ):
-            result = await validation.validate_embedding_provider()
+            result = await validation.validate_embedding_provider(probe=True)
 
         self.assertFalse(result.valid)
         self.assertEqual(result.error, "OpenAI Codex is not authenticated")
@@ -116,7 +131,7 @@ class EmbeddingProviderValidationTests(unittest.IsolatedAsyncioTestCase):
             ),
             mock.patch("ragtime.core.validation.httpx.AsyncClient", partial(_CapturingAsyncClient, captured, 404)),
         ):
-            result = await validation.validate_embedding_provider()
+            result = await validation.validate_embedding_provider(probe=True)
 
         self.assertFalse(result.valid)
         self.assertEqual(result.error, "OpenAI Codex model 'text-embedding-nonexistent' not found")

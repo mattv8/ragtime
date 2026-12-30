@@ -17,7 +17,23 @@ class RunScopedRuffCliTests(unittest.TestCase):
             result = repo.run()
 
             self.assertEqual(result.returncode, 0, msg=result.stderr)
-            self.assertEqual(repo.ruff_targets(), ["docker/scripts", "ragtime", "runtime", "tests"])
+            self.assertEqual(
+                repo.ruff_targets(), ["docker/scripts", "ragtime", "runtime", "tests", "desktop/packaging/inputs.py", "scripts/benchmark_native_search.py"]
+            )
+
+    def test_native_search_scripts_are_checked_without_allowing_sibling_scripts(self) -> None:
+        with _RealRuffRepoFixture() as repo:
+            for name in ("desktop/packaging/inputs.py", "scripts/benchmark_native_search.py"):
+                (repo.path / name).parent.mkdir(parents=True)
+                repo.write_file(name, "value = missing_name\n")
+                with self.subTest(name=name):
+                    result = repo.run(_encode_scope([name]))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("F821", result.stdout)
+            repo.write_file("scripts/unrelated.py", "value = 1\n")
+            result = repo.run(_encode_scope(["scripts/unrelated.py"]))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Unsupported RUFF_SCOPE path", result.stderr)
 
     def test_none_scope_skips_ruff(self) -> None:
         with _RepoFixture() as repo:

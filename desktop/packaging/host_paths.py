@@ -15,6 +15,7 @@ import tomllib
 import zipfile
 from collections import Counter
 from collections.abc import Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 
 _ENV_COMMANDS = {"sh", "bash", "python", "python3", "perl"}
@@ -367,10 +368,41 @@ def _wheel_site(payload: Path, target: str) -> Path:
     return payload / "python" / ("Lib/site-packages" if target == "windows-x64" else "lib/python3.12/site-packages")
 
 
+@contextmanager
+def wheel_lock(locks: Path, target: str, payload: Path) -> Iterator[Path]:
+    """Use one lock for installation and independent evidence checks, including the standalone Windows verifier."""
+    base = locks / f"{target}.txt"
+    selected = payload / "cuda.txt"
+    if selected.is_symlink():
+        raise ValueError("Linked runtime selection")
+    if not selected.exists():
+        yield base
+        return
+    overlay = locks / "cuda" / base.name
+    if target not in {"linux-x64", "windows-x64"} or selected.read_bytes() != overlay.read_bytes():
+        raise ValueError("Unrecognized CUDA wheel selection")
+    pin = overlay.read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"onnxruntime-gpu==1\.28\.0 --hash=sha256:[0-9a-f]{64}", pin):
+        raise ValueError("Incorrect CUDA wheel lock")
+    lines = base.read_text(encoding="utf-8").replace("\\\n", " ").splitlines()
+    runtimes = [line for line in lines if line.strip().lower().startswith("onnxruntime")]
+    if len(runtimes) != 1 or not runtimes[0].startswith("onnxruntime==1.28.0 "):
+        raise ValueError("Expected one matching locked CPU runtime")
+    lines[lines.index(runtimes[0])] = pin
+    with tempfile.TemporaryDirectory(prefix="ragtime-lock-") as directory:
+        lock = Path(directory) / base.name
+        lock.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        yield lock
+
+
 def check_payload(payload: Path, output: Path, target: str) -> None:
     """Keep independently hash-verified wheels for the installer verifier only on a build-root collision."""
+    with wheel_lock(_PACKAGING / "locks", target, payload) as lock:
+        _check_payload(payload, output, target, lock)
+
+
+def _check_payload(payload: Path, output: Path, target: str, lock: Path) -> None:
     roots = [name for name, _ in _neutral_roots(_PACKAGING.parents[1], output)]
-    lock = _PACKAGING / "locks" / f"{target}.txt"
     site = _wheel_site(payload, target)
     pattern = _home_pattern(roots)
     # Installer-written RECORD rows cannot establish provenance. Only original, locked wheels can.
@@ -398,18 +430,18 @@ def check_application(application: Path, output: Path, target: str) -> None:
     roots = json.loads(handoff.read_bytes()) if handoff.is_file() else []
     if not isinstance(roots, list) or any(not isinstance(root, str) or not root for root in roots):
         raise ValueError("Invalid verification-roots.json")
-    lock = _PACKAGING / "locks" / f"{target}.txt"
     system = SYSTEM_LIBRARIES if target == "linux-x64" else None
-    site = _wheel_site(application / _INSTALLED_PAYLOAD[target], target)
-    check_shipped(
-        application,
-        application.rglob("*"),
-        _inputs(output, target),
-        roots=roots,
-        lock=lock,
-        wheel_site=site,
-        dmg=target == "macos-arm64",
-        system_libraries=system,
-    )
+    payload = application / _INSTALLED_PAYLOAD[target]
+    with wheel_lock(_PACKAGING / "locks", target, payload) as lock:
+        check_shipped(
+            application,
+            application.rglob("*"),
+            _inputs(output, target),
+            roots=roots,
+            lock=lock,
+            wheel_site=_wheel_site(payload, target),
+            dmg=target == "macos-arm64",
+            system_libraries=system,
+        )
     if not roots:
         raise ValueError("Missing original build roots: verification-roots.json")

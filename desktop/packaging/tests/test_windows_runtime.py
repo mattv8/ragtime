@@ -162,6 +162,24 @@ class WindowsRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected Microsoft"):
             windows_runtime.verify_windows_runtime(self.root)
 
+    def test_cuda_requires_the_complete_matching_onnx_dll_set(self) -> None:
+        provider = ONNX.replace("onnxruntime.dll", "onnxruntime_providers_cuda.dll")
+        pins = {ONNX: hashlib.sha256(b"gpu runtime").hexdigest(), provider: hashlib.sha256(b"provider").hexdigest()}
+        with patch.object(windows_runtime, "_CUDA", pins):
+            self._write(ONNX, b"gpu runtime")
+            self.records[ONNX] = self._microsoft(ONNX)
+            with self.assertRaises(ValueError):
+                windows_runtime.verify_windows_runtime(self.root, runtime="cuda")
+            self._write(provider, b"provider")
+            self.records[provider] = self._microsoft(provider)
+            windows_runtime.verify_windows_runtime(self.root, runtime="cuda")
+            with self.assertRaises(ValueError):
+                windows_runtime.verify_windows_runtime(self.root)
+            self._write(provider, b"changed")
+            self.records.pop(provider)
+            with self.assertRaises(ValueError):
+                windows_runtime.verify_windows_runtime(self.root, runtime="cuda")
+
     def test_rejects_extra_microsoft_signed_dll_with_other_company_name(self) -> None:
         self._write("dotnet/extra.dll", b"extra")
         self.records["dotnet/extra.dll"] = {"FileVersion": "", "CompanyName": "Vendor", "SignatureStatus": "Valid", "Signer": MICROSOFT_SIGNER}

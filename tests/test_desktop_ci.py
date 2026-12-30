@@ -185,6 +185,10 @@ class DesktopWorkflowTests(unittest.TestCase):
             "ragtime/frontend/package-lock.json",
             "ragtime/solidworks/guidance/commands.md",
             "ragtime/core/database.py",
+            "ragtime/search/inference/__init__.py",
+            "tests/native_search/test_local.py",
+            "scripts/benchmark_native_search.py",
+            "desktop/packaging/sources.json",
             "prisma/schema.prisma",
             "prisma/migrations/fixture/migration.sql",
             ".github/workflows/desktop-ci.yml",
@@ -427,6 +431,27 @@ class DesktopReleaseInputTests(unittest.TestCase):
                 self.wheels.write_text(package + extra, encoding="utf-8")
                 self.assertNotEqual(self.validate().returncode, 0)
 
+    def test_excludes_conflicting_onnx_distributions_even_when_hashed(self) -> None:
+        original = self.wheels.read_text(encoding="utf-8")
+        for name in ("onnxruntime-gpu", "onnxruntime_directml", "ONNXRUNTIME.Other"):
+            with self.subTest(name=name):
+                self.wheels.write_text(original + f"{name}==3.3.11 --hash=sha256:{'ff' * 32}\n", encoding="utf-8")
+                self.assertNotEqual(self.validate().returncode, 0)
+
+    def test_rejects_an_unselected_or_duplicate_ort_install_before_import(self) -> None:
+        for names in (["onnxruntime_gpu"], ["onnxruntime", "onnxruntime"], ["onnxruntime", "onnxruntime-directml"]):
+            wheels = [Mock() for _ in names]
+            for wheel, name in zip(wheels, names, strict=True):
+                wheel.name = name
+            with (
+                self.subTest(names=names),
+                patch.object(desktop_ci.importlib.util, "find_spec", return_value=None),
+                patch.object(desktop_ci.importlib.metadata, "distributions", return_value=wheels),
+                patch.object(desktop_ci, "check_wheel_lock", return_value={"onnxruntime": "1.28.0"}),
+                self.assertRaisesRegex(ValueError, "ONNX Runtime distribution"),
+            ):
+                desktop_ci.check_python_packages("linux-x64")
+
     def test_rehashing_a_substituted_model_does_not_override_source_pins(self) -> None:
         payload = self.root / "payload"
         models = payload / "models"
@@ -655,6 +680,17 @@ class DesktopInstallerTests(unittest.TestCase):
             "python/Lib/site-packages/ragtime/desktop_db.py",
             "python/Lib/site-packages/ragtime/desktop_db_types.py",
             "python/Lib/site-packages/ragtime/desktop_db_driver.py",
+            "python/Lib/site-packages/ragtime/search/__init__.py",
+            "python/Lib/site-packages/ragtime/search/contracts.py",
+            "python/Lib/site-packages/ragtime/search/extraction/__init__.py",
+            "python/Lib/site-packages/ragtime/search/extraction/code.py",
+            "python/Lib/site-packages/ragtime/search/indexing.py",
+            "python/Lib/site-packages/ragtime/search/inference/__init__.py",
+            "python/Lib/site-packages/ragtime/search/local.py",
+            "python/Lib/site-packages/ragtime/search/policy.py",
+            "python/Lib/site-packages/ragtime/search/retrieval/__init__.py",
+            "python/Lib/site-packages/ragtime/search/scheduler.py",
+            "python/Lib/site-packages/ragtime/search/storage.py",
             "python/Lib/site-packages/psycopg/__init__.py",
             "python/Lib/site-packages/psycopg_binary/__init__.py",
             "pg/bin/postgres.exe",
@@ -780,6 +816,11 @@ class DesktopInstallerTests(unittest.TestCase):
         for name in (
             "pg/lib/vector.dll",
             "models/tokenizer.json",
+            "python/Lib/site-packages/ragtime/search/extraction/code.py",
+            "python/Lib/site-packages/ragtime/search/inference/__init__.py",
+            "python/Lib/site-packages/ragtime/search/indexing.py",
+            "python/Lib/site-packages/ragtime/search/retrieval/__init__.py",
+            "python/Lib/site-packages/ragtime/search/local.py",
             "solidworks/Ragtime.SolidWorks.Pdm.dll",
             "prisma/migrations/001_fixture/migration.sql",
             "engine/schema-engine.exe",
@@ -798,6 +839,13 @@ class DesktopInstallerTests(unittest.TestCase):
             with self.subTest(extra=name), self.assertRaises(ValueError):
                 self.verify(self.manifest())
             extra.unlink()
+
+    def test_search_package_must_be_installed_beside_the_desktop_service(self) -> None:
+        misplaced = self.payload / "python/other/site-packages/ragtime/search"
+        misplaced.parent.mkdir(parents=True)
+        (self.payload / "python/Lib/site-packages/ragtime/search").rename(misplaced)
+        with self.assertRaisesRegex(ValueError, "search"):
+            self.verify(self.manifest())
 
     def test_resealed_payload_cannot_ship_bridge_or_generated_client(self) -> None:
         for name in (

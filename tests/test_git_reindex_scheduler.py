@@ -35,6 +35,28 @@ def _git_metadata(
 
 
 class GitReindexSchedulerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_scheduled_refresh_preserves_saved_search_mode_and_backend(self) -> None:
+        metadata = _git_metadata("text-repo")
+        metadata.vectorStoreType = "pgvector"
+        metadata.configSnapshot.update(search_mode="text", adopt_search_settings=True, git_history_depth=8)
+        db = SimpleNamespace(
+            indexmetadata=SimpleNamespace(find_many=mock.AsyncMock(return_value=[metadata])),
+            indexjob=SimpleNamespace(find_first=mock.AsyncMock(return_value=None)),
+        )
+
+        with (
+            mock.patch.object(background_tasks.repository, "_get_db", mock.AsyncMock(return_value=db)),
+            mock.patch.object(background_tasks.indexer, "create_index_from_git", mock.AsyncMock()) as create,
+            mock.patch.object(background_tasks, "utc_now", return_value=datetime(2026, 1, 4, tzinfo=timezone.utc)),
+        ):
+            await background_tasks.BackgroundTaskService()._check_and_trigger_git_reindex()
+
+        create.assert_awaited_once()
+        config = create.await_args_list[0].kwargs["config"]
+        self.assertEqual((config.search_mode, config.vector_store_type), ("text", "pgvector"))
+        self.assertFalse(config.adopt_search_settings)
+        self.assertEqual(config.git_history_depth, 8)
+
     async def test_due_scheduled_git_index_without_webhook_credentials_creates_job(self) -> None:
         service = background_tasks.BackgroundTaskService()
         metadata = _git_metadata("scheduled-only")

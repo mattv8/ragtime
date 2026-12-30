@@ -168,7 +168,7 @@ try {
     $artifact = Join-Path $base 'artifact'
     $null = New-Item -ItemType Directory -Path $source, $artifact, $work
     foreach ($path in @('scripts/desktop_ci.py', 'scripts/desktop_ci_window.py', 'desktop/packaging/host_paths.py', 'desktop/packaging/sources.json',
-                        'desktop/packaging/locks/windows-x64.txt', 'desktop/src-tauri/tauri.conf.json',
+                        'desktop/packaging/locks/windows-x64.txt', 'desktop/packaging/locks/cuda/windows-x64.txt', 'desktop/src-tauri/tauri.conf.json',
                         'dotnet/third-party-hashes.txt', 'dotnet/LICENSES.txt', 'prisma/schema.prisma', 'prisma/migrations')) {
         $dest = Join-Path $source $path
         $null = New-Item -ItemType Directory -Path (Split-Path $dest) -Force

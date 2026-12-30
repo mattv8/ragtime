@@ -8,9 +8,16 @@ import type {
   IndexInfo,
   OcrMode,
   OcrProvider,
+  SearchMode,
   VectorStoreType,
 } from '@/types';
 import { AnalysisStats } from './AnalysisStats';
+import {
+  isSearchRebuildRejected,
+  SearchModeField,
+  SearchRebuild,
+  useNewIndexSearch,
+} from './SearchModeField';
 import {
   isOcrTargetComplete,
   OcrVectorStoreFields,
@@ -57,7 +64,7 @@ const INDEX_JOB_POLL_INTERVAL_MS = 1000;
 
 function isIndexJobTerminal(job: IndexJob | null): boolean {
   if (!job) return false;
-  return job.status === 'completed' || job.status === 'failed';
+  return job.status === 'completed' || job.status === 'failed' || job.status === 'interrupted';
 }
 
 function formatIndexJobPhase(job: IndexJob): string {
@@ -125,6 +132,12 @@ export function GitIndexWizard({
   existingVectorStoreType,
 }: GitIndexWizardProps) {
   const isEditMode = !!editIndex;
+  const { mode, provider, setChoice, setDefaults, failDefaults, defaults, ready } =
+    useNewIndexSearch();
+  const [editingSearch, setEditingSearch] = useState(false);
+  const [pullUnconfirmed, setPullUnconfirmed] = useState(false);
+  const [checkingJobs, setCheckingJobs] = useState(isEditMode);
+  const existingMode = editIndex?.search_mode ?? editIndex?.config_snapshot?.search_mode;
 
   const [isLoading, setIsLoading] = useState(false);
   const [status, setStatus] = useState<{ type: StatusType; message: string }>({
@@ -134,6 +147,8 @@ export function GitIndexWizard({
   const [wizardStep, setWizardStep] = useState<WizardStep>('input');
   const [analysisResult, setAnalysisResult] = useState<IndexAnalysisResult | null>(null);
   const [indexingJob, setIndexingJob] = useState<IndexJob | null>(null);
+  const activeJob = indexingJob?.status === 'pending' || indexingJob?.status === 'processing';
+  const jobBlocked = checkingJobs || activeJob || pullUnconfirmed;
   const [terminalAnnouncement, setTerminalAnnouncement] = useState('');
   const notifiedJobCreatedRef = useRef(false);
   const webhookRequestRef = useRef(0);
@@ -397,12 +412,49 @@ export function GitIndexWizard({
     void loadWebhookState(editIndex.name);
   }, [editIndex?.name, editIndex?.source_type, isEditMode, loadWebhookState]);
 
-  // Fetch global OCR default settings to show in helptext
   useEffect(() => {
+    let cancelled = false;
+    setEditingSearch(false);
+    setPullUnconfirmed(false);
+    if (!editIndex?.name) {
+      setCheckingJobs(false);
+      return;
+    }
+    setCheckingJobs(true);
+    api
+      .listJobs()
+      .then((jobs) => {
+        if (cancelled) return;
+        const active = jobs.find(
+          (job) =>
+            job.name === editIndex.name &&
+            (job.status === 'pending' || job.status === 'processing'),
+        );
+        setIndexingJob(active ?? null);
+        setCheckingJobs(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setCheckingJobs(false);
+        setPullUnconfirmed(true);
+        setStatus({
+          type: 'error',
+          message: 'Could not check indexing jobs. Reopen this index to try again.',
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editIndex?.name]);
+
+  useEffect(() => {
+    let cancelled = false;
     api
       .getSettings()
       .then((response) => {
+        if (cancelled) return;
         const settings = response.settings;
+        setDefaults(settings);
         if (settings.default_ocr_provider) {
           setDefaultOcrProvider(settings.default_ocr_provider);
           setDefaultOcrProviderLabel(
@@ -414,9 +466,12 @@ export function GitIndexWizard({
         }
       })
       .catch(() => {
-        // Silently fail - helptext will fall back to generic message
+        if (!cancelled) failDefaults();
       });
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [defaults.requestKey, failDefaults, setDefaults]);
 
   // Check repo visibility in edit mode to detect if repo became private
   useEffect(() => {
@@ -490,6 +545,7 @@ export function GitIndexWizard({
     setOcrProvider(null);
     setOcrVisionModel('');
     setVectorStoreType('faiss');
+    setChoice(undefined);
     setReindexIntervalHours(0);
     setReindexStartMinute(null);
     setReindexTimezone(null);
@@ -501,7 +557,7 @@ export function GitIndexWizard({
     setWebhookError(null);
     setWebhookRequestState('idle');
     webhookRequestRef.current += 1;
-  }, [tokenValidation]);
+  }, [tokenValidation, setChoice]);
 
   /**
    * Parse a Git URL to extract the repository name.
@@ -611,7 +667,7 @@ export function GitIndexWizard({
   const indexingJobId = indexingJob?.id ?? null;
   const indexingJobStatus = indexingJob?.status ?? null;
   useEffect(() => {
-    if (!indexingJobId || indexingJobStatus === 'completed' || indexingJobStatus === 'failed') {
+    if (!indexingJobId || (indexingJobStatus !== 'pending' && indexingJobStatus !== 'processing')) {
       return;
     }
     const jobId = indexingJobId;
@@ -637,7 +693,7 @@ export function GitIndexWizard({
               ? `Indexing completed with warnings: ${nextJob.name}`
               : `Indexing complete: ${nextJob.name}`,
           });
-        } else if (nextJob.status === 'failed') {
+        } else if (nextJob.status === 'failed' || nextJob.status === 'interrupted') {
           const message = nextJob.error_message || 'Indexing failed.';
           if (isGitAuthenticationError(message)) {
             setRequiresTokenRepair(true);
@@ -650,14 +706,17 @@ export function GitIndexWizard({
                 'Repository authentication failed. Provide and check a replacement token, then try again.',
             });
           } else {
-            setStatus({ type: 'error', message });
+            setStatus({
+              type: 'error',
+              message: 'Indexing stopped. Check indexing jobs for details.',
+            });
           }
         }
-      } catch (err) {
+      } catch {
         if (!cancelled) {
           setStatus({
             type: 'error',
-            message: `Failed to refresh job: ${err instanceof Error ? err.message : 'Request failed'}`,
+            message: 'Could not refresh indexing progress. Check indexing jobs for details.',
           });
         }
       } finally {
@@ -756,6 +815,7 @@ export function GitIndexWizard({
   };
 
   const handleStartIndexing = async () => {
+    if (!ready || !mode) return;
     if (!isOcrTargetComplete(ocrMode, ocrProvider, ocrVisionModel, defaultOcrProvider)) {
       setStatus({ type: 'error', message: 'Select a vision model for the overridden provider.' });
       return;
@@ -797,6 +857,7 @@ export function GitIndexWizard({
           chunk_overlap: chunkOverlap,
           max_file_size_kb: maxFileSizeKb,
           vector_store_type: vectorStoreType,
+          search_mode: mode,
           ocr_mode: ocrMode,
           ocr_provider: ocrMode === 'vision' ? ocrProvider : null,
           ocr_vision_model: ocrMode === 'vision' ? ocrVisionModel || null : null,
@@ -879,6 +940,7 @@ export function GitIndexWizard({
     setOcrProvider(null);
     setOcrVisionModel('');
     setVectorStoreType(existingVectorStoreType ?? editIndex?.vector_store_type ?? 'faiss');
+    setChoice(undefined);
     setGitHistoryDepth(1);
     setGitCloneTimeoutMinutes(5);
     setTimeoutManuallySet(false);
@@ -921,7 +983,7 @@ export function GitIndexWizard({
    * Save config changes in edit mode (does not trigger re-index)
    */
   const handleSaveConfig = async () => {
-    if (!editIndex) return;
+    if (!editIndex || editingSearch || jobBlocked) return;
     if (!isOcrTargetComplete(ocrMode, ocrProvider, ocrVisionModel, defaultOcrProvider)) {
       setStatus({ type: 'error', message: 'Select a vision model for the overridden provider.' });
       return;
@@ -1063,46 +1125,64 @@ export function GitIndexWizard({
     await applyWebhookMutation(() => api.resumeIndexWebhook(currentWebhookIndexName));
   }, [applyWebhookMutation, currentWebhookIndexName]);
 
-  const handlePullNow = useCallback(async () => {
-    if (!currentWebhookIndexName) {
-      return;
-    }
-    if (tokenActionBlocked) {
-      setStatus({ type: 'error', message: 'Check the replacement token before continuing.' });
-      return;
-    }
-    setIsLoading(true);
-    setWebhookError(null);
-    setStatus({ type: 'info', message: 'Cloning repository...' });
-    try {
-      const job = await api.reindexFromGit(currentWebhookIndexName, gitToken.trim() || undefined);
-      setIndexingJob(job);
-      setWizardStep('indexing');
-      notifiedJobCreatedRef.current = true;
-      onJobCreated?.();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Request failed';
-      if (isGitAuthenticationError(message)) {
-        setRequiresTokenRepair(true);
-        setReplacementMode(true);
-        invalidateTokenValidation();
+  const handlePullNow = useCallback(
+    async (adoptMode?: SearchMode) => {
+      if (!currentWebhookIndexName || jobBlocked || (editingSearch && !adoptMode)) {
+        return;
       }
-      setStatus({
-        type: 'error',
-        message: isGitAuthenticationError(message)
-          ? 'Repository authentication failed. Provide and check a replacement token, then try again.'
-          : `Error: ${message}`,
-      });
-    } finally {
-      setIsLoading(false);
-    }
-  }, [
-    currentWebhookIndexName,
-    gitToken,
-    invalidateTokenValidation,
-    onJobCreated,
-    tokenActionBlocked,
-  ]);
+      if (tokenActionBlocked) {
+        setStatus({ type: 'error', message: 'Check the replacement token before continuing.' });
+        return;
+      }
+      setIsLoading(true);
+      setWebhookError(null);
+      setStatus({ type: 'info', message: 'Cloning repository...' });
+      try {
+        const token = gitToken.trim() || undefined;
+        const job = adoptMode
+          ? await api.reindexFromGit(currentWebhookIndexName, token, adoptMode)
+          : await api.reindexFromGit(currentWebhookIndexName, token);
+        setIndexingJob(job);
+        setWizardStep('indexing');
+        notifiedJobCreatedRef.current = true;
+        onJobCreated?.();
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Request failed';
+        if (isGitAuthenticationError(message)) {
+          setRequiresTokenRepair(true);
+          setReplacementMode(true);
+          invalidateTokenValidation();
+        }
+        const unconfirmed =
+          !isSearchRebuildRejected(err) &&
+          (Boolean(adoptMode) || !isGitAuthenticationError(message));
+        setPullUnconfirmed(unconfirmed);
+        if (adoptMode) {
+          setStatus({ type: null, message: '' });
+          throw err;
+        }
+        setStatus({
+          type: 'error',
+          message: isGitAuthenticationError(message)
+            ? 'Repository authentication failed. Provide and check a replacement token, then try again.'
+            : unconfirmed
+              ? 'Pull unconfirmed. Check indexing jobs before trying again.'
+              : 'Could not start the pull. Check the repository settings and try again.',
+        });
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [
+      currentWebhookIndexName,
+      editingSearch,
+      jobBlocked,
+      gitToken,
+      invalidateTokenValidation,
+      onJobCreated,
+      tokenActionBlocked,
+    ],
+  );
 
   const handleWebhookDeliveryChange = useCallback(
     async (enabled: boolean): Promise<boolean> => {
@@ -1338,7 +1418,8 @@ export function GitIndexWizard({
                   disabled={
                     isLoading ||
                     webhookRequestState === 'mutating' ||
-                    (indexingJob !== null && !isIndexJobTerminal(indexingJob)) ||
+                    editingSearch ||
+                    jobBlocked ||
                     tokenActionBlocked
                   }
                 >
@@ -1351,7 +1432,29 @@ export function GitIndexWizard({
 
         {webhookSection}
 
+        {activeJob && (
+          <p role="status">
+            Indexing is in progress. Wait for the job to finish before making changes.
+          </p>
+        )}
+        <SearchRebuild
+          key={editIndex.name}
+          id="git-search-mode"
+          mode={existingMode}
+          defaults={defaults}
+          onEditingChange={setEditingSearch}
+          provider={provider}
+          disabled={
+            isLoading ||
+            jobBlocked ||
+            tokenActionBlocked ||
+            webhookRequestState === 'mutating' ||
+            !currentWebhookIndexName
+          }
+          onRebuild={handlePullNow}
+        />
         <OcrVectorStoreFields
+          showVectorStore={existingMode !== 'text'}
           isLoading={isLoading}
           ocrMode={ocrMode}
           setOcrMode={setOcrMode}
@@ -1402,7 +1505,7 @@ export function GitIndexWizard({
             type="button"
             className="btn btn-secondary"
             onClick={handleClearFields}
-            disabled={isLoading}
+            disabled={isLoading || editingSearch || jobBlocked}
           >
             Clear Fields
           </button>
@@ -1410,7 +1513,7 @@ export function GitIndexWizard({
             type="button"
             className="btn"
             onClick={handleSaveConfig}
-            disabled={isLoading || tokenActionBlocked}
+            disabled={isLoading || tokenActionBlocked || editingSearch || jobBlocked}
           >
             {isLoading ? 'Saving...' : 'Save Configuration'}
           </button>
@@ -1550,7 +1653,16 @@ export function GitIndexWizard({
           </label>
         </div>
 
+        <SearchModeField
+          id="git-search-mode"
+          defaults={defaults}
+          mode={mode}
+          provider={provider}
+          onChange={setChoice}
+          disabled={isLoading}
+        />
         <OcrVectorStoreFields
+          showVectorStore={mode === 'hybrid'}
           isLoading={isLoading}
           ocrMode={ocrMode}
           setOcrMode={setOcrMode}
@@ -1654,7 +1766,16 @@ export function GitIndexWizard({
           onApply={applySuggestedExclusions}
         />
 
+        <SearchModeField
+          id="git-search-mode"
+          defaults={defaults}
+          mode={mode}
+          provider={provider}
+          onChange={setChoice}
+          disabled={isLoading}
+        />
         <OcrVectorStoreFields
+          showVectorStore={mode === 'hybrid'}
           isLoading={isLoading}
           ocrMode={ocrMode}
           setOcrMode={setOcrMode}
@@ -1754,7 +1875,7 @@ export function GitIndexWizard({
             type="button"
             className="btn"
             onClick={handleStartIndexing}
-            disabled={isLoading || tokenActionBlocked}
+            disabled={isLoading || tokenActionBlocked || !ready}
           >
             {isLoading ? 'Starting...' : 'Start Indexing'}
           </button>
@@ -1766,7 +1887,7 @@ export function GitIndexWizard({
   }
 
   const jobDone = isIndexJobTerminal(indexingJob);
-  const jobFailed = indexingJob?.status === 'failed';
+  const jobFailed = indexingJob?.status === 'failed' || indexingJob?.status === 'interrupted';
   const jobWarned = indexingJob?.status === 'completed' && hasIndexJobWarnings(indexingJob);
   const displayPercent = indexingJob ? getIndexJobDisplayPercent(indexingJob) : 0;
   const progressSummary = indexingJob
@@ -1851,10 +1972,6 @@ export function GitIndexWizard({
                 </small>
               )}
             </div>
-          )}
-
-          {jobFailed && indexingJob.error_message && (
-            <div className="status-message error">{indexingJob.error_message}</div>
           )}
 
           {indexingJob && hasIndexJobWarnings(indexingJob) && (

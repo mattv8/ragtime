@@ -53,18 +53,19 @@ What Ragtime provides and how the main pieces fit together.
 - **[Workspaces](#workspaces)** with live previews run in isolated runtime sessions; shared links use clean public URLs (`/{owner}/{slug}`), with optional password-protected full-page access
 - **[MCP server](#model-context-protocol-mcp-integration)** (HTTP Streamable + stdio transports) exposing tools to Claude Desktop, VS Code Copilot, Cursor, and JetBrains IDEs with auth
 - **OpenAI-compatible API** `/v1/chat/completions` endpoint with streaming: works with [OpenWebUI](#connecting-to-openwebui), Continue, and any OpenAI client
-- **Dual vector store**: Choose FAISS or pgvector for Upload/Git indexes; pgvector for schema/PDM and optional filesystem indexing ([details](#vector-store-abstraction))
+- **[Search](#creating-indexes)**: Match words, code symbols and part numbers, or include semantic matches using the built-in model or an external provider
 - **[SolidWorks](#solidworks)**: agents read feature trees, sketches, dimensions, mates and mass properties from SolidWorks on a Windows machine, search a linked PDM vault, and, when an administrator allows it, change approved vault folders and run C# build scripts
 - **[Tool security](#security)**: SQL injection prevention via allowlist patterns, LIMIT enforcement, Odoo code validation, optional write-ops flag
 
 ### Model Providers
 
-Configure LLM and embedding providers in the Settings UI. Chat (LLM) and embedding models can use different providers. Models are discovered live from each provider, and overlapping families (for example Anthropic API key vs Claude Code subscription) stay labeled by the provider serving them so token spend is clear.
+Choose a chat model separately from [search and embeddings](#creating-indexes). New installations use local embeddings, so you don't need a chat provider or API key to index files. For external providers, Settings lists models by provider (for example, Anthropic API key vs Claude Code subscription) so you can tell which account pays for a request.
 
 | Provider | Auth | Chat (LLM) | Embeddings |
 |----------|------|:----------:|:----------:|
+| **Built-in (local)** | None | - | Yes |
 | **OpenAI** | API key | Yes | Yes |
-| **OpenAI Codex** | ChatGPT subscription (OAuth device flow) | Yes | Yes |
+| **OpenAI Codex** | ChatGPT subscription (OAuth device flow) | Yes | Existing configurations |
 | **Anthropic** | API key | Yes | - |
 | **Claude Code** | Claude Pro/Max subscription (CLI/OAuth) | Yes | - |
 | **OpenRouter** | API key | Yes | Yes |
@@ -87,7 +88,7 @@ The CLI login is stored in `/data/_claude_code` (set by `CLAUDE_CONFIG_DIR`), so
 
 In the model-provider settings, select **OpenAI-compatible**, enter the service's full API base URL and API key, then fetch its models. Include the API path in the URL (for example, `https://api.example.com/v1`); Ragtime preserves that path and does not add `/v1`. Chat discovery requires a compatible `/models` endpoint. This connection uses the Chat Completions API for chat, streaming, and tool calls. Model and endpoint support for tools can vary. Images use Ragtime's OCR path; this provider does not enable native image input or the Responses API.
 
-For embeddings, select **OpenAI-compatible** under **Embedding Configuration**. Chat and embeddings share the generic connection's URL, key, and provider name, but use separate model selections. Fetch embedding models or enter an exact embedding model ID to probe it through `/embeddings`. Only models that return valid vectors are listed. A manually entered embedding model can be checked even when the service does not expose `/models`.
+For embeddings, select **OpenAI-compatible** under **Settings → Search & Embeddings**. Chat and embeddings share the generic connection's URL, key, and provider name, but use separate model selections. Fetch embedding models or enter an exact embedding model ID to probe it through `/embeddings`. Only models that return valid vectors are listed. A manually entered embedding model can be checked even when the service does not expose `/models`.
 
 Use the optional **Provider Name** to label the connection in model pickers; leaving it blank uses **OpenAI-compatible**. This label does not change model IDs or request routing.
 
@@ -544,17 +545,45 @@ Once the required tools are healthy, continue with [MCP Integration](#model-cont
 
 ### Creating Indexes
 
-The Indexer UI (http://localhost:8000, **Indexes** tab) supports multiple index types (see [Vector Store Abstraction](#vector-store-abstraction) for backend details):
+On a new server, open **Settings → Search & Embeddings** to check the default for new indexes. For [Desktop folder search](#ragtime-desktop), use **Indexer** in the app.
 
-| Method | Vector Store | Storage | Use Case |
-|--------|--------------|---------|----------|
-| **Upload** (zip/tar) | FAISS or pgvector | FAISS: `data/indexes/<name>/`<br/>pgvector: `filesystem_embeddings` table | Static codebases, documentation snapshots |
-| **Git Clone** | FAISS or pgvector | FAISS: `data/indexes/<name>/`<br/>pgvector: `filesystem_embeddings` table | Repositories with optional private token auth |
-| **Filesystem** | FAISS or pgvector | FAISS: `data/indexes/<name>/`<br/>pgvector: `filesystem_embeddings` table | Live SMB/NFS shares, Docker volumes, local paths: incremental re-index |
-| **Schema** | pgvector | `schema_embeddings` table | Auto-generated from PostgreSQL/MSSQL/MySQL tools (enable in [Tool Configuration](#tool-configuration)) |
-| **PDM** | pgvector | `pdm_embeddings` table | Configuration-aware checked-in SolidWorks PDM metadata via SQL Server, including per-value origin versions. |
+- **Text, structure & semantic** (hybrid) combines words and identifiers with matches by meaning. The default **Built-in (local)** model, `bge-small-en-v1.5`, runs where Ragtime runs. It loads on first use, so **Idle** is normal before the first request.
+- **Text & structure only** indexes and searches without loading an embedding model or calling an embedding provider. Use it for exact names, part numbers or code symbols, or to avoid the extra CPU and memory cost of embeddings.
 
-Jobs run async with progress streaming to the UI.
+Both modes respect the same access rules. Choosing text-only search doesn't grant access to another workspace, index or tool. On Desktop, authorize each folder with **Add a folder**. If access lapses, use **Select again** to restore it.
+
+To use another model for hybrid search, select its **Embedding provider** and model, then choose **Save search and OCR settings**. That endpoint receives the text to embed (both indexed content and search queries). Check [OCR](#ocr-indexing), chat and source connections separately because they can still contact other services even with local or text-only search.
+
+The server image includes the local model and tokenizer in `/opt/ragtime/models`. CPU inference doesn't require a GPU. If the runtime finds an accelerator, it checks the results and speed before using it, so a machine with a GPU may still show **Ready on CPU**. Check the device in **Search & Embeddings** after first use. See [Checking native search](CONTRIBUTING.md#checking-native-search) to measure performance on your hardware.
+
+Open **Indexes** at http://localhost:8000 and choose a source. If the form offers **Search mode**, wait for the defaults to load. If they don't load, choose **Retry search settings** or explicitly select **Text & structure only**. Follow the indexing job and read any file warnings. Try a known identifier first, then a related phrase to check semantic matches.
+
+| Source | [Vector store](#vector-store-abstraction) for hybrid search | Use case |
+|--------|-----------------------|----------|
+| **Upload** (zip/tar) | FAISS or pgvector | Static codebases, documentation snapshots |
+| **Git Clone** | FAISS or pgvector | Repositories with optional private token auth |
+| **Filesystem** | FAISS or pgvector | Live SMB/NFS shares, Docker volumes, local paths |
+| **Schema** | pgvector | PostgreSQL/MSSQL/MySQL metadata (enable in [Tool Configuration](#tool-configuration)) |
+| **PDM** | pgvector | Checked-in SolidWorks PDM metadata from SQL Server, including configurations and per-value origin versions |
+
+**PDM deletions:** Incremental runs keep documents that have been deleted from the vault, even when the vault returns no documents. This applies to manual, scheduled and webhook refreshes. Only a manual full re-index removes missing documents from search results.
+
+#### Upgrading or recovering an index
+
+Changing the default doesn't convert existing indexes. An ordinary refresh keeps the index's search settings because vectors from different models aren't interchangeable, even when they have the same number of dimensions.
+
+**Older Upload and Git indexes (FAISS or pgvector):** Semantic search needs a record of the provider and model used to build that particular index. Restoring the original settings only helps if Ragtime can verify them against the index's saved identity (including its endpoint and dimensions) or a matching configuration hash on that index. A placeholder model name, the vector size or the server's current settings alone aren't enough.
+
+If Ragtime can't verify the model, it won't automatically re-embed the source. Older vector-only indexes also need a rebuild for text and structure search. Git history can still use fuzzy matching against the local log. To rebuild, choose **Text & structure only** or **Text, structure & semantic**. An external embedding provider may charge for processing the entire source again.
+
+- **Git:** Save any source edits first. Under **Indexes**, choose **Edit → Change search settings**, select the mode and choose **Rebuild index**. **Pull & Re-index** alone keeps the current settings.
+- **Upload:** You may need to upload the original source archive again. If the index shows **Recover**, choose it and supply the archive. After **Analyze Archive**, open **Indexing Configuration**, check **Change search settings**, choose the mode and select **Create Index**. A downloaded FAISS index isn't a source archive.
+
+If a rebuild request times out or you lose the connection, check the indexing jobs before retrying. The server may already have queued the rebuild.
+
+For failed or canceled **Filesystem**, **Schema** or **PDM** jobs, **Retry** keeps the saved search mode and repeats the original action (incremental refresh or full rebuild) only if Ragtime can verify it. If the job is too old to verify or the source or settings changed, start a new refresh to keep the current mode. To adopt new settings, choose **Change search settings → Rebuild index** on the saved tool. A full rebuild can incur embedding charges and removes missing PDM documents from the index.
+
+If the built-in model is unavailable, hybrid search can still return text and structure matches. Check **Search & Embeddings** for the local model status and select **Retry**. If the model files are missing or damaged, restore the matching application image or installer, then refresh the index. Retrying the model alone doesn't re-index files. If an earlier folder refresh lost unchanged files, run a full re-index from the original source.
 
 ### SolidWorks
 
@@ -819,19 +848,17 @@ A pinned file operation over a saved tree refuses with `file_authority_changed` 
 
 ### Vector Store Abstraction
 
-Ragtime uses **two vector backends**: **FAISS** (in-memory, loaded at startup) and **pgvector** (PostgreSQL, persistent). Upload, Git, and Filesystem indexes can use either backend.
+The [search mode](#creating-indexes) determines whether Ragtime generates vectors. For hybrid search, **FAISS** loads file-backed indexes into memory, while **pgvector** keeps vectors in PostgreSQL. The built-in model uses 384 dimensions and has separate pgvector storage, so adopting it doesn't resize the shared columns used by older indexes.
 
-See [Creating Indexes](#creating-indexes) for a detailed breakdown of index types and their storage backends.
+FAISS indexes can have independent dimensions. **Filesystem** indexes use a separate check from [Upload and Git](#upgrading-or-recovering-an-index). Before reusing a FAISS folder snapshot for an incremental refresh, Ragtime verifies the folder tool, embedding model and file inventory. Restore the original settings to use a matching snapshot. If the identifying information is missing, run a full re-index from the folder.
 
-FAISS indexes are loaded into memory at startup; pgvector indexes stay in PostgreSQL and use cosine similarity search. Embedding provider (OpenAI, Ollama, llama.cpp, or LM Studio) is configured once in Settings and applies to all index types. Swapping embedding model or dimensions after initial indexing requires a full re-index.
+If an existing pgvector column has rows, migrate or rebuild the affected indexes before changing its dimension. Back up the database and FAISS files together before an upgrade. Older versions may not recognize the `processing_failed` warning on saved jobs, so rolling back the image alone may not restore a readable job history.
 
 ### OCR indexing
 
 Image OCR can use Ollama, llama.cpp, LM Studio, oMLX, OpenAI, Anthropic API, OpenRouter, Claude Code subscription, or OpenAI Codex subscription. Configure API keys or subscription login in Settings; OCR provider and model settings are saved separately from embedding settings, and an index can inherit or override the saved OCR target. Ollama OCR uses the configured LLM endpoint first and falls back to the embedding endpoint when the LLM endpoint is left at its default.
 
 Vision OCR fails closed: it does not silently switch to Tesseract or publish a clean replacement index after a vision extraction failure. PDFs remain on the separate AnyDoc extraction path. OCR preserves source-image and table structure where providers return it, but provider output and image limits can still constrain table precision or source-image fidelity. No live provider/model quality benchmark was performed for this change.
-
-pgvector uses shared typed vector columns. It cannot automatically preserve existing vectors while changing their dimension, so Ragtime rejects that change while rows exist; deliberately migrate or rebuild the affected pgvector storage first. FAISS indexes keep independent dimensions.
 
 ## Integrations
 

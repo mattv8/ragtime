@@ -10,6 +10,7 @@ from typing import Any
 from unittest import mock
 
 from ragtime import desktop_folder_grants as module
+from ragtime.desktop_documents import DESKTOP_SUFFIXES, document_text
 from ragtime.desktop_folder_grants import FolderGrants, GrantError
 
 MIB = 1024 * 1024
@@ -96,6 +97,97 @@ class FolderGrantTests(unittest.TestCase):
         for name in ("run.py", "tool.exe", "a"):
             with self.subTest(name=name), self.assertRaises(GrantError):
                 self.grants.read_text(grant_id, name)
+
+    def test_legacy_options_are_read_only_and_renewal_cannot_enable_code(self) -> None:
+        grant_id = self.grants.grant(self.folder)
+        store = self.profile / module.STORE_FILE_NAME
+        payload = json.loads(store.read_text())
+        entry = payload["grants"][0]
+        entry.pop("search_mode", None)
+        entry.pop("include_code", None)
+        legacy = json.dumps(payload)
+        store.write_text(legacy)
+        with mock.patch.object(FolderGrants, "_profile_device", side_effect=AssertionError):
+            self.assertEqual(FolderGrants(self.profile).options(grant_id), ("hybrid", False))
+        self.assertEqual(store.read_text(), legacy)
+        self.grants.grant(self.folder, renew_id=grant_id, search_mode="text", include_code=True)
+        self.assertEqual(self.grants.options(grant_id), ("hybrid", False))
+
+    def test_code_is_per_grant_and_preserved_on_restart_and_renewal(self) -> None:
+        label = self.profile.stat().st_dev + 1000
+        grants = _saved_grants(self.profile, label)
+        grant_id = grants.grant(self.folder, search_mode="text", include_code=True)
+        other = grants.grant(self.folder)
+        (self.folder / "run.PY").write_text("print('é')\n")
+        grants.grant(self.folder, renew_id=grant_id)
+        reopened = _saved_grants(self.profile, label)
+        self.assertEqual(reopened.options(grant_id), ("text", True))
+        snapshot = reopened.list_snapshot()[0][1]
+        self.assertEqual((snapshot.search_mode, snapshot.include_code), ("text", True))
+        self.assertEqual(reopened.read_text(grant_id, "run.PY"), "print('é')\n")
+        self.assertIn("run.PY", reopened.paths(grant_id))
+        self.assertNotIn("run.PY", reopened.paths(other))
+        self.assertTrue(module.is_folder_code("run.PY"))
+        self.assertFalse(module.is_folder_code("a.txt"))
+        self.assertNotIn(".py", DESKTOP_SUFFIXES)
+        with self.assertRaises(ValueError):
+            document_text("run.PY", b"print(1)")
+        reopened.configure(grant_id, include_code=False)
+        self.assertEqual(grants.options(grant_id), ("text", False))
+        self.assertNotIn("run.PY", grants.paths(grant_id))
+        with self.assertRaises(GrantError):
+            grants.read_text(grant_id, "run.PY")
+        reopened.configure(other, include_code=True)
+        reopened.configure(other, search_mode="text")
+        self.assertEqual(grants.options(other), ("text", True))
+        self.assertEqual(_saved_grants(self.profile, label).read_text(other, "a.txt"), "alpha")
+
+    def test_cannot_enable_code_on_replaced_folder(self) -> None:
+        grant_id = self.grants.grant(self.folder)
+        self.folder.rename(self.base / "original")
+        self.folder.mkdir()
+        with self.assertRaises(GrantError):
+            self.grants.configure(grant_id, include_code=True)
+        self.assertEqual(self.grants.options(grant_id), ("hybrid", False))
+
+    def test_invalid_stored_options_fail_closed(self) -> None:
+        grant_id = self.grants.grant(self.folder)
+        store = self.profile / module.STORE_FILE_NAME
+        raw = store.read_text()
+        for key, value in (("include_code", 1), ("include_code", "false"), ("search_mode", "auto")):
+            payload = json.loads(raw)
+            payload["grants"][0][key] = value
+            store.write_text(json.dumps(payload))
+            with self.subTest(key=key, value=value), self.assertRaises(GrantError):
+                list(self.grants.paths(grant_id))
+
+    def test_opted_in_code_still_requires_safe_paths_and_bounded_utf8(self) -> None:
+        grant_id = self.grants.grant(self.folder, include_code=True)
+        (self.folder / "credentials").mkdir()
+        os.symlink(self.outside / "secret.txt", self.folder / "linked.py")
+        for path in ("credentials/run.py", "secrets.js", "credentials.json", ".hidden.py", "app.db", "binary.exe"):
+            (self.folder / path).write_bytes(b"test")
+        self.assertEqual(list(self.grants.paths(grant_id)), ["a.txt"])
+        for path in ("credentials/run.py", "secrets.js", "credentials.json", ".hidden.py", "linked.py", "../outside/run.py", "app.db"):
+            with self.subTest(path=path), self.assertRaises(GrantError):
+                self.grants.read_text(grant_id, path)
+        for data in (b"\xff", b"a\x00", b"x" * (2 * MIB + 1)):
+            (self.folder / "bad.py").write_bytes(data)
+            with self.assertRaises(GrantError):
+                self.grants.read_text(grant_id, "bad.py")
+
+    def test_inventory_signature_tracks_changes_and_permissions(self) -> None:
+        grant_id = self.grants.grant(self.folder)
+        path = self.folder / "a.txt"
+        path.chmod(0o600)
+        before = dict(self.grants.inventory(grant_id))
+        self.assertTrue(before["a.txt"])
+        self.assertEqual(before, dict(self.grants.inventory(grant_id)))
+        path.write_text("updated")
+        changed = dict(self.grants.inventory(grant_id))
+        self.assertNotEqual(before, changed)
+        path.chmod(0o400)
+        self.assertNotEqual(changed, dict(self.grants.inventory(grant_id)))
 
     def test_rejects_unsafe_relative_paths(self) -> None:
         grant_id = self.grants.grant(self.folder)

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
-from ragtime.indexer.models import IndexConfig, IndexJob, IndexJobPhase, IndexStatus
+from ragtime.indexer.models import AppSettings, IndexConfig, IndexJob, IndexJobPhase, IndexStatus
 from ragtime.indexer.service import IndexerService
 
 
@@ -26,6 +26,17 @@ class IndexJobPhaseTransitionTests(unittest.IsolatedAsyncioTestCase):
             git_branch="main",
         )
         return job.model_copy(update=overrides)
+
+    def _verified_legacy_source(self) -> AppSettings:
+        settings = AppSettings(chunking_use_tokens=False, embedding_provider="openai", embedding_model="text-embedding-3-small")
+        metadata = SimpleNamespace(
+            id="source", chunkCount=1, embeddingDimension=1536, configSnapshot={"embedding_config_hash": settings.get_embedding_config_hash()}
+        )
+        self.enterContext(mock.patch("ragtime.indexer.service.repository.get_index_metadata", mock.AsyncMock(return_value=metadata)))
+        self.enterContext(mock.patch("ragtime.indexer.service.get_db", mock.AsyncMock(return_value=mock.MagicMock())))
+        self.enterContext(mock.patch("ragtime.indexer.service._check_document_job", mock.AsyncMock()))
+        self.enterContext(mock.patch("ragtime.indexer.service.SearchStore.active", mock.AsyncMock(return_value=None)))
+        return settings
 
     @staticmethod
     def _consume_background_task(coro, task):
@@ -111,12 +122,7 @@ class IndexJobPhaseTransitionTests(unittest.IsolatedAsyncioTestCase):
             phases.append(current_job.phase)
             return current_job
 
-        app_settings = SimpleNamespace(
-            chunking_use_tokens=False,
-            embedding_provider="openai",
-            embedding_model="text-embedding-3-small",
-            ollama_base_url=None,
-        )
+        app_settings = self._verified_legacy_source()
 
         with (
             mock.patch("ragtime.indexer.service.repository.update_job", new=mock.AsyncMock(side_effect=update_job)),
@@ -166,13 +172,8 @@ class IndexJobPhaseTransitionTests(unittest.IsolatedAsyncioTestCase):
             phases.append(current_job.phase)
             return current_job
 
-        app_settings = SimpleNamespace(
-            chunking_use_tokens=False,
-            embedding_provider="openai",
-            embedding_model="text-embedding-3-small",
-            ollama_base_url=None,
-        )
-        fake_embeddings = SimpleNamespace()
+        app_settings = self._verified_legacy_source()
+        fake_embeddings = SimpleNamespace(provider=app_settings.embedding_provider, model=app_settings.embedding_model)
         artifact = SimpleNamespace(generation_path=source_dir, document_count=1, chunk_count=1, size_bytes=1)
 
         with (
@@ -182,7 +183,7 @@ class IndexJobPhaseTransitionTests(unittest.IsolatedAsyncioTestCase):
             mock.patch("ragtime.indexer.service.BoundedIndexingPipeline.stage_documents", new=mock.AsyncMock(return_value=1)),
             mock.patch("ragtime.indexer.service.BoundedIndexingPipeline.stage_chunks", new=mock.AsyncMock(return_value=1)),
             mock.patch("ragtime.indexer.service.BoundedIndexingPipeline.stage_embeddings", new=mock.AsyncMock(return_value=1)),
-            mock.patch("ragtime.indexer.service.IndexingSpool.summary", return_value={"document_count": 1, "chunk_count": 1, "embedded_count": 1}),
+            mock.patch("ragtime.indexer.service.IndexingSpool.summary", return_value={"document_count": 1, "chunk_count": 1, "embedded_count": 0}),
             mock.patch.object(self.service, "_get_embeddings", new=mock.AsyncMock(return_value=fake_embeddings)),
             mock.patch("ragtime.indexer.service.get_embedding_model_context_limit", new=mock.AsyncMock(return_value=8192)),
             mock.patch("ragtime.indexer.service.get_embedding_safety_margin", return_value=0.8),

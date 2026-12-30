@@ -4,12 +4,13 @@ import base64
 from pathlib import Path, PurePosixPath
 
 DEFAULT_PYTHON_PATHS = ("docker/scripts", "ragtime", "runtime", "tests")
+EXTRA_RUFF_FILES = ("desktop/packaging/inputs.py", "scripts/benchmark_native_search.py")
 PYTHON_EXTENSIONS = (".py", ".pyi")
 
 
 def resolve_python_scope(scope: str, scope_name: str, repo_root: Path) -> list[str] | None:
     if scope == "all":
-        return list(DEFAULT_PYTHON_PATHS)
+        return [*DEFAULT_PYTHON_PATHS, *EXTRA_RUFF_FILES]
     if scope == "none":
         return None
     if not scope.startswith("files:"):
@@ -38,7 +39,7 @@ def _validate_python_path(rel_path: str, scope_name: str, repo_root: Path) -> No
         or path.is_absolute()
         or any(part in {"", ".", ".."} for part in path.parts)
         or not rel_path.endswith(PYTHON_EXTENSIONS)
-        or not _is_under_default_roots(rel_path)
+        or (rel_path not in EXTRA_RUFF_FILES and not _is_under_default_roots(rel_path))
     ):
         raise SystemExit(f"Unsupported {scope_name} path: {rel_path}")
 

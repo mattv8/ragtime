@@ -151,7 +151,7 @@ class FilesystemIndexerSearchTests(unittest.IsolatedAsyncioTestCase):
             mock.patch("ragtime.tools.filesystem_indexer.get_pgvector_backend") as get_pgvector_backend,
             mock.patch("ragtime.tools.filesystem_indexer.get_faiss_backend") as get_faiss_backend,
         ):
-            result = await search_filesystem_index("gear")
+            result = await search_filesystem_index("gear", index_name="fixture-index")
 
         self.assertEqual(
             result,
@@ -174,7 +174,7 @@ class FilesystemIndexerSearchTests(unittest.IsolatedAsyncioTestCase):
             mock.patch("ragtime.tools.filesystem_indexer.get_pgvector_backend") as get_pgvector_backend,
             mock.patch("ragtime.tools.filesystem_indexer.get_faiss_backend") as get_faiss_backend,
         ):
-            result = await search_filesystem_index("gear")
+            result = await search_filesystem_index("gear", index_name="fixture-index")
 
         self.assertEqual(
             result,

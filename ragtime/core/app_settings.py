@@ -47,6 +47,7 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_QUERY_TIMEOUT_SECONDS,
     DEFAULT_SCRATCHPAD_WINDOW_SIZE,
     DEFAULT_SEARCH_MMR_LAMBDA,
+    DEFAULT_SEARCH_MODE,
     DEFAULT_SEARCH_RESULTS_K,
     DEFAULT_SEARCH_USE_MMR,
     DEFAULT_SEQUENTIAL_INDEX_LOADING,
@@ -571,9 +572,12 @@ class SettingsCache:
                     DEFAULT_CHAT_AUTO_COMPACTION_THRESHOLD_PERCENT,
                 ),
                 # Embedding settings
-                "embedding_provider": prisma_settings.embeddingProvider,
-                "embedding_model": prisma_settings.embeddingModel,
-                "embedding_dimensions": prisma_settings.embeddingDimensions,
+                "search_mode": getattr(prisma_settings, "searchMode", DEFAULT_SEARCH_MODE),
+                "embedding_provider": getattr(prisma_settings, "embeddingProvider", DEFAULT_EMBEDDING_PROVIDER),
+                "embedding_model": getattr(prisma_settings, "embeddingModel", DEFAULT_EMBEDDING_MODEL),
+                "embedding_dimensions": getattr(prisma_settings, "embeddingDimensions", None),
+                "embedding_dimension": getattr(prisma_settings, "embeddingDimension", None),
+                "embedding_config_hash": getattr(prisma_settings, "embeddingConfigHash", None),
                 **_provider_connection_settings(prisma_settings),
                 # MCP settings
                 "mcp_enabled": getattr(prisma_settings, "mcpEnabled", DEFAULT_MCP_ENABLED),
@@ -771,9 +775,12 @@ class SettingsCache:
                 "chat_compaction_threshold_percent": DEFAULT_CHAT_COMPACTION_THRESHOLD_PERCENT,
                 "chat_auto_compaction_threshold_percent": DEFAULT_CHAT_AUTO_COMPACTION_THRESHOLD_PERCENT,
                 # Embedding settings
+                "search_mode": DEFAULT_SEARCH_MODE,
                 "embedding_provider": DEFAULT_EMBEDDING_PROVIDER,
                 "embedding_model": DEFAULT_EMBEDDING_MODEL,
                 "embedding_dimensions": None,
+                "embedding_dimension": None,
+                "embedding_config_hash": None,
                 **_provider_connection_defaults(),
                 # MCP settings
                 "mcp_enabled": DEFAULT_MCP_ENABLED,

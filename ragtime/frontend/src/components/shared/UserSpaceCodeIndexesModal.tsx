@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RotateCcw } from 'lucide-react';
 
 import { api } from '@/api/client';
-import type { UserSpaceCodeIndexAdminItem, UserSpaceCodeIndexJob } from '@/types';
+import { useDialogFocusTrap } from '@/hooks/useDialogFocusTrap';
+import type { SearchMode, UserSpaceCodeIndexAdminItem, UserSpaceCodeIndexJob } from '@/types';
 
 import { DeleteConfirmButton } from '../DeleteConfirmButton';
+import { SearchRebuild } from '../SearchModeField';
 import { MiniLoadingSpinner } from './MiniLoadingSpinner';
 import { ToastContainer, useToast } from './Toast';
 
@@ -51,16 +53,25 @@ function getUserSpaceCodePhaseText(phase: string | null | undefined): string {
 }
 
 export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeIndexesModalProps) {
+  return isOpen ? <WorkspaceCodeIndexesDialog onClose={onClose} /> : null;
+}
+
+function WorkspaceCodeIndexesDialog({ onClose }: Pick<UserSpaceCodeIndexesModalProps, 'onClose'>) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+  useDialogFocusTrap(dialogRef, closeButtonRef, { onEscape: onClose });
   const [toasts, toast] = useToast();
   const [items, setItems] = useState<UserSpaceCodeIndexAdminItem[]>([]);
   const [jobs, setJobs] = useState<UserSpaceCodeIndexJob[]>([]);
   const [loading, setLoading] = useState(false);
   const [settingsLoading, setSettingsLoading] = useState(false);
   const [indexingEnabled, setIndexingEnabled] = useState(true);
+  const [provider, setProvider] = useState<string>();
+  const [editingWorkspace, setEditingWorkspace] = useState<string | null>(null);
+  const [compactRows, setCompactRows] = useState(false);
   const [savingToggle, setSavingToggle] = useState(false);
   const [actionWorkspaceId, setActionWorkspaceId] = useState<string | null>(null);
   const [reconciling, setReconciling] = useState(false);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const loadItems = useCallback(async () => {
     setLoading(true);
@@ -71,6 +82,7 @@ export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeInde
       ]);
       setItems(rows);
       setJobs(jobRows);
+      setEditingWorkspace((id) => (rows.some((row) => row.workspace_id === id) ? id : null));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to load code indexes');
     } finally {
@@ -82,6 +94,7 @@ export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeInde
     setSettingsLoading(true);
     try {
       const { settings } = await api.getSettings();
+      setProvider(settings.embedding_provider);
       setIndexingEnabled(settings.userspace_code_index_enabled ?? true);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to load code indexing setting');
@@ -91,12 +104,18 @@ export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeInde
   }, [toast]);
 
   useEffect(() => {
-    if (!isOpen) {
-      return;
-    }
     void loadItems();
     void loadIndexingSetting();
-  }, [isOpen, loadIndexingSetting, loadItems]);
+  }, [loadIndexingSetting, loadItems]);
+
+  useEffect(() => {
+    const media = window.matchMedia?.('(max-width: 768px)');
+    if (!media) return;
+    const sync = () => setCompactRows(media.matches);
+    sync();
+    media.addEventListener('change', sync);
+    return () => media.removeEventListener('change', sync);
+  }, []);
 
   const sortedItems = useMemo(() => {
     return [...items].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
@@ -121,41 +140,27 @@ export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeInde
   }, [jobs, sortedItems]);
 
   useEffect(() => {
-    if (!isOpen || !hasActiveIndexing) {
-      if (pollRef.current) {
-        clearInterval(pollRef.current);
-        pollRef.current = null;
-      }
-      return;
-    }
-
-    pollRef.current = setInterval(() => {
+    if (!hasActiveIndexing) return;
+    const interval = setInterval(() => {
       void loadItems();
     }, ACTIVE_INDEX_POLL_INTERVAL);
+    return () => clearInterval(interval);
+  }, [hasActiveIndexing, loadItems]);
 
-    return () => {
-      if (pollRef.current) {
-        clearInterval(pollRef.current);
-        pollRef.current = null;
-      }
-    };
-  }, [hasActiveIndexing, isOpen, loadItems]);
-
-  if (!isOpen) {
-    return null;
-  }
-
-  const handleReindex = async (workspaceId: string) => {
+  const handleReindex = async (workspaceId: string, adoptMode?: SearchMode) => {
     if (!indexingEnabled) {
       toast.error('Enable User Space code indexing before scheduling reindex jobs');
       return;
     }
     setActionWorkspaceId(workspaceId);
     try {
-      await api.reindexUserSpaceCodeIndex(workspaceId);
+      if (adoptMode) await api.reindexUserSpaceCodeIndex(workspaceId, adoptMode);
+      else await api.reindexUserSpaceCodeIndex(workspaceId);
+      if (adoptMode) setEditingWorkspace(null);
       toast.success('Workspace code index queued for reindexing');
       await loadItems();
     } catch (err) {
+      if (adoptMode) throw err;
       toast.error(err instanceof Error ? err.message : 'Failed to queue reindex');
     } finally {
       setActionWorkspaceId(null);
@@ -198,6 +203,7 @@ export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeInde
     setSavingToggle(true);
     try {
       const updated = await api.updateSettings({ userspace_code_index_enabled: enabled });
+      setEditingWorkspace(null);
       setIndexingEnabled(updated.userspace_code_index_enabled ?? enabled);
       toast.success(
         enabled ? 'User Space code indexing enabled' : 'User Space code indexing disabled',
@@ -214,13 +220,27 @@ export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeInde
 
   const reconcileLabel =
     sortedItems.length === 0 ? 'Index all workspaces' : 'Reconcile all workspaces now';
+  const rowLabel = (label: string) => (compactRows ? <strong>{label}:</strong> : null);
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-content modal-large" onClick={(event) => event.stopPropagation()}>
+    <div id="workspace-code-indexes-modal" className="modal-overlay" onClick={onClose}>
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="workspace-code-indexes-title"
+        className="modal-content modal-large"
+        onClick={(event) => event.stopPropagation()}
+      >
         <div className="modal-header">
-          <h3>User Space Code Indexes</h3>
-          <button className="modal-close" onClick={onClose}>
+          <h3 id="workspace-code-indexes-title">User Space Code Indexes</h3>
+          <button
+            ref={closeButtonRef}
+            type="button"
+            aria-label="Close User Space Code Indexes"
+            className="modal-close"
+            onClick={onClose}
+          >
             &times;
           </button>
         </div>
@@ -239,7 +259,7 @@ export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeInde
                 <input
                   type="checkbox"
                   checked={indexingEnabled}
-                  disabled={settingsLoading || savingToggle}
+                  disabled={settingsLoading || savingToggle || actionWorkspaceId !== null}
                   onChange={(event) => void handleToggleIndexing(event.target.checked)}
                 />
                 <span className="toggle-slider"></span>
@@ -279,7 +299,11 @@ export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeInde
             <p className="userspace-muted">No workspace code indexes have been created yet.</p>
           ) : (
             <div className="jobs-table-wrapper">
-              <table className="jobs-table" style={{ whiteSpace: 'nowrap' }}>
+              <table
+                id="workspace-code-indexes"
+                className="jobs-table"
+                style={{ whiteSpace: 'nowrap' }}
+              >
                 <thead>
                   <tr>
                     <th>Workspace</th>
@@ -297,6 +321,7 @@ export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeInde
                 <tbody>
                   {sortedItems.map((item) => {
                     const isBusy = actionWorkspaceId === item.workspace_id;
+                    const editing = editingWorkspace === item.workspace_id;
                     const latestJob = latestJobsByWorkspace.get(item.workspace_id) ?? null;
                     const activeStatus =
                       latestJob && ['pending', 'indexing'].includes(latestJob.status)
@@ -310,21 +335,65 @@ export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeInde
                       ? clampProgressPercent(latestJob?.progress_percent ?? 0)
                       : null;
                     return (
-                      <tr key={item.workspace_id}>
-                        <td>
+                      <tr key={item.workspace_id} data-workspace-index={item.workspace_id}>
+                        <td
+                          style={{
+                            gridColumn: '1 / -1',
+                            flexDirection: 'column',
+                            alignItems: 'stretch',
+                            whiteSpace: 'normal',
+                            overflowWrap: 'anywhere',
+                          }}
+                        >
                           <strong>{item.workspace_name}</strong>
+                          <div style={{ width: '19rem', maxWidth: '100%' }}>
+                            <SearchRebuild
+                              key={indexingEnabled ? 'enabled' : 'disabled'}
+                              id={`workspace-search-mode-${item.workspace_id}`}
+                              mode={item.search_mode}
+                              provider={provider}
+                              disabled={
+                                isBusy ||
+                                !indexingEnabled ||
+                                savingToggle ||
+                                settingsLoading ||
+                                (editingWorkspace !== null && !editing) ||
+                                Boolean(activeStatus)
+                              }
+                              onEditingChange={(open) =>
+                                setEditingWorkspace(open ? item.workspace_id : null)
+                              }
+                              onRebuild={(mode) => handleReindex(item.workspace_id, mode)}
+                            />
+                          </div>
                           {item.last_error && (
                             <div className="field-error" style={{ marginTop: 4 }}>
                               {item.last_error}
                             </div>
                           )}
                         </td>
-                        <td>{item.status}</td>
-                        <td>{formatCount(item.file_count)}</td>
-                        <td>{formatCount(item.chunk_count)}</td>
-                        <td>{formatCount(item.symbol_count)}</td>
-                        <td>{formatCount(item.dirty_path_count)}</td>
+                        <td>
+                          {rowLabel('Status')}
+                          {item.status}
+                        </td>
+                        <td>
+                          {rowLabel('Files')}
+                          {formatCount(item.file_count)}
+                        </td>
+                        <td>
+                          {rowLabel('Chunks')}
+                          {formatCount(item.chunk_count)}
+                        </td>
+                        <td>
+                          {rowLabel('Symbols')}
+                          {formatCount(item.symbol_count)}
+                        </td>
+                        <td>
+                          {rowLabel('Dirty')}
+                          {formatCount(item.dirty_path_count)}
+                        </td>
                         <td className="progress-cell">
+                          {rowLabel('Progress')}
                           {activeStatus === 'pending' ? (
                             <span className="progress-pending">
                               {latestJob?.status === 'pending' && latestJob.waiting_for_job_id
@@ -384,30 +453,39 @@ export function UserSpaceCodeIndexesModal({ isOpen, onClose }: UserSpaceCodeInde
                             </div>
                           )}
                         </td>
-                        <td>{formatDate(item.last_indexed_at)}</td>
-                        <td>{formatDate(item.last_reconciled_at)}</td>
+                        <td style={{ gridColumn: '1 / -1' }}>
+                          {rowLabel('Last indexed')}
+                          {formatDate(item.last_indexed_at)}
+                        </td>
+                        <td style={{ gridColumn: '1 / -1' }}>
+                          {rowLabel('Last reconciled')}
+                          {formatDate(item.last_reconciled_at)}
+                        </td>
                         <td>
-                          <div style={{ display: 'flex', gap: 6, flexWrap: 'nowrap' }}>
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              onClick={() => void handleReindex(item.workspace_id)}
-                              disabled={isBusy || !indexingEnabled}
-                            >
-                              {isBusy ? (
-                                <MiniLoadingSpinner variant="icon" size={12} />
-                              ) : (
-                                <RotateCcw size={13} />
-                              )}
-                              Reindex
-                            </button>
-                            <DeleteConfirmButton
-                              onDelete={() => void handleDelete(item.workspace_id)}
-                              disabled={actionWorkspaceId !== null && !isBusy}
-                              deleting={isBusy}
-                              buttonText="Delete index"
-                            />
-                          </div>
+                          {!editing && (
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'nowrap' }}>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                title="Reindex with current search settings"
+                                onClick={() => void handleReindex(item.workspace_id)}
+                                disabled={isBusy || !indexingEnabled || Boolean(activeStatus)}
+                              >
+                                {isBusy ? (
+                                  <MiniLoadingSpinner variant="icon" size={12} />
+                                ) : (
+                                  <RotateCcw size={13} />
+                                )}
+                                Reindex
+                              </button>
+                              <DeleteConfirmButton
+                                onDelete={() => void handleDelete(item.workspace_id)}
+                                disabled={actionWorkspaceId !== null && !isBusy}
+                                deleting={isBusy}
+                                buttonText="Delete index"
+                              />
+                            </div>
+                          )}
                         </td>
                       </tr>
                     );

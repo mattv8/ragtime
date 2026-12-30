@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import Optional
 
 import httpx
-from fastapi import HTTPException
 
 from ragtime.core import llama_cpp, lmstudio, omlx, openai_compatible, openrouter
 from ragtime.core.logging import get_logger
@@ -34,24 +33,20 @@ class ValidationResult:
     details: Optional[str] = None
 
 
-async def validate_embedding_provider() -> ValidationResult:
-    """
-    Validate that the configured embedding provider is properly set up and reachable.
-
-    Checks:
-    - For Ollama: Verifies the server is reachable and the model is available
-    - For OpenAI: Verifies the API key is configured
-
-    Returns:
-        ValidationResult with valid=True if ready, or error details if not.
-    """
+async def validate_embedding_provider(*, probe: bool = False) -> ValidationResult:
+    """Check configuration offline. Only explicit provider tests may run inference."""
     try:
         # Import here to avoid circular imports
         from ragtime.indexer.repository import repository
 
         app_settings = await repository.get_settings()
 
-        provider = normalize_provider_name(app_settings.embedding_provider or "ollama")
+        if getattr(app_settings, "search_mode", "hybrid") == "text":
+            return ValidationResult(valid=True)
+
+        provider = normalize_provider_name(app_settings.embedding_provider or "builtin")
+        if provider == "builtin":
+            return ValidationResult(valid=True)
         model = app_settings.embedding_model or ""
 
         if not model:
@@ -78,6 +73,8 @@ async def validate_embedding_provider() -> ValidationResult:
                 error=f"Unknown embedding provider: {provider}",
                 details=f"Supported providers are {', '.join(EMBEDDING_PROVIDER_NAMES)}.",
             )
+        if not probe:
+            return ValidationResult(valid=True)
         return await validator(app_settings, model)
 
     except Exception as e:
@@ -510,25 +507,3 @@ async def _validate_omlx_embeddings(settings: object, model: str) -> ValidationR
         dimension_probe=_probe_dimension,
         list_models_func=_list_embedding_models,
     )
-
-
-async def require_valid_embedding_provider() -> None:
-    """
-    FastAPI dependency that validates embedding provider before proceeding.
-
-    Raises HTTPException if embedding provider is not properly configured.
-
-    Usage:
-        @router.post("/upload")
-        async def upload(
-            ...,
-            _embeddings_valid: None = Depends(require_valid_embedding_provider)
-        ):
-            ...
-    """
-    result = await validate_embedding_provider()
-    if not result.valid:
-        detail = result.error
-        if result.details:
-            detail = f"{result.error}: {result.details}"
-        raise HTTPException(status_code=400, detail=detail)

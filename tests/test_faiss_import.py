@@ -137,6 +137,20 @@ def _make_admin() -> Any:
     return SimpleNamespace(id="admin", username="admin", role="admin")
 
 
+@contextlib.contextmanager
+def _import_database(metadata: Any):
+    tx = AsyncMock()
+    tx.indexmetadata.find_unique.return_value = metadata
+    tx.filesystemembedding.find_first.return_value = None
+    tx.query_raw.return_value = []
+    with (
+        patch.object(_routes_module, "get_db", return_value=Mock(tx=Mock(return_value=contextlib.nullcontext(tx)))),
+        patch("ragtime.search.ownership.check_index_owner"),
+        patch.object(_routes_module.SearchStore, "active", return_value=None),
+    ):
+        yield
+
+
 class ImportFaissIndexTests(unittest.IsolatedAsyncioTestCase):
     def _make_service_and_patches(
         self,
@@ -169,6 +183,7 @@ class ImportFaissIndexTests(unittest.IsolatedAsyncioTestCase):
         fake_rag: SimpleNamespace,
     ):
         with (
+            _import_database(fake_repo.get_index_metadata.return_value),
             patch.object(_routes_module, "indexer", service),
             patch.object(_routes_module, "repository", fake_repo),
             patch.object(_routes_module, "rag", fake_rag),
@@ -405,7 +420,7 @@ class ImportFaissIndexTests(unittest.IsolatedAsyncioTestCase):
             service, fake_repo, fake_rag = self._make_service_and_patches(
                 temp,
                 load_return=True,
-                metadata_return=SimpleNamespace(name="odev_proj"),
+                metadata_return=SimpleNamespace(id="legacy", name="odev_proj", sourceType="upload", vectorStoreType="faiss"),
             )
             target = service.index_base_path / "odev_proj"
             target.mkdir()
@@ -690,6 +705,7 @@ class ZipSlipContainmentTests(unittest.IsolatedAsyncioTestCase):
     async def _run_import(self, service: IndexerService, fake_repo: SimpleNamespace, fake_rag: SimpleNamespace, zip_bytes: bytes, index_name: str) -> None:
         upload = _make_upload(f"{index_name}.zip", zip_bytes)
         with (
+            _import_database(None),
             patch.object(_routes_module, "indexer", service),
             patch.object(_routes_module, "repository", fake_repo),
             patch.object(_routes_module, "rag", fake_rag),
@@ -765,6 +781,7 @@ class ZipSlipContainmentTests(unittest.IsolatedAsyncioTestCase):
             upload = _make_upload("safe_idx.zip", zip_bytes)
 
             with (
+                _import_database(None),
                 patch.object(_routes_module, "indexer", service),
                 patch.object(_routes_module, "repository", fake_repo),
                 patch.object(_routes_module, "rag", fake_rag),

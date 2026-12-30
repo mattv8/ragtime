@@ -150,7 +150,7 @@ async def _validate_candidate(app: FastAPI, context: LaunchContext) -> None:
     await asyncio.to_thread(_validate_attachments, context.profile_root, state.desktop_owner.id)
     db = await get_db()
     await db.query_raw("SELECT id, title, jsonb_array_length(messages) FROM conversations ORDER BY updated_at DESC LIMIT 1")
-    await db.query_raw("SELECT embedding <-> embedding FROM desktop_folder_chunks LIMIT 1")
+    await db.query_raw("SELECT ordinal, source_hash FROM desktop_folder_chunks LIMIT 1")
 
 
 async def _start_maintenance(app: FastAPI) -> None:

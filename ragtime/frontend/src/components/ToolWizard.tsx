@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { api } from '@/api';
+import { SearchModeField, SearchRebuild, useNewIndexSearch } from './SearchModeField';
 import type { DockerContainer, DockerNetwork, DockerSSHConfig } from '@/api';
 import type {
   ToolConfig,
@@ -26,6 +27,7 @@ import type {
   PdmWebhookEnableResponse,
   RemotePairingCreatedResponse,
   RemotePairingResponse,
+  SearchMode,
 } from '@/types';
 import { TOOL_TYPE_INFO, MOUNT_TYPE_INFO, HTTP_API_SECRET_FIELDS } from '@/types';
 import { DisabledPopover } from './Popover';
@@ -2211,6 +2213,19 @@ function SSHTunnelPanel({
   );
 }
 
+async function hasActiveToolIndex(toolId: string, type: ToolType) {
+  const active = (status: unknown) => status === 'pending' || status === 'indexing';
+  if (type === 'filesystem_indexer') {
+    return (await api.getFilesystemJobs(toolId)).some((job) => active(job.status));
+  }
+  if (type === 'solidworks_pdm') {
+    return active((await api.getPdmIndexStatus(toolId)).current_job?.status);
+  }
+  // The schema route returns the latest job directly (or null before the first run).
+  const latest = await api.getSchemaIndexStatus(toolId);
+  return active(latest && 'status' in latest ? latest.status : latest?.current_job?.status);
+}
+
 interface ToolWizardProps {
   existingTool: ToolConfig | null;
   onClose: () => void;
@@ -2314,6 +2329,15 @@ function omitPdmEntries<T>(entries: Record<string, T>, ids: string[]): Record<st
   const next = { ...entries };
   for (const id of ids) delete next[id];
   return next;
+}
+
+function isFolderDraft(tool: ToolConfig | null): boolean {
+  return (
+    tool?.tool_type === 'filesystem_indexer' &&
+    tool.enabled === false &&
+    '_filesystem_analysis_draft' in tool.connection_config &&
+    tool.connection_config._filesystem_analysis_draft === true
+  );
 }
 
 function createDefaultToolAccessPolicy(toolId: string = ''): ToolAccessPolicy {
@@ -2848,13 +2872,96 @@ export function ToolWizard({
     undefined,
   );
 
-  // Fetch settings to use the global OCR provider/model as the default override baseline.
+  const indexesSchema = ['postgres', 'mysql', 'mssql'].includes(toolType);
+  const indexesContent =
+    !mountOnly && (toolType === 'filesystem_indexer' || toolType === 'solidworks_pdm');
+  const savedConfig = existingTool?.connection_config;
+  const savedMode =
+    savedConfig && 'search_mode' in savedConfig ? savedConfig.search_mode : undefined;
+  const resumeFolder = !mountOnly && isFolderDraft(existingTool);
+  const { mode, provider, setChoice, setDefaults, failDefaults, defaults, ready } =
+    useNewIndexSearch(resumeFolder ? (savedMode ?? undefined) : undefined);
+  const savedSchemaEnabled =
+    savedConfig && 'schema_index_enabled' in savedConfig && savedConfig.schema_index_enabled;
+  const hasSchemaIndex =
+    savedConfig &&
+    (savedSchemaEnabled ||
+      ('last_schema_indexed_at' in savedConfig && savedConfig.last_schema_indexed_at));
+  const keepIndex =
+    isEditing && !resumeFolder && (!indexesSchema || Boolean(savedMode || hasSchemaIndex));
+  const searchMode = keepIndex ? savedMode : mode;
+  const schemaEnabled =
+    (toolType === 'postgres' && postgresConfig.schema_index_enabled) ||
+    (toolType === 'mysql' && mysqlConfig.schema_index_enabled) ||
+    (toolType === 'mssql' && mssqlConfig.schema_index_enabled);
+  const needsSearchMode = !keepIndex && (indexesContent || schemaEnabled) && !ready;
+  const [editingSearch, setEditingSearch] = useState(false);
+  const [indexStatus, setIndexStatus] = useState<'checking' | 'active' | 'idle' | 'unknown'>(
+    'checking',
+  );
+  const savedIndexId =
+    keepIndex && (indexesContent || indexesSchema) ? existingTool?.id : undefined;
   useEffect(() => {
-    if (toolType === 'filesystem_indexer' || defaultToolType === 'filesystem_indexer') {
+    if (!savedIndexId || currentStep !== 'connection') return;
+    let cancelled = false;
+    setIndexStatus('checking');
+    hasActiveToolIndex(savedIndexId, toolType)
+      .then((active) => {
+        if (!cancelled) setIndexStatus(active ? 'active' : 'idle');
+      })
+      .catch(() => {
+        if (!cancelled) setIndexStatus('unknown');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [savedIndexId, toolType, currentStep]);
+  const searchField =
+    keepIndex && existingTool ? (
+      <>
+        <SearchRebuild
+          key={existingTool.id}
+          id={`${toolType}-search-mode`}
+          mode={savedMode}
+          provider={provider}
+          defaults={defaults}
+          disabled={saving || indexStatus !== 'idle'}
+          onEditingChange={setEditingSearch}
+          onRebuild={(selected) => {
+            if (toolType === 'filesystem_indexer')
+              return api.triggerFilesystemIndex(existingTool.id, true, selected);
+            if (toolType === 'solidworks_pdm')
+              return api.triggerPdmIndex(existingTool.id, true, selected);
+            return api.triggerSchemaIndex(existingTool.id, true, selected);
+          }}
+        />
+        {indexStatus === 'active' && (
+          <p role="status">Indexing is in progress. Wait for it to finish before rebuilding.</p>
+        )}
+        {indexStatus === 'unknown' && (
+          <p role="status">Could not check indexing jobs. Reopen the tool before rebuilding.</p>
+        )}
+      </>
+    ) : (
+      <SearchModeField
+        id={`${toolType}-search-mode`}
+        mode={searchMode}
+        defaults={defaults}
+        provider={provider}
+        onChange={setChoice}
+        disabled={saving}
+      />
+    );
+
+  useEffect(() => {
+    let cancelled = false;
+    if ((indexesContent || indexesSchema) && defaults.status === 'loading') {
       api
         .getSettings()
         .then((response) => {
+          if (cancelled) return;
           const settings = response.settings;
+          setDefaults(settings);
           setVisionOcrAvailable(true);
           if (settings.default_ocr_provider) {
             setDefaultOcrProvider(settings.default_ocr_provider);
@@ -2866,12 +2973,25 @@ export function ToolWizard({
             setDefaultOcrVisionModelLabel(settings.default_ocr_vision_model);
           }
         })
-        .catch((err) => {
-          console.warn('Failed to fetch settings for Ollama check:', err);
+        .catch(() => {
+          if (cancelled) return;
+          failDefaults();
           setVisionOcrAvailable(true);
         });
     }
-  }, [toolType, defaultToolType]);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    indexesContent,
+    indexesSchema,
+    toolType,
+    existingTool?.id,
+    defaults.requestKey,
+    defaults.status,
+    failDefaults,
+    setDefaults,
+  ]);
 
   // Auto-generate name from filesystem path basename if not already set
   useEffect(() => {
@@ -2926,18 +3046,22 @@ export function ToolWizard({
     };
   }, [existingTool, httpApiEditToolId]);
 
-  // Auto-discover PDM schema when entering the pdm_filtering step
+  const pdmDiscoverySession = useRef(0);
+  useEffect(() => {
+    if (currentStep === 'connection' && toolType === 'solidworks_pdm') {
+      setPdmDiscoveringDatabases(false);
+      setPdmDatabaseDiscoveryError(null);
+    }
+    return () => {
+      pdmDiscoverySession.current += 1;
+    };
+  }, [currentStep, toolType, pdmConfig, existingTool?.id]);
+
+  // Empty and failed responses are terminal until the next entry or an explicit refresh.
   const handleDiscoverPdmSchemaRef = useRef<(() => Promise<void>) | null>(null);
   useEffect(() => {
-    if (
-      currentStep === 'pdm_filtering' &&
-      pdmDiscoveredExtensions.length === 0 &&
-      !pdmDiscoveringSchema &&
-      handleDiscoverPdmSchemaRef.current
-    ) {
-      handleDiscoverPdmSchemaRef.current();
-    }
-  }, [currentStep, pdmDiscoveredExtensions.length, pdmDiscoveringSchema]);
+    if (currentStep === 'pdm_filtering') void handleDiscoverPdmSchemaRef.current?.();
+  }, [currentStep, existingTool?.id]);
 
   // Filesystem analysis state
   const [_fsAnalysisJobId, setFsAnalysisJobId] = useState<string | null>(null);
@@ -2948,6 +3072,21 @@ export function ToolWizard({
   const [fsAnalysisExpanded, setFsAnalysisExpanded] = useState(false);
   const [fsExclusionsApplied, setFsExclusionsApplied] = useState(false);
   const [fsAdvancedOpen, setFsAdvancedOpen] = useState(false);
+  const [startUnconfirmed, setStartUnconfirmed] = useState(false);
+  const [pendingIndexActivation, setPendingIndexActivation] = useState(false);
+  const [webhookOnly, setWebhookOnly] = useState(false);
+  const [folderDraftId, setFolderDraftId] = useState<string>();
+  const newFilesystem =
+    toolType === 'filesystem_indexer' && (!existingTool || resumeFolder) && !mountOnly;
+  const activatingFolder = newFilesystem && (resumeFolder || Boolean(folderDraftId));
+  const savingIndex = saving && (indexesSchema || indexesContent);
+  const folderSession = useRef(0);
+  useEffect(() => {
+    const session = folderSession.current;
+    return () => {
+      folderSession.current = session + 1;
+    };
+  }, [existingTool?.id, toolType]);
 
   // Container capabilities state (for showing/hiding SMB/NFS options)
   const [containerCapabilities, setContainerCapabilities] = useState<
@@ -3067,12 +3206,18 @@ export function ToolWizard({
   };
 
   const getConnectionConfig = (): ConnectionConfig => {
+    const withoutSavedMode = <T extends { search_mode?: SearchMode | null }>(config: T): T => {
+      const copy = { ...config };
+      delete copy.search_mode;
+      return copy;
+    };
     const withSchemaSchedule = <
       T extends PostgresConnectionConfig | MysqlConnectionConfig | MssqlConnectionConfig,
     >(
       config: T,
     ): T => ({
-      ...config,
+      ...withoutSavedMode(config),
+      ...(config.schema_index_enabled && !keepIndex && { search_mode: mode }),
       schema_index_start_minute:
         config.schema_index_enabled && (config.schema_index_interval_hours ?? 24) > 0
           ? (config.schema_index_start_minute ?? defaultScheduleStartMinute())
@@ -3085,7 +3230,8 @@ export function ToolWizard({
     const withFilesystemSchedule = (
       config: FilesystemConnectionConfig,
     ): FilesystemConnectionConfig => ({
-      ...config,
+      ...withoutSavedMode(config),
+      ...(!mountOnly && !keepIndex && { search_mode: mode }),
       reindex_start_minute:
         (config.reindex_interval_hours ?? 24) > 0
           ? (config.reindex_start_minute ?? defaultScheduleStartMinute())
@@ -3098,7 +3244,8 @@ export function ToolWizard({
     const withPdmSchedule = (
       config: SolidworksPdmConnectionConfig,
     ): SolidworksPdmConnectionConfig => ({
-      ...config,
+      ...withoutSavedMode(config),
+      ...(!keepIndex && { search_mode: mode }),
       reindex_interval_hours: config.reindex_interval_hours ?? 0,
       reindex_start_minute:
         (config.reindex_interval_hours ?? 0) > 0
@@ -3731,6 +3878,8 @@ export function ToolWizard({
   }, [currentStep]);
 
   const canNavigateToStep = (stepIndex: number): boolean => {
+    if (savingIndex || editingSearch || webhookOnly) return false;
+    if (pendingIndexActivation && stepIndex < wizardSteps.indexOf('access')) return false;
     if (toolType === 'solidworks' && (saving || testing || solidworksActionBusy || pdmBusy))
       return false;
     // Can always go back to previous steps
@@ -3915,6 +4064,7 @@ export function ToolWizard({
   };
 
   const handleTestConnection = async () => {
+    if (needsSearchMode) return;
     setTesting(true);
     setTestResult(null);
     setError(null);
@@ -4016,6 +4166,8 @@ export function ToolWizard({
 
   // Filesystem analysis handlers
   const handleStartFilesystemAnalysis = async () => {
+    if (needsSearchMode || editingSearch || saving) return;
+    const session = folderSession.current;
     // Auto-generate name from path basename if not provided
     let toolName = name.trim();
     if (!toolName && filesystemConfig.base_path) {
@@ -4031,7 +4183,7 @@ export function ToolWizard({
     setError(null);
 
     try {
-      let toolId = existingTool?.id || createdToolId;
+      let toolId = existingTool?.id || folderDraftId || createdToolId;
 
       if (toolId) {
         // Update existing tool config
@@ -4044,10 +4196,12 @@ export function ToolWizard({
           allow_write: allowWrite,
         });
       } else {
-        // Auto-create the tool first
+        // Analysis needs an ID, but must not start indexing the draft.
         const request: CreateToolConfigRequest = {
           name: toolName,
           tool_type: toolType,
+          enabled: false,
+          skip_indexing: true,
           description,
           connection_config: getConnectionConfig(),
           max_results: maxResults,
@@ -4055,26 +4209,37 @@ export function ToolWizard({
           allow_write: allowWrite,
         };
         const created = await api.createToolConfig(request);
+        if (session !== folderSession.current) return;
+        if (!created.id || !isFolderDraft(created)) {
+          throw new Error(
+            'Could not confirm a disabled folder draft. Check Tools before retrying.',
+          );
+        }
         toolId = created.id;
-        setCreatedToolId(toolId);
+        setFolderDraftId(toolId);
       }
 
       // Start analysis
+      if (session !== folderSession.current) return;
       const job = await api.startFilesystemAnalysis(toolId);
+      if (session !== folderSession.current) return;
       setFsAnalysisJobId(job.id);
       setFsAnalysisJob(job);
 
       // Poll for completion
-      pollFilesystemAnalysis(toolId, job.id);
+      pollFilesystemAnalysis(toolId, job.id, session);
     } catch (err) {
+      if (session !== folderSession.current) return;
       setError(err instanceof Error ? err.message : 'Failed to start analysis');
       setFsAnalyzing(false);
     }
   };
 
-  const pollFilesystemAnalysis = async (toolId: string, jobId: string) => {
+  const pollFilesystemAnalysis = async (toolId: string, jobId: string, session: number) => {
+    if (session !== folderSession.current) return;
     try {
       const job = await api.getFilesystemAnalysisJob(toolId, jobId);
+      if (session !== folderSession.current) return;
       setFsAnalysisJob(job);
 
       if (job.status === 'completed' || job.status === 'failed') {
@@ -4084,9 +4249,10 @@ export function ToolWizard({
         }
       } else {
         // Continue polling
-        setTimeout(() => pollFilesystemAnalysis(toolId, jobId), 500);
+        setTimeout(() => pollFilesystemAnalysis(toolId, jobId, session), 500);
       }
     } catch (err) {
+      if (session !== folderSession.current) return;
       setError(err instanceof Error ? err.message : 'Failed to get analysis status');
       setFsAnalyzing(false);
     }
@@ -4110,43 +4276,59 @@ export function ToolWizard({
     setFsAdvancedOpen(true); // Expand advanced section to show applied exclusions
   };
 
+  const activateWebhook = async (toolId: string) => {
+    setWebhookOnly(true);
+    const activationResult = await api.enablePdmWebhook(toolId);
+    setPdmWebhookActivationResult(activationResult);
+    setConfigurePdmWebhookAfterCreate(false);
+    setSaving(false);
+  };
+
   const handleSave = async () => {
+    if (saving || needsSearchMode || editingSearch) return;
+    const session = folderSession.current;
     setSaving(true);
     setError(null);
 
     try {
-      let savedToolId = existingTool?.id || createdToolId;
-      let createdInThisSave = false;
+      let savedToolId = existingTool?.id || folderDraftId || createdToolId;
+      if (webhookOnly && savedToolId) {
+        await activateWebhook(savedToolId);
+        return;
+      }
+      const activateIndex =
+        pendingIndexActivation ||
+        (!savedToolId && (schemaEnabled || toolType === 'solidworks_pdm'));
+      const enablingSchema = schemaEnabled && !savedSchemaEnabled;
       const connectionConfig = getConnectionConfig();
+      const toolFields = {
+        name,
+        description,
+        connection_config: connectionConfig,
+        max_results: maxResults,
+        timeout_max_seconds: timeoutMaxSeconds,
+        allow_write: effectiveAllowWrite,
+      };
 
-      if (savedToolId) {
-        // Update existing tool (or tool that was auto-created during analysis)
+      if (savedToolId && !activatingFolder && !activateIndex && !enablingSchema) {
         await api.updateToolConfig(savedToolId, {
-          name,
-          description,
-          connection_config: connectionConfig,
-          max_results: maxResults,
-          timeout_max_seconds: timeoutMaxSeconds,
-          allow_write: effectiveAllowWrite,
+          ...toolFields,
           ...((remotePairingId || createdToolId) && {
             enabled: true,
           }),
         });
-      } else {
+      } else if (!savedToolId) {
         const request: CreateToolConfigRequest = {
-          name,
+          ...toolFields,
           tool_type: toolType,
-          description,
-          connection_config: connectionConfig,
-          max_results: maxResults,
-          timeout_max_seconds: timeoutMaxSeconds,
-          allow_write: effectiveAllowWrite,
+          ...(activateIndex && { enabled: false }),
           ...(mountOnly && { skip_indexing: true }),
         };
         const created = await api.createToolConfig(request);
+        if ((newFilesystem || activateIndex) && session !== folderSession.current) return;
         savedToolId = created.id;
         setCreatedToolId(created.id);
-        createdInThisSave = true;
+        if (activateIndex) setPendingIndexActivation(true);
       }
 
       if (!savedToolId) {
@@ -4158,42 +4340,30 @@ export function ToolWizard({
         tool_id: savedToolId,
       });
 
-      // Trigger schema indexing for SQL tools if enabled
-      if (
-        (toolType === 'postgres' || toolType === 'mssql' || toolType === 'mysql') &&
-        savedToolId
-      ) {
-        const config = connectionConfig as { schema_index_enabled?: boolean };
-        const wasEnabled = (
-          existingTool?.connection_config as { schema_index_enabled?: boolean } | undefined
-        )?.schema_index_enabled;
-
-        // Trigger indexing if schema_index_enabled is newly enabled or was already enabled (force refresh on save)
-        if (config.schema_index_enabled && !wasEnabled) {
-          try {
-            await api.triggerSchemaIndex(savedToolId);
-          } catch (schemaErr) {
-            // Don't fail the save if schema indexing fails to start
-            console.error('Failed to start schema indexing:', schemaErr);
-          }
-        }
-      }
-
-      // Trigger PDM document indexing for SolidWorks PDM tools
-      if (toolType === 'solidworks_pdm' && savedToolId && createdInThisSave) {
+      if (activatingFolder || activateIndex) {
+        if (session !== folderSession.current) return;
+        // SQL and PDM were created with their final settings. Only folder drafts need edits.
+        await api.updateToolConfig(savedToolId, {
+          ...(activatingFolder && toolFields),
+          enabled: true,
+        });
+        setPendingIndexActivation(false);
         try {
-          await api.triggerPdmIndex(savedToolId);
-        } catch (pdmErr) {
-          // Don't fail the save if PDM indexing fails to start
-          console.error('Failed to start PDM indexing:', pdmErr);
+          if (activatingFolder) await api.triggerFilesystemIndex(savedToolId);
+          else if (indexesSchema) await api.triggerSchemaIndex(savedToolId);
+          else await api.triggerPdmIndex(savedToolId);
+        } catch {
+          setStartUnconfirmed(true);
+          if (toolType !== 'solidworks_pdm' || !configurePdmWebhookAfterCreate) return;
         }
+      } else if (enablingSchema) {
+        if (session !== folderSession.current) return;
+        // Updating a saved SQL tool from schema off to on starts the job on the server.
+        await api.updateToolConfig(savedToolId, toolFields);
       }
 
       if (!existingTool && toolType === 'solidworks_pdm' && configurePdmWebhookAfterCreate) {
-        const activationResult = await api.enablePdmWebhook(savedToolId);
-        setPdmWebhookActivationResult(activationResult);
-        setConfigurePdmWebhookAfterCreate(false);
-        setSaving(false);
+        await activateWebhook(savedToolId);
         return;
       }
 
@@ -4205,6 +4375,8 @@ export function ToolWizard({
   };
 
   const canProceed = (): boolean => {
+    if (currentStep === 'connection' && (needsSearchMode || editingSearch)) return false;
+    if (newFilesystem && fsAnalyzing && !folderDraftId) return false;
     // A status check blocks Continue too; Back and the options only wait for actions.
     if (
       toolType === 'solidworks' &&
@@ -4535,6 +4707,15 @@ export function ToolWizard({
       if (type !== toolType && (toolType === 'solidworks' || type === 'solidworks')) {
         detachSolidworksDraft();
       }
+      if (
+        type !== toolType &&
+        (toolType === 'filesystem_indexer' || type === 'filesystem_indexer')
+      ) {
+        setCreatedToolId(null);
+        setFolderDraftId(undefined);
+        setFsAnalyzing(false);
+        setFsAnalysisJob(null);
+      }
       setToolType(type);
       if (type === 'ssh_shell' || type === 'windows_shell' || type === 'solidworks') {
         setConnectionMode('quick');
@@ -4849,8 +5030,8 @@ export function ToolWizard({
         >
           <h4 style={{ marginTop: 0, marginBottom: '0.75rem' }}>Schema Indexing</h4>
           <p className="field-help" style={{ marginBottom: '1rem' }}>
-            Index database schema for faster AI-powered queries. Requires an embedding provider to
-            be configured.
+            Index schema metadata for search. Live SQL access does not grant access to cached
+            results.
           </p>
 
           <label
@@ -4860,6 +5041,7 @@ export function ToolWizard({
             <input
               type="checkbox"
               checked={postgresConfig.schema_index_enabled ?? false}
+              disabled={editingSearch}
               onChange={(e) =>
                 setPostgresConfig({
                   ...postgresConfig,
@@ -4871,6 +5053,7 @@ export function ToolWizard({
             <span>Enable schema indexing</span>
           </label>
 
+          {postgresConfig.schema_index_enabled && searchField}
           {postgresConfig.schema_index_enabled && (
             <ReindexIntervalSelect
               value={postgresConfig.schema_index_interval_hours ?? 24}
@@ -5067,8 +5250,8 @@ export function ToolWizard({
         >
           <h4 style={{ marginTop: 0, marginBottom: '0.75rem' }}>Schema Indexing</h4>
           <p className="field-help" style={{ marginBottom: '1rem' }}>
-            Index database schema for faster AI-powered queries. Requires an embedding provider to
-            be configured.
+            Index schema metadata for search. Live SQL access does not grant access to cached
+            results.
           </p>
 
           <label
@@ -5078,6 +5261,7 @@ export function ToolWizard({
             <input
               type="checkbox"
               checked={mssqlConfig.schema_index_enabled ?? false}
+              disabled={editingSearch}
               onChange={(e) =>
                 setMssqlConfig({
                   ...mssqlConfig,
@@ -5089,6 +5273,7 @@ export function ToolWizard({
             <span>Enable schema indexing</span>
           </label>
 
+          {mssqlConfig.schema_index_enabled && searchField}
           {mssqlConfig.schema_index_enabled && (
             <ReindexIntervalSelect
               value={mssqlConfig.schema_index_interval_hours ?? 24}
@@ -5407,8 +5592,8 @@ export function ToolWizard({
         >
           <h4 style={{ marginTop: 0, marginBottom: '0.75rem' }}>Schema Indexing</h4>
           <p className="field-help" style={{ marginBottom: '1rem' }}>
-            Index database schema for faster AI-powered queries. Requires an embedding provider to
-            be configured.
+            Index schema metadata for search. Live SQL access does not grant access to cached
+            results.
           </p>
 
           <label
@@ -5418,6 +5603,7 @@ export function ToolWizard({
             <input
               type="checkbox"
               checked={mysqlConfig.schema_index_enabled ?? false}
+              disabled={editingSearch}
               onChange={(e) =>
                 setMysqlConfig({
                   ...mysqlConfig,
@@ -5429,6 +5615,7 @@ export function ToolWizard({
             <span>Enable schema indexing</span>
           </label>
 
+          {mysqlConfig.schema_index_enabled && searchField}
           {mysqlConfig.schema_index_enabled && (
             <ReindexIntervalSelect
               value={mysqlConfig.schema_index_interval_hours ?? 24}
@@ -5634,6 +5821,7 @@ export function ToolWizard({
 
   // Handler for PDM database discovery
   const handleDiscoverPdmDatabases = async () => {
+    const session = pdmDiscoverySession.current;
     if (!pdmConfig.host || !pdmConfig.user || !pdmConfig.password) {
       setPdmDatabaseDiscoveryError('Host, user, and password are required to discover databases');
       return;
@@ -5660,6 +5848,7 @@ export function ToolWizard({
         ssh_tunnel_key_passphrase: pdmConfig.ssh_tunnel_key_passphrase,
       });
 
+      if (session !== pdmDiscoverySession.current) return;
       if (result.success) {
         const options = toDatabaseOptions(result);
         setPdmDiscoveredDatabases(options.filter((db) => db.accessible).map((db) => db.name));
@@ -5667,15 +5856,21 @@ export function ToolWizard({
         setPdmDatabaseDiscoveryError(result.error || 'Failed to discover databases');
       }
     } catch (err) {
+      if (session !== pdmDiscoverySession.current) return;
       setPdmDatabaseDiscoveryError(err instanceof Error ? err.message : 'Discovery failed');
     } finally {
-      setPdmDiscoveringDatabases(false);
+      if (session === pdmDiscoverySession.current) setPdmDiscoveringDatabases(false);
     }
   };
 
   // Handler for PDM schema discovery (extensions and variables)
   const handleDiscoverPdmSchema = async () => {
+    const session = pdmDiscoverySession.current;
+    setPdmDiscoveredExtensions([]);
+    setPdmDiscoveredVariables([]);
+    setPdmDocumentCount(0);
     if (!pdmConfig.host || !pdmConfig.user || !pdmConfig.password || !pdmConfig.database) {
+      setPdmDiscoveringSchema(false);
       setPdmSchemaDiscoveryError('Database connection must be configured first');
       return;
     }
@@ -5701,6 +5896,7 @@ export function ToolWizard({
         ssh_tunnel_key_passphrase: pdmConfig.ssh_tunnel_key_passphrase,
       });
 
+      if (session !== pdmDiscoverySession.current) return;
       if (result.success) {
         setPdmDiscoveredExtensions(result.file_extensions);
         setPdmDiscoveredVariables(result.variable_names);
@@ -5720,9 +5916,10 @@ export function ToolWizard({
         setPdmSchemaDiscoveryError(result.error || 'Failed to discover schema');
       }
     } catch (err) {
+      if (session !== pdmDiscoverySession.current) return;
       setPdmSchemaDiscoveryError(err instanceof Error ? err.message : 'Discovery failed');
     } finally {
-      setPdmDiscoveringSchema(false);
+      if (session === pdmDiscoverySession.current) setPdmDiscoveringSchema(false);
     }
   };
 
@@ -5737,8 +5934,10 @@ export function ToolWizard({
         </p>
         <p className="wizard-help">
           Read-only SQL login for metadata indexing. Vault file changes use the Windows PDM login.
+          Live vault access does not grant access to cached results.
         </p>
 
+        {searchField}
         <PdmWebhookSettings
           toolId={existingTool?.id ?? createdToolId}
           disabled={saving}
@@ -5952,6 +6151,13 @@ export function ToolWizard({
           </div>
         ) : (
           <>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={handleDiscoverPdmSchema}
+            >
+              Refresh Discovery
+            </button>
             {/* File Extensions Section */}
             <div className="pdm-section" style={{ marginBottom: '1.5rem' }}>
               <h4 style={{ marginTop: 0, marginBottom: '0.75rem' }}>File Extensions</h4>
@@ -6916,6 +7122,13 @@ export function ToolWizard({
         {!mountOnly && (
           <div className="analysis-section" style={{ marginTop: '1.5rem' }}>
             <h4 style={{ marginBottom: '1rem' }}>Pre-Index Analysis</h4>
+            {newFilesystem && (
+              <p className="wizard-help">
+                {resumeFolder
+                  ? 'This draft is disabled. Activate it on the review step to start indexing.'
+                  : 'Analysis saves a disabled draft. Indexing starts only after you create the tool.'}
+              </p>
+            )}
 
             <div
               style={{
@@ -6934,7 +7147,13 @@ export function ToolWizard({
                   type="button"
                   className="btn"
                   onClick={handleStartFilesystemAnalysis}
-                  disabled={fsAnalyzing || !filesystemConfig.base_path}
+                  disabled={
+                    fsAnalyzing ||
+                    !filesystemConfig.base_path ||
+                    needsSearchMode ||
+                    editingSearch ||
+                    saving
+                  }
                 >
                   {fsAnalyzing ? 'Analyzing...' : 'Analyze Filesystem'}
                 </button>
@@ -7011,8 +7230,9 @@ export function ToolWizard({
               </details>
             )}
 
-            {/* OCR Mode and Vector Store - always visible */}
+            {searchField}
             <OcrVectorStoreFields
+              showVectorStore={searchMode !== 'text'}
               isLoading={false}
               ocrMode={filesystemConfig.ocr_mode || 'disabled'}
               setOcrMode={(mode) => setFilesystemConfig((prev) => ({ ...prev, ocr_mode: mode }))}
@@ -7253,7 +7473,7 @@ export function ToolWizard({
                 type="button"
                 className={`btn ${testResult?.success ? 'btn-connected' : ''}`}
                 onClick={handleTestConnection}
-                disabled={testing || !validateConnection()}
+                disabled={testing || needsSearchMode || !validateConnection()}
               >
                 {testing ? 'Testing...' : testResult?.success ? 'Connected' : 'Test Connection'}
               </button>
@@ -7781,6 +8001,16 @@ export function ToolWizard({
                   : 'Manual only'}
               </p>
             </>
+          ) : toolType === 'solidworks_pdm' ? (
+            <ul id="pdm-review-connection">
+              <li>
+                {pdmConfig.ssh_tunnel_enabled
+                  ? 'SQL Server via SSH tunnel'
+                  : 'Direct SQL Server connection'}
+              </li>
+              <li>Selected file extensions: {pdmConfig.file_extensions?.length ?? 0}</li>
+              <li>Selected variables: {pdmConfig.variable_names?.length ?? 0}</li>
+            </ul>
           ) : (
             <pre className="review-config">{JSON.stringify(reviewConnectionConfig, null, 2)}</pre>
           )}
@@ -7975,6 +8205,29 @@ export function ToolWizard({
     }
   };
 
+  const startNotice = startUnconfirmed && (
+    <p role="status">
+      Tool saved. Could not confirm whether indexing started. Check indexing jobs before starting
+      another scan.
+    </p>
+  );
+  if (startUnconfirmed && !webhookOnly) {
+    return (
+      <section
+        id={newFilesystem ? 'filesystem-index-start-unconfirmed' : 'tool-index-start-unconfirmed'}
+        className="card wizard-card"
+      >
+        <h2>{newFilesystem ? 'Folder tool saved' : 'Tool saved'}</h2>
+        {startNotice}
+        <div className="wizard-footer">
+          <button type="button" className="btn" onClick={onSave}>
+            Done
+          </button>
+        </div>
+      </section>
+    );
+  }
+
   if (pdmWebhookActivationResult) {
     return (
       <section
@@ -7984,6 +8237,7 @@ export function ToolWizard({
       >
         <div className="wizard-content">
           <h2>Webhook delivery is ready</h2>
+          {startNotice}
           <p className="wizard-help">Copy the webhook URL and one-time secret before finishing.</p>
           <PdmWebhookSettings
             toolId={createdToolId}
@@ -8020,7 +8274,7 @@ export function ToolWizard({
       {!embedded && (
         <div className="wizard-header">
           <h2>{isEditing ? 'Edit Tool' : 'Add Tool'}</h2>
-          <button type="button" className="close-btn" onClick={onClose}>
+          <button type="button" className="close-btn" onClick={onClose} disabled={savingIndex}>
             <Icon name="close" size={18} />
           </button>
         </div>
@@ -8049,6 +8303,7 @@ export function ToolWizard({
         })}
       </div>
 
+      {startNotice}
       {(httpApiHydrationError ?? error) && (
         <div className="error-banner">{httpApiHydrationError ?? error}</div>
       )}
@@ -8065,7 +8320,10 @@ export function ToolWizard({
               : goToPreviousStep
           }
           disabled={
-            toolType === 'solidworks' && (saving || testing || solidworksActionBusy || pdmBusy)
+            savingIndex ||
+            webhookOnly ||
+            (pendingIndexActivation && currentStep === 'access') ||
+            (toolType === 'solidworks' && (saving || testing || solidworksActionBusy || pdmBusy))
           }
         >
           {getCurrentStepIndex() === 0 || (isEditing && currentStep === 'connection')
@@ -8080,11 +8338,21 @@ export function ToolWizard({
             onClick={handleSave}
             disabled={
               saving ||
+              needsSearchMode ||
+              editingSearch ||
               (toolType === 'solidworks' &&
                 (pdmBusy || Object.values(pdmResolutions).includes('loading')))
             }
           >
-            {saving ? 'Saving...' : isEditing ? 'Save Changes' : 'Create Tool'}
+            {saving
+              ? 'Saving...'
+              : webhookOnly
+                ? 'Retry webhook'
+                : resumeFolder
+                  ? 'Activate and index'
+                  : isEditing
+                    ? 'Save Changes'
+                    : 'Create Tool'}
           </button>
         ) : (
           <button type="button" className="btn" onClick={goToNextStep} disabled={!canProceed()}>

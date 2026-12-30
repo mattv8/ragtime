@@ -11,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
+
 from ragtime import desktop_embeddings
 from ragtime.desktop_embeddings import (
     EMBEDDING_DIMENSIONS,
@@ -20,16 +22,9 @@ from ragtime.desktop_embeddings import (
     EmbeddingError,
     asset_fingerprint,
 )
+from ragtime.search import inference
 
 REAL_MODEL_DIR_ENV = "RAGTIME_DESKTOP_EMBEDDINGS_TEST_ASSET_DIR"
-
-
-class _FakeNp:
-    int64 = "int64"
-
-    @staticmethod
-    def asarray(value, dtype=None):
-        return value
 
 
 class _FakeEncoding:
@@ -45,8 +40,7 @@ class _FakeTokenizer:
 
     def __init__(self) -> None:
         self.truncation: int | None = None
-        self.padding: dict | None = None
-        self.encoded: list[list[str]] = []
+        self.encoded: list[str] = []
 
     @classmethod
     def from_file(cls, path: str) -> _FakeTokenizer:
@@ -58,15 +52,15 @@ class _FakeTokenizer:
     def enable_truncation(self, max_length: int) -> None:
         self.truncation = max_length
 
-    def enable_padding(self, pad_id: int, pad_token: str) -> None:
-        self.padding = {"pad_id": pad_id, "pad_token": pad_token}
+    def no_padding(self) -> None:
+        pass
 
     def token_to_id(self, token: str) -> int | None:
         return 0 if token == "[PAD]" else None
 
-    def encode_batch(self, texts: list[str]) -> list[_FakeEncoding]:
-        self.encoded.append(list(texts))
-        return [_FakeEncoding(text) for text in texts]
+    def encode(self, text: str) -> _FakeEncoding:
+        self.encoded.append(text)
+        return _FakeEncoding(text)
 
 
 class _FakeSessionOptions:
@@ -86,11 +80,17 @@ class _FakeSession:
     def get_inputs(self):
         return [SimpleNamespace(name=name) for name in ("input_ids", "attention_mask", "token_type_ids")]
 
+    def get_providers(self):
+        return self.providers
+
+    def disable_fallback(self):
+        pass
+
     def run(self, outputs, feeds):
         self.feeds.append(feeds)
         batch = len(feeds["input_ids"])
         seq = len(feeds["input_ids"][0])
-        return [self.output_factory(batch, seq)]
+        return [np.asarray(self.output_factory(batch, seq))]
 
 
 def _good_output(batch: int, seq: int) -> list:
@@ -103,9 +103,11 @@ class _FakeRuntime:
     def __init__(self, output_factory=_good_output) -> None:
         self.output_factory = output_factory
         self.sessions: list[_FakeSession] = []
-        self.np = _FakeNp
+        self.np = np
         self.tokenizer_cls = _FakeTokenizer
-        self.ort = SimpleNamespace(SessionOptions=_FakeSessionOptions, InferenceSession=self._make_session)
+        self.ort = SimpleNamespace(
+            SessionOptions=_FakeSessionOptions, InferenceSession=self._make_session, get_available_providers=lambda: ["CPUExecutionProvider"]
+        )
 
     def _make_session(self, path, sess_options, providers):
         session = _FakeSession(path, sess_options, providers, lambda b, s: self.output_factory(b, s))
@@ -133,8 +135,8 @@ class TelemetryTests(unittest.TestCase):
             events.append((name, os.environ.get("ORT_DISABLE_TELEMETRY")))
             return SimpleNamespace(Tokenizer=object, disable_telemetry_events=lambda: events.append(("events off", None)))
 
-        with mock.patch.dict(os.environ, ORT_DISABLE_TELEMETRY="0"), mock.patch.object(desktop_embeddings, "import_module", load):
-            desktop_embeddings._load_runtime()
+        with mock.patch.dict(os.environ, ORT_DISABLE_TELEMETRY="0"), mock.patch.object(inference, "import_module", load):
+            inference._load_runtime()
             self.assertEqual(os.environ["ORT_DISABLE_TELEMETRY"], "1")
         self.assertIn(("onnxruntime", "1"), events)
         self.assertEqual(events[-1], ("events off", None))
@@ -144,9 +146,9 @@ class TelemetryTests(unittest.TestCase):
         """The native library reads the process environment, not Python's copy."""
         script = """
 import ctypes, os, sys
-from ragtime import desktop_embeddings
+from ragtime.search import inference
 assert "onnxruntime" not in sys.modules
-runtime = desktop_embeddings._load_runtime()
+runtime = inference._load_runtime()
 read = ctypes.cdll.ucrtbase.getenv if sys.platform == "win32" else ctypes.CDLL(None).getenv
 read.restype, read.argtypes = ctypes.c_char_p, [ctypes.c_char_p]
 print(read(b"ORT_DISABLE_TELEMETRY").decode(), os.environ["ORT_DISABLE_TELEMETRY"], runtime.ort.__name__)
@@ -167,7 +169,7 @@ print(read(b"ORT_DISABLE_TELEMETRY").decode(), os.environ["ORT_DISABLE_TELEMETRY
             for path in root.rglob("*.py")
             if "node_modules" not in path.parts and "onnxruntime" in path.read_text(encoding="utf-8")
         ]
-        self.assertEqual(users, ["desktop_embeddings.py"])
+        self.assertEqual(users, ["search/inference/__init__.py"])
 
 
 class DesktopEmbeddingsTests(unittest.TestCase):
@@ -179,7 +181,7 @@ class DesktopEmbeddingsTests(unittest.TestCase):
 
     def _embedder(self, runtime: _FakeRuntime | None = None) -> tuple[DesktopEmbeddings, _FakeRuntime]:
         runtime = runtime or _FakeRuntime()
-        patcher = mock.patch.object(desktop_embeddings, "_load_runtime", return_value=runtime.as_namespace())
+        patcher = mock.patch.object(inference, "_load_runtime", return_value=runtime.as_namespace())
         patcher.start()
         self.addCleanup(patcher.stop)
         return DesktopEmbeddings(self.asset_dir), runtime
@@ -209,7 +211,7 @@ class DesktopEmbeddingsTests(unittest.TestCase):
         embedder.embed_documents(["bearing seal"])
 
         tokenizer = _FakeTokenizer.created[0]
-        self.assertEqual(tokenizer.encoded, [[QUERY_INSTRUCTION + "bearing seal"], ["bearing seal"]])
+        self.assertEqual(tokenizer.encoded, [QUERY_INSTRUCTION + "bearing seal", "bearing seal"])
         self.assertEqual(len(runtime.sessions), 1)
 
     def test_documents_are_embedded_in_order_with_batch_limit(self) -> None:
@@ -221,7 +223,7 @@ class DesktopEmbeddingsTests(unittest.TestCase):
         self.assertEqual(len(vectors), len(texts))
         session = runtime.sessions[0]
         self.assertEqual([len(feed["input_ids"]) for feed in session.feeds], [16, 16, 1])
-        self.assertEqual(_FakeTokenizer.created[0].encoded, [texts[0:16], texts[16:32], texts[32:]])
+        self.assertEqual(_FakeTokenizer.created[0].encoded, texts)
 
     def test_empty_document_list_returns_without_loading_model(self) -> None:
         embedder, runtime = self._embedder()
@@ -240,12 +242,13 @@ class DesktopEmbeddingsTests(unittest.TestCase):
     def test_truncation_padding_and_cpu_session_settings(self) -> None:
         embedder, runtime = self._embedder()
 
-        embedder.embed_documents(["short"])
+        embedder.embed_documents(["short", "two words"])
 
         tokenizer = _FakeTokenizer.created[0]
         self.assertEqual(tokenizer.truncation, 512)
-        self.assertEqual(tokenizer.padding, {"pad_id": 0, "pad_token": "[PAD]"})
         session = runtime.sessions[0]
+        self.assertEqual(session.feeds[0]["input_ids"][0].tolist(), [101, 7, 102, 0])
+        self.assertEqual(session.feeds[0]["attention_mask"][0].tolist(), [1, 1, 1, 0])
         self.assertEqual(session.providers, ["CPUExecutionProvider"])
         self.assertEqual(session.sess_options.intra_op_num_threads, 2)
         self.assertEqual(session.sess_options.inter_op_num_threads, 1)
@@ -263,7 +266,7 @@ class DesktopEmbeddingsTests(unittest.TestCase):
     def test_missing_model_fails_before_runtime_loads(self) -> None:
         (self.asset_dir / "model.onnx").unlink()
         loader = mock.Mock()
-        with mock.patch.object(desktop_embeddings, "_load_runtime", loader):
+        with mock.patch.object(inference, "_load_runtime", loader):
             with self.assertRaisesRegex(EmbeddingError, "model.onnx"):
                 DesktopEmbeddings(self.asset_dir).embed_query("q")
 
@@ -281,7 +284,7 @@ class DesktopEmbeddingsTests(unittest.TestCase):
         def unavailable():
             raise EmbeddingError("embedding runtime is unavailable")
 
-        with mock.patch.object(desktop_embeddings, "_load_runtime", unavailable):
+        with mock.patch.object(inference, "_load_runtime", unavailable):
             with self.assertRaisesRegex(EmbeddingError, "runtime is unavailable"):
                 DesktopEmbeddings(self.asset_dir).embed_query("q")
 
@@ -327,8 +330,7 @@ class DesktopEmbeddingsTests(unittest.TestCase):
 
     def test_boolean_values_are_rejected(self) -> None:
         def bool_value(batch: int, seq: int) -> list:
-            cls = [0.5] * EMBEDDING_DIMENSIONS
-            cls[0] = True
+            cls = [True] * EMBEDDING_DIMENSIONS
             return [[cls] for _ in range(batch)]
 
         embedder, _ = self._embedder(_FakeRuntime(bool_value))
@@ -380,7 +382,7 @@ class DesktopEmbeddingsTests(unittest.TestCase):
         self.assertNotEqual(first, asset_fingerprint(self.asset_dir))
 
         (self.asset_dir / "tokenizer.json").write_bytes(b"{}")
-        with mock.patch.object(desktop_embeddings, "PROCESSING_VERSION", "other-processing"):
+        with mock.patch.object(inference, "PROCESSING_VERSION", "other-processing"):
             self.assertNotEqual(first, asset_fingerprint(self.asset_dir))
 
     def test_fingerprint_fails_for_missing_assets(self) -> None:
@@ -393,10 +395,7 @@ class DesktopEmbeddingsTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get(REAL_MODEL_DIR_ENV), f"set {REAL_MODEL_DIR_ENV} to a synthetic model pack directory")
 class RealModelDesktopEmbeddingsTests(unittest.TestCase):
     def test_real_pack_produces_normalized_384_vectors(self) -> None:
-        try:
-            __import__("onnxruntime")
-            __import__("tokenizers")
-        except ImportError:
+        if find_spec("onnxruntime") is None or find_spec("tokenizers") is None:
             self.skipTest("onnxruntime and tokenizers are required for real-model tests")
 
         embedder = DesktopEmbeddings(Path(os.environ[REAL_MODEL_DIR_ENV]))

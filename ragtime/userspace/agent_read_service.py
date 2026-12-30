@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from ragtime.indexer.background_tasks import parse_message_content
 from ragtime.indexer.models import ChatMessage
 from ragtime.indexer.repository import repository
+from ragtime.search.contracts import SearchScope
 from ragtime.userspace.workspace_code_index_service import workspace_code_index_service
 
 TranscriptDirection = Literal["forward", "backward"]
@@ -117,6 +118,7 @@ class WorkspaceAgentReadService:
             user_id,
             "viewer",
             is_admin=is_admin,
+            sync_runtime_bootstrap=False,
         )
 
     async def list_conversations(
@@ -212,13 +214,22 @@ class WorkspaceAgentReadService:
         cleaned = str(query or "").strip()
         if not cleaned:
             raise HTTPException(status_code=400, detail="query is required")
+
+        async def reauthorize(scope: SearchScope) -> bool:
+            if scope != SearchScope("userspace", workspace_id):
+                return False
+            await self._enforce_viewer(workspace_id, user_id, is_admin=is_admin)
+            return True
+
         raw = await workspace_code_index_service.search_workspace_code_read_only(
             workspace_id=workspace_id,
             query=cleaned,
             mode=mode,
             max_results=max_results,
             max_chars_per_result=max_chars_per_result,
+            reauthorize=reauthorize,
         )
+        await self._enforce_viewer(workspace_id, user_id, is_admin=is_admin)
         results = []
         for item in raw.get("results", []):
             projected = {
