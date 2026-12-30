@@ -104,6 +104,7 @@ ragtime/indexer/static/dist/
 
 # Devtools
 .playwright-mcp/
+/.codegraph/
 
 # Agent session scratch files
 .swarm/
