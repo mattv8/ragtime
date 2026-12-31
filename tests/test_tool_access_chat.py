@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import unittest
-from contextlib import ExitStack
+from collections.abc import AsyncIterator
+from contextlib import ExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import mock
@@ -58,6 +59,10 @@ class _FakeConversationToolDb:
             update=mock.AsyncMock(),
         )
         self.user = SimpleNamespace(find_unique=mock.AsyncMock(return_value=None))
+
+    @asynccontextmanager
+    async def tx(self) -> AsyncIterator["_FakeConversationToolDb"]:
+        yield self
 
 
 class ResolveSelectedToolIdsAclTests(unittest.IsolatedAsyncioTestCase):
@@ -403,7 +408,7 @@ class ConversationToolEndpointAclTests(unittest.IsolatedAsyncioTestCase):
             return [tool_id for tool_id in kwargs["tool_config_ids"] if tool_id in allowed_ids]
 
         with (
-            mock.patch("ragtime.indexer.routes.Prisma", return_value=fake_db),
+            mock.patch("ragtime.indexer.routes.get_db", mock.AsyncMock(return_value=fake_db)),
             mock.patch(
                 "ragtime.indexer.routes.repository.list_healthy_enabled_tool_ids",
                 mock.AsyncMock(return_value=["tool-direct", "tool-group", "tool-hidden"]),
@@ -456,7 +461,7 @@ class ConversationToolEndpointAclTests(unittest.IsolatedAsyncioTestCase):
             return [tool_id for tool_id in kwargs["tool_config_ids"] if tool_id in allowed_ids]
 
         with (
-            mock.patch("ragtime.indexer.routes.Prisma", return_value=fake_db),
+            mock.patch("ragtime.indexer.routes.get_db", mock.AsyncMock(return_value=fake_db)),
             mock.patch(
                 "ragtime.indexer.routes.repository.list_healthy_enabled_tool_ids",
                 mock.AsyncMock(return_value=["tool-direct", "tool-group", "tool-hidden"]),
