@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING or __package__:
+    from . import windows_manifests
     from .graph_notices import graph_notices
     from .host_paths import (
         SYSTEM_LIBRARIES,
@@ -41,6 +42,7 @@ if TYPE_CHECKING or __package__:
     from .third_party_sources import build_sources
     from .windows_runtime import verify_windows_runtime
 else:
+    import windows_manifests
     from graph_notices import graph_notices
     from host_paths import (
         SYSTEM_LIBRARIES,
@@ -269,6 +271,7 @@ def prepare(target: str, output: Path, runtime: str = "cpu") -> Path:
         prepare_linux_payload(payload)
     if target == "windows-x64":
         verify_windows_runtime(payload, runtime=runtime)
+        windows_manifests.prepare(payload, work)
         stage_windows_license(payload)
     add_notices(payload, output, target)
     check_payload(payload, output, target)

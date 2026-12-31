@@ -4,6 +4,9 @@ Ragtime is licensed under the MIT License below. Other components have
 their own terms. See payload\THIRD-PARTY-NOTICES in the installation folder
 for their names, versions, licenses and corresponding source information.
 
+Ragtime adds a UTF-8 application manifest setting to its Windows CPython
+and PostgreSQL executables. Their program code is unchanged.
+
 Microsoft Distributable Code
 
 These additional terms apply only to the Microsoft Visual C++ runtime

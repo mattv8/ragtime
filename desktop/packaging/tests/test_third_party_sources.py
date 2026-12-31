@@ -9,7 +9,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from desktop.packaging import build, third_party_sources
 
@@ -210,12 +210,19 @@ class RebuildInstructionTests(unittest.TestCase):
                 def bundle(*args: object) -> None:
                     sealed.append((args, library.read_bytes()))
 
-                first, second = (command.replace("OUTPUT", output.as_posix()) for command in self.commands(target))
-                with patch.object(build, "prepare", side_effect=prepare) as prepared, patch.object(build, "bundle", bundle):
+                first, last, *after_replacing = (command.replace("OUTPUT", output.as_posix()) for command in self.commands(target))
+                with (
+                    patch.object(build, "prepare", side_effect=prepare) as prepared,
+                    patch.object(build, "bundle", bundle),
+                    patch.object(build.windows_manifests, "prepare") as manifests,
+                ):
                     exec(first, {})
                     library.write_bytes(b"changed")
-                    exec(second, {})
+                    for command in after_replacing:
+                        exec(command, {})
+                    exec(last, {})
                 prepared.assert_called_once_with(target, output)
+                self.assertEqual(manifests.call_args_list, [call(output / "payload", output / "work")] if target == "windows-x64" else [])
                 self.assertEqual(sealed, [((target, output, output / "payload"), b"changed")])
 
     def test_instructions_follow_the_order_replace_after_prepare(self) -> None:

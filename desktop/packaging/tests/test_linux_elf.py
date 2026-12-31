@@ -31,6 +31,7 @@ class LinuxLoaderTests(unittest.TestCase):
         self.enterContext(patch.object(build, "_prepare_database", side_effect=self.database))
         for dependency in ("add_notices", "check_payload", "_prepare_engine", "install_python_runtime", "_prepare_windows_host", "verify_windows_runtime"):
             self.enterContext(patch.object(build, dependency))
+        self.enterContext(patch.object(build.windows_manifests, "prepare"))
         self.enterContext(patch.object(shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"))
         self.patched: list[Path] = []
         self.tag = "RUNPATH"

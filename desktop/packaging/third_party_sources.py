@@ -116,6 +116,13 @@ _LINUX_CASES = """\
   OUTPUT/appimage-inputs/runtime-x86_64. In desktop/packaging/linux_appimage.py, set
   its SHA-256 in _TOOLS and its size in bytes in _RUNTIME_SIZE.
 """
+_WINDOWS_CASES = """\
+- python/python.exe and the programs in pg/bin: step 3 sets UTF-8 as their code page.
+  After step 4, set it in your files too, or folders with some characters in their
+  names stop working:
+  python -c "from pathlib import Path; from desktop.packaging import windows_manifests; o = Path('OUTPUT').resolve(); windows_manifests.prepare(o / 'payload', o / 'work')"
+"""
+_CASES = {"linux-x64": _LINUX_CASES, "macos-arm64": "", "windows-x64": _WINDOWS_CASES}
 _CHECKS = {
     "linux-x64": """\
 It refuses library files with new names, libraries that need a
@@ -134,7 +141,7 @@ def rebuild_instructions(target: str, commit: str, runtime: str = "cpu") -> str:
         prerequisites=_PREREQUISITES[target],
         prepare=_PREPARE_COMMAND.format(target=target, runtime=", 'cuda'" if runtime == "cuda" else ""),
         bundle=_BUNDLE_COMMAND.format(target=target),
-        cases=_LINUX_CASES if target == "linux-x64" else "",
+        cases=_CASES[target],
         checks=_CHECKS[target],
     )
 
