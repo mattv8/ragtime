@@ -3933,11 +3933,10 @@ export function SettingsPanel({
   );
 
   const getDisplayUrl = (path: string) => {
-    const protocol = window.location.protocol;
-    const hostname = window.location.hostname;
-    const port = window.location.port === '8001' ? '8000' : window.location.port;
-    const host = port ? `${hostname}:${port}` : hostname;
-    return `${protocol}//${host}${path}`;
+    const url = new URL(path, window.location.origin);
+    const legacyApiPort = import.meta.env.VITE_LEGACY_API_PORT;
+    if (legacyApiPort) url.port = legacyApiPort;
+    return url.href;
   };
 
   useEffect(() => {

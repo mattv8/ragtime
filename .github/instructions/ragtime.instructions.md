@@ -42,7 +42,7 @@ applyTo: '**'
 
 - Preferred dev loop: VS Code task `Start Development Stack` (`docker/docker-compose.dev.yml`).
 - The dev stack is shared between worktrees and serves one checkout at a time. Switch it only with `scripts/switch-dev-worktree.sh` (see `.agents/dev-worktree-switching.md`); do not assume it is running your branch.
-- Dev ports: `8000` API, `8001` Vite UI; in dev, `DEBUG_MODE=true` and hot reload is active.
+- Dev URL: `http://localhost:8000` serves the API and Vite UI with hot reload (`DEBUG_MODE=true`). Inside the Ragtime container, FastAPI listens on `8000` and Vite defaults to `8001`.
 - If `ragtime/frontend/package.json` changes, run `docker exec ragtime-dev sh -c "cd /ragtime/ragtime/frontend && npm ci"`.
 - Documentation sync rule: the expanded `.env` template and `docker-compose.yml` blocks in `README.md` are checked against their source files by `.github/actions/sync-readme/action.yml` and `tests/check_readme_sync.sh`. When updating env or compose docs, edit the canonical source first and run `bash tests/check_readme_sync.sh --write` to refresh the README snippets.
 - Prisma workflow after schema edits:

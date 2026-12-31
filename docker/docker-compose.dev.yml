@@ -60,8 +60,7 @@ services:
     container_name: ragtime-dev
     restart: unless-stopped
     ports:
-      - "${PORT:-8000}:8000"
-      - "${API_PORT:-8001}:${API_PORT:-8001}"
+      - "${PORT:-8000}:${API_PORT:-8001}"
     env_file:
       - ../.env
     environment:
@@ -71,7 +70,11 @@ services:
       - DEBUG_MODE=true
       - ALLOWED_ORIGINS=*
       - INDEX_DATA_PATH=/data
+      # PORT remains Uvicorn's internal listener; the host PORT is published via Vite.
+      - PORT=8000
       - API_PORT=${API_PORT:-8001}
+      - RAGTIME_DEV_VITE_PORT=${API_PORT:-8001}
+      - RAGTIME_DEV_PUBLIC_PORT=${PORT:-8000}
       - RUNTIME_MANAGER_URL=${RUNTIME_MANAGER_URL:-http://runtime:8090}
       - RUNTIME_BRIDGE_BASE_URL=${RUNTIME_BRIDGE_BASE_URL:-}
       # Development-only defaults. Override these when testing adversarial/networked deployments.
@@ -121,8 +124,8 @@ services:
       searxng:
         condition: service_healthy
     healthcheck:
-      # Keep the local HTTP API probe and verify both required runtime-s3 listeners.
-      test: ["CMD-SHELL", "curl -fs --max-time 2 -o /dev/null http://localhost:8000/health && curl -fsS --max-time 2 -o /dev/null \"$${OBJECT_STORAGE_CONTROL_URL:-http://runtime-s3:9001}/health\" && curl -sS --max-time 2 -o /dev/null \"$${OBJECT_STORAGE_ENDPOINT:-http://runtime-s3:9000}\""]
+      # Probe the public ingress path and both required runtime-s3 listeners.
+      test: ["CMD-SHELL", "scheme=http; if [ \"$${ENABLE_HTTPS:-false}\" = true ]; then scheme=https; fi; curl -fks --max-time 2 -o /dev/null \"$$scheme://localhost:$${RAGTIME_DEV_VITE_PORT}/health\" && curl -fsS --max-time 2 -o /dev/null \"$${OBJECT_STORAGE_CONTROL_URL:-http://runtime-s3:9001}/health\" && curl -sS --max-time 2 -o /dev/null \"$${OBJECT_STORAGE_ENDPOINT:-http://runtime-s3:9000}\""]
       interval: 30s
       timeout: 10s
       retries: 3

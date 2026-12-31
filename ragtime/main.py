@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional, cast
 from urllib.parse import quote, urlencode
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, Form, HTTPException, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
@@ -175,6 +176,7 @@ logger = get_logger(__name__)
 
 _SHARE_PROXY_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 _AUTH_CLEANUP_INTERVAL_SECONDS = 60 * 60
+_DEV_VITE_FETCH_TIMEOUT_SECONDS = 2.0
 
 
 async def _cleanup_expired_auth_records() -> None:
@@ -1313,7 +1315,24 @@ async def _proxy_shared_workspace_websocket(
     await _proxy_websocket_request(websocket, _to_websocket_url(upstream_url))
 
 
-def _shared_chat_shell_response() -> Response:
+async def _shared_chat_shell_response() -> Response:
+    vite_port = os.environ.get("RAGTIME_DEV_VITE_PORT", "")
+    if len(vite_port) <= 5 and vite_port.isascii() and vite_port.isdecimal() and 1 <= int(vite_port) <= 65535:
+        https = settings.enable_https
+        scheme = "https" if https else "http"
+        try:
+            async with (
+                asyncio.timeout(_DEV_VITE_FETCH_TIMEOUT_SECONDS),
+                httpx.AsyncClient(timeout=_DEV_VITE_FETCH_TIMEOUT_SECONDS, follow_redirects=False, trust_env=False, verify=not https) as client,
+            ):
+                vite_response = await client.get(
+                    f"{scheme}://127.0.0.1:{int(vite_port)}/index.html",
+                    headers={"Accept": "*/*"},
+                )
+            if vite_response.status_code == 200:
+                return HTMLResponse(vite_response.content)
+        except (httpx.RequestError, TimeoutError) as exc:
+            logger.debug("Vite shared chat shell unavailable: %s", exc)
     dist_index = DIST_DIR / "index.html"
     if dist_index.exists():
         return FileResponse(dist_index, media_type="text/html")
@@ -1447,7 +1466,7 @@ async def _shared_launch_redirect_by_slug(
                     outcome="unauthorized_shell",
                     current_user=current_user,
                 )
-                return _shared_chat_shell_response()
+                return await _shared_chat_shell_response()
             raise
         await _record_public_share_entry_hit(
             request,
@@ -1458,7 +1477,7 @@ async def _shared_launch_redirect_by_slug(
             outcome="conversation_shell",
             current_user=current_user,
         )
-        return _shared_chat_shell_response()
+        return await _shared_chat_shell_response()
 
     try:
         workspace_id = await userspace_service.resolve_shared_workspace_id_by_slug(
@@ -1505,7 +1524,7 @@ async def _shared_launch_redirect_by_slug(
                 outcome="unauthorized_shell",
                 current_user=current_user,
             )
-            return _shared_chat_shell_response()
+            return await _shared_chat_shell_response()
         raise
 
     # Redirect to preview origin subdomain.
@@ -1603,7 +1622,7 @@ async def _shared_launch_redirect_by_token(
                     outcome="unauthorized_shell",
                     current_user=current_user,
                 )
-                return _shared_chat_shell_response()
+                return await _shared_chat_shell_response()
             raise
         await _record_public_share_entry_hit(
             request,
@@ -1614,7 +1633,7 @@ async def _shared_launch_redirect_by_token(
             outcome="conversation_shell",
             current_user=current_user,
         )
-        return _shared_chat_shell_response()
+        return await _shared_chat_shell_response()
 
     try:
         workspace_id = await userspace_service.resolve_shared_workspace_id(
@@ -1658,7 +1677,7 @@ async def _shared_launch_redirect_by_token(
                 outcome="unauthorized_shell",
                 current_user=current_user,
             )
-            return _shared_chat_shell_response()
+            return await _shared_chat_shell_response()
         raise
 
     # Redirect to preview origin subdomain.

@@ -232,6 +232,7 @@ class Switcher:
         self.image_ids: dict[str, str] = {}
         self.api_url = "http://localhost:8000"
         self.vite_url = "http://localhost:8001"
+        self.app_url = "unavailable"
 
     def compose(self, *, primary: bool = False, override: bool = True) -> list[str]:
         root = self.primary if primary else self.target.path
@@ -517,7 +518,12 @@ class Switcher:
             env = dict(value.split("=", 1) for value in ragtime.get("Config", {}).get("Env", []) if "=" in value)
             scheme = "https" if env.get("ENABLE_HTTPS", "").lower() in {"1", "true", "yes"} else "http"
             self.api_url = f"{scheme}://localhost:{env.get('PORT', '8000')}"
-            self.vite_url = f"{scheme}://localhost:{env.get('API_PORT', '8001')}"
+            vite_port = env.get("API_PORT", "8001")
+            self.vite_url = f"{scheme}://localhost:{vite_port}"
+            ports = (ragtime.get("NetworkSettings") or {}).get("Ports") or {}
+            bindings = ports.get(f"{vite_port}/tcp") or []
+            host_port = next((binding.get("HostPort") for binding in bindings if isinstance(binding, dict) and binding.get("HostPort")), None)
+            self.app_url = f"{scheme}://localhost:{host_port}" if host_port else "unavailable"
             health = json.loads(
                 self.output(
                     [
@@ -600,7 +606,7 @@ class Switcher:
             self.verify(plan)
             self.record_state()
             self.stopped.clear()
-            print(f"Switched to {self.target.branch} ({self.target.path}); API {self.api_url}, Vite {self.vite_url}")
+            print(f"Switched to {self.target.branch} ({self.target.path}); App {self.app_url}")
         except BaseException:
             self.runner.run(["docker", "rm", "-f", self.helper_name], check=False)
             if self.apply_started:

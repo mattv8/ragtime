@@ -15,9 +15,10 @@ To get started with contributing, follow these bare-minimum steps:
    - **VS Code:** Press `Ctrl+Shift+P` → `Tasks: Run Task` → `Start Development Stack`
    - **Command line:** `docker compose -f docker/docker-compose.dev.yml up --build`
 4. **Access the services:**
-   - **UI (Vite hot-reload):** http://localhost:8001
-   - **API:** http://localhost:8000
+   - **UI (Vite hot reload) and API:** http://localhost:8000
    - **API Docs:** http://localhost:8000/docs
+   - Browser navigation to `localhost` redirects to `app.lvh.me` on the same port for workspace preview support. Set `PORT` in the shell or `.env` file used by Compose to publish a different host port.
+   - If you access the live UI on a custom hostname, set `EXTERNAL_BASE_URL` to that origin. Update local OAuth callback registrations that still use port `8001`.
 5. **Make your changes** on a new branch.
 6. **Open a Pull Request** against the **`beta`** branch. All PRs must target `beta` (not `main`).
 
