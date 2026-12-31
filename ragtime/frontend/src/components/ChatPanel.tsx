@@ -20959,6 +20959,7 @@ export function ChatPanel({
                 )}
                 {!desktop && canUseConversationTools && (
                   <ToolSelectorDropdown
+                    triggerId="chat-header-tools-trigger"
                     availableTools={effectiveAvailableTools}
                     selectedToolIds={resolvedEffectiveToolIdSet}
                     toolSelectionMode={effectiveToolSelection.mode}
@@ -22350,6 +22351,7 @@ export function ChatPanel({
                       />
                       {!desktop && showInlineToolSelector && (
                         <ToolSelectorDropdown
+                          triggerId="chat-composer-tools-trigger"
                           availableTools={effectiveAvailableTools}
                           selectedToolIds={resolvedEffectiveToolIdSet}
                           toolSelectionMode={effectiveToolSelection.mode}
@@ -22399,7 +22401,6 @@ export function ChatPanel({
                         <ToolSelectorDropdown
                           triggerId="chat-composer-tools-trigger"
                           routeActive={desktopRouteActive}
-                          triggerIcon="wrench"
                           openDirection="up"
                           hideTitle
                           title={

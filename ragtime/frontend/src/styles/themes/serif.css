@@ -46,6 +46,8 @@
   --color-accent: #d97757;
   --color-accent-hover: #c96442;
   --color-accent-light: rgba(217, 119, 87, 0.16);
+  --color-badge-accent-bg: var(--color-accent);
+  --color-badge-accent-text: var(--color-text-inverse);
   --color-link: var(--color-accent);
 
   --color-success: #7bbf7b;
@@ -147,6 +149,8 @@
   --color-accent: #d97757;
   --color-accent-hover: #c96442;
   --color-accent-light: rgba(217, 119, 87, 0.14);
+  --color-badge-accent-bg: var(--color-primary);
+  --color-badge-accent-text: var(--color-primary-text);
   --color-link: #9f4a2d;
 
   --color-success: #33693f;
@@ -249,6 +253,8 @@
     --color-accent: #d97757;
     --color-accent-hover: #c96442;
     --color-accent-light: rgba(217, 119, 87, 0.14);
+    --color-badge-accent-bg: var(--color-primary);
+    --color-badge-accent-text: var(--color-primary-text);
     --color-link: #9f4a2d;
 
     --color-success: #33693f;

@@ -1627,6 +1627,7 @@ it('places desktop tools beside the expand button and opens management actions',
     const picker = expand?.nextElementSibling?.querySelector('button');
     expect(picker?.querySelector('.lucide-wrench')).toBeTruthy();
     expect(container.querySelector('#chat-composer-tools-trigger')).toBe(picker);
+    expect(container.querySelector('#chat-header-tools-trigger')).toBeNull();
     expect(picker?.textContent).toBe('');
     expect(container.querySelector('.chat-header-actions .lucide-wrench')).toBeNull();
     fireEvent.click(picker!);
@@ -8008,8 +8009,16 @@ describe('ChatPanel bounded-window operation boundaries', () => {
     );
     await screen.findByText('partial reply');
     const triggers = await screen.findAllByTitle(/Conversation Tools/);
-    expect(triggers.length).toBeGreaterThan(0);
-    fireEvent.click(triggers[0]);
+    expect(triggers).toHaveLength(2);
+    const headerMatches = document.querySelectorAll('#chat-header-tools-trigger');
+    const composerMatches = document.querySelectorAll('#chat-composer-tools-trigger');
+    expect(headerMatches).toHaveLength(1);
+    expect(composerMatches).toHaveLength(1);
+    expect(headerMatches[0].closest('.chat-header-actions')).not.toBeNull();
+    expect(composerMatches[0].closest('.chat-composer-footer')).not.toBeNull();
+    expect(triggers).toContain(headerMatches[0]);
+    expect(triggers).toContain(composerMatches[0]);
+    fireEvent.click(headerMatches[0]);
     const dialog = screen.getByRole('dialog', { name: 'Conversation Tools' });
     expect(dialog.querySelector('h4')?.textContent).toBe('Conversation Tools');
     expect(dialog.querySelector('.userspace-tool-bulk-toggle')?.textContent).toMatch(

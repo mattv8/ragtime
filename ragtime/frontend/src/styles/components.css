@@ -1341,8 +1341,8 @@ textarea:focus {
   height: 15px;
   padding: 0 3px;
   border-radius: var(--radius-md);
-  background: var(--color-accent);
-  color: #fff;
+  background: var(--color-badge-accent-bg);
+  color: var(--color-badge-accent-text);
   font-size: 9px;
   font-weight: 700;
   line-height: 15px;

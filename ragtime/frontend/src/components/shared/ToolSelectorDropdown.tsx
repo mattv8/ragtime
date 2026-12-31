@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Settings, ChevronRight, X, Globe2, Wrench } from 'lucide-react';
+import { ChevronRight, X, Globe2, Wrench } from 'lucide-react';
 import { ContextMenu } from './ContextMenu';
 import { Popover } from '../Popover';
 import { useAnchoredMenuPosition } from '@/hooks/useAnchoredMenuPosition';
@@ -113,8 +113,6 @@ interface ToolSelectorDropdownProps {
   ) => ToolSelectorStatusBadge | null;
   focusRequest?: ToolSelectorFocusRequest | null;
   onRequestEnableWorkspaceTool?: (toolId: string) => void;
-  /** Trigger glyph: the default settings gear, or an unlabeled Wrench with a count badge. */
-  triggerIcon?: 'settings' | 'wrench';
   /** Shown above the search field and tool list. */
   subtitle?: ReactNode;
   /** Shown at the bottom of the dropdown surface. */
@@ -149,7 +147,6 @@ export function ToolSelectorDropdown({
   getToolStatusBadge,
   focusRequest = null,
   onRequestEnableWorkspaceTool,
-  triggerIcon = 'settings',
   subtitle,
   footer,
   hideTitle = false,
@@ -416,9 +413,17 @@ export function ToolSelectorDropdown({
     ).length;
     return visibleSelectedCount + builtInSelectedCount;
   }, [availableTools, builtInSelectedCount, effectiveToolIds]);
-  const unavailableSelectedCount = availableTools.filter(
-    (tool) => !isUserSpaceToolAvailable(tool) && selectedToolIds.has(tool.id),
-  ).length;
+  const unavailableSelectedCount = useMemo(
+    () =>
+      availableTools.filter(
+        (tool) =>
+          !isUserSpaceToolAvailable(tool) &&
+          (selectedToolIds.has(tool.id) ||
+            (selection.mode !== 'default_all' &&
+              Boolean(tool.group_id && selectedToolGroupIds?.has(tool.group_id)))),
+      ).length,
+    [availableTools, selectedToolIds, selectedToolGroupIds, selection.mode],
+  );
   const triggerLabel = `${title} (${effectiveSelectedCount + unavailableSelectedCount}/${totalToolCount + unavailableSelectedCount} selected${unavailableSelectedCount ? `, ${unavailableSelectedCount} unavailable` : ''})`;
 
   const searchNeedle = searchQuery.trim().toLowerCase();
@@ -709,16 +714,8 @@ export function ToolSelectorDropdown({
         aria-haspopup="dialog"
         disabled={disabled}
       >
-        {triggerIcon === 'wrench' ? (
-          <Wrench size={16} aria-hidden="true" />
-        ) : (
-          <Settings size={14} aria-hidden="true" />
-        )}
-        {triggerIcon === 'wrench' ? (
-          effectiveSelectedCount > 0 && (
-            <span className="tool-count-badge">{effectiveSelectedCount}</span>
-          )
-        ) : (
+        <Wrench size={14} aria-hidden="true" />
+        {effectiveSelectedCount > 0 && (
           <span className="tool-count-badge">{effectiveSelectedCount}</span>
         )}
       </button>
