@@ -29,6 +29,7 @@ export type RichChatSegment =
 
 export interface RichChatInputHandle {
   focus: () => void;
+  focusAtEnd: () => void;
   insertReferenceAtCaret: (reference: ChatContextReference) => void;
 }
 
@@ -547,13 +548,29 @@ export const RichChatInput = forwardRef<RichChatInputHandle, RichChatInputProps>
       [buildChipElement, emitChange],
     );
 
+    const focusAtEnd = useCallback(() => {
+      const editor = editorRef.current;
+      if (!editor) return;
+      editor.focus();
+      const selection = window.getSelection();
+      if (selection) {
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        range.collapse(false);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      rememberCaret();
+    }, [rememberCaret]);
+
     useImperativeHandle(
       ref,
       () => ({
         focus: () => editorRef.current?.focus(),
+        focusAtEnd,
         insertReferenceAtCaret,
       }),
-      [insertReferenceAtCaret],
+      [focusAtEnd, insertReferenceAtCaret],
     );
 
     const isEmpty = segmentsAreEmpty(segments);
@@ -564,6 +581,7 @@ export const RichChatInput = forwardRef<RichChatInputHandle, RichChatInputProps>
         className={`chat-rich-input${isEmpty ? ' chat-rich-input-empty' : ''}${className ? ` ${className}` : ''}`}
         contentEditable={!disabled}
         role="textbox"
+        aria-readonly={disabled || undefined}
         aria-multiline="true"
         aria-label={ariaLabel}
         data-placeholder={placeholder}

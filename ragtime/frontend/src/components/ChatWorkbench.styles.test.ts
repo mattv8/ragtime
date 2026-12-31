@@ -22,6 +22,33 @@ function read(filePath: string): string {
 }
 
 describe('Chat workbench surface contract', () => {
+  it('stretches the editable composer and marks read-only surfaces', () => {
+    const css = read(join(cwd(), 'src/styles/chat-composer.css'));
+    const field = getRuleBody(css, '.chat-composer-card > .chat-input-field');
+    for (const declaration of [
+      'display: flex;',
+      'flex-direction: column;',
+      'flex: 1 1 auto;',
+      'cursor: text;',
+    ]) {
+      expect(field).toContain(declaration);
+    }
+    const editor = getRuleBody(css, '.chat-composer-card > .chat-input-field > .chat-rich-input');
+    for (const declaration of ['flex: 1 0 auto;', 'min-width: 0;', 'cursor: text;']) {
+      expect(editor).toContain(declaration);
+    }
+    expect(editor).not.toContain('min-height: 100%');
+    expect(css).toContain(
+      ".chat-composer-card > .chat-input-field:has(> .chat-rich-input[contenteditable='false']),",
+    );
+    expect(
+      getRuleBody(
+        css,
+        ".chat-composer-card > .chat-input-field > .chat-rich-input[contenteditable='false']",
+      ),
+    ).toContain('cursor: not-allowed;');
+  });
+
   it('preserves the navigator gutter and full-opacity tick colors in Modern', () => {
     const css = read(cssPath);
     const messages = getRuleBody(css, "[data-theme-pack='modern'] .chat-messages");

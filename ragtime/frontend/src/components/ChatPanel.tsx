@@ -12,6 +12,7 @@ import {
   isValidElement,
   type ReactNode,
   type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
@@ -13377,7 +13378,22 @@ export function ChatPanel({
 
       const editorStyle = getComputedStyle(editor);
       const minimumEditorHeight = Math.max(px(editorStyle.minHeight), px(editorStyle.lineHeight));
-      const editorHeight = Math.max(editor.scrollHeight, minimumEditorHeight);
+      const previousScrollTop = field?.scrollTop ?? 0;
+      const previousFlex = editor.style.flex;
+      const previousHeight = editor.style.height;
+      let naturalHeight: number;
+      try {
+        editor.style.flex = '0 0 auto';
+        editor.style.height = 'auto';
+        naturalHeight = editor.scrollHeight;
+      } finally {
+        editor.style.flex = previousFlex;
+        editor.style.height = previousHeight;
+        if (field && previousScrollTop > 0 && field.scrollTop !== previousScrollTop) {
+          field.scrollTop = previousScrollTop;
+        }
+      }
+      const editorHeight = Math.max(naturalHeight, minimumEditorHeight);
       const fieldOverhead = field ? verticalBoxOverhead(field) : 0;
       const footerHeight = footer?.getBoundingClientRect().height ?? 0;
       // The preview row is always mounted, but :empty hides it. Treating its
@@ -13407,6 +13423,42 @@ export function ChatPanel({
     },
     [MIN_INPUT_AREA_HEIGHT],
   );
+
+  const isPointerOnScrollbarOrInlineEndPadding = (field: HTMLElement, clientX: number): boolean => {
+    if (field.scrollHeight <= field.clientHeight) return false;
+    const rect = field.getBoundingClientRect();
+    const fieldStyle = getComputedStyle(field);
+    const isRtl = fieldStyle.direction === 'rtl';
+    const contentLeft = rect.left + field.clientLeft;
+    const contentRight = contentLeft + field.clientWidth;
+    if (clientX < contentLeft || clientX >= contentRight) return true;
+    const inlineEndPadding =
+      Number.parseFloat(isRtl ? fieldStyle.paddingLeft : fieldStyle.paddingRight) || 0;
+    if (inlineEndPadding <= 0) return false;
+    return isRtl
+      ? clientX < contentLeft + inlineEndPadding
+      : clientX >= contentRight - inlineEndPadding;
+  };
+
+  const handleInputFieldMouseDown = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (
+      isReadOnly ||
+      event.button !== 0 ||
+      event.shiftKey ||
+      event.target !== event.currentTarget
+    ) {
+      return;
+    }
+    const editor = inputRef.current;
+    if (!editor) return;
+    const field = event.currentTarget;
+    if (isPointerOnScrollbarOrInlineEndPadding(field, event.clientX)) return;
+    event.preventDefault();
+    if (document.activeElement !== editor) {
+      richInputRef.current?.focusAtEnd();
+      field.scrollTop = field.scrollHeight;
+    }
+  };
 
   const getStructuralMinimumInputHeight = useCallback(() => {
     const available = getMaxInputAreaHeight();
@@ -22258,7 +22310,7 @@ export function ChatPanel({
                       }
                     />
                   </div>
-                  <div className="chat-input-field">
+                  <div className="chat-input-field" onMouseDown={handleInputFieldMouseDown}>
                     <RichChatInput
                       ref={richInputRef}
                       elementRef={inputRef}

@@ -35,9 +35,23 @@
 }
 
 .chat-composer-card > .chat-input-field {
+  display: flex;
+  flex-direction: column;
   flex: 1 1 auto;
   height: auto;
   padding: 6px var(--space-md) 0;
+  cursor: text;
+}
+
+.chat-composer-card > .chat-input-field > .chat-rich-input {
+  flex: 1 0 auto;
+  min-width: 0;
+  cursor: text;
+}
+
+.chat-composer-card > .chat-input-field:has(> .chat-rich-input[contenteditable='false']),
+.chat-composer-card > .chat-input-field > .chat-rich-input[contenteditable='false'] {
+  cursor: not-allowed;
 }
 
 .chat-composer-card > .chat-composer-footer {

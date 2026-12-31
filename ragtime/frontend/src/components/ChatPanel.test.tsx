@@ -8692,6 +8692,119 @@ describe('ChatPanel resize and mobile sidebar integration', () => {
     );
   }
 
+  it('focuses padding at the end, but preserves an existing selection and shift-click', async () => {
+    renderEmbeddedComposer('padding-focus');
+    const editor = await screen.findByLabelText('Message');
+    const field = editor.parentElement!;
+    Object.defineProperties(field, {
+      scrollHeight: { configurable: true, value: 200 },
+      clientHeight: { configurable: true, value: 100 },
+      clientWidth: { configurable: true, value: 200 },
+      clientLeft: { configurable: true, value: 0 },
+    });
+    field.style.paddingLeft = '10px';
+    field.style.paddingRight = '10px';
+    field.getBoundingClientRect = () => ({ left: 0 }) as DOMRect;
+    editor.blur();
+    editor.textContent = 'draft';
+    fireEvent.input(editor);
+    const press = (clientX = 50) =>
+      new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX });
+    const first = press(5);
+    fireEvent(field, first);
+    const selection = window.getSelection();
+    expect(first.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(editor);
+    expect(selection?.anchorNode).toBe(editor);
+    expect(selection?.isCollapsed).toBe(true);
+    expect(selection?.anchorOffset).toBe(1);
+    expect(field.scrollTop).toBe(200);
+    const range = document.createRange();
+    range.setStart(editor.firstChild!, 2);
+    range.collapse(true);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    field.scrollTop = 40;
+    const focused = press();
+    fireEvent(field, focused);
+    expect(focused.defaultPrevented).toBe(true);
+    expect(window.getSelection()?.anchorOffset).toBe(2);
+    expect(field.scrollTop).toBe(40);
+    editor.blur();
+    const shiftedRange = document.createRange();
+    shiftedRange.setStart(editor.firstChild!, 2);
+    shiftedRange.collapse(true);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(shiftedRange);
+    const shifted = new MouseEvent('mousedown', {
+      bubbles: true,
+      cancelable: true,
+      shiftKey: true,
+      clientX: 50,
+    });
+    fireEvent(field, shifted);
+    expect(shifted.defaultPrevented).toBe(false);
+    expect(document.activeElement).not.toBe(editor);
+    expect(window.getSelection()?.anchorOffset).toBe(2);
+    const child = press();
+    fireEvent(editor, child);
+    expect(child.defaultPrevented).toBe(false);
+  });
+
+  it.each([
+    ['ltr', 200, 180, 0, '0px', 180],
+    ['rtl', 200, 180, 20, '0px', 19],
+    ['ltr', 200, 200, 0, '10px', 195],
+    ['rtl', 200, 200, 0, '10px', 5],
+  ])(
+    'ignores overflowing %s scrollbar or overlay padding (%s)',
+    async (direction, offsetWidth, clientWidth, clientLeft, padding, clientX) => {
+      renderEmbeddedComposer(`scrollbar-${direction}-${padding}-${clientX}`);
+      const editor = await screen.findByLabelText('Message');
+      const field = editor.parentElement!;
+      editor.blur();
+      Object.defineProperties(field, {
+        scrollHeight: { configurable: true, value: 200 },
+        clientHeight: { configurable: true, value: 100 },
+        offsetWidth: { configurable: true, value: offsetWidth },
+        clientWidth: { configurable: true, value: clientWidth },
+        clientLeft: { configurable: true, value: clientLeft },
+      });
+      field.style.direction = direction;
+      field.style.paddingLeft = padding;
+      field.style.paddingRight = padding;
+      field.getBoundingClientRect = () => ({ left: 0 }) as DOMRect;
+      const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX });
+      fireEvent(field, event);
+      expect(event.defaultPrevented).toBe(false);
+      expect(document.activeElement).not.toBe(editor);
+    },
+  );
+
+  it('temporarily unstretches the editor when measuring and restores scroll', async () => {
+    renderEmbeddedComposer('natural-measurement');
+    await screen.findByLabelText('Message');
+    const { editor } = configureComposerGeometry();
+    const field = editor.parentElement!;
+    editor.style.flex = '1 0 auto';
+    editor.style.height = '80px';
+    field.scrollTop = 25;
+    const observed: string[] = [];
+    Object.defineProperty(editor, 'scrollHeight', {
+      configurable: true,
+      get: () => {
+        observed.push(`${editor.style.flex}|${editor.style.height}`);
+        field.scrollTop = 0;
+        return 24;
+      },
+    });
+    notifyComposerResize();
+    expect(observed).toContain('0 0 auto|auto');
+    expect(editor.style.flex).toBe('1 0 auto');
+    expect(editor.style.height).toBe('80px');
+    expect(field.scrollTop).toBe(25);
+  });
+
   it('collapses at the 72px keyboard sash floor and restores that height', async () => {
     setChatLayoutCookie(currentUser.id, {
       showSidebar: false,
@@ -9151,6 +9264,12 @@ describe('ChatPanel resize and mobile sidebar integration', () => {
     expect(footer?.querySelector('[data-chat-composer-model]')).not.toBeNull();
     expect(footer?.querySelector('.chat-composer-expand-btn')).not.toBeNull();
     expect(screen.getByLabelText('Send behavior').hasAttribute('disabled')).toBe(true);
+    const editor = screen.getByLabelText('Message');
+    editor.blur();
+    const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    fireEvent(editor.parentElement!, event);
+    expect(event.defaultPrevented).toBe(false);
+    expect(document.activeElement).not.toBe(editor);
   });
 
   it('uses the composer button to restore a legacy sash-maximized transcript', async () => {
