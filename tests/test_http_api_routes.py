@@ -64,7 +64,18 @@ class HttpApiRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 200)
         body = bytes(response.body).decode()
         self.assertNotIn("provider secret description", body)
-        self.assertIn("window.close()", body)
+        self.assertNotIn("<script", body)
+        self.assertNotIn("window.close()", body)
+        self.assertIn('data-tone="error"', body)
+        self.assertIn("script-src 'none'", response.headers["content-security-policy"])
+
+    async def test_http_api_oauth_callback_success_uses_nonced_script(self) -> None:
+        manager = SimpleNamespace(complete_authorization_code=mock.AsyncMock(return_value={"status": "connected"}))
+        with mock.patch.object(routes, "http_api_oauth_manager", manager), mock.patch.object(routes.secrets, "token_urlsafe", return_value="nonce"):
+            response = await routes.http_api_oauth_callback(state="state-1", code="code", error=None)
+        self.assertIn('data-tone="success"', bytes(response.body).decode())
+        self.assertIn("<script nonce='nonce'>window.close();</script>", bytes(response.body).decode())
+        self.assertIn("script-src 'nonce-nonce'", response.headers["content-security-policy"])
 
     async def test_http_api_oauth_session_is_consumed_only_after_create_persists(self) -> None:
         request = CreateToolConfigRequest(

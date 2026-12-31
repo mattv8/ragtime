@@ -30,6 +30,41 @@ describe('App anonymous HTTP bootstrap', () => {
     window.history.replaceState({}, '', '/');
   });
 
+  it('prefills OAuth credentials from the real bootstrap status', async () => {
+    vi.stubGlobal('localStorage', {
+      getItem: () => null,
+      setItem: () => undefined,
+      removeItem: () => undefined,
+    });
+    window.history.replaceState(
+      {},
+      '',
+      '/?client_id=Claude&redirect_uri=https%3A%2F%2Fexample.com%2Fcallback&response_type=code&code_challenge=test',
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() =>
+        Promise.resolve(
+          json({
+            authenticated: false,
+            ldap_configured: false,
+            local_admin_enabled: true,
+            debug_mode: false,
+            api_key_configured: false,
+            session_cookie_secure: false,
+            allowed_origins_open: false,
+            debug_username: 'dev-user',
+            debug_password: 'dev-password',
+          }),
+        ),
+      ),
+    );
+    render(<App />);
+    const username = (await screen.findByLabelText(/username/i)) as HTMLInputElement;
+    expect(username.value).toBe('dev-user');
+    expect((screen.getByLabelText(/password/i) as HTMLInputElement).value).toBe('dev-password');
+  });
+
   it('keeps a delayed real status response after an unrelated anonymous 401 and mounts the real login defaults', async () => {
     vi.stubGlobal('localStorage', {
       getItem: () => null,
@@ -133,7 +168,7 @@ describe('App anonymous HTTP bootstrap', () => {
           authenticated: false,
           ldap_configured: false,
           local_admin_enabled: true,
-          debug_mode: true,
+          debug_mode: false,
           api_key_configured: false,
           session_cookie_secure: false,
           allowed_origins_open: false,

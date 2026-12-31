@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="referrer" content="no-referrer">
+  <title>__RAGTIME_OAUTH_TITLE__</title>
+  <link rel="icon" href="data:,">
+  <style>
+    /* Values mirror the Default pack in ragtime/frontend/src/styles/theme.css. */
+    :root {
+      color-scheme: dark light;
+      --color-text-primary: #f1f5f9;
+      --color-text-secondary: #94a3b8;
+      --color-primary: #777af3;
+      --color-success: #22c55e;
+      --color-success-light: rgba(34, 197, 94, 0.15);
+      --color-success-border: rgba(34, 197, 94, 0.3);
+      --color-warning-text: #f59e0b;
+      --color-warning-light: rgba(245, 158, 11, 0.15);
+      --color-warning-border: rgba(245, 158, 11, 0.3);
+      --color-error: #ef4444;
+      --color-error-light: rgba(239, 68, 68, 0.15);
+      --color-error-border: rgba(239, 68, 68, 0.3);
+      --login-gradient-start: #0a1220;
+      --login-gradient-middle: #0f182a;
+      --login-gradient-end: #354b61;
+      --login-gradient-base: #0f182a;
+      --login-gradient-opacity: 0.72;
+      --login-gradient-wash: rgba(15, 23, 42, 0.66);
+      --login-card-bg: rgba(15, 23, 42, 0.5);
+      --login-card-border: rgba(59, 130, 246, 0.28);
+      --login-card-shadow: 0 24px 60px rgba(3, 7, 18, 0.68);
+      --space-sm: 8px;
+      --space-md: 16px;
+      --space-lg: 24px;
+      --space-xl: 32px;
+      --space-2xl: 48px;
+      --radius-md: 8px;
+      --radius-xl: 16px;
+      --radius-full: 9999px;
+      --font-sans: 'Nunito', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+      --text-sm: 0.875rem;
+      --text-base: 1rem;
+      --text-lg: 1.125rem;
+      --text-xl: 1.25rem;
+      --text-2xl: 1.5rem;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        color-scheme: light;
+        --color-text-primary: #0f172a;
+        --color-text-secondary: #475569;
+        --color-primary: #4f46e5;
+        --color-success: #166534;
+        --color-success-light: rgba(22, 163, 74, 0.1);
+        --color-success-border: rgba(22, 163, 74, 0.25);
+        --color-warning-text: #92400e;
+        --color-warning-light: rgba(217, 119, 6, 0.1);
+        --color-warning-border: rgba(217, 119, 6, 0.25);
+        --color-error: #dc2626;
+        --color-error-light: rgba(220, 38, 38, 0.1);
+        --color-error-border: rgba(220, 38, 38, 0.25);
+        --login-gradient-start: #e6f5ff;
+        --login-gradient-middle: #b7dcf7;
+        --login-gradient-end: #6aa9d8;
+        --login-gradient-base: #f4fbff;
+        --login-gradient-opacity: 0.82;
+        --login-gradient-wash: rgba(248, 250, 252, 0.38);
+        --login-card-bg: rgba(255, 255, 255, 0.75);
+        --login-card-shadow: 0 24px 60px rgba(2, 132, 199, 0.28);
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html { background: var(--login-gradient-base); }
+
+    body {
+      display: grid;
+      grid-template-columns: minmax(0, 400px);
+      place-content: center;
+      min-height: 100vh;
+      min-height: 100dvh;
+      padding: var(--space-lg);
+      font-family: var(--font-sans);
+      font-size: var(--text-base);
+      line-height: 1.5;
+      color: var(--color-text-primary);
+    }
+
+    body::before,
+    body::after {
+      content: '';
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+    }
+
+    body::before {
+      z-index: -2;
+      background: linear-gradient(135deg, var(--login-gradient-start), var(--login-gradient-middle) 50%, var(--login-gradient-end));
+      opacity: var(--login-gradient-opacity);
+    }
+
+    body::after {
+      z-index: -1;
+      background:
+        radial-gradient(circle at 18% 16%, rgba(100, 116, 139, 0.1), transparent 30%),
+        radial-gradient(circle at 84% 78%, rgba(59, 130, 146, 0.09), transparent 34%),
+        linear-gradient(180deg, transparent 0%, var(--login-gradient-wash) 100%);
+    }
+
+    #oauth-callback-card {
+      min-width: 0;
+      padding: var(--space-2xl);
+      border: 1px solid var(--login-card-border);
+      border-radius: var(--radius-xl);
+      background: var(--login-card-bg);
+      box-shadow: var(--login-card-shadow);
+      -webkit-backdrop-filter: blur(22px) saturate(1.18) brightness(0.92);
+      backdrop-filter: blur(22px) saturate(1.18) brightness(0.92);
+      text-align: center;
+      overflow-wrap: anywhere;
+    }
+
+    #oauth-callback-brand {
+      margin-bottom: var(--space-xl);
+      font-size: var(--text-lg);
+      font-weight: 700;
+      line-height: 1.25;
+      color: var(--color-primary);
+    }
+
+    #oauth-callback-status {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: var(--space-sm);
+      margin-bottom: var(--space-md);
+      font-size: var(--text-sm);
+      font-weight: 600;
+    }
+
+    [data-status-icon] {
+      display: none;
+      width: 48px;
+      height: 48px;
+      padding: 9px;
+      border: 1px solid var(--tone-border);
+      border-radius: var(--radius-full);
+      background: var(--tone-light);
+      color: var(--tone);
+    }
+
+    [data-tone='success'] {
+      --tone: var(--color-success);
+      --tone-light: var(--color-success-light);
+      --tone-border: var(--color-success-border);
+    }
+
+    [data-tone='cancelled'] {
+      --tone: var(--color-warning-text);
+      --tone-light: var(--color-warning-light);
+      --tone-border: var(--color-warning-border);
+    }
+
+    [data-tone='error'] {
+      --tone: var(--color-error);
+      --tone-light: var(--color-error-light);
+      --tone-border: var(--color-error-border);
+    }
+
+    [data-tone='success'] [data-status-icon='success'],
+    [data-tone='cancelled'] [data-status-icon='cancelled'],
+    [data-tone='error'] [data-status-icon='error'] { display: block; }
+
+    #oauth-callback-heading {
+      font-size: var(--text-2xl);
+      font-weight: 700;
+      line-height: 1.25;
+      text-wrap: balance;
+    }
+
+    #oauth-callback-message {
+      margin-top: var(--space-sm);
+      color: var(--color-text-secondary);
+      text-wrap: pretty;
+    }
+
+    #oauth-callback-detail {
+      margin-top: var(--space-lg);
+      padding: var(--space-sm) var(--space-md);
+      border: 1px solid var(--tone-border);
+      border-radius: var(--radius-md);
+      background: var(--tone-light);
+      font-size: var(--text-sm);
+      text-align: start;
+    }
+
+    #oauth-callback-detail:empty { display: none; }
+
+    @media (max-width: 768px) {
+      #oauth-callback-card { padding: var(--space-lg); }
+      #oauth-callback-brand { margin-bottom: var(--space-lg); }
+      #oauth-callback-heading { font-size: var(--text-xl); }
+    }
+
+    @media (max-width: 480px) {
+      body { padding: var(--space-md); }
+    }
+
+    @media (max-height: 480px) {
+      body { padding: var(--space-md); }
+      #oauth-callback-card { padding: var(--space-lg); }
+      #oauth-callback-brand { margin-bottom: var(--space-md); }
+      #oauth-callback-status { flex-direction: row; justify-content: center; margin-bottom: var(--space-sm); }
+      [data-status-icon] { width: 32px; height: 32px; padding: 5px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
+    }
+  </style>
+</head>
+<body id="oauth-callback-page">
+  <main id="oauth-callback-card" data-tone="__RAGTIME_OAUTH_TONE__" aria-labelledby="oauth-callback-heading">
+    <p id="oauth-callback-brand">Ragtime</p>
+    <div id="oauth-callback-status">
+      <svg data-status-icon="success" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+      <svg data-status-icon="cancelled" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M6 12h12"/></svg>
+      <svg data-status-icon="error" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v9M12 18.75v.01"/></svg>
+      <span>__RAGTIME_OAUTH_STATUS__</span>
+    </div>
+    <h1 id="oauth-callback-heading">__RAGTIME_OAUTH_HEADING__</h1>
+    <p id="oauth-callback-message">__RAGTIME_OAUTH_MESSAGE__</p>
+    <p id="oauth-callback-detail">__RAGTIME_OAUTH_DETAIL__</p>
+  </main>
+  __RAGTIME_OAUTH_SCRIPT__
+</body>
+</html>

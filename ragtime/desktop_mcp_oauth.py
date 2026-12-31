@@ -17,6 +17,8 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAu
 from mcp.shared.auth_utils import calculate_token_expiry
 from pydantic import AnyUrl, ValidationError
 
+from ragtime.oauth_callback_page import build_http_callback_response, render_oauth_callback_page
+
 _CALLBACK_TIMEOUT = 300
 _REQUEST_LIMIT = 8192
 _MAX_CONNECTIONS = 16
@@ -278,6 +280,7 @@ class McpOAuthFlow:
         status = "400 Bad Request"
         result = None
         denied = False
+        provider_error = ""
         if self._server is None or len(self._connections) >= _MAX_CONNECTIONS:
             writer.close()
             await writer.wait_closed()
@@ -311,14 +314,46 @@ class McpOAuthFlow:
             ):
                 raise ValueError("Invalid callback")
             denied = bool(errors)
+            provider_error = errors[0] if denied else ""
             if not denied:
                 result = (codes[0], states[0])
             status = "200 OK"
         except (ValueError, UnicodeError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             pass
         finally:
-            body = b"You may close this window." if status == "200 OK" else b"Invalid callback."
-            writer.write(f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+            if status != "200 OK":
+                body = render_oauth_callback_page(
+                    tone="error",
+                    title="Sign-in not verified - Ragtime",
+                    status_label="Not verified",
+                    heading="This sign-in link is not valid",
+                    message="It may have expired or already been used. Close this window and start sign-in again from Ragtime.",
+                )
+            elif provider_error == "access_denied":
+                body = render_oauth_callback_page(
+                    tone="cancelled",
+                    title="Sign-in cancelled - Ragtime",
+                    status_label="Not signed in",
+                    heading="Sign-in was cancelled",
+                    message="You can close this window and return to Ragtime.",
+                )
+            elif denied:
+                body = render_oauth_callback_page(
+                    tone="error",
+                    title="Sign-in failed - Ragtime",
+                    status_label="Not signed in",
+                    heading="Sign-in could not be completed",
+                    message="Close this window and start sign-in again from Ragtime.",
+                )
+            else:
+                body = render_oauth_callback_page(
+                    tone="success",
+                    title="Signed in - Ragtime",
+                    status_label="Signed in",
+                    heading="Sign-in completed",
+                    message="You can close this window and return to Ragtime.",
+                )
+            writer.write(build_http_callback_response(status, body))
             try:
                 await writer.drain()
             except ConnectionError:

@@ -434,6 +434,7 @@ from ragtime.indexer.visualization_retry import (
     retry_visualization_with_repair,
 )
 from ragtime.indexer.workspace_state import build_workspace_chat_state, summary_to_conversation_response
+from ragtime.oauth_callback_page import oauth_callback_headers, render_oauth_callback_page
 from ragtime.rag import rag
 from ragtime.remote_client.removal import execute_windows_cleanup, is_windows_pairing_tool, validate_cleanup_request
 from ragtime.remote_client.repository import remote_pairing_repository
@@ -3030,17 +3031,26 @@ async def http_api_oauth_callback(
             connected = str(getattr(result, "status", result.get("status") if isinstance(result, dict) else "")) == "connected"
         except Exception:
             connected = False
-    nonce = secrets.token_urlsafe(16)
-    message = "OAuth connection completed. You may close this window." if connected else "OAuth connection could not be completed. You may close this window."
-    body = (
-        "<!doctype html><html><head><meta charset='utf-8'><title>OAuth</title></head>"
-        f"<body><p>{message}</p><script nonce='{nonce}'>window.close();</script></body></html>"
-    )
-    headers = {
-        "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'none'; base-uri 'none'",
-        "Cache-Control": "no-store",
-    }
-    return HTMLResponse(content=body, headers=headers)
+    if connected:
+        nonce = secrets.token_urlsafe(16)
+        body = render_oauth_callback_page(
+            tone="success",
+            title="Connected - Ragtime",
+            status_label="Authorized",
+            heading="OAuth connection completed",
+            message="You can close this window.",
+            script=f"<script nonce='{nonce}'>window.close();</script>",
+        )
+    else:
+        nonce = None
+        body = render_oauth_callback_page(
+            tone="error",
+            title="Connection failed - Ragtime",
+            status_label="Not connected",
+            heading="OAuth connection could not be completed",
+            message="Close this window, then try again in Ragtime.",
+        )
+    return HTMLResponse(content=body, headers=oauth_callback_headers(script_nonce=nonce))
 
 
 def _is_filesystem_draft(tool: ToolConfig) -> bool:

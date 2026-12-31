@@ -12,12 +12,66 @@ use tokio::{
 
 const ERROR: &str = "Could not verify the Ragtime sign-in";
 const INVALID_URL: &str = "Enter an HTTPS server address such as https://ragtime.example.com. For a server on this computer, http://localhost also works.";
-const SIGNED_IN_PAGE: &str = "Return to Ragtime to finish signing in.";
-const DENIED_PAGE: &str = "Sign-in was cancelled. You can close this tab and return to Ragtime.";
+const CALLBACK_TEMPLATE: &str = include_str!("../../../ragtime/oauth_callback.html");
+const CALLBACK_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 enum CallbackOutcome {
     Authorized(Value),
-    Denied,
+    Denied { cancelled: bool },
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| match character {
+            '&' => "&amp;".to_owned(),
+            '<' => "&lt;".to_owned(),
+            '>' => "&gt;".to_owned(),
+            '"' => "&quot;".to_owned(),
+            '\'' => "&#x27;".to_owned(),
+            other => other.to_string(),
+        })
+        .collect()
+}
+
+fn render_callback_page(
+    tone: &str,
+    title: &str,
+    status: &str,
+    heading: &str,
+    message: &str,
+) -> String {
+    let slots = [
+        ("__RAGTIME_OAUTH_TONE__", escape_html(tone)),
+        ("__RAGTIME_OAUTH_TITLE__", escape_html(title)),
+        ("__RAGTIME_OAUTH_STATUS__", escape_html(status)),
+        ("__RAGTIME_OAUTH_HEADING__", escape_html(heading)),
+        ("__RAGTIME_OAUTH_SCRIPT__", String::new()),
+        ("__RAGTIME_OAUTH_MESSAGE__", escape_html(message)),
+        ("__RAGTIME_OAUTH_DETAIL__", String::new()),
+    ];
+    let mut rendered = String::with_capacity(CALLBACK_TEMPLATE.len());
+    let mut remaining = CALLBACK_TEMPLATE;
+    while let Some(index) = remaining.find("__RAGTIME_OAUTH_") {
+        rendered.push_str(&remaining[..index]);
+        remaining = &remaining[index..];
+        if let Some((slot, value)) = slots.iter().find(|(slot, _)| remaining.starts_with(slot)) {
+            rendered.push_str(value);
+            remaining = &remaining[slot.len()..];
+        } else {
+            rendered.push_str("__RAGTIME_OAUTH_");
+            remaining = &remaining["__RAGTIME_OAUTH_".len()..];
+        }
+    }
+    rendered.push_str(remaining);
+    rendered
+}
+
+fn http_callback_response(status: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {CALLBACK_CSP}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }
 
 fn coded_error(code: &str, message: &str, canonical_origin: Option<&str>) -> String {
@@ -111,7 +165,9 @@ fn callback(request: &str, redirect: &Url, expected: &str) -> Option<CallbackOut
         None => Some(CallbackOutcome::Authorized(
             json!({"state": expected, "code": code?}),
         )),
-        Some(_) if code.is_none() => Some(CallbackOutcome::Denied),
+        Some(err) if code.is_none() => Some(CallbackOutcome::Denied {
+            cancelled: err == "access_denied",
+        }),
         Some(_) => None,
     }
 }
@@ -142,20 +198,43 @@ async fn wait_for_code(
             .ok()
             .and_then(|raw| callback(raw, redirect, expected))
         {
-            let page = match outcome {
-                CallbackOutcome::Authorized(_) => SIGNED_IN_PAGE,
-                CallbackOutcome::Denied => DENIED_PAGE,
+            let page = match &outcome {
+                CallbackOutcome::Authorized(_) => render_callback_page(
+                    "success",
+                    "Signed in - Ragtime",
+                    "Signed in",
+                    "Return to Ragtime to finish connecting",
+                    "You can close this tab.",
+                ),
+                CallbackOutcome::Denied { cancelled: true } => render_callback_page(
+                    "cancelled",
+                    "Sign-in cancelled - Ragtime",
+                    "Not signed in",
+                    "Sign-in was cancelled",
+                    "You can close this tab and return to Ragtime.",
+                ),
+                CallbackOutcome::Denied { cancelled: false } => render_callback_page(
+                    "error",
+                    "Sign-in failed - Ragtime",
+                    "Not signed in",
+                    "Sign-in could not be completed",
+                    "Close this tab and start sign-in again from Ragtime.",
+                ),
             };
             let _ = stream
-                .write_all(
-                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{page}")
-                        .as_bytes(),
-                )
+                .write_all(http_callback_response("200 OK", &page).as_bytes())
                 .await;
             return Some(outcome);
         }
+        let page = render_callback_page(
+            "error",
+            "Sign-in not verified - Ragtime",
+            "Not verified",
+            "This sign-in link is not valid",
+            "It may have expired or already been used. Close this tab and start sign-in again from Ragtime.",
+        );
         let _ = stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .write_all(http_callback_response("400 Bad Request", &page).as_bytes())
             .await;
     }
     None
@@ -374,7 +453,7 @@ where
                 cancel_remote().await;
                 Err(verification_error())
             }
-            Ok(Some(CallbackOutcome::Denied)) => {
+            Ok(Some(CallbackOutcome::Denied { .. })) => {
                 cancel_remote().await;
                 Err(coded_error("access_denied", "Sign-in was denied.", None))
             }
@@ -436,6 +515,84 @@ mod tests {
         format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\n\r\n")
     }
 
+    fn assert_callback_response(response: &str, status: &str, tone: &str, heading: &str) {
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with(&format!("HTTP/1.1 {status}\r\n")));
+        for header in [
+            "Content-Type: text/html; charset=utf-8",
+            "Cache-Control: no-store",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "Connection: close",
+        ] {
+            assert!(
+                headers.lines().any(|line| line == header),
+                "missing {header}"
+            );
+        }
+        assert!(headers
+            .lines()
+            .any(|line| line == format!("Content-Length: {}", body.len())));
+        assert!(headers
+            .lines()
+            .any(|line| line == format!("Content-Security-Policy: {CALLBACK_CSP}")));
+        assert!(body.contains(&format!("data-tone=\"{tone}\"")));
+        assert!(body.contains(heading));
+        assert!(!body.contains("<script"));
+        assert!(!body.contains("__RAGTIME_OAUTH_"));
+        assert!(body.contains("<p id=\"oauth-callback-detail\"></p>"));
+    }
+
+    #[test]
+    fn callback_page_escapes_html_in_all_supplied_slots() {
+        let value = "&<>\"'";
+        let page = render_callback_page(value, value, value, value, value);
+        assert_eq!(page.matches("&amp;&lt;&gt;&quot;&#x27;").count(), 5);
+    }
+
+    #[test]
+    fn callback_page_preserves_placeholder_names_in_supplied_text() {
+        let title = "__RAGTIME_OAUTH_SCRIPT__ __RAGTIME_OAUTH_DETAIL__";
+        let message = "__RAGTIME_OAUTH_DETAIL__ __RAGTIME_OAUTH_SCRIPT__";
+        let page = render_callback_page("success", title, "status", "heading", message);
+        assert!(page.contains(&format!("<title>{title}</title>")));
+        assert!(page.contains(&format!("<p id=\"oauth-callback-message\">{message}</p>")));
+        assert!(page.contains("<p id=\"oauth-callback-detail\"></p>"));
+    }
+
+    #[tokio::test]
+    async fn provider_failure_and_invalid_callback_serve_secure_error_pages() {
+        let (listener, port, redirect) = loopback().await;
+        let waiting =
+            tokio::spawn(async move { wait_for_code(listener, &redirect, "expected").await });
+        let invalid = deliver(
+            port,
+            &format!("GET /callback?code=fixture&state=wrong HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        assert_callback_response(
+            &invalid,
+            "400 Bad Request",
+            "error",
+            "This sign-in link is not valid",
+        );
+        let failure = deliver(
+            port,
+            &format!("GET /callback?error=server_error&state=expected HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        )
+        .await;
+        assert_callback_response(
+            &failure,
+            "200 OK",
+            "error",
+            "Sign-in could not be completed",
+        );
+        assert!(matches!(
+            waiting.await.unwrap(),
+            Some(CallbackOutcome::Denied { cancelled: false })
+        ));
+    }
+
     async fn loopback() -> (TcpListener, u16, Url) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -483,14 +640,14 @@ mod tests {
         let denied = request("/callback?error=access_denied&state=expected");
         assert!(matches!(
             outcome(&denied, "expected"),
-            Some(CallbackOutcome::Denied)
+            Some(CallbackOutcome::Denied { cancelled: true })
         ));
         let described = request(
             "/callback?error=access_denied&error_description=No%20thanks&state=expected",
         );
         assert!(matches!(
             outcome(&described, "expected"),
-            Some(CallbackOutcome::Denied)
+            Some(CallbackOutcome::Denied { cancelled: true })
         ));
     }
 
@@ -636,7 +793,12 @@ mod tests {
         )
         .await;
         assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.ends_with(SIGNED_IN_PAGE));
+        assert_callback_response(
+            &response,
+            "200 OK",
+            "success",
+            "Return to Ragtime to finish connecting",
+        );
         match waiting.await.unwrap() {
             Some(CallbackOutcome::Authorized(fields)) => {
                 assert_eq!(fields["code"], "fixture");
@@ -658,10 +820,15 @@ mod tests {
         )
         .await;
         assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.ends_with(DENIED_PAGE));
+        assert_callback_response(
+            &response,
+            "200 OK",
+            "cancelled",
+            "Sign-in was cancelled",
+        );
         assert!(matches!(
             waiting.await.unwrap(),
-            Some(CallbackOutcome::Denied)
+            Some(CallbackOutcome::Denied { cancelled: true })
         ));
     }
 
@@ -788,7 +955,12 @@ mod tests {
                 ),
             )
             .await;
-            assert!(delivered.ends_with(SIGNED_IN_PAGE));
+            assert_callback_response(
+                &delivered,
+                "200 OK",
+                "success",
+                "Return to Ragtime to finish connecting",
+            );
             finish_signal.await.unwrap();
             cancel_sender.send(()).unwrap();
             release_finish.send((StatusCode::OK, committed.clone())).unwrap();
@@ -823,7 +995,12 @@ mod tests {
         );
         let driver = deliver(port, &callback);
         let (result, delivered) = tokio::join!(flow, driver);
-        assert!(delivered.ends_with(SIGNED_IN_PAGE));
+        assert_callback_response(
+            &delivered,
+            "200 OK",
+            "success",
+            "Return to Ragtime to finish connecting",
+        );
         let error: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
         assert_eq!(
             error,

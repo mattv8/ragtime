@@ -9,6 +9,9 @@ readme = "README.md"
 requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.package-data]
+ragtime = ["oauth_callback.html"]
+
 [tool.setuptools.packages.find]
 include = ["ragtime*", "runtime*"]
 exclude = ["docker*", "prisma*", "tests*"]

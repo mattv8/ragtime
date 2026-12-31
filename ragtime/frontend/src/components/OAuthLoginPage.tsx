@@ -5,7 +5,8 @@ import {
   beginResponseSessionEstablishment,
   isResponseAuthContextCurrent,
 } from '@/api';
-import type { MfaMethod } from '@/types';
+import type { AuthStatus, MfaMethod } from '@/types';
+import { useDebugTotpPrefill } from '@/auth/useDebugTotpPrefill';
 import {
   buildAuthorizeForm,
   parseAuthorizeError,
@@ -20,19 +21,27 @@ export type { OAuthParams } from '@/auth/oauthAuthorization';
 
 interface OAuthLoginPageProps {
   params: OAuthParams;
+  authStatus?: AuthStatus | null;
   serverName?: string;
 }
 
-export function OAuthLoginPage({ params, serverName = 'Ragtime' }: OAuthLoginPageProps) {
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
+export function OAuthLoginPage({
+  params,
+  authStatus,
+  serverName = 'Ragtime',
+}: OAuthLoginPageProps) {
+  const [username, setUsername] = useState(authStatus?.debug_username || '');
+  const [password, setPassword] = useState(authStatus?.debug_password || '');
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
   const [mfaMode, setMfaMode] = useState<'none' | 'verify' | 'enroll' | 'recovery'>('none');
   const [mfaMethods, setMfaMethods] = useState<MfaMethod[]>(['totp']);
   const [mfaPreferredMethod, setMfaPreferredMethod] = useState<MfaMethod | null>(null);
-  const [mfaCode, setMfaCode] = useState('');
+  const [mfaCode, setMfaCode] = useDebugTotpPrefill(
+    mfaMode === 'verify',
+    authStatus?.debug_totp_code,
+  );
   const [rememberDevice, setRememberDevice] = useState(true);
   const [authorizationRetryAvailable, setAuthorizationRetryAvailable] = useState(false);
   const authorizationAttemptRef = useRef(0);

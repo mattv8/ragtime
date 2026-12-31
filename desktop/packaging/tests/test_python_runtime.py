@@ -18,7 +18,7 @@ class PythonRuntimeTests(unittest.TestCase):
         self.destination = self.repo / "site-packages" / "ragtime"
 
     def test_only_copies_runtime_files(self) -> None:
-        allowed = {"desktop.py", "core/logging_config.json", "solidworks/guidance/overview.md"}
+        allowed = {"desktop.py", "core/logging_config.json", "solidworks/guidance/overview.md", "oauth_callback.html"}
         excluded = {
             "desktop_query_engine.py",
             ".env",

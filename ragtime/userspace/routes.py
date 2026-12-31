@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import html
 import json
+import secrets
 import shutil
 import tempfile
 from datetime import datetime
@@ -57,6 +57,7 @@ from ragtime.indexer.models import (
 )
 from ragtime.indexer.repository import repository
 from ragtime.indexer.tool_health import tool_health_monitor
+from ragtime.oauth_callback_page import oauth_callback_headers, render_oauth_callback_page, safe_inline_json
 from ragtime.userspace import sqlite_inspector as sqlite_inspector_helpers
 from ragtime.userspace.cloud_mounts import microsoft_tenant_endpoint_error_message
 from ragtime.userspace.models import (
@@ -198,7 +199,6 @@ _SQL_IMPORT_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024
 
 def _cloud_oauth_popup_response(
     *,
-    title: str,
     message: str,
     event_type: str,
     status_code: int = 200,
@@ -208,21 +208,23 @@ def _cloud_oauth_popup_response(
     payload_data = {"type": event_type, "message": message}
     if event_data:
         payload_data.update(event_data)
-    payload = json.dumps(payload_data)
-    escaped_title = html.escape(title)
-    escaped_message = html.escape(message)
-    close_script = " window.close();" if close_window else ""
+    payload = safe_inline_json(payload_data)
+    nonce = secrets.token_urlsafe(16)
+    close_js = "window.close();" if close_window else ""
+    script = f"<script nonce='{nonce}'>try{{if(window.opener){{window.opener.postMessage({payload},window.location.origin);}}}}catch(e){{}}{close_js}</script>"
+    body = render_oauth_callback_page(
+        tone="success" if close_window else "error",
+        title="Cloud Drive connected - Ragtime" if close_window else "Cloud Drive connection failed - Ragtime",
+        status_label="Authorized" if close_window else "Not connected",
+        heading="Cloud Drive connected" if close_window else "Cloud Drive connection failed",
+        message=message if close_window else "Close this window, then try connecting again in Ragtime.",
+        detail="" if close_window else message,
+        script=script,
+    )
     return HTMLResponse(
-        "<!doctype html><html><head>"
-        f"<title>{escaped_title}</title>"
-        "</head><body style='font-family: system-ui, sans-serif; padding: 24px;'>"
-        f"<h1 style='font-size: 1rem; margin: 0 0 12px;'>{escaped_title}</h1>"
-        f"<p>{escaped_message}</p>"
-        "<script>try{window.opener&&window.opener.postMessage("
-        f"{payload},window.location.origin);"
-        f"}}catch(e){{}}{close_script}</script>"
-        "</body></html>",
+        content=body,
         status_code=status_code,
+        headers=oauth_callback_headers(script_nonce=nonce),
     )
 
 
@@ -1777,14 +1779,12 @@ async def complete_user_cloud_oauth_browser_callback(
 ):
     if error:
         return _cloud_oauth_popup_response(
-            title="Cloud Drive Connection Failed",
             message=_cloud_oauth_provider_error_message(error, error_description),
             event_type="ragtime-cloud-oauth-error",
             status_code=400,
         )
     if not code or not state:
         return _cloud_oauth_popup_response(
-            title="Cloud Drive Connection Failed",
             message=(
                 "The OAuth provider returned to Ragtime without an authorization code. "
                 "Check that the app registration redirect URI exactly matches this callback URL, "
@@ -1802,14 +1802,12 @@ async def complete_user_cloud_oauth_browser_callback(
     except HTTPException as exc:
         detail = exc.detail if exc.detail is not None else "Cloud OAuth failed"
         return _cloud_oauth_popup_response(
-            title="Cloud Drive Connection Failed",
             message=str(detail),
             event_type="ragtime-cloud-oauth-error",
             status_code=exc.status_code,
         )
     label = account.account_email or account.account_name or account.provider
     return _cloud_oauth_popup_response(
-        title="Cloud Drive Connected",
         message=f"Connected {label}. You can close this window.",
         event_type="ragtime-cloud-oauth-complete",
         event_data={"account_id": account.id, "provider": account.provider},
