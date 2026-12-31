@@ -22,6 +22,32 @@ function read(filePath: string): string {
 }
 
 describe('Chat workbench surface contract', () => {
+  it('preserves the navigator gutter and full-opacity tick colors in Modern', () => {
+    const css = read(cssPath);
+    const messages = getRuleBody(css, "[data-theme-pack='modern'] .chat-messages");
+    expect(messages).toContain(
+      'padding-inline-end: var(--chat-message-navigator-gutter, calc(var(--workbench-padding) + var(--space-xs)));',
+    );
+    const mobile = getRuleBody(css, '@media (max-width: 768px)');
+    expect(getRuleBody(mobile, "[data-theme-pack='modern'] .chat-messages")).toContain(
+      'padding-inline-end: var(--chat-message-navigator-gutter, var(--space-sm));',
+    );
+    const tick = getRuleBody(css, "[data-theme-pack='modern'] .chat-message-navigator-tick");
+    expect(tick).toContain('background: var(--color-text-muted);');
+    expect(tick).toContain('opacity: 1;');
+    expect(css).toMatch(/\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick:hover,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick:focus-visible,[^{]*\{\s*background: var\(--color-text-primary\);/);
+    const forcedColors = getRuleBody(css, '@media (forced-colors: active)');
+    expect(getRuleBody(forcedColors, "[data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick:focus-visible")).toContain(
+      'background: CanvasText;',
+    );
+    expect(forcedColors).toMatch(/\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active:hover,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active:focus-visible\s*\{\s*background: Highlight;/);
+    const responsive = read(responsiveCssPath);
+    const landscape = getRuleBody(responsive, '@media (max-height: 500px) and (orientation: landscape)');
+    expect(getRuleBody(landscape, '.chat-messages')).toContain(
+      'padding-inline-end: var(--chat-message-navigator-gutter, var(--space-sm));',
+    );
+  });
+
   it('gives footer controls independent focus outlines and uses the current editor selector', () => {
     const composer = read(join(cwd(), 'src/styles/chat-composer.css'));
     for (const selector of ['chat-send-btn-inline', 'chat-queue-btn-inline', 'btn-attach-menu']) {

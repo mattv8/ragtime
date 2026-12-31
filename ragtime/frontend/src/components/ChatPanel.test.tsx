@@ -664,6 +664,93 @@ describe('ChatPanel persisted denial notices', () => {
   });
 });
 
+describe('ChatPanel message navigation region', () => {
+  function renderConversation(conversation: Conversation) {
+    apiMock.getConversation.mockResolvedValue(conversation);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(conversation));
+    apiMock.getConversationMessageWindow.mockResolvedValue(makeWindow(conversation));
+    renderChatPanel(<ChatPanel currentUser={currentUser} initialConversationId={conversation.id} />);
+  }
+
+  it('exposes the transcript as a labelled, keyboard-focusable region', async () => {
+    renderConversation(makeConversation('region-conversation', 'Region answer.'));
+
+    // ChatLoadingState also labels a loading region; wait for the transcript itself.
+    await waitFor(() => {
+      const region = screen.getByRole('region', { name: 'Conversation messages' });
+      expect(region.classList.contains('chat-messages')).toBe(true);
+      expect(region.tabIndex).toBe(0);
+    });
+  });
+
+  it('omits the navigation gutter hook when the conversation has no user messages', async () => {
+    renderConversation(
+      makeConversation('gutter-assistant-only', 'Assistant only answer.', {
+        messages: [
+          {
+            role: 'assistant',
+            content: 'Assistant only answer.',
+            timestamp: new Date().toISOString(),
+            message_id: 'msg-assistant-only',
+          },
+        ],
+      }),
+    );
+
+    await screen.findByText('Assistant only answer.');
+    const main = document.getElementById('chat-workbench-main');
+    expect(main?.hasAttribute('data-message-navigation-gutter')).toBe(false);
+  });
+
+  it('sets the navigation gutter hook for a single ready user message before the navigator renders', async () => {
+    renderConversation(makeConversation('gutter-single-user', 'Single user answer.'));
+
+    await screen.findByText('Single user answer.');
+    await waitFor(() => {
+      const main = document.getElementById('chat-workbench-main');
+      expect(main?.getAttribute('data-message-navigation-gutter')).toBe('true');
+    });
+    expect(screen.queryByLabelText('User message navigation')).toBeNull();
+  });
+
+  it('keeps the navigation gutter hook while the navigator renders for two user messages', async () => {
+    renderConversation(
+      makeConversation('gutter-two-users', 'Second answer.', {
+        messages: [
+          {
+            role: 'user',
+            content: 'First question',
+            timestamp: '2026-07-29T12:20:00.000Z',
+            message_id: 'msg-user-first',
+          },
+          {
+            role: 'assistant',
+            content: 'First answer.',
+            timestamp: '2026-07-29T12:20:01.000Z',
+            message_id: 'msg-assistant-first',
+          },
+          {
+            role: 'user',
+            content: 'Second question',
+            timestamp: '2026-07-29T12:20:02.000Z',
+            message_id: 'msg-user-second',
+          },
+          {
+            role: 'assistant',
+            content: 'Second answer.',
+            timestamp: '2026-07-29T12:20:03.000Z',
+            message_id: 'msg-assistant-second',
+          },
+        ],
+      }),
+    );
+
+    await screen.findByLabelText('User message navigation');
+    const main = document.getElementById('chat-workbench-main');
+    expect(main?.getAttribute('data-message-navigation-gutter')).toBe('true');
+  });
+});
+
 describe('ChatPanel denial send recovery', () => {
   const denialReason =
     'This request was blocked by content protection. Rephrase the request and try again.';

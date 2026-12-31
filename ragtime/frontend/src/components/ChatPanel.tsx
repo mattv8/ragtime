@@ -11195,6 +11195,12 @@ export function ChatPanel({
       ];
     });
   }, [activeConversationMetadata, isStreaming, streamingConversationId, visibleMessageEntries]);
+  const hasMessageNavigationGutter =
+    !isConversationSwitchLoading &&
+    !isCreatingFreshConversation &&
+    visibleMessageEntries.some(
+      (entry) => entry.state === 'ready' && entry.message.role === 'user',
+    );
   const persistedUserMessageEntriesRef = useRef<ChatMessageNavigationEntry[]>([]);
   const [activeUserMessageNavigationKey, setActiveUserMessageNavigationKey] = useState<
     string | null
@@ -20977,9 +20983,16 @@ export function ChatPanel({
 
             {/* Messages */}
             {(!isMessagesCollapsed || needsModel) && (
-              <div id="chat-workbench-main" className="chat-message-region">
+              <div
+                id="chat-workbench-main"
+                className="chat-message-region"
+                data-message-navigation-gutter={hasMessageNavigationGutter ? 'true' : undefined}
+              >
                 <div
                   className="chat-messages"
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Conversation messages"
                   ref={chatMessagesRef}
                   onScroll={handleScroll}
                   onWheel={clearPendingUserMessageNavigationTarget}

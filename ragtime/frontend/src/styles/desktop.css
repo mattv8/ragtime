@@ -287,6 +287,79 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
   outline: none;
 }
 
+#desktop-workbench #chat-workbench-main > .chat-messages:focus-visible {
+  outline-offset: -2px;
+}
+
+#desktop-shell[data-platform='windows'] .chat-message-region,
+#desktop-shell[data-platform='linux'] .chat-message-region {
+  --chat-message-navigator-offset: calc(var(--space-sm) + var(--space-xs));
+}
+
+#desktop-shell[data-platform='macos'] .chat-message-region > .chat-messages {
+  scrollbar-width: none;
+}
+
+#desktop-shell[data-platform='macos'] .chat-message-region > .chat-messages::-webkit-scrollbar {
+  display: none;
+}
+
+#desktop-shell[data-platform='windows'] .chat-message-region > .chat-messages,
+#desktop-shell[data-platform='linux'] .chat-message-region > .chat-messages {
+  scrollbar-color: transparent transparent;
+}
+
+#desktop-shell[data-platform='windows'] .chat-message-region > .chat-messages::-webkit-scrollbar-thumb,
+#desktop-shell[data-platform='linux'] .chat-message-region > .chat-messages::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
+#desktop-shell[data-platform='windows'] .chat-message-region:is(:hover, :focus-within) > .chat-messages,
+#desktop-shell[data-platform='linux'] .chat-message-region:is(:hover, :focus-within) > .chat-messages {
+  scrollbar-color: var(--color-text-secondary) transparent;
+}
+
+#desktop-shell[data-platform='windows'] .chat-message-region:is(:hover, :focus-within) > .chat-messages::-webkit-scrollbar-thumb,
+#desktop-shell[data-platform='linux'] .chat-message-region:is(:hover, :focus-within) > .chat-messages::-webkit-scrollbar-thumb {
+  background: var(--color-text-secondary);
+}
+
+@media (hover: none), (pointer: coarse) {
+  #desktop-shell[data-platform='windows'] .chat-message-region > .chat-messages,
+  #desktop-shell[data-platform='linux'] .chat-message-region > .chat-messages {
+    scrollbar-color: var(--color-text-secondary) transparent;
+  }
+
+  #desktop-shell[data-platform='windows'] .chat-message-region > .chat-messages::-webkit-scrollbar-thumb,
+  #desktop-shell[data-platform='linux'] .chat-message-region > .chat-messages::-webkit-scrollbar-thumb {
+    background: var(--color-text-secondary);
+  }
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  #desktop-shell[data-platform] .chat-message-region > .chat-messages,
+  #desktop-shell[data-platform] .chat-message-region:is(:hover, :focus-within) > .chat-messages {
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-text-primary) transparent;
+  }
+
+  #desktop-shell[data-platform] .chat-message-region > .chat-messages::-webkit-scrollbar {
+    display: block;
+    width: 8px;
+  }
+
+  #desktop-shell[data-platform] .chat-message-region > .chat-messages::-webkit-scrollbar-thumb,
+  #desktop-shell[data-platform] .chat-message-region:is(:hover, :focus-within) > .chat-messages::-webkit-scrollbar-thumb {
+    background: var(--color-text-primary);
+  }
+}
+
+@media (forced-colors: active) {
+  #desktop-workbench .chat-message-navigator-tick:focus-visible {
+    outline-color: Highlight;
+  }
+}
+
 @media (max-width: 768px) {
   #desktop-workbench .chat-page-container.chat-page-fullscreen {
     inset: var(--desktop-titlebar-height) 0 0;
@@ -325,7 +398,7 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
   }
 
   #desktop-workbench #chat-workbench-main .chat-messages {
-    padding-inline: var(--space-sm);
+    padding-inline: var(--space-sm) var(--chat-message-navigator-gutter, var(--space-sm));
   }
 
   #desktop-workbench #chat-main {

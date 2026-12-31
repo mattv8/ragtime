@@ -380,6 +380,7 @@
 
 [data-theme-pack='modern'] .chat-messages {
   padding: var(--workbench-padding) calc(var(--workbench-padding) + var(--space-xs));
+  padding-inline-end: var(--chat-message-navigator-gutter, calc(var(--workbench-padding) + var(--space-xs)));
   background: transparent;
 }
 
@@ -468,19 +469,19 @@
 [data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick,
 [data-theme-pack='modern'] .chat-message-navigator-tick {
   display: block;
-  background: color-mix(in srgb, var(--color-text-muted) 75%, transparent);
+  background: var(--color-text-muted);
   border: 0;
   border-radius: var(--radius-full);
   padding: 0;
   margin: 0;
-  opacity: 0.75;
+  opacity: 1;
 }
 
 [data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick:hover,
 [data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick:focus-visible,
 [data-theme-pack='modern'] .chat-message-navigator-tick:hover,
 [data-theme-pack='modern'] .chat-message-navigator-tick:focus-visible {
-  background: var(--color-text-secondary);
+  background: var(--color-text-primary);
   opacity: 1;
 }
 
@@ -488,6 +489,20 @@
 [data-theme-pack='modern'] .chat-message-navigator-tick.is-active {
   background: var(--color-primary);
   opacity: 1;
+}
+
+@media (forced-colors: active) {
+  [data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick,
+  [data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick:hover,
+  [data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick:focus-visible {
+    background: CanvasText;
+  }
+
+  [data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick.is-active,
+  [data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick.is-active:hover,
+  [data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick.is-active:focus-visible {
+    background: Highlight;
+  }
 }
 
 [data-theme-pack='modern'] .chat-message-navigator-popover {
@@ -944,6 +959,7 @@
 
   [data-theme-pack='modern'] .chat-messages {
     padding: var(--space-sm);
+    padding-inline-end: var(--chat-message-navigator-gutter, var(--space-sm));
   }
 
   [data-theme-pack='modern'] .chat-input-area {

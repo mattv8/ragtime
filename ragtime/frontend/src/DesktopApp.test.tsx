@@ -444,6 +444,66 @@ it('keeps balanced desktop frame spacing contracts', () => {
   expect(compactChatTopnavRule).toContain('margin-inline: 0;');
 });
 
+it('keeps desktop chat transcript scrollbar and gutter contracts', () => {
+  fixture();
+  const css = readFileSync(join(cwd(), 'src/styles/desktop.css'), 'utf8');
+  const macosRule = css.match(
+    /#desktop-shell\[data-platform='macos'\] \.chat-message-region > \.chat-messages\s*\{[^}]*\}/s,
+  )?.[0];
+  expect(macosRule).toContain('scrollbar-width: none;');
+  const macosWebkitRule = css.match(
+    /#desktop-shell\[data-platform='macos'\] \.chat-message-region > \.chat-messages::-webkit-scrollbar\s*\{[^}]*\}/s,
+  )?.[0];
+  expect(macosWebkitRule).toContain('display: none;');
+  const restingThumbRule = css.match(
+    /#desktop-shell\[data-platform='windows'\] \.chat-message-region > \.chat-messages::-webkit-scrollbar-thumb,[^{]*\{[^}]*\}/s,
+  )?.[0];
+  expect(restingThumbRule).toContain('background: transparent;');
+  const offsetRule = css.match(
+    /#desktop-shell\[data-platform='windows'\] \.chat-message-region,\s*#desktop-shell\[data-platform='linux'\] \.chat-message-region\s*\{[^}]*\}/s,
+  )?.[0];
+  expect(offsetRule).toContain(
+    '--chat-message-navigator-offset: calc(var(--space-sm) + var(--space-xs));',
+  );
+  const revealedThumbRule = css.match(
+    /#desktop-shell\[data-platform='windows'\] \.chat-message-region:is\(:hover, :focus-within\) > \.chat-messages::-webkit-scrollbar-thumb,[^{]*\{[^}]*\}/s,
+  )?.[0];
+  expect(revealedThumbRule).toContain('background: var(--color-text-secondary);');
+  const revealedColorRule = css.match(
+    /#desktop-shell\[data-platform='windows'\] \.chat-message-region:is\(:hover, :focus-within\) > \.chat-messages,[^{]*\{[^}]*\}/s,
+  )?.[0];
+  expect(revealedColorRule).toContain('scrollbar-color: var(--color-text-secondary) transparent;');
+  const touchBody = getRuleBody(css, '@media (hover: none), (pointer: coarse)');
+  expect(touchBody).toContain('scrollbar-color: var(--color-text-secondary) transparent;');
+  expect(touchBody).toContain('background: var(--color-text-secondary);');
+  const contrastBody = getRuleBody(css, '@media (prefers-contrast: more), (forced-colors: active)');
+  expect(contrastBody).toContain('scrollbar-width: thin;');
+  expect(contrastBody).toContain('display: block;');
+  expect(contrastBody).toContain('width: 8px;');
+  expect(contrastBody).toContain('var(--color-text-primary)');
+  expect(contrastBody).toContain(
+    '#desktop-shell[data-platform] .chat-message-region:is(:hover, :focus-within) > .chat-messages {',
+  );
+  expect(contrastBody).toContain(
+    '#desktop-shell[data-platform] .chat-message-region:is(:hover, :focus-within) > .chat-messages::-webkit-scrollbar-thumb {',
+  );
+  const forcedColorsBody = getRuleBody(
+    css.slice(css.indexOf('@media (forced-colors: active) {', css.indexOf('prefers-contrast: more'))),
+    '@media (forced-colors: active)',
+  );
+  expect(forcedColorsBody).toMatch(
+    /#desktop-workbench \.chat-message-navigator-tick:focus-visible\s*\{\s*outline-color: Highlight;\s*\}/,
+  );
+  const focusRule = css.match(
+    /#desktop-workbench #chat-workbench-main > \.chat-messages:focus-visible\s*\{[^}]*\}/s,
+  )?.[0];
+  expect(focusRule).toContain('outline-offset: -2px;');
+  const compact = getRuleBody(css, '@media (max-width: 768px)');
+  expect(compact).toContain(
+    'padding-inline: var(--space-sm) var(--chat-message-navigator-gutter, var(--space-sm));',
+  );
+});
+
 it('keeps the native Windows frame when custom chrome activation fails', async () => {
   fixture();
   vi.stubGlobal('navigator', { ...navigator, userAgent: 'Windows NT 10.0' });
