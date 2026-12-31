@@ -10,6 +10,7 @@ import threading
 import unittest
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -36,6 +37,13 @@ def _rows(url: str, grant_id: str) -> list:
             "SELECT ctid::text, xmin::text, grant_id, path, ordinal, source_hash, content FROM desktop_folder_chunks WHERE grant_id=%s ORDER BY path, ordinal",
             (grant_id,),
         ).fetchall()
+
+
+def _require_renewal(folders: DesktopFolders) -> None:
+    """Make every saved folder look replaced. Only Windows can recognize a folder again without a new selection."""
+    grants = folders.grants
+    grants._selected.clear()
+    grants._save([replace(grant, identity=grant.identity._replace(ino=grant.identity.ino ^ 1)) for grant in grants._load()])
 
 
 async def _embed_fixture(texts: list[str], *, query: bool = False) -> list[list[float]]:
@@ -370,7 +378,7 @@ class FolderRenewalTests(unittest.IsolatedAsyncioTestCase):
             with patch("ragtime.desktop_folders.FolderStore"):
                 folders = DesktopFolders(root / "profile", root, "unused")
             grant_id = folders.grants.grant(source)
-            folders.grants._selected.clear()
+            _require_renewal(folders)
             loop = asyncio.get_running_loop()
             save_started, revoke_started = asyncio.Event(), asyncio.Event()
             release_save = threading.Event()
@@ -436,7 +444,7 @@ class FolderRenewalTests(unittest.IsolatedAsyncioTestCase):
                 listing = asyncio.create_task(folders.list_with_identity())
                 try:
                     await asyncio.wait_for(started.wait(), 5)
-                    folders.grants._selected.clear()
+                    _require_renewal(folders)
                     self.assertEqual(await folders.grant(source), grant_id)
                 finally:
                     release.set()
@@ -539,6 +547,7 @@ print('exited')
                 source.mkdir()
                 folders.grants.grant(source)
             folders.grants = type(folders.grants)(root / "profile")
+            _require_renewal(folders)
             app = FastAPI()
             app.state.folders = folders
             app.include_router(router)
@@ -598,7 +607,7 @@ print('exited')
                 preview = asyncio.create_task(folders.preview(grant_id, "note.txt"))
                 search = asyncio.create_task(folders.search("old", grant_id))
                 await asyncio.wait_for(reads_entered.wait(), 5)
-                folders.grants._selected.clear()
+                _require_renewal(folders)
                 renewal = asyncio.create_task(folders.grant(source))
                 await asyncio.wait_for(save_entered.wait(), 5)
                 renewal.cancel()
@@ -644,7 +653,7 @@ print('exited')
             ):
                 await folders.scan(grant_id)
                 await asyncio.wait_for(entered.wait(), 5)
-                folders.grants._selected.clear()
+                _require_renewal(folders)
                 renewal = asyncio.create_task(folders.grant(source))
                 await asyncio.wait_for(cancelling.wait(), 5)
                 release.set()
@@ -712,7 +721,7 @@ print('exited')
             with patch.object(folders.grants, "read_text", paused):
                 preview = asyncio.create_task(folders.preview(grant_id, "note.txt"))
                 await asyncio.wait_for(entered.wait(), 5)
-                folders.grants._selected.clear()
+                _require_renewal(folders)
                 await folders.grant(source)
                 release.set()
                 with self.assertRaises(GrantError):
@@ -748,7 +757,7 @@ print('exited')
             ):
                 search = asyncio.create_task(folders.search("old", grant_id))
                 await asyncio.wait_for(entered.wait(), 5)
-                folders.grants._selected.clear()
+                _require_renewal(folders)
                 await folders.grant(source)
                 release.set()
                 self.assertEqual(await search, [])
@@ -778,7 +787,7 @@ print('exited')
             with patch.object(folders.grants, "read_text", blocked):
                 preview = asyncio.create_task(folders.preview(grant_id, "note.txt"))
                 await asyncio.wait_for(entered.wait(), 5)
-                folders.grants._selected.clear()
+                _require_renewal(folders)
                 self.assertEqual(await folders.grant(source), grant_id)
                 release.set()
                 with self.assertRaises(GrantError):
@@ -814,7 +823,7 @@ print('exited')
             ):
                 search = asyncio.create_task(folders.search("old", grant_id))
                 await asyncio.wait_for(entered.wait(), 5)
-                folders.grants._selected.clear()
+                _require_renewal(folders)
                 self.assertEqual(await folders.grant(source), grant_id)
                 release.set()
                 self.assertEqual(await search, [])
@@ -829,6 +838,7 @@ print('exited')
             folders = DesktopFolders(root / "profile", root, "unused")
             grant_id = folders.grants.grant(source)
             folders.grants = type(folders.grants)(root / "profile")
+            _require_renewal(folders)
             entered, release, index_entered = asyncio.Event(), threading.Event(), asyncio.Event()
             loop = asyncio.get_running_loop()
             save = folders.grants.grant
@@ -879,15 +889,17 @@ print('exited')
             folders = DesktopFolders(root / "profile", root, "unused")
             grant_id = folders.grants.grant(folder)
             folders.grants = type(folders.grants)(root / "profile")
+            _require_renewal(folders)
 
             async def swap(_id: str) -> None:
                 folder.rename(root / "old")
                 folder.mkdir()
                 (folder / "note.txt").write_text("replacement")
 
-            with patch.object(folders, "cancel", side_effect=swap):
+            with patch.object(folders, "cancel", side_effect=swap) as cancel:
                 with self.assertRaises(GrantError):
                     await folders.grant(folder)
+            cancel.assert_awaited_once_with(grant_id)
             with self.assertRaises(GrantError):
                 folders.grants.read_text(grant_id, "note.txt")
 
@@ -905,6 +917,7 @@ print('exited')
                 folders = DesktopFolders(profile, root, "unused")
             grant_id = folders.grants.grant(folder)
             folders.grants = type(folders.grants)(profile)
+            _require_renewal(folders)
             store = cast(Any, folders.store)
             store.search.return_value = [
                 {"grant_id": grant_id, "path": "note.txt", "ordinal": 0, "content": "old", "score": 1.0, "source_hash": hashlib.sha256(b"old").hexdigest()}
@@ -1314,7 +1327,7 @@ class DesktopFoldersTests(unittest.IsolatedAsyncioTestCase):
                 with patch.object(folders, "_embed", side_effect=blocked), patch.object(folders, "cancel", side_effect=observed_cancel):
                     await folders.scan(grant_id)
                     await asyncio.wait_for(entered.wait(), timeout=10)
-                    folders.grants._selected.clear()
+                    _require_renewal(folders)
                     (source / "changed.txt").write_text("new content")
                     (source / "deleted.txt").unlink()
                     renewing = asyncio.create_task(folders.grant(source))

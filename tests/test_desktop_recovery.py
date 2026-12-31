@@ -23,7 +23,7 @@ from ragtime import desktop_recovery as recovery
 
 
 def _inventory(root: Path) -> dict[str, tuple[int, bytes]]:
-    return {str(p.relative_to(root)): (p.stat().st_ino, hashlib.sha256(p.read_bytes()).digest()) for p in root.rglob("*") if p.is_file()}
+    return {p.relative_to(root).as_posix(): (p.stat().st_ino, hashlib.sha256(p.read_bytes()).digest()) for p in root.rglob("*") if p.is_file()}
 
 
 def _on_device(info: os.stat_result, device: int) -> Any:

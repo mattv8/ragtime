@@ -413,9 +413,9 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(storage.subprocess, "Popen", return_value=child) as spawn,
             ):
                 self.assertEqual(await cluster.start(), (child, 5432))
+                self.assertIsNone(storage._postgres_environment(base))
             assert spawn.call_args is not None
             self.assertIsNone(spawn.call_args.kwargs["env"])
-            self.assertIsNone(storage._postgres_environment(base))
 
     async def test_start_failure_classifies_final_attempt_stderr_without_leaking_paths_or_secrets(self) -> None:
         secret = secrets.token_urlsafe(32)
