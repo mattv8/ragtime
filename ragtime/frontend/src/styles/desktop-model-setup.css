@@ -24,8 +24,6 @@
 #desktop-connect-model { box-sizing: border-box; color: var(--color-text-primary); font-size: var(--text-sm); text-align: left; overflow-wrap: anywhere; }
 #desktop-onboarding-page #desktop-connect-model { padding: 0; background: var(--color-panel); border: 1px solid var(--color-border); border-radius: var(--radius-lg); box-shadow: var(--shadow-sm); overflow: hidden; }
 [data-theme-pack='modern'] #desktop-onboarding-page #desktop-connect-model { border-radius: var(--workbench-surface-radius); box-shadow: none; }
-#desktop-provider-settings #desktop-connect-model { width: min(100%, 40rem); margin: 0; padding: 0; border: 0; background: transparent; box-shadow: none; }
-.desktop-setup-settings-heading { margin: 0 0 var(--space-sm); }
 .desktop-setup-steps { list-style: none; margin: 0; padding: 0; }
 .desktop-setup-steps > li + li { border-top: 1px solid var(--color-border); }
 .desktop-setup-step-trigger { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: var(--space-sm); width: 100%; padding: var(--space-md); border: 0; background: transparent; color: var(--color-text-primary); font-size: var(--text-sm); line-height: var(--leading-normal); text-align: left; cursor: pointer; }
@@ -61,10 +59,6 @@
 #desktop-provider-saved { margin: 0 var(--space-md) var(--space-sm); }
 #desktop-provider-status { margin: 0 var(--space-md) var(--space-sm); padding-left: calc(20px + var(--space-sm)); }
 #desktop-provider-status:empty { margin: 0; padding: 0; }
-#desktop-provider-settings #desktop-connect-model .desktop-setup-step-trigger { padding-inline: 0; }
-#desktop-provider-settings #desktop-connect-model .desktop-setup-step-body { padding-left: calc(20px + var(--space-sm)); }
-#desktop-provider-settings #desktop-connect-model #desktop-provider-status { margin-left: 0; padding-left: calc(20px + var(--space-sm)); }
-#desktop-provider-settings #desktop-connect-model #desktop-provider-status:empty { padding: 0; }
 #desktop-provider-error { border-left: 3px solid var(--color-error); padding: var(--space-sm); background: var(--color-error-light); color: var(--color-text-primary); }
 #desktop-connect-model .field-error { border-left: 3px solid var(--color-error); padding: var(--space-sm); background: var(--color-error-light); color: var(--color-text-primary); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; }
 [data-theme-pack='modern'] #workbench-onboarding-route .btn-secondary,
@@ -75,7 +69,6 @@
   .desktop-setup-step-trigger { padding: var(--space-sm); }
   .desktop-setup-step-body { padding: 0 var(--space-sm) var(--space-sm); }
   #desktop-provider-status { margin-inline: var(--space-sm); padding-left: 0; }
-  #desktop-provider-settings #desktop-connect-model :is(.desktop-setup-step-body, #desktop-provider-status) { padding-left: 0; }
   .desktop-setup-main-action { width: 100%; }
 }
 @media (max-height: 460px) {

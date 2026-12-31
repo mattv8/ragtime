@@ -2512,9 +2512,14 @@ describe('SettingsPanel', () => {
       screen.getByRole('button', { name: /CaseSensitive\/Model \(New Gateway\)/i }),
     ).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /CaseSensitive\/Model \(New Gateway\)/i }));
-    expect(screen.getByRole('button', { name: /^New Gateway/ })).toBeTruthy();
+    const dropdownList = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
+    expect(within(dropdownList).getByRole('button', { name: 'CaseSensitive/Model' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /^Old Gateway/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /^Other/ })).toBeNull();
+    fireEvent.change(screen.getByLabelText('Filter models'), { target: { value: 'New Gateway' } });
+    expect(
+      within(dropdownList).getByRole('button', { name: /CaseSensitive\/Model \(New Gateway\)/i }),
+    ).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Provider Name'), { target: { value: '' } });
     expect(
       screen.getByRole('button', { name: /CaseSensitive\/Model \(OpenAI-compatible\)/i }),

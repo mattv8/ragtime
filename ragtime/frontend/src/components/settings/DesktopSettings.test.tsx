@@ -299,4 +299,13 @@ describe('DesktopSettings', () => {
       'background: var(--color-workbench, var(--color-bg-primary));',
     );
   });
+
+  it('uses inverse text on the Modern danger button for readable contrast', () => {
+    const css = readFileSync(join(cwd(), 'src/styles/desktop-settings.css'), 'utf8');
+    const dangerRule = css.match(
+      /^\[data-theme-pack='modern'\] #desktop-settings \.btn-danger\s*\{(?<body>[^}]*)\}/m,
+    );
+
+    expect(dangerRule?.groups?.body).toContain('color: var(--color-text-inverse);');
+  });
 });

@@ -599,8 +599,16 @@
 
 /* Make secondary buttons and model selectors visible against dark surfaces in Modern */
 [data-theme-pack='modern'] #workbench-settings-route .btn-secondary,
-[data-theme-pack='modern'] #workbench-settings-route .model-selector-trigger {
+[data-theme-pack='modern'] #workbench-settings-route .model-selector-trigger,
+[data-theme-pack='modern'] #workbench-onboarding-route .model-selector-trigger,
+[data-theme-pack='modern'] #desktop-onboarding-page .model-selector-trigger {
   border-color: var(--color-text-muted);
+}
+
+[data-theme-pack='modern'] #workbench-settings-route .model-selector-trigger[aria-invalid='true'],
+[data-theme-pack='modern'] #workbench-onboarding-route .model-selector-trigger[aria-invalid='true'],
+[data-theme-pack='modern'] #desktop-onboarding-page .model-selector-trigger[aria-invalid='true'] {
+  border-color: var(--color-error);
 }
 
 [data-theme-pack='modern'] fieldset {
@@ -1174,6 +1182,49 @@
   background: var(--color-primary);
   border-color: transparent;
   color: var(--color-primary-text);
+}
+
+[data-theme-pack='modern'] [data-model-selector-popup] .model-selector-group.is-selected,
+[data-theme-pack='modern']
+  [data-model-selector-popup]
+  .model-selector-group.is-selected:hover:not(:disabled) {
+  background: var(--color-surface-hover);
+  border-color: transparent;
+  color: var(--color-text-strong, var(--color-text-primary));
+}
+
+[data-theme-pack='modern']
+  [data-model-selector-popup]
+  .model-selector-group
+  > .model-selector-item.is-selected,
+[data-theme-pack='modern']
+  [data-model-selector-popup]
+  .model-selector-group
+  > .model-selector-item.is-selected:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--color-text-strong, var(--color-text-primary));
+}
+
+[data-theme-pack='modern']
+  [data-model-selector-popup]
+  :is(.model-selector-dropdown-inner, .model-selector-submenu-inner)
+  > .model-selector-item.is-selected {
+  background: var(--color-surface-hover);
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--color-text-strong, var(--color-text-primary));
+}
+
+[data-theme-pack='modern']
+  [data-model-selector-popup]
+  :is(.model-selector-dropdown-inner, .model-selector-submenu-inner)
+  > .model-selector-item.is-selected:hover:not(:disabled) {
+  background: var(--color-surface-active, var(--color-surface-hover));
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--color-text-strong, var(--color-text-primary));
 }
 
 @media (min-width: 769px) and (pointer: fine) {

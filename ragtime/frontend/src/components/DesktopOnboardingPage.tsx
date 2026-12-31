@@ -27,17 +27,35 @@ export function DesktopOnboardingPage({
             : 'Ragtime needs an AI model to answer. You can change it later in Settings.'}
         </p>
       </header>
-      <DesktopModelSetup context="onboarding" initial={initial} onConnected={onConnected} onDisconnected={onDisconnected} />
+      <DesktopModelSetup
+        initial={initial}
+        onConnected={onConnected}
+        onDisconnected={onDisconnected}
+      />
       <footer id="desktop-onboarding-alternatives">
         {hasExistingProfile ? (
           <>
             <span>Your existing conversations remain available offline.</span>
-            <button id="desktop-onboarding-view-chats" type="button" className="btn btn-sm btn-secondary" onClick={onViewExistingChats}>View existing chats</button>
+            <button
+              id="desktop-onboarding-view-chats"
+              type="button"
+              className="btn btn-sm btn-secondary"
+              onClick={onViewExistingChats}
+            >
+              View existing chats
+            </button>
           </>
         ) : (
           <>
             <span>Have a Ragtime backup? Restore it before you connect a model.</span>
-            <button id="desktop-onboarding-restore" type="button" className="btn btn-sm btn-secondary" onClick={onOpenBackupRestore}>Open Data &amp; backups</button>
+            <button
+              id="desktop-onboarding-restore"
+              type="button"
+              className="btn btn-sm btn-secondary"
+              onClick={onOpenBackupRestore}
+            >
+              Open Data &amp; backups
+            </button>
           </>
         )}
       </footer>

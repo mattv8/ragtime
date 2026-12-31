@@ -1,3 +1,4 @@
+import { toScopedModelIdentifier, toggleScopedModelSelection, initSelectedFromAllowed } from '@/utils/modelSelection';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Lock, LockOpen, Info, KeyRound, Pencil } from 'lucide-react';
 import { api } from '@/api';
@@ -468,33 +469,6 @@ function parseLdapServerUrl(serverUrl: string | null | undefined): {
   };
 }
 
-function getScopedModelId(selectionKey: string): string {
-  const delimiter = selectionKey.indexOf('::');
-  return delimiter >= 0 ? selectionKey.slice(delimiter + 2) : selectionKey;
-}
-
-function toggleScopedModelSelection(
-  currentSelection: Set<string>,
-  model: AvailableModel,
-): Set<string> {
-  const selectionKey = toScopedModelIdentifier(model);
-  const nextSelection = new Set(currentSelection);
-
-  if (nextSelection.has(selectionKey)) {
-    nextSelection.delete(selectionKey);
-    return nextSelection;
-  }
-
-  for (const key of Array.from(nextSelection)) {
-    if (getScopedModelId(key) === model.id) {
-      nextSelection.delete(key);
-    }
-  }
-
-  nextSelection.add(selectionKey);
-  return nextSelection;
-}
-
 const AUTH_PROVIDER_OPTIONS = [
   {
     value: 'local_managed',
@@ -509,10 +483,6 @@ const AUTH_PROVIDER_OPTIONS = [
       'Configure the LDAP/AD server connection, lazy-sync behavior, and optionally pre-import LDAP identities into the local cache.',
   },
 ] as const;
-
-function toScopedModelIdentifier(model: AvailableModel): string {
-  return `${model.provider}::${model.id}`;
-}
 
 function compactModelLabelKey(value: string | null | undefined): string {
   return (value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -2357,55 +2327,6 @@ export function SettingsPanel({
     settings?.has_claude_code_auth,
   ]);
 
-  const initSelectedFromAllowed = (
-    models: AvailableModel[],
-    allowedModels: string[],
-  ): Set<string> => {
-    const toScopedKey = (model: AvailableModel): string => `${model.provider}::${model.id}`;
-    const modelIdVariants = (modelId: string): Set<string> => {
-      const raw = modelId.trim().replace(/^\/+/, '').toLowerCase();
-      if (!raw) return new Set();
-      const variants = new Set([raw]);
-      if (raw.includes('/')) {
-        variants.add(raw.split('/').slice(1).join('/'));
-      }
-      return variants;
-    };
-    const scopedAllowedMatchesModel = (allowed: string, model: AvailableModel): boolean => {
-      const [allowedProvider, allowedModelId] = allowed.trim().split('::', 2);
-      if (
-        normalizeLlmProvider(allowedProvider as LlmProviderWire) !== model.provider ||
-        !allowedModelId
-      )
-        return false;
-      const allowedVariants = modelIdVariants(allowedModelId);
-      return [...modelIdVariants(model.id)].some((variant) => allowedVariants.has(variant));
-    };
-    if (allowedModels.length > 0) {
-      const hasScopedEntries = allowedModels.some((value) => value.includes('::'));
-      if (hasScopedEntries) {
-        return new Set(
-          models
-            .filter((model) =>
-              allowedModels.some((allowed) => scopedAllowedMatchesModel(allowed, model)),
-            )
-            .map((model) => toScopedKey(model)),
-        );
-      }
-      const legacyIds = new Set(
-        allowedModels.map((value) => value.trim().toLowerCase()).filter(Boolean),
-      );
-      return new Set(
-        models
-          .filter((model) =>
-            [...modelIdVariants(model.id)].some((variant) => legacyIds.has(variant)),
-          )
-          .map((model) => toScopedKey(model)),
-      );
-    }
-    return new Set(models.map((m) => toScopedKey(m)));
-  };
-
   // Open model filter modal and load all available models
   const openModelFilterModal = useCallback(async () => {
     setModelsLoading(true);
@@ -2427,12 +2348,16 @@ export function SettingsPanel({
     setSelectedModels((prev) => toggleScopedModelSelection(prev, model));
   };
 
-  const selectAllModels = () => {
-    setSelectedModels(new Set(allAvailableModels.map((m) => `${m.provider}::${m.id}`)));
+  const selectAllModels = (visibleModels?: AvailableModel[]) => {
+    setSelectedModels((previous) => new Set([...previous, ...(visibleModels ?? allAvailableModels).map(toScopedModelIdentifier)]));
   };
 
-  const deselectAllModels = () => {
-    setSelectedModels(new Set());
+  const deselectAllModels = (visibleModels?: AvailableModel[]) => {
+    setSelectedModels((previous) => {
+      const next = new Set(previous);
+      (visibleModels ?? allAvailableModels).forEach((model) => next.delete(toScopedModelIdentifier(model)));
+      return next;
+    });
   };
 
   const saveModelFilter = async () => {
@@ -2472,12 +2397,16 @@ export function SettingsPanel({
     setSelectedOpenapiModels((prev) => toggleScopedModelSelection(prev, model));
   };
 
-  const selectAllOpenapiModels = () => {
-    setSelectedOpenapiModels(new Set(openapiAvailableModels.map((m) => `${m.provider}::${m.id}`)));
+  const selectAllOpenapiModels = (visibleModels?: AvailableModel[]) => {
+    setSelectedOpenapiModels((previous) => new Set([...previous, ...(visibleModels ?? openapiAvailableModels).map(toScopedModelIdentifier)]));
   };
 
-  const deselectAllOpenapiModels = () => {
-    setSelectedOpenapiModels(new Set());
+  const deselectAllOpenapiModels = (visibleModels?: AvailableModel[]) => {
+    setSelectedOpenapiModels((previous) => {
+      const next = new Set(previous);
+      (visibleModels ?? openapiAvailableModels).forEach((model) => next.delete(toScopedModelIdentifier(model)));
+      return next;
+    });
   };
 
   const saveOpenapiModelFilter = async () => {
@@ -9149,6 +9078,7 @@ export function SettingsPanel({
       {/* Chat Models Filter Modal */}
       <ModelFilterModal
         isOpen={showModelFilterModal}
+        dialogId="web-chat"
         title="Allowed Chat Models"
         onClose={() => setShowModelFilterModal(false)}
         allModels={allAvailableModels}
@@ -9164,6 +9094,7 @@ export function SettingsPanel({
       {/* OpenAPI Models Filter Modal */}
       <ModelFilterModal
         isOpen={showOpenapiModelModal}
+        dialogId="web-openapi"
         title="Allowed OpenAPI Models"
         onClose={() => setShowOpenapiModelModal(false)}
         allModels={openapiAvailableModels}

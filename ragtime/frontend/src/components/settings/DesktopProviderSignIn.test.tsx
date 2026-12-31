@@ -101,12 +101,29 @@ function renderSignIn(provider: DesktopSignInProvider, onConnected = vi.fn()) {
   return { ...view, onConnected };
 }
 
+describe('hidden disconnect controls', () => {
+  it.each(['github_copilot', 'claude_code'] as const)(
+    'hides disconnect for %s',
+    async (provider) => {
+      mockBackend({
+        [`GET /desktop/provider-auth/${provider}/status`]: () =>
+          json({ connected: true, installed: true, executable: 'claude' }),
+      });
+      render(<DesktopProviderSignIn provider={provider} hideDisconnect />);
+      await flush();
+      expect(screen.queryByRole('button', { name: 'Disconnect' })).toBeNull();
+    },
+  );
+});
+
 describe('DesktopModelSetup with real sign-in', () => {
   const discovery = () => json({ models: [{ id: 'one', name: 'Model One', context_limit: 8192 }] });
 
   it('ignores Claude completion status after switching away and back', async () => {
     let resolveStatus!: (response: Response) => void;
-    const status = new Promise<Response>((resolve) => { resolveStatus = resolve; });
+    const status = new Promise<Response>((resolve) => {
+      resolveStatus = resolve;
+    });
     let count = 0;
     mockBackend({
       'GET /desktop/provider-auth/claude_code/status': () => {
@@ -118,7 +135,12 @@ describe('DesktopModelSetup with real sign-in', () => {
       'POST /desktop/provider-auth/claude_code/complete': () => json({ status: 'connected' }),
       'POST /desktop/provider/test': discovery,
     });
-    render(<DesktopModelSetup initial={{ provider: 'claude_code', base_url: null }} onConnected={vi.fn()} />);
+    render(
+      <DesktopModelSetup
+        initial={{ provider: 'claude_code', base_url: null }}
+        onConnected={vi.fn()}
+      />,
+    );
     await flush();
     fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
     await flush();
@@ -126,27 +148,42 @@ describe('DesktopModelSetup with real sign-in', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Submit code' }));
     await flush();
     fireEvent.click(document.getElementById('desktop-setup-step-provider-trigger')!);
-    fireEvent.change(document.getElementById('desktop-provider-select')!, { target: { value: 'ollama' } });
+    fireEvent.change(document.getElementById('desktop-provider-select')!, {
+      target: { value: 'ollama' },
+    });
     fireEvent.click(document.getElementById('desktop-setup-step-provider-trigger')!);
-    fireEvent.change(document.getElementById('desktop-provider-select')!, { target: { value: 'claude_code' } });
+    fireEvent.change(document.getElementById('desktop-provider-select')!, {
+      target: { value: 'claude_code' },
+    });
     await flush();
-    await act(async () => { resolveStatus(json({ connected: true, installed: true })); });
+    await act(async () => {
+      resolveStatus(json({ connected: true, installed: true }));
+    });
     await flush();
     expect(calls('POST /desktop/provider/test')).toHaveLength(0);
   });
 
   it('does not let an old cancel resync clear a successful retry', async () => {
     let resolveStatus!: (response: Response) => void;
-    const status = new Promise<Response>((resolve) => { resolveStatus = resolve; });
+    const status = new Promise<Response>((resolve) => {
+      resolveStatus = resolve;
+    });
     let count = 0;
     mockBackend({
-      'GET /desktop/provider-auth/github_copilot/status': () => ++count === 1 ? json({ connected: false }) : status,
+      'GET /desktop/provider-auth/github_copilot/status': () =>
+        ++count === 1 ? json({ connected: false }) : status,
       'POST /desktop/provider-auth/github_copilot/start': () => json(DEVICE_START),
-      'POST /desktop/provider-auth/github_copilot/cancel': () => json({ status: 'cancelled', outcome: 'won' }),
+      'POST /desktop/provider-auth/github_copilot/cancel': () =>
+        json({ status: 'cancelled', outcome: 'won' }),
       'POST /desktop/provider-auth/github_copilot/poll': () => json({ status: 'connected' }),
       'POST /desktop/provider/test': discovery,
     });
-    render(<DesktopModelSetup initial={{ provider: 'github_copilot', base_url: null }} onConnected={vi.fn()} />);
+    render(
+      <DesktopModelSetup
+        initial={{ provider: 'github_copilot', base_url: null }}
+        onConnected={vi.fn()}
+      />,
+    );
     await flush();
     fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
     await flush();
@@ -155,29 +192,38 @@ describe('DesktopModelSetup with real sign-in', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
     await flush();
     await advance(5000);
-    expect(screen.getByLabelText('Model')).toBeTruthy();
-    const signal = request.mock.calls.find(([url]) => url === '/desktop/provider/test')?.[1]?.signal as AbortSignal;
-    await act(async () => { resolveStatus(json({ connected: false })); });
+    expect(screen.getByLabelText('Default model')).toBeTruthy();
+    const signal = request.mock.calls.find(([url]) => url === '/desktop/provider/test')?.[1]
+      ?.signal as AbortSignal;
+    await act(async () => {
+      resolveStatus(json({ connected: false }));
+    });
     await flush();
     expect(signal.aborted).toBe(false);
-    expect(screen.getByText('Model One')).toBeTruthy();
+    expect(screen.getByText('GitHub Copilot Model One')).toBeTruthy();
   });
 
   it('discovers exactly once when cancellation is too late', async () => {
     mockBackend({
       'GET /desktop/provider-auth/github_copilot/status': () => json({ connected: false }),
       'POST /desktop/provider-auth/github_copilot/start': () => json(DEVICE_START),
-      'POST /desktop/provider-auth/github_copilot/cancel': () => json({ status: 'connected', outcome: 'too_late' }),
+      'POST /desktop/provider-auth/github_copilot/cancel': () =>
+        json({ status: 'connected', outcome: 'too_late' }),
       'POST /desktop/provider/test': discovery,
     });
-    render(<DesktopModelSetup initial={{ provider: 'github_copilot', base_url: null }} onConnected={vi.fn()} />);
+    render(
+      <DesktopModelSetup
+        initial={{ provider: 'github_copilot', base_url: null }}
+        onConnected={vi.fn()}
+      />,
+    );
     await flush();
     fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
     await flush();
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     await flush();
     expect(calls('POST /desktop/provider/test')).toHaveLength(1);
-    expect(screen.getByLabelText('Model')).toBeTruthy();
+    expect(screen.getByLabelText('Default model')).toBeTruthy();
   });
 });
 
@@ -870,7 +916,8 @@ describe('DesktopProviderSignIn: authorization prompt reporting', () => {
       'POST /desktop/provider-auth/github_copilot/start': () => json(DEVICE_START),
       'POST /desktop/provider-auth/github_copilot/poll': () =>
         json({ success: true, status: 'pending', message: '' }),
-      'POST /desktop/provider-auth/github_copilot/cancel': () => json({ success: true, outcome: 'won' }),
+      'POST /desktop/provider-auth/github_copilot/cancel': () =>
+        json({ success: true, outcome: 'won' }),
     });
     const onAuthPromptChange = vi.fn();
     render(

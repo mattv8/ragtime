@@ -92,7 +92,7 @@
 
 /* workbench-admin.css paints .btn-danger primary blue in Modern; keep destructive actions red here. */
 [data-theme-pack='modern'] #desktop-settings .btn-danger {
-  color: #fff;
+  color: var(--color-text-inverse);
   background: var(--color-danger, var(--color-error));
   border-color: var(--color-danger, var(--color-error));
 }
@@ -100,4 +100,10 @@
 [data-theme-pack='modern'] #desktop-settings .btn-danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--color-danger, var(--color-error)) 88%, black);
   border-color: color-mix(in srgb, var(--color-danger, var(--color-error)) 88%, black);
+}
+#desktop-settings .desktop-ai-models-status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
 }

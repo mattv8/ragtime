@@ -1,4 +1,7 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useRef, useId, useEffect } from 'react';
+import { createPortal } from 'react-dom';
+import { useDialogFocusTrap } from '@/hooks/useDialogFocusTrap';
+import { formatContextWindowShort, toScopedModelIdentifier } from '@/utils/modelSelection';
 import type { AvailableModel } from '@/types';
 import { formatProviderDisplayName } from '@/utils/modelDisplay';
 
@@ -25,16 +28,26 @@ export interface ModelFilterModalProps {
   /** Toggle a single model selection (handles same-id-different-provider replacement). */
   toggleModel: (model: AvailableModel) => void;
   /** Replace selection with all models. */
-  selectAll: () => void;
+  selectAll: (visibleModels?: AvailableModel[]) => void;
   /** Replace selection with empty set. */
-  deselectAll: () => void;
+  deselectAll: (visibleModels?: AvailableModel[]) => void;
   /** Persist allowed model list. */
   onSaveAllowed: () => Promise<void> | void;
   savingAllowed?: boolean;
+  dialogId?: 'desktop-chat' | 'web-chat' | 'web-openapi';
+  currentDefaultModelId?: string | null;
+  nextDefaultNotice?: string | null;
+  minSelected?: number;
+  saveError?: string | null;
+  showContextLimit?: boolean;
 }
 
-export function ModelFilterModal({
-  isOpen,
+export function ModelFilterModal(props: ModelFilterModalProps) {
+  if (!props.isOpen) return null;
+  return createPortal(<ModelFilterDialogInner {...props} />, document.body);
+}
+
+function ModelFilterDialogInner({
   title,
   onClose,
   allModels,
@@ -46,7 +59,28 @@ export function ModelFilterModal({
   deselectAll,
   onSaveAllowed,
   savingAllowed,
+  dialogId,
+  currentDefaultModelId,
+  nextDefaultNotice,
+  minSelected = 0,
+  saveError,
+  showContextLimit,
 }: ModelFilterModalProps) {
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const initialFocusRef = useRef<HTMLElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const previouslyLoadingRef = useRef(modelsLoading);
+  useDialogFocusTrap(dialogRef, initialFocusRef, {
+    onEscape: onClose,
+  });
+  useEffect(() => {
+    if (previouslyLoadingRef.current && !modelsLoading && allModels.length > 0 &&
+        dialogRef.current?.contains(document.activeElement)) {
+      searchInputRef.current?.focus();
+    }
+    previouslyLoadingRef.current = modelsLoading;
+  }, [modelsLoading, allModels.length]);
   const [filterText, setFilterText] = useState('');
 
   const formatCombinedGroupLabel = (modelProvider: string, family: string): string => {
@@ -57,10 +91,10 @@ export function ModelFilterModal({
   };
 
   const filteredAllowed = useMemo(() => {
-    const lc = filterText.toLowerCase();
+    const lc = filterText.trim().toLowerCase();
     return allModels.filter(
       (m) =>
-        filterText === '' ||
+        lc === '' ||
         m.name.toLowerCase().includes(lc) ||
         m.id.toLowerCase().includes(lc) ||
         m.provider.toLowerCase().includes(lc) ||
@@ -95,14 +129,31 @@ export function ModelFilterModal({
     return { providerOrder, providerGroups };
   }, [filteredAllowed]);
 
-  if (!isOpen) return null;
-
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-content modal-medium" onClick={(e) => e.stopPropagation()}>
+    <div
+      className="modal-overlay"
+      onClick={onClose}
+    >
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="modal-content modal-medium model-filter-dialog"
+        data-model-filter-dialog={dialogId ?? 'web-chat'}
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
-          <h3>{title}</h3>
-          <button className="modal-close" onClick={onClose}>
+          <h3 id={titleId}>{title}</h3>
+          <button
+            ref={(element) => {
+              if (modelsLoading || allModels.length === 0) initialFocusRef.current = element;
+            }}
+            type="button"
+            className="modal-close"
+            aria-label="Close"
+            onClick={onClose}
+          >
             &times;
           </button>
         </div>
@@ -123,26 +174,43 @@ export function ModelFilterModal({
                   placeholder="Filter models..."
                   value={filterText}
                   onChange={(e) => setFilterText(e.target.value)}
-                  autoFocus
+                  aria-label="Filter models"
+                  ref={(element) => {
+                    initialFocusRef.current = element;
+                    searchInputRef.current = element;
+                  }}
                 />
               </div>
               <div className="model-filter-actions">
-                <button type="button" className="btn btn-sm" onClick={selectAll}>
-                  Select All
+                <button
+                  type="button"
+                  className="btn btn-sm btn-secondary"
+                  disabled={Boolean(savingAllowed) || (Boolean(filterText.trim()) && filteredAllowed.length === 0)}
+                  onClick={() => selectAll(filterText.trim() ? filteredAllowed : allModels)}
+                >
+                  {filterText.trim() ? `Select ${filteredAllowed.length} shown` : 'Select all'}
                 </button>
-                <button type="button" className="btn btn-sm btn-secondary" onClick={deselectAll}>
-                  Deselect All
+                <button
+                  type="button"
+                  className="btn btn-sm btn-secondary"
+                  disabled={Boolean(savingAllowed) || (Boolean(filterText.trim()) && filteredAllowed.length === 0)}
+                  onClick={() => deselectAll(filterText.trim() ? filteredAllowed : allModels)}
+                >
+                  {filterText.trim() ? `Deselect ${filteredAllowed.length} shown` : 'Deselect all'}
                 </button>
-                <span className="muted" style={{ marginLeft: 'auto' }}>
+                <span className="model-filter-count">
                   {selectedModels.size} of {allModels.length} selected
                 </span>
               </div>
-              <p className="field-help" style={{ margin: '0 0 0.5rem 0' }}>
-                {allowedHelpText}
-              </p>
-              <div className="model-filter-list">
+              <p className="field-help model-filter-help">{allowedHelpText}</p>
+              <div className="model-filter-list" data-model-filter-list="true">
+                {filteredAllowed.length === 0 && filterText.trim() && (
+                  <p className="model-filter-empty">
+                    No models match &ldquo;{filterText.trim()}&rdquo;.
+                  </p>
+                )}
                 {groupedAllowed.providerOrder.map((provider) => (
-                  <div key={provider}>
+                  <div key={provider} data-model-filter-provider={provider}>
                     <div className="family-group-header">{formatProviderDisplayName(provider)}</div>
                     {Object.keys(groupedAllowed.providerGroups[provider])
                       .sort()
@@ -151,7 +219,10 @@ export function ModelFilterModal({
                           {Object.keys(groupedAllowed.providerGroups[provider][modelProvider])
                             .sort()
                             .map((groupName) => (
-                              <div key={groupName || '__default_family__'}>
+                              <div
+                                key={groupName || '__default_family__'}
+                                data-model-filter-group={formatCombinedGroupLabel(modelProvider, groupName) || 'default'}
+                              >
                                 {formatCombinedGroupLabel(modelProvider, groupName) && (
                                   <div className="model-group-header">
                                     {formatCombinedGroupLabel(modelProvider, groupName)}
@@ -163,49 +234,32 @@ export function ModelFilterModal({
                                   <label
                                     key={`${model.provider}:${model.id}`}
                                     className="model-filter-item"
-                                    style={{
-                                      paddingLeft: '1rem',
-                                      backgroundColor: model.is_latest
-                                        ? 'rgba(0,0,0,0.03)'
-                                        : undefined,
-                                      fontWeight: model.is_latest ? 500 : undefined,
-                                    }}
+                                    data-model-id={toScopedModelIdentifier(model)}
                                   >
                                     <input
                                       type="checkbox"
+                                      disabled={Boolean(savingAllowed)}
                                       checked={selectedModels.has(`${model.provider}::${model.id}`)}
                                       onChange={() => toggleModel(model)}
                                     />
                                     <span className="model-filter-name">
                                       {model.display_name ||
                                         (model.id !== model.name ? model.id : model.name)}
-                                      <span
-                                        style={{
-                                          marginLeft: '6px',
-                                          fontSize: '0.7em',
-                                          padding: '1px 4px',
-                                          borderRadius: '4px',
-                                          background: 'var(--color-bg-secondary)',
-                                          color: 'var(--color-text-muted)',
-                                        }}
-                                      >
-                                        via {formatProviderDisplayName(model.provider)}
-                                      </span>
                                       {model.is_latest && (
-                                        <span
-                                          style={{
-                                            marginLeft: '6px',
-                                            fontSize: '0.7em',
-                                            padding: '1px 4px',
-                                            borderRadius: '4px',
-                                            background: 'var(--color-bg-tertiary)',
-                                            color: 'var(--color-text-secondary)',
-                                          }}
-                                        >
-                                          LATEST
+                                        <span className="model-filter-badge">LATEST</span>
+                                      )}
+                                      {currentDefaultModelId === toScopedModelIdentifier(model) && (
+                                        <span className="model-filter-badge model-filter-badge-default">
+                                          Default
                                         </span>
                                       )}
                                     </span>
+                                    {showContextLimit &&
+                                      formatContextWindowShort(model.context_limit) && (
+                                        <span className="model-filter-context">
+                                          {formatContextWindowShort(model.context_limit)}
+                                        </span>
+                                      )}
                                   </label>
                                 ))}
                               </div>
@@ -219,8 +273,37 @@ export function ModelFilterModal({
           )}
         </div>
 
+        <div className="model-filter-feedback">
+          <div className="model-filter-live-status" role="status">
+            {nextDefaultNotice && (
+              <p className="model-filter-notice">
+                {nextDefaultNotice}
+              </p>
+            )}
+            {minSelected > 0 && selectedModels.size < minSelected && (
+              <p className="model-filter-validation">
+                Select at least one model to show in chat.
+              </p>
+            )}
+            {minSelected <= 0 && selectedModels.size === 0 && allModels.length > 0 && (
+              <p className="model-filter-validation">
+                With none selected, every model is allowed.
+              </p>
+            )}
+          </div>
+          {saveError && (
+            <p className="model-filter-error" role="alert">
+              {saveError}
+            </p>
+          )}
+        </div>
+
         <div className="modal-footer">
-          <button type="button" className="btn btn-secondary" onClick={onClose}>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={onClose}
+          >
             Cancel
           </button>
           <button
@@ -229,7 +312,12 @@ export function ModelFilterModal({
             onClick={() => {
               void onSaveAllowed();
             }}
-            disabled={modelsLoading || allModels.length === 0 || !!savingAllowed}
+            disabled={
+              modelsLoading ||
+              allModels.length === 0 ||
+              !!savingAllowed ||
+              selectedModels.size < minSelected
+            }
           >
             {savingAllowed ? 'Saving...' : 'Save Filter'}
           </button>

@@ -201,6 +201,39 @@ describe('Workbench shell styles contract', () => {
       /:is\([\s\S]*\.active[\s\S]*\.is-selected[\s\S]*\[aria-pressed='true'\][\s\S]*\[aria-selected='true'\][\s\S]*\[data-active='true'\][\s\S]*\)[\s\S]*\{[\s\S]*background:\s*var\(--color-primary\);/,
     );
   });
+  it('scopes model selector overrides after the broad Modern selected-state rule', () => {
+    const adminCss = readSource('src/styles/workbench-admin.css');
+    const broadIndex = adminCss.indexOf("[data-theme-pack='modern'] :is(.btn:not(.btn-secondary");
+    const popupIndex = adminCss.search(/\[data-theme-pack='modern'\]\s+\[data-model-selector-popup\]/);
+    expect(broadIndex).toBeGreaterThan(-1);
+    expect(popupIndex).toBeGreaterThan(broadIndex);
+    const popupSlice = adminCss.slice(popupIndex, adminCss.indexOf('@media (min-width: 769px)', popupIndex));
+    expect(popupSlice).toMatch(/\.model-selector-group\.is-selected/);
+    expect(popupSlice).toMatch(/\.model-selector-group\s*>\s*\.model-selector-item\.is-selected/);
+    expect(popupSlice).toMatch(/:is\(\.model-selector-dropdown-inner,\s*\.model-selector-submenu-inner\)\s*>\s*\.model-selector-item\.is-selected/);
+    expect(popupSlice).toContain('var(--color-surface-hover)');
+    expect(popupSlice).toContain('background: transparent;');
+    expect(popupSlice).not.toMatch(/--color-primary/);
+  });
+  it('restores Modern onboarding model selector borders and scopes neutral popup selections in chat.css', () => {
+    const adminCss = readSource('src/styles/workbench-admin.css');
+    const chatCss = readSource('src/styles/chat.css');
+    expect(adminCss).toMatch(
+      /\[data-theme-pack='modern'\]\s+#workbench-onboarding-route\s+\.model-selector-trigger/,
+    );
+    expect(adminCss).toMatch(
+      /\[data-theme-pack='modern'\]\s+#workbench-onboarding-route\s+\.model-selector-trigger\[aria-invalid='true'\]/,
+    );
+    expect(chatCss).toMatch(
+      /\.model-selector-item\.is-selected\s*\{[\s\S]*?var\(--color-primary-soft\)[\s\S]*?inset 3px 0 0 var\(--color-primary\)/,
+    );
+    expect(chatCss).toMatch(
+      /\[data-model-selector-popup\]\s+\.model-selector-item\.is-selected\s*\{[\s\S]*?background:\s*var\(--color-surface-hover\);[\s\S]*?box-shadow:\s*none;/,
+    );
+    expect(chatCss).toMatch(
+      /\[data-model-selector-popup\]\s+\.model-selector-item\.is-selected\s+\.model-selector-expand-indicator\s*\{[\s\S]*?color:\s*var\(--color-text-primary\);/,
+    );
+  });
   it('protects share modal tabs from the broad Modern selected-state button treatment', () => {
     const componentsCss = readSource('src/styles/components.css');
     const adminCss = readSource('src/styles/workbench-admin.css');

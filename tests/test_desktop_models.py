@@ -114,7 +114,13 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
             request = {"provider": provider, "api_key": KEY}
             tested = (await self.client.post(ROOT + "/test", json=request)).json()
             if provider == "anthropic":
-                self.assertEqual(tested, {"needs_context_size": False, "models": [{"id": CLAUDE, "name": "Claude Fixture", "context_limit": 32000}]})
+                self.assertEqual(tested, {"needs_context_size": False, "models": [{
+                    "id": CLAUDE, "name": "Claude Fixture", "context_limit": 32000, "provider": "anthropic",
+                    "group": "Claude", "host_provider_label": "Anthropic", "model_provider": "anthropic",
+                    "model_provider_label": "Anthropic", "model_family": "Claude", "model_variant": "Fixture",
+                    "display_name": "Fixture", "selector_label": "Anthropic Claude Fixture",
+                    "freshness_rank": None, "is_latest": False,
+                }]})
                 self.assertEqual(self.server.requests[-1][1], "/v1/models?after_id=retired")
             else:
                 self.assertEqual([row["id"] for row in tested["models"]], [CLASSIC, REASONING, "ft:gpt-audio:fixture"])
@@ -144,7 +150,13 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
         for path, model, context in (("router", "chat", 32768), ("lm", "lm", None)):
             config = {"provider": "openai_compatible", "base_url": f"{self.server.url}/{path}/v1"}
             result = await self.client.post(ROOT + "/test", json=config)
-            self.assertEqual(result.json(), {"models": [{"id": model, "name": model, "context_limit": context}], "needs_context_size": True})
+            self.assertEqual(result.json(), {"models": [{
+                "id": model, "name": model, "context_limit": context, "provider": "openai_compatible",
+                "group": "OpenAI-compatible", "host_provider_label": "OpenAI-compatible",
+                "model_provider": None, "model_provider_label": None, "model_family": None,
+                "model_variant": model, "display_name": model, "selector_label": f"{model} (OpenAI-compatible)",
+                "freshness_rank": None, "is_latest": False,
+            }], "needs_context_size": True})
             saved = await self.client.put(ROOT, json={**config, "model": model, "context_limit": 5000})
             self.assertEqual(saved.json()["context_limit"], None if context else 5000)
             self.assertEqual(self.saved.openai_compatible_model_limits, {} if context else {"lm": {"context_limit": 5000}})

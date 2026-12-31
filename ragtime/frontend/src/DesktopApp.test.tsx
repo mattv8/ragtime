@@ -130,10 +130,14 @@ vi.mock('@/components/ChatPanel', () => ({
       <a href="https://manual.example/help">Help</a>
       {needsModel && onOpenModelSetup && <button type="button" onClick={onOpenModelSetup}>Connect a model</button>}
       <button onClick={() => onDesktopProviderError('credentials')}>Reject key</button>
+      <button onClick={() => onDesktopProviderError('credentials', 'anthropic')}>
+        Reject Anthropic key
+      </button>
       <button onClick={() => onDesktopActiveModelChange?.({ status: 'ready', modelId: 'custom-chat', modelName: 'Custom Chat', provider: 'openai_compatible' })}>Switch chat to compatible</button>
       <button onClick={() => onDesktopActiveModelChange?.({ status: 'checking', modelId: 'claude-opus-4-6', provider: 'claude_code' })}>Check chat model</button>
       <button onClick={() => onDesktopActiveModelChange?.({ status: 'unverified', modelId: 'claude-opus-4-6', provider: 'claude_code' })}>Mark chat unverified</button>
       <button onClick={() => onDesktopProviderError('rate_limited')}>Throttle</button>
+      <button onClick={() => onDesktopProviderError('offline')}>Offline</button>
       <button onClick={() => onDesktopProviderError('quota')}>Out of credit</button>
       <button
         onClick={() =>
@@ -299,7 +303,8 @@ it('keeps settings setup open after disconnect until returning to chat', async (
   Object.assign(provider, { configured: false, provider: null, model: null, has_key: false });
   fireEvent.click(screen.getByText('Selection changed'));
   await waitFor(() => expect(screen.getByRole('button', { name: 'No model' })).toBeTruthy());
-  expect(document.getElementById('desktop-connect-model')?.closest('[hidden]')).toBeNull();
+  expect(screen.getByRole('button', { name: /AI models/i }).getAttribute('aria-expanded')).toBe('true');
+  expect(document.getElementById('desktop-provider-settings')?.closest('[hidden]')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Chat' }));
   expect(screen.getByRole('heading', { name: 'Connect a model' })).toBeTruthy();
 });
@@ -1399,14 +1404,15 @@ it.each([
 );
 
 it.each([
-  ['anthropic', 'Reject key', /Anthropic.*API key/, 'desktop-provider-key'],
-  ['anthropic', 'Throttle', /Anthropic.*minute/, 'desktop-setup-step-provider'],
-  ['openai_compatible', 'Throttle', /^Your server.*minute/, 'desktop-setup-step-provider'],
+  ['anthropic', 'Reject key', /Anthropic.*API key/, '#desktop-settings-provider-key'],
+  ['openai_compatible', 'Offline', /server/i, '#desktop-settings-provider-url'],
+  ['anthropic', 'Throttle', /Anthropic.*minute/, '[data-desktop-provider="anthropic"]'],
+  ['openai_compatible', 'Throttle', /^Your server.*minute/, '[data-desktop-provider="openai_compatible"]'],
   [
     'openai_compatible',
     'Out of credit',
     /Add credit with that service/,
-    'desktop-setup-step-provider',
+    '[data-desktop-provider="openai_compatible"]',
   ],
 ] as const)(
   'routes %s failure %s to the right action and Settings field',
@@ -1423,13 +1429,23 @@ it.each([
             base_url: provider === 'anthropic' ? null : 'https://example.org/v1',
             has_key: true,
           })
-        : previous(path, ...args),
+        : path === '/desktop/provider/catalog'
+          ? Response.json({
+              models: [],
+              allowed_models: [],
+              provider_states: [{
+                provider, configured: true, connected: true, available: true,
+                base_url: provider === 'anthropic' ? null : 'https://example.org/v1',
+                has_key: true,
+              }],
+            })
+          : previous(path, ...args),
     );
     render(<DesktopApp />);
     fireEvent.click(await screen.findByRole('button', { name: action }));
     expect(screen.getByRole('alert').textContent).toMatch(message);
     fireEvent.click(screen.getByRole('button', { name: 'AI Models settings' }));
-    await waitFor(() => expect(document.activeElement?.closest(`#${target}`)).toBeTruthy());
+    await waitFor(() => expect(document.activeElement?.closest(target)).toBeTruthy());
   },
 );
 
@@ -1448,6 +1464,11 @@ it.each(['claude_code', 'openai_codex'] as const)(
             base_url: null,
             has_key: false,
           })
+        : path === '/desktop/provider/catalog'
+          ? Response.json({
+              models: [], allowed_models: [],
+              provider_states: [{ provider, configured: true, connected: true, available: true }],
+            })
         : path.startsWith('/desktop/provider-auth/')
           ? Response.json({ connected: false, installed: true })
           : previous(path, ...args),
@@ -1463,6 +1484,191 @@ it.each(['claude_code', 'openai_codex'] as const)(
     );
   },
 );
+
+it('routes a non-default provider failure to that provider', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
+  native.mockResolvedValue(status);
+  const previous = vi.mocked(apiFetch).getMockImplementation()!;
+  vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
+    path === '/desktop/provider/catalog'
+      ? Response.json({
+          models: [], allowed_models: [],
+          provider_states: ['openai', 'anthropic'].map((provider) => ({
+            provider, configured: true, connected: true, available: true, has_key: true,
+          })),
+        })
+      : previous(path, ...args),
+  );
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Reject Anthropic key' }));
+  fireEvent.click(screen.getByRole('button', { name: 'AI Models settings' }));
+  await waitFor(() => expect(document.activeElement?.id).toBe('desktop-settings-provider-key'));
+  expect(aiModelsCalls.some((call) =>
+    (call.focusRequest as { provider?: string } | undefined)?.provider === 'anthropic',
+  )).toBe(true);
+  expect(document.getElementById('desktop-provider-editor')?.textContent).toContain('Anthropic');
+});
+
+it('consumes a provider failure deep link only once across Settings visits', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
+  native.mockResolvedValue(status);
+  const previous = vi.mocked(apiFetch).getMockImplementation()!;
+  vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
+    path === '/desktop/provider/catalog'
+      ? Response.json({
+          models: [], allowed_models: [],
+          provider_states: [{
+            provider: 'openai', configured: true, connected: true, available: true, has_key: true,
+          }],
+        })
+      : previous(path, ...args),
+  );
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Reject key' }));
+  fireEvent.click(screen.getByRole('button', { name: 'AI Models settings' }));
+  await waitFor(() => expect(document.activeElement?.id).toBe('desktop-settings-provider-key'));
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(document.getElementById('desktop-provider-editor')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Chat' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  await screen.findByRole('button', { name: 'Edit connection' });
+  expect(document.getElementById('desktop-provider-editor')).toBeNull();
+});
+
+it('reopens and focuses the provider editor on repeated failure links', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
+  native.mockResolvedValue(status);
+  const previous = vi.mocked(apiFetch).getMockImplementation()!;
+  vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
+    path === '/desktop/provider/catalog'
+      ? Response.json({
+          models: [], allowed_models: [],
+          provider_states: [{
+            provider: 'openai', configured: true, connected: true, available: true, has_key: true,
+          }],
+        })
+      : previous(path, ...args),
+  );
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Reject key' }));
+  fireEvent.click(screen.getByRole('button', { name: 'AI Models settings' }));
+  await waitFor(() => expect(document.activeElement?.id).toBe('desktop-settings-provider-key'));
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(document.getElementById('desktop-provider-editor')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'AI Models settings' }));
+  await waitFor(() => expect(document.activeElement?.id).toBe('desktop-settings-provider-key'));
+  expect(document.getElementById('desktop-provider-editor')).toBeTruthy();
+});
+
+it('refreshes reopened Settings when a pending provider save completes', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
+  native.mockResolvedValue(status);
+  const previous = vi.mocked(apiFetch).getMockImplementation()!;
+  const stale = {
+    models: [], allowed_models: [],
+    provider_states: [{ provider: 'openai', configured: true, connected: true, available: true }],
+  };
+  const updated = {
+    ...stale,
+    models: [{ id: 'new-model', name: 'New Model', provider: 'anthropic' }],
+    allowed_models: ['anthropic::new-model'],
+    provider_states: [...stale.provider_states, {
+      provider: 'anthropic', configured: true, connected: true, available: true,
+    }],
+  };
+  let resolvePut!: (response: Response) => void;
+  let saved = false;
+  let catalogCalls = 0;
+  vi.mocked(apiFetch).mockImplementation(async (path, ...args) => {
+    if (path === '/desktop/provider/catalog') {
+      catalogCalls += 1;
+      return Response.json(saved ? updated : stale);
+    }
+    if (path === '/desktop/provider/test')
+      return Response.json({ models: [{ id: 'new-model', name: 'New Model', context_limit: 8192 }] });
+    if (path === '/desktop/provider' && args[0]?.method === 'PUT')
+      return new Promise<Response>((resolve) => { resolvePut = resolve; });
+    return previous(path, ...args);
+  });
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
+  fireEvent.change(screen.getByLabelText('Model provider'), { target: { value: 'anthropic' } });
+  fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'synthetic' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Show models' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Add provider' }));
+  await waitFor(() => expect(resolvePut).toBeDefined());
+  fireEvent.click(screen.getByRole('button', { name: 'Chat' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  await screen.findByRole('button', { name: 'Add provider' });
+  const callsBeforeSave = catalogCalls;
+  saved = true;
+  await act(async () => resolvePut(Response.json({
+    configured: true, provider: 'anthropic', model: 'new-model', base_url: null, has_key: true,
+  })));
+  await waitFor(() => expect(catalogCalls).toBeGreaterThan(callsBeforeSave));
+  expect(await screen.findByText('1 model')).toBeTruthy();
+  expect(document.querySelector('[data-desktop-provider="anthropic"]')).toBeTruthy();
+  expect(document.querySelector('[data-provider-chat-count="anthropic"]')?.textContent).toBe('1 in chat');
+});
+
+it('preserves queued model choices after leaving and reopening Settings', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
+  native.mockResolvedValue(status);
+  const previous = vi.mocked(apiFetch).getMockImplementation()!;
+  const catalog = {
+    models: [
+      { id: 'one', name: 'One', provider: 'openai' },
+      { id: 'two', name: 'Two', provider: 'openai' },
+      { id: 'three', name: 'Three', provider: 'openai' },
+      { id: 'four', name: 'Four', provider: 'openai' },
+    ],
+    default_model: 'openai::one',
+    allowed_models: ['openai::one'],
+    provider_states: [{ provider: 'openai', configured: true, connected: true, available: true }],
+  };
+  let resolveFirst!: (response: Response) => void;
+  const first = new Promise<Response>((resolve) => { resolveFirst = resolve; });
+  const patches: Array<{ default_model: string; allowed_models: string[]; known_models?: string[] }> = [];
+  vi.mocked(apiFetch).mockImplementation(async (path, ...args) => {
+    if (path === '/desktop/provider/catalog') return Response.json(catalog);
+    if (path === '/desktop/provider/preferences') {
+      const body = JSON.parse(String(args[0]?.body)) as typeof patches[number];
+      patches.push(body);
+      const { known_models: _known, ...applied } = body;
+      return patches.length === 1 ? first : Response.json({ ...catalog, ...applied });
+    }
+    return previous(path, ...args);
+  });
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
+  fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
+  const modelCheckbox = (id: string) =>
+    document.querySelector<HTMLInputElement>(`[data-model-id="openai::${id}"] input[type="checkbox"]`)!;
+  fireEvent.click(await screen.findByRole('button', { name: 'Configure chat models' }));
+  fireEvent.click(modelCheckbox('two'));
+  fireEvent.click(modelCheckbox('three'));
+  fireEvent.click(screen.getByRole('button', { name: 'Save Filter' }));
+  await waitFor(() => expect(patches).toHaveLength(1));
+  fireEvent.click(screen.getByRole('button', { name: 'Chat' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Configure chat models' }));
+  expect(modelCheckbox('two')).toHaveProperty('checked', true);
+  expect(modelCheckbox('three')).toHaveProperty('checked', true);
+  fireEvent.click(modelCheckbox('four'));
+  fireEvent.click(screen.getByRole('button', { name: 'Save Filter' }));
+  expect(patches).toHaveLength(1);
+  await act(async () => resolveFirst(Response.json({
+    ...catalog, allowed_models: ['openai::one', 'openai::two'],
+  })));
+  await waitFor(() => expect(patches).toHaveLength(2));
+  expect(patches[1]).toEqual({
+    default_model: 'openai::one',
+    allowed_models: ['openai::one', 'openai::two', 'openai::three', 'openai::four'],
+    known_models: ['openai::one', 'openai::two', 'openai::three', 'openai::four'],
+  });
+});
 
 it.each([
   ['absent', ['chat'], false],
@@ -1548,7 +1754,15 @@ it('opens a replacement in Settings with only its newly bootstrapped endpoint', 
           base_url: `https://${name}.invalid/v1`,
           model: name,
         })
-      : previous(path, ...args),
+      : path === '/desktop/provider/catalog'
+        ? Response.json({
+            models: [], allowed_models: [],
+            provider_states: [{
+              provider: 'openai_compatible', configured: true, connected: true, available: true,
+              base_url: `https://${name}.invalid/v1`, has_key: true,
+            }],
+          })
+        : previous(path, ...args),
   );
   native.mockImplementation(async () => ({
     ...status,
@@ -1557,6 +1771,7 @@ it('opens a replacement in Settings with only its newly bootstrapped endpoint', 
   render(<DesktopApp />);
   fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
   fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit connection' }));
   fireEvent.change(screen.getByLabelText(/^API key/), {
     target: { value: 'discard-before-rebinding' },
   });
@@ -1565,6 +1780,7 @@ it('opens a replacement in Settings with only its newly bootstrapped endpoint', 
     window.dispatchEvent(new Event('focus'));
   });
   fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit connection' }));
   expect((screen.getByLabelText('Server address') as HTMLInputElement).value).toBe(
     'https://replacement.invalid/v1',
   );
@@ -1747,15 +1963,12 @@ it('shows the resolved friendly model name in status popover and settings summar
     fireEvent.click(ready);
     expect(await screen.findByText('Model: GPT 6.2 Sol')).toBeTruthy();
     fireEvent.click(document.querySelector('[data-desktop-view="settings"]') as HTMLElement);
-    fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
-    expect(
-      screen.getByText('Default model: GPT 6.2 Sol', { selector: '.desktop-provider-summary span' }),
-    ).toBeTruthy();
-    expect(
-      screen.getByText('Default provider: OpenAI Codex', {
-        selector: '.desktop-provider-summary span',
-      }),
-    ).toBeTruthy();
+    const header = screen.getByRole('button', { name: /AI models/i });
+    expect(header.getAttribute('aria-expanded')).toBe('false');
+    const statusText = header.querySelector('.desktop-ai-models-status')?.textContent;
+    expect(statusText).toContain('Default: GPT 6.2 Sol');
+    expect(statusText).toContain('OpenAI Codex');
+    expect(statusText).not.toContain('·');
   } finally {
     mockAvailableModels.current = [];
   }

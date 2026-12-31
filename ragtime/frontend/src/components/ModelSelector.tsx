@@ -36,6 +36,11 @@ interface ModelSelectorProps<T extends BaseModel> {
   variant?: 'compact' | 'full';
   triggerIcon?: ReactNode;
   triggerClassName?: string;
+  triggerId?: string;
+  ariaLabel?: string;
+  ariaLabelledBy?: string;
+  describedBy?: string;
+  invalid?: boolean;
   /** Where the root menu should prefer to open. */
   placement?: 'bottom-start' | 'top-end';
   /** Override label shown when selectedModelId does not match any available model. */
@@ -60,12 +65,61 @@ interface MenuNode<T extends BaseModel> {
 
 type MenuSide = 'left' | 'right';
 
-type MenuPosition =
-  | { top: number; side: 'right'; left: number }
-  | { top: number; side: 'left'; right: number };
+type MenuPosition = {
+  side: MenuSide;
+  left?: number;
+  right?: number;
+  top?: number;
+  bottom?: number;
+  maxHeight: number;
+};
 
 const ESTIMATED_SUBMENU_WIDTH = 240;
 const SUBMENU_GAP = 2;
+const VIEWPORT_PADDING = 8;
+const MAX_SUBMENU_HEIGHT = 350;
+const ESTIMATED_SUBMENU_ROW_HEIGHT = 36;
+const MIN_SUBMENU_HEIGHT = 80;
+const LOCAL_SINGLE_SERVER_HOSTS = new Set(['ollama', 'lmstudio', 'llama_cpp', 'omlx']);
+
+function stripRedundantProviderAffix(
+  label: string,
+  providerLabel: string,
+  preservePrefix = false,
+): string {
+  const trimmedLabel = label.trim();
+  const trimmedProvider = providerLabel.trim();
+  if (!trimmedLabel || !trimmedProvider) return trimmedLabel;
+  const lowerLabel = trimmedLabel.toLowerCase();
+  const lowerProvider = trimmedProvider.toLowerCase();
+  if (!preservePrefix && lowerLabel.startsWith(`${lowerProvider} `)) {
+    const stripped = trimmedLabel.slice(trimmedProvider.length).trim();
+    if (stripped) return stripped;
+  }
+  const suffix = ` (${lowerProvider})`;
+  if (lowerLabel.endsWith(suffix)) {
+    const stripped = trimmedLabel.slice(0, trimmedLabel.length - suffix.length).trim();
+    if (stripped) return stripped;
+  }
+  return trimmedLabel;
+}
+
+function singleProviderModelLabel(model: BaseModel, omitLabels: string[]): string {
+  const baseName = (model.display_name || model.name || '').trim().toLowerCase();
+  let label = modelTriggerDisplayName(model);
+  for (const omit of omitLabels) {
+    const normalizedOmit = omit.trim().toLowerCase();
+    const duplicatedPrefix = Boolean(
+      normalizedOmit && label.trim().toLowerCase().startsWith(`${normalizedOmit} ${normalizedOmit} `),
+    );
+    const preservePrefix =
+      !duplicatedPrefix &&
+      (Boolean(normalizedOmit && baseName.startsWith(`${normalizedOmit} `)) ||
+        Boolean(model.model_family && labelsMatch(model.model_family, omit)));
+    label = stripRedundantProviderAffix(label, omit, preservePrefix);
+  }
+  return label;
+}
 function hostProviderLabel(model: BaseModel): string {
   return model.host_provider_label || formatProviderDisplayName(model.provider);
 }
@@ -201,11 +255,17 @@ export function ModelSelector<T extends BaseModel>({
   variant = 'compact',
   triggerIcon,
   triggerClassName,
+  triggerId,
+  ariaLabel,
+  ariaLabelledBy,
+  describedBy,
+  invalid,
   placement = 'bottom-start',
   unmatchedLabel,
   compactDisplay = 'provider',
 }: ModelSelectorProps<T>) {
   const [isOpen, setIsOpen] = useState(false);
+  const [triggerWidth, setTriggerWidth] = useState(0);
   const [expandedPath, setExpandedPath] = useState<string[]>([]);
   const [submenuPositions, setSubmenuPositions] = useState<MenuPosition[]>([]);
   const [rootChildSide, setRootChildSide] = useState<MenuSide>('right');
@@ -219,6 +279,7 @@ export function ModelSelector<T extends BaseModel>({
   const hasAutoFocusedOpenRef = useRef(false);
   const idPrefix = useId();
   const popupId = `${idPrefix}-popup`;
+  const valueId = `${idPrefix}-value`;
   const pendingFocusDepthRef = useRef<number | null>(null);
   // Refs to item elements per depth so we can measure for submenu positioning.
   const itemRefs = useRef<Map<number, Map<string, HTMLDivElement>>>(new Map());
@@ -246,9 +307,10 @@ export function ModelSelector<T extends BaseModel>({
     [selectedModelId, selectionKeyFor],
   );
 
-  // Build host → provider → family → models tree. Collapse the host level when
-  // exactly one host is in play so the dropdown stays compact.
-  const menuTree = useMemo((): MenuNode<T>[] => {
+  // Build host → provider → family → models tree. Collapse straight to a flat
+  // model list when a single provider (or local server) is configured, and
+  // collapse the host level when one multi-publisher aggregator is in play.
+  const { menuTree, isSingleProvider, singleProviderOmitLabels } = useMemo(() => {
     const byHost = new Map<string, Map<string, Map<string, T[]>>>();
     const hostLabels = new Map<string, string>();
     const providerLabels = new Map<string, string>();
@@ -270,6 +332,29 @@ export function ModelSelector<T extends BaseModel>({
       if (!families.has(family)) families.set(family, []);
       families.get(family)!.push(model);
     });
+
+    const hostEntries = [...byHost.entries()];
+    if (hostEntries.length === 1) {
+      const [onlyHostKey, providersByKey] = hostEntries[0];
+      const providerEntries = [...providersByKey.entries()];
+      if (providerEntries.length <= 1 || LOCAL_SINGLE_SERVER_HOSTS.has(onlyHostKey)) {
+        const omit: string[] = [];
+        const hostLabel = hostLabels.get(onlyHostKey) || '';
+        if (hostLabel && !hostLabel.startsWith('Other')) omit.push(hostLabel);
+        if (providerEntries.length === 1) {
+          const [providerKey] = providerEntries[0];
+          const providerLabel = providerLabels.get(`${onlyHostKey}::${providerKey}`) || '';
+          if (
+            providerLabel &&
+            !providerLabel.startsWith('Other') &&
+            !omit.some((item) => labelsMatch(item, providerLabel))
+          ) {
+            omit.push(providerLabel);
+          }
+        }
+        return { menuTree: [] as MenuNode<T>[], isSingleProvider: true, singleProviderOmitLabels: omit };
+      }
+    }
 
     const buildFamilyNodes = (
       hostKey: string,
@@ -355,32 +440,52 @@ export function ModelSelector<T extends BaseModel>({
       return buildProviderNodes(hostKey, providersByKey);
     };
 
-    const hostEntries = [...byHost.entries()];
-
-    // Collapse host tier when there's only one configured host.
+    // Collapse host tier when there's only one configured host (multi-publisher aggregator).
     if (hostEntries.length <= 1) {
       const [hostKey, providersByKey] = hostEntries[0] || ['', new Map()];
-      return buildHostChildren(hostKey, providersByKey);
+      return {
+        menuTree: buildHostChildren(hostKey, providersByKey),
+        isSingleProvider: false,
+        singleProviderOmitLabels: [] as string[],
+      };
     }
 
-    return hostEntries
-      .map(([hostKey, providersByKey]) => {
-        const children = buildHostChildren(hostKey, providersByKey);
-        const hostLabel = hostLabels.get(hostKey) || hostKey;
-        const onlyChild = children.length === 1 ? children[0] : undefined;
-        if (onlyChild && labelsMatch(onlyChild.label, hostLabel)) {
-          return { ...onlyChild, key: hostKey, label: hostLabel };
-        }
-        const latestModel = children[0]?.latestModel || models[0];
-        return {
-          key: hostKey,
-          label: hostLabel,
-          latestModel,
-          children,
-        };
-      })
-      .sort((a, b) => sortOtherLast(a.label, b.label));
+    return {
+      menuTree: hostEntries
+        .map(([hostKey, providersByKey]) => {
+          const children = buildHostChildren(hostKey, providersByKey);
+          const hostLabel = hostLabels.get(hostKey) || hostKey;
+          const onlyChild = children.length === 1 ? children[0] : undefined;
+          if (onlyChild && labelsMatch(onlyChild.label, hostLabel)) {
+            return { ...onlyChild, key: hostKey, label: hostLabel };
+          }
+          const latestModel = children[0]?.latestModel || models[0];
+          return {
+            key: hostKey,
+            label: hostLabel,
+            latestModel,
+            children,
+          };
+        })
+        .sort((a, b) => sortOtherLast(a.label, b.label)),
+      isSingleProvider: false,
+      singleProviderOmitLabels: [] as string[],
+    };
   }, [models]);
+
+  useEffect(() => {
+    if (!isSingleProvider) return;
+    if (expandTimeoutRef.current) {
+      clearTimeout(expandTimeoutRef.current);
+      expandTimeoutRef.current = null;
+    }
+    if (collapseTimeoutRef.current) {
+      clearTimeout(collapseTimeoutRef.current);
+      collapseTimeoutRef.current = null;
+    }
+    setExpandedPath((prev) => (prev.length ? [] : prev));
+    setSubmenuPositions((prev) => (prev.length ? [] : prev));
+  }, [isSingleProvider]);
 
   // Resolve the chain of nodes corresponding to the current expanded path so
   // rendering can pull each level's child list directly.
@@ -467,10 +572,14 @@ export function ModelSelector<T extends BaseModel>({
 
   useLayoutEffect(() => {
     if (!isOpen) return;
-    computeRootChildSide();
-    window.addEventListener('resize', computeRootChildSide);
+    const measure = () => {
+      setTriggerWidth(containerRef.current?.getBoundingClientRect().width || 0);
+      computeRootChildSide();
+    };
+    measure();
+    window.addEventListener('resize', measure);
     return () => {
-      window.removeEventListener('resize', computeRootChildSide);
+      window.removeEventListener('resize', measure);
     };
   }, [isOpen, computeRootChildSide]);
 
@@ -528,8 +637,7 @@ export function ModelSelector<T extends BaseModel>({
     }
   }, [isOpen, closeMenu]);
 
-  // Dismiss dropdown on Escape from anywhere inside the menu or trigger,
-  // even when the search input is absent (e.g. single model list).
+  // Dismiss dropdown on Escape from anywhere inside the menu or trigger.
   useEffect(() => {
     if (!isOpen) return;
     function handleEscape(event: KeyboardEvent) {
@@ -592,44 +700,94 @@ export function ModelSelector<T extends BaseModel>({
     };
   }, []);
 
-  // Compute submenu position when hovering an item at `level` whose children
-  // should open in `preferredSide`. Falls back to the opposite side if there's
-  // not enough room.
+  // Compute submenu position when hovering or expanding an item at `level`.
+  // Anchors downward when the submenu fits below the row; flips upward when
+  // closer to the bottom edge so models are never clipped off-screen.
   const computeSubmenuPosition = useCallback(
-    (level: number, nodeKey: string, preferredSide: MenuSide): MenuPosition | null => {
-      const itemEl = itemRefs.current.get(level)?.get(nodeKey);
+    (level: number, node: MenuNode<T>, preferredSide: MenuSide): MenuPosition | null => {
+      const itemEl = itemRefs.current.get(level)?.get(node.key);
       // The parent container is the dropdown (level 0) or the submenu at depth = level.
       const parentEl = level === 0 ? dropdownRef.current : submenuRefs.current.get(level);
       if (!itemEl || !parentEl) return null;
       const itemRect = itemEl.getBoundingClientRect();
       const parentRect = parentEl.getBoundingClientRect();
-      const spaceOnRight = window.innerWidth - parentRect.right;
-      const spaceOnLeft = parentRect.left;
-      let side: MenuSide = preferredSide;
-      if (
-        side === 'right' &&
-        spaceOnRight < ESTIMATED_SUBMENU_WIDTH + SUBMENU_GAP &&
-        spaceOnLeft > spaceOnRight
-      ) {
-        side = 'left';
-      } else if (
-        side === 'left' &&
-        spaceOnLeft < ESTIMATED_SUBMENU_WIDTH + SUBMENU_GAP &&
-        spaceOnRight > spaceOnLeft
-      ) {
-        side = 'right';
+      const maxWidth = Math.max(0, window.innerWidth - 2 * VIEWPORT_PADDING);
+      const estimatedWidth = Math.min(ESTIMATED_SUBMENU_WIDTH, maxWidth);
+      const rowCount = Math.max(1, node.children?.length ?? node.models?.length ?? 1);
+      const estimatedHeight = Math.min(
+        MAX_SUBMENU_HEIGHT,
+        rowCount * ESTIMATED_SUBMENU_ROW_HEIGHT + VIEWPORT_PADDING,
+      );
+      const spaceBelow = Math.max(0, window.innerHeight - itemRect.top - VIEWPORT_PADDING);
+      const spaceAbove = Math.max(0, itemRect.bottom - VIEWPORT_PADDING);
+      const openUpward =
+        estimatedHeight > spaceBelow && (estimatedHeight <= spaceAbove || spaceAbove > spaceBelow);
+      const vertical: Pick<MenuPosition, 'top' | 'bottom' | 'maxHeight'> = openUpward
+        ? {
+            top: undefined,
+            bottom: Math.max(VIEWPORT_PADDING, window.innerHeight - itemRect.bottom),
+            maxHeight: Math.min(MAX_SUBMENU_HEIGHT, Math.max(MIN_SUBMENU_HEIGHT, spaceAbove)),
+          }
+        : {
+            top: Math.max(VIEWPORT_PADDING, itemRect.top),
+            bottom: undefined,
+            maxHeight: Math.min(MAX_SUBMENU_HEIGHT, Math.max(MIN_SUBMENU_HEIGHT, spaceBelow)),
+          };
+      const fitsRight =
+        parentRect.right + SUBMENU_GAP + estimatedWidth <= window.innerWidth - VIEWPORT_PADDING;
+      const fitsLeft = parentRect.left - SUBMENU_GAP - estimatedWidth >= VIEWPORT_PADDING;
+      if (fitsRight && (preferredSide === 'right' || !fitsLeft)) {
+        return { ...vertical, side: 'right', left: parentRect.right + SUBMENU_GAP };
       }
-      if (side === 'right') {
-        return { top: itemRect.top, side: 'right', left: parentRect.right + SUBMENU_GAP };
+      if (fitsLeft) {
+        return {
+          ...vertical,
+          side: 'left',
+          right: window.innerWidth - parentRect.left + SUBMENU_GAP,
+        };
       }
       return {
-        top: itemRect.top,
-        side: 'left',
-        right: window.innerWidth - parentRect.left + SUBMENU_GAP,
+        ...vertical,
+        side: 'right',
+        left: Math.max(
+          VIEWPORT_PADDING,
+          Math.min(
+            parentRect.right - estimatedWidth,
+            window.innerWidth - estimatedWidth - VIEWPORT_PADDING,
+          ),
+        ),
       };
     },
     [],
   );
+
+  // Measure rendered submenus so coarse-pointer (44px) or wrapped rows flip
+  // upward if their actual bottom edge overflows the viewport.
+  useLayoutEffect(() => {
+    if (!expandedPath.length || !submenuPositions.length) return;
+    let changed = false;
+    const nextPositions = submenuPositions.map((pos, idx) => {
+      if (!pos || pos.top === undefined) return pos;
+      const depth = idx + 1;
+      const submenuEl = submenuRefs.current.get(depth);
+      const itemEl = itemRefs.current.get(idx)?.get(expandedPath[idx]);
+      if (!submenuEl || !itemEl) return pos;
+      const rect = submenuEl.getBoundingClientRect();
+      if (rect.bottom <= window.innerHeight - VIEWPORT_PADDING) return pos;
+      const itemRect = itemEl.getBoundingClientRect();
+      const spaceBelow = Math.max(0, window.innerHeight - itemRect.top - VIEWPORT_PADDING);
+      const spaceAbove = Math.max(0, itemRect.bottom - VIEWPORT_PADDING);
+      if (spaceAbove <= spaceBelow) return pos;
+      changed = true;
+      return {
+        ...pos,
+        top: undefined,
+        bottom: Math.max(VIEWPORT_PADDING, window.innerHeight - itemRect.bottom),
+        maxHeight: Math.min(MAX_SUBMENU_HEIGHT, Math.max(MIN_SUBMENU_HEIGHT, spaceAbove)),
+      };
+    });
+    if (changed) setSubmenuPositions(nextPositions);
+  }, [expandedPath, submenuPositions]);
 
   // Side at which children of `level` will open. Level 0 uses rootChildSide;
   // deeper levels inherit from the submenu that contains them.
@@ -693,7 +851,7 @@ export function ModelSelector<T extends BaseModel>({
       expandTimeoutRef.current = setTimeout(() => {
         if (hasFocusedSubmenu(level + 1)) return;
         const preferred = childSideForLevel(level);
-        const position = computeSubmenuPosition(level, node.key, preferred);
+        const position = computeSubmenuPosition(level, node, preferred);
         setExpandedPath((prev) => [...prev.slice(0, level), node.key]);
         setSubmenuPositions((prev) => {
           const next = prev.slice(0, level);
@@ -718,7 +876,7 @@ export function ModelSelector<T extends BaseModel>({
       cancelCollapse();
       cancelExpand();
       const preferred = childSideForLevel(level);
-      const position = computeSubmenuPosition(level, node.key, preferred);
+      const position = computeSubmenuPosition(level, node, preferred);
       pendingFocusDepthRef.current = level + 1;
       setExpandedPath((prev) => [...prev.slice(0, level), node.key]);
       setSubmenuPositions((prev) => {
@@ -829,17 +987,21 @@ export function ModelSelector<T extends BaseModel>({
       >
         <button
           type="button"
+          id={triggerId}
           className={emptyTriggerClasses}
           disabled
           title={emptyTitle}
-          aria-label={loading ? 'Model: Loading models' : `Model: ${selectedModelId || placeholder}`}
+          aria-label={ariaLabel ?? (ariaLabelledBy ? undefined : loading ? 'Model: Loading models' : `Model: ${selectedModelId || placeholder}`)}
+          aria-labelledby={!ariaLabel && ariaLabelledBy ? `${ariaLabelledBy} ${valueId}` : undefined}
+          aria-describedby={describedBy}
+          aria-invalid={invalid || undefined}
         >
           {triggerIcon ? (
             <span className="model-selector-icon" aria-hidden="true">
               {triggerIcon}
             </span>
           ) : null}
-          <span className="model-selector-text">
+          <span id={valueId} className="model-selector-text">
             {loading ? (
               <>
                 <MiniLoadingSpinner variant="icon" size={12} title="Loading models..." /> Loading...
@@ -847,9 +1009,6 @@ export function ModelSelector<T extends BaseModel>({
             ) : (
               selectedModelId || placeholder
             )}
-          </span>
-          <span className="model-selector-arrow" aria-hidden="true">
-            ▾
           </span>
         </button>
       </div>
@@ -883,6 +1042,7 @@ export function ModelSelector<T extends BaseModel>({
         <button
           type="button"
           className={`model-selector-item ${classNameBase}${directionClass} ${isSelected ? 'is-selected' : ''}`}
+          aria-current={isSelected ? 'true' : undefined}
           onClick={() => handleSelectNode(node)}
           onKeyDown={(e) => {
             if (handleVerticalRowKeyDown(e)) return;
@@ -929,6 +1089,7 @@ export function ModelSelector<T extends BaseModel>({
       <button
         ref={triggerRef}
         type="button"
+        id={triggerId}
         className={triggerClasses}
         onClick={() => {
           if (disabled) return;
@@ -943,19 +1104,19 @@ export function ModelSelector<T extends BaseModel>({
         aria-expanded={isOpen}
         aria-haspopup="dialog"
         aria-controls={isOpen ? popupId : undefined}
-        aria-label={`Model: ${displayText}`}
+        aria-label={ariaLabel ?? (ariaLabelledBy ? undefined : `Model: ${displayText}`)}
+        aria-labelledby={!ariaLabel && ariaLabelledBy ? `${ariaLabelledBy} ${valueId}` : undefined}
+        aria-describedby={describedBy}
+        aria-invalid={invalid || undefined}
       >
         {triggerIcon ? (
           <span className="model-selector-icon" aria-hidden="true">
             {triggerIcon}
           </span>
         ) : null}
-        <span className="model-selector-text model-selector-text-default">{displayText}</span>
+        <span id={valueId} className="model-selector-text model-selector-text-default">{displayText}</span>
         <span className="model-selector-text model-selector-text-responsive">
           {responsiveDisplayText}
-        </span>
-        <span className="model-selector-arrow" aria-hidden="true">
-          ▾
         </span>
       </button>
 
@@ -975,6 +1136,7 @@ export function ModelSelector<T extends BaseModel>({
                     left: dropdownPosition.left,
                     maxHeight: dropdownPosition.maxHeight,
                     maxWidth: dropdownPosition.maxWidth,
+                    minWidth: variant === 'full' && triggerWidth ? Math.min(triggerWidth, dropdownPosition.maxWidth) : undefined,
                     visibility: 'visible',
                   }
                 : { visibility: 'hidden' }
@@ -982,8 +1144,7 @@ export function ModelSelector<T extends BaseModel>({
             onMouseEnter={cancelCollapse}
             onMouseLeave={scheduleCollapseAll}
           >
-            {/* Inline search filter — only shown when there's something to filter */}
-            {models.length > 1 && (
+            {/* Inline search filter */}
               <div className="model-selector-search">
                 <input
                   ref={searchInputRef}
@@ -1017,7 +1178,6 @@ export function ModelSelector<T extends BaseModel>({
                   </button>
                 )}
               </div>
-            )}
 
             {/* Scrollable inner container for root menu items */}
             <div
@@ -1025,10 +1185,7 @@ export function ModelSelector<T extends BaseModel>({
               style={
                 dropdownPosition
                   ? {
-                      maxHeight: Math.max(
-                        0,
-                        dropdownPosition.maxHeight - (models.length > 1 ? 36 : 0),
-                      ),
+                      maxHeight: Math.min(360, Math.max(0, dropdownPosition.maxHeight - 36)),
                     }
                   : undefined
               }
@@ -1065,6 +1222,31 @@ export function ModelSelector<T extends BaseModel>({
                     );
                   })
                 )
+              ) : isSingleProvider ? (
+                models.map((model) => {
+                  const key = selectionKeyFor(model);
+                  const isSelected = isModelSelected(model);
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`model-selector-item ${isSelected ? 'is-selected' : ''}`}
+                      aria-current={isSelected ? 'true' : undefined}
+                      onClick={() => handleSelectModel(key)}
+                      onKeyDown={handleVerticalRowKeyDown}
+                      title={model.id}
+                    >
+                      <span className="model-selector-item-main">
+                        <span className="model-selector-item-name">
+                          {singleProviderModelLabel(model, singleProviderOmitLabels)}
+                        </span>
+                      </span>
+                      {model.is_latest && (
+                        <span className="model-selector-latest-badge">Latest</span>
+                      )}
+                    </button>
+                  );
+                })
               ) : (
                 menuTree.map((node) => renderGroupRow(node, 0, 'model-selector-group-item'))
               )}
@@ -1072,11 +1254,15 @@ export function ModelSelector<T extends BaseModel>({
 
             {/* One submenu portal per open level. Each shows the children (or
               leaf models) of the corresponding expanded node. */}
-            {!isSearching &&
+            {!isSearching && !isSingleProvider &&
               expandedNodes.map((node, idx) => {
                 const depth = idx + 1;
                 const position = submenuPositions[idx];
                 if (!position) return null;
+                const maxWidth = Math.min(
+                  ESTIMATED_SUBMENU_WIDTH,
+                  Math.max(0, window.innerWidth - 2 * VIEWPORT_PADDING),
+                );
                 const childChevronSide = position.side;
                 const chevron = childChevronSide === 'left' ? '‹' : '›';
                 const submenuClass = `model-selector-submenu${position.side === 'left' ? ' opens-left' : ''}`;
@@ -1091,15 +1277,20 @@ export function ModelSelector<T extends BaseModel>({
                     data-model-selector-group={node.key}
                     ref={(el) => setSubmenuRef(depth, el)}
                     className={submenuClass}
-                    style={
-                      position.side === 'left'
-                        ? { top: position.top, right: position.right }
-                        : { top: position.top, left: position.left }
-                    }
+                    style={{
+                      top: position.top,
+                      bottom: position.bottom,
+                      left: position.side === 'right' ? position.left : undefined,
+                      right: position.side === 'left' ? position.right : undefined,
+                      maxWidth,
+                    }}
                     onMouseEnter={handleSubmenuMouseEnter}
                     onMouseLeave={handleSubmenuMouseLeave}
                   >
-                    <div className="model-selector-submenu-inner">
+                    <div
+                      className="model-selector-submenu-inner"
+                      style={{ maxHeight: position.maxHeight }}
+                    >
                       {isLeaf
                         ? (node.models || []).map((model) => {
                             const isSelected = isModelSelected(model);
@@ -1150,6 +1341,7 @@ export function ModelSelector<T extends BaseModel>({
                                   className={`model-selector-item model-selector-subitem${directionClass} ${
                                     isSelected ? 'is-selected' : ''
                                   }`}
+                                  aria-current={isSelected ? 'true' : undefined}
                                   onClick={() => handleSelectNode(child)}
                                   onKeyDown={(e) => {
                                     if (handleVerticalRowKeyDown(e)) return;

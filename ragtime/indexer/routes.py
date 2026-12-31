@@ -9227,6 +9227,7 @@ class ProviderModelState(BaseModel):
     loading: bool = False
     available: bool = False
     error: Optional[str] = None
+    has_key: bool = False
 
 
 class AvailableModelsResponse(BaseModel):

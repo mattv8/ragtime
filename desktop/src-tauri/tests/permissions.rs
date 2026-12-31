@@ -173,6 +173,39 @@ fn desktop_settings_routes_are_admitted() {
 }
 
 #[test]
+fn desktop_provider_refresh_route_is_admitted_for_known_providers() {
+    for provider in [
+        "openai",
+        "openai_codex",
+        "ollama",
+        "claude_code",
+        "openai_compatible",
+    ] {
+        let path = format!("/desktop/provider/{provider}/refresh");
+        assert!(permissions::admitted("POST", &path), "POST {path}");
+    }
+}
+
+#[test]
+fn desktop_provider_refresh_route_rejects_other_methods_and_bad_shapes() {
+    for (method, path) in [
+        ("GET", "/desktop/provider/openai/refresh"),
+        ("DELETE", "/desktop/provider/openai/refresh"),
+        ("PUT", "/desktop/provider/openai/refresh"),
+        ("PATCH", "/desktop/provider/openai/refresh"),
+        ("POST", "/desktop/provider/unknown/refresh"),
+        ("POST", "/desktop/provider/test/refresh"),
+        ("POST", "/desktop/provider/../etc/refresh"),
+        ("POST", "/desktop/provider//refresh"),
+        ("POST", "/desktop/provider/openai/refresh/extra"),
+        ("POST", "/desktop/provider/openai/refresh?workspace_id=xyz"),
+        ("POST", "/desktop/provider/OpenAI/refresh"),
+    ] {
+        assert!(!permissions::admitted(method, path), "{method} {path}");
+    }
+}
+
+#[test]
 fn desktop_settings_routes_reject_unknown_providers_and_wrong_shapes() {
     let server_path = "/desktop/mcp/servers/0123456789abcdef0123456789abcdef";
     let refresh_path = format!("{server_path}/refresh");

@@ -14,6 +14,7 @@ export interface DesktopSignInReadiness {
 }
 
 export interface DesktopProviderSignInProps {
+  hideDisconnect?: boolean;
   provider: DesktopSignInProvider;
   /** Called once when a sign-in completes. */
   onConnected?: () => void;
@@ -206,6 +207,7 @@ function clearAttemptTimers(state: AttemptState): void {
  */
 export function DesktopProviderSignIn({
   provider,
+  hideDisconnect = false,
   onConnected,
   onReadinessChange,
   onDisconnected,
@@ -215,6 +217,7 @@ export function DesktopProviderSignIn({
     return (
       <ClaudeCodeSignIn
         key={provider}
+        hideDisconnect={hideDisconnect}
         onConnected={onConnected}
         onReadinessChange={onReadinessChange}
         onDisconnected={onDisconnected}
@@ -225,6 +228,7 @@ export function DesktopProviderSignIn({
   return (
     <DeviceSignIn
       key={provider}
+      hideDisconnect={hideDisconnect}
       provider={provider}
       onConnected={onConnected}
       onReadinessChange={onReadinessChange}
@@ -316,12 +320,14 @@ function cancelNotice(outcome: EndedOutcome): string {
 
 function DeviceSignIn({
   provider,
+  hideDisconnect,
   onConnected,
   onReadinessChange,
   onDisconnected,
   onAuthPromptChange,
 }: {
   provider: DeviceProvider;
+  hideDisconnect: boolean;
   onConnected?: () => void;
   onReadinessChange?: (readiness: DesktopSignInReadiness) => void;
   onDisconnected?: () => void;
@@ -628,7 +634,7 @@ function DeviceSignIn({
             >
               {view.kind === 'failed' ? 'Try again' : connected ? 'Reauthorize' : 'Authorize'}
             </button>
-            {connected && !confirmingDisconnect && (
+            {connected && !hideDisconnect && !confirmingDisconnect && (
               <button
                 id={disconnectId}
                 type="button"
@@ -639,7 +645,7 @@ function DeviceSignIn({
                 Disconnect
               </button>
             )}
-            {connected && confirmingDisconnect && (
+            {connected && !hideDisconnect && confirmingDisconnect && (
               <>
                 <span id={disconnectPromptId}>Disconnect {label}?</span>
                 <button
@@ -681,11 +687,13 @@ function isAbsoluteExecutablePath(value: string): boolean {
 }
 
 function ClaudeCodeSignIn({
+  hideDisconnect,
   onConnected,
   onReadinessChange,
   onDisconnected,
   onAuthPromptChange,
 }: {
+  hideDisconnect: boolean;
   onConnected?: () => void;
   onReadinessChange?: (readiness: DesktopSignInReadiness) => void;
   onDisconnected?: () => void;
@@ -1116,7 +1124,7 @@ function ClaudeCodeSignIn({
               >
                 Change executable
               </button>
-              {status.connected && !confirmingDisconnect && (
+              {status.connected && !hideDisconnect && !confirmingDisconnect && (
                 <button
                   id={disconnectId}
                   type="button"
@@ -1127,7 +1135,7 @@ function ClaudeCodeSignIn({
                   Disconnect
                 </button>
               )}
-              {status.connected && confirmingDisconnect && (
+              {status.connected && !hideDisconnect && confirmingDisconnect && (
                 <>
                   <span id={disconnectPromptId}>Disconnect {label}?</span>
                   <button

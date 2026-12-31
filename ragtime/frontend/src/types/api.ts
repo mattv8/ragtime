@@ -5269,6 +5269,7 @@ export interface AvailableModel {
 export interface ProviderModelState {
   provider: LlmProviderWire;
   base_url?: string | null;
+  has_key?: boolean;
   configured: boolean;
   connected: boolean;
   loading: boolean;

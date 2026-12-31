@@ -139,6 +139,7 @@ pub fn admitted(method: &str, path: &str) -> bool {
         ("GET", ["", "desktop", "provider", "catalog"]) => true,
         ("PATCH", ["", "desktop", "provider", "preferences"]) => true,
         ("DELETE", ["", "desktop", "provider", provider]) => provider_id(provider),
+        ("POST", ["", "desktop", "provider", provider, "refresh"]) => provider_id(provider),
         ("GET", ["", "desktop", "provider-auth", "claude_code", "status"]) => true,
         ("PUT", ["", "desktop", "provider-auth", "claude_code", "executable"]) => true,
         (

@@ -464,8 +464,52 @@ class DesktopChatAnthropic(ChatAnthropic):
 class ProviderModel(BaseModel):
     id: str
     name: str
+    raw_name: str | None = Field(default=None, exclude=True)
     context_limit: int | None = None
     max_output_tokens: int | None = Field(default=None, exclude=True)
+    provider: str | None = None
+    group: str | None = None
+    model_provider: str | None = None
+    model_provider_label: str | None = None
+    model_family: str | None = None
+    display_name: str | None = None
+    selector_label: str | None = None
+    host_provider_label: str | None = None
+    model_variant: str | None = None
+    freshness_rank: int | None = None
+    is_latest: bool = False
+
+
+def enrich_provider_models(
+    provider: str,
+    models: list[ProviderModel],
+    host_provider_name: str | None = None,
+) -> list[ProviderModel]:
+    from ragtime.indexer.routes import _mark_latest_models  # inline-import: keep
+
+    enriched: list[ProviderModel] = []
+    for row in models:
+        presentation = model_limits.resolve_model_presentation(provider, row.id, row.raw_name, host_provider_name=host_provider_name)
+        enriched.append(
+            row.model_copy(
+                update={
+                    "name": presentation.friendly_name,
+                    "provider": provider,
+                    "group": presentation.group,
+                    "model_provider": presentation.model_provider,
+                    "model_provider_label": presentation.model_provider_label,
+                    "model_family": presentation.model_family,
+                    "display_name": presentation.display_name,
+                    "selector_label": presentation.selector_label,
+                    "host_provider_label": presentation.host_provider_label,
+                    "model_variant": presentation.model_variant,
+                    "freshness_rank": presentation.freshness_rank,
+                    "is_latest": False,
+                }
+            )
+        )
+    _mark_latest_models(cast(Any, enriched), provider)
+    return enriched
 
 
 class ProviderModels(BaseModel):
@@ -532,10 +576,18 @@ async def supports_images(model: str) -> bool:
     return "image" in ((row.get("modalities") or {}).get("input") or [])
 
 
+def _safe_raw_name(value: Any) -> str | None:
+    """Keep only non-blank string names; numeric or null upstream names fall back to the model id."""
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
 def _openai_model(model: str, row: dict[str, Any]) -> ProviderModel:
     limits = row.get("limit") or {}
-    name = model_limits.resolve_model_presentation("openai", model, row.get("name")).friendly_name
-    return ProviderModel(id=model, name=name, context_limit=_positive(limits.get("context")), max_output_tokens=_positive(limits.get("output")))
+    raw_name = _safe_raw_name(row.get("name"))
+    name = model_limits.resolve_model_presentation("openai", model, raw_name).friendly_name
+    return ProviderModel(id=model, name=name, raw_name=raw_name, context_limit=_positive(limits.get("context")), max_output_tokens=_positive(limits.get("output")))
 
 
 def _chat_model(model: str, row: dict[str, Any]) -> bool:
@@ -570,26 +622,41 @@ async def _pages(root: str, headers: dict[str, str], cursor: str) -> list[dict[s
 
 _anthropic_cache: tuple[str, float, list[ProviderModel]] | None = None
 _compatible_cache: tuple[str, float, list[ProviderModel]] | None = None
-_ollama_cache: tuple[str, str, float, dict[str, Any]] | None = None
+_OLLAMA_CACHE_MAX_ENTRIES = 64
+_ollama_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 
-async def ollama_details(url: str, model: str) -> dict[str, Any]:
-    global _ollama_cache
-    if _ollama_cache and _ollama_cache[:2] == (url, model) and _ollama_cache[2] > time.monotonic():
-        return _ollama_cache[3]
+async def ollama_details(
+    url: str, model: str, *, refresh: bool = False, client: httpx.AsyncClient | None = None
+) -> dict[str, Any]:
+    key = (url, model)
+    cached = _ollama_cache.get(key)
+    if not refresh and cached and cached[0] > time.monotonic():
+        return cached[1]
     with provider_call():
-        async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
+        if client is None:
+            async with httpx.AsyncClient(timeout=5, trust_env=False) as owned_client:
+                response = await owned_client.post(f"{url}/api/show", json={"name": model})
+        else:
             response = await client.post(f"{url}/api/show", json={"name": model})
-            response.raise_for_status()
-            details = response.json()
-    _ollama_cache = url, model, time.monotonic() + 300, details
+        response.raise_for_status()
+        details = response.json()
+    now = time.monotonic()
+    for stale_key in [k for k, (expires, _) in _ollama_cache.items() if expires <= now]:
+        del _ollama_cache[stale_key]
+    _ollama_cache.pop(key, None)
+    if len(_ollama_cache) >= _OLLAMA_CACHE_MAX_ENTRIES:
+        del _ollama_cache[next(iter(_ollama_cache))]
+    _ollama_cache[key] = (now + 300, details)
     return details
 
 
-async def ollama_context(url: str, model: str) -> int | None:
+async def ollama_context(
+    url: str, model: str, *, refresh: bool = False, client: httpx.AsyncClient | None = None
+) -> int | None:
     from ragtime.core.ollama import extract_effective_context_length  # inline-import: keep
 
-    return extract_effective_context_length(await ollama_details(url, model))
+    return extract_effective_context_length(await ollama_details(url, model, refresh=refresh, client=client))
 
 
 async def _compatible_models(url: str, key: str, *, refresh: bool = False) -> list[ProviderModel]:
@@ -603,6 +670,7 @@ async def _compatible_models(url: str, key: str, *, refresh: bool = False) -> li
             ProviderModel(
                 id=row.id,
                 name=model_limits.resolve_model_presentation("openai_compatible", row.id, row.name).friendly_name,
+                raw_name=_safe_raw_name(row.name),
                 context_limit=row.context_limit,
                 max_output_tokens=row.max_output_tokens,
             )
@@ -623,11 +691,12 @@ async def _compatible_models(url: str, key: str, *, refresh: bool = False) -> li
                 continue
             context, output = openai_compatible._live_limits(item)
             context = context or openai_compatible._positive_int(openai_compatible._nested(item, "meta").get("n_ctx"))
-            raw_name = item.get("display_name") or item.get("name")
+            raw_name = _safe_raw_name(item.get("display_name")) or _safe_raw_name(item.get("name"))
             rows.append(
                 ProviderModel(
                     id=item["id"],
                     name=model_limits.resolve_model_presentation("openai_compatible", item["id"], raw_name).friendly_name,
+                    raw_name=raw_name,
                     context_limit=context,
                     max_output_tokens=output,
                 )
@@ -662,18 +731,20 @@ async def _anthropic_models(key: str, *, refresh: bool = False) -> list[Provider
     if not refresh and _anthropic_cache and _anthropic_cache[0] == identity and _anthropic_cache[1] > time.monotonic():
         return _anthropic_cache[2]
     rows = await _pages(f"{ANTHROPIC_API_ROOT}/v1", {"x-api-key": key, "anthropic-version": "2023-06-01"}, "after_id")
-    models = [
-        ProviderModel(
-            id=row["id"],
-            name=model_limits.resolve_model_presentation("anthropic", row["id"], row.get("display_name")).friendly_name,
-            context_limit=_positive(row.get("max_input_tokens")),
-            max_output_tokens=_positive(row.get("max_tokens")),
-        )
-        for row in rows
-        if row.get("lifecycle") != "retired"
-    ]
+    models = [_anthropic_model(row) for row in rows if row.get("lifecycle") != "retired"]
     _anthropic_cache = identity, time.monotonic() + _ANTHROPIC_TTL, models
     return models
+
+
+def _anthropic_model(row: dict[str, Any]) -> ProviderModel:
+    raw_name = _safe_raw_name(row.get("display_name")) or _safe_raw_name(row.get("name"))
+    return ProviderModel(
+        id=row["id"],
+        name=model_limits.resolve_model_presentation("anthropic", row["id"], raw_name).friendly_name,
+        raw_name=raw_name,
+        context_limit=_positive(row.get("max_input_tokens")),
+        max_output_tokens=_positive(row.get("max_tokens")),
+    )
 
 
 class _UnconfiguredSettings:
@@ -689,11 +760,12 @@ def _provider_model(row: Any, provider: str | None = None) -> ProviderModel | No
     model_id = str(getattr(row, "id", "") or "").strip()
     if not model_id:
         return None
-    raw_name = str(getattr(row, "name", "") or "").strip() or model_id
+    raw_name = _safe_raw_name(getattr(row, "name", None)) or model_id
     name = model_limits.resolve_model_presentation(provider, model_id, raw_name).friendly_name if provider else raw_name
     return ProviderModel(
         id=model_id,
         name=name,
+        raw_name=raw_name,
         context_limit=_positive(getattr(row, "context_limit", None)),
         max_output_tokens=_positive(getattr(row, "max_output_tokens", None)),
     )
@@ -715,6 +787,80 @@ async def _family_models(provider: str, url: str, key: str, *, settings: Any) ->
     return ProviderModels(models=models, needs_context_size=any(not model.context_limit for model in models))
 
 
+def _is_empty_model_list(payload: Any) -> bool:
+    if isinstance(payload, list):
+        return not payload
+    return isinstance(payload, dict) and "error" not in payload and any(payload.get(field) == [] for field in ("data", "models"))
+
+
+def _unavailable_models_error() -> openai_compatible.CompatibleProviderError:
+    return openai_compatible.CompatibleProviderError("unavailable", "Could not load models for this provider. Check the connection and settings.")
+
+
+async def _local_family_models(provider: str, url: str, key: str) -> ProviderModels:
+    from ragtime.core import llama_cpp, lmstudio, omlx  # inline-import: keep
+
+    base = url.rstrip("/").removesuffix("/v1")
+    headers = {"Authorization": f"Bearer {key}"} if key and provider != "llama_cpp" else {}
+    endpoints = {
+        "llama_cpp": ("/v1/models", "/models"),
+        "lmstudio": ("/api/v1/models", "/api/v0/models"),
+        "omlx": ("/v1/models/status", "/v1/models"),
+    }[provider]
+    async with httpx.AsyncClient(timeout=10, trust_env=False, follow_redirects=False) as client:
+        context = llama_cpp.extract_props_context(await llama_cpp.fetch_props(base, client)) if provider == "llama_cpp" else None
+        rows: list[dict[str, Any]] = []
+        last_error: Exception | None = None
+        for endpoint in endpoints:
+            try:
+                response = await client.get(f"{base}{endpoint}", headers=headers)
+                if response.status_code == 404:
+                    continue
+                response.raise_for_status()
+                payload = response.json()
+                if _is_empty_model_list(payload):
+                    # oMLX status may be empty while /v1/models still lists models, so only its final endpoint is authoritative.
+                    if provider != "omlx" or endpoint == endpoints[-1]:
+                        return ProviderModels(models=[])
+                    continue
+                rows = (llama_cpp._extract_rows if provider == "llama_cpp" else lmstudio._extract_rows if provider == "lmstudio" else omlx._extract_rows)(payload)
+                if rows:
+                    break
+            except Exception as exc:
+                last_error = exc
+                if provider == "omlx":
+                    raise
+    if not rows:
+        if last_error is not None:
+            raise last_error
+        raise _unavailable_models_error()
+    if provider == "llama_cpp":
+        identified = [
+            llama_cpp.LlamaCppModelInfo(
+                id=str(row.get("id") or row.get("name") or row.get("model") or "").strip(),
+                name=str(row.get("name") or row.get("id") or row.get("model") or ""),
+                context_limit=context or llama_cpp.extract_model_context(row),
+            )
+            for row in rows
+        ]
+        identified = [model for model in identified if model.id]
+        parsed = identified
+    elif provider == "lmstudio":
+        identified = [model for row in rows if (model := lmstudio.parse_model_row(row))]
+        parsed = [model for model in identified if model.model_type in lmstudio.CHAT_MODEL_TYPES]
+    else:
+        parser = omlx._parse_status_model_row if endpoint.endswith("/status") else omlx._parse_model_row
+        identified = [model for row in rows if (model := parser(row))]
+        typed = [model for model in identified if omlx._is_chat_model(model)]
+        parsed = typed or [model for model in identified if not omlx._is_embedding_model(model)]
+    if not identified:
+        # Rows arrived but none carried a model id (e.g. an error object): never treat that as an empty catalog.
+        raise _unavailable_models_error()
+    # Identified models that capability filtering removed (e.g. embedding-only) are a valid empty chat catalog.
+    models = [model for row in parsed if (model := _provider_model(row, provider=provider)) is not None]
+    return ProviderModels(models=models, needs_context_size=any(not model.context_limit for model in models))
+
+
 async def discover(provider: str, url: str, key: str, *, settings: Any = None) -> ProviderModels:
     if provider == "ollama":
         async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
@@ -723,7 +869,7 @@ async def discover(provider: str, url: str, key: str, *, settings: Any = None) -
             local = response.json()["models"]
         return ProviderModels(
             models=[
-                ProviderModel(id=row["name"], name=model_limits.resolve_model_presentation("ollama", row["name"]).friendly_name)
+                ProviderModel(id=row["name"], name=model_limits.resolve_model_presentation("ollama", row["name"]).friendly_name, raw_name=row["name"])
                 for row in local
                 if row.get("name")
             ]
@@ -732,6 +878,8 @@ async def discover(provider: str, url: str, key: str, *, settings: Any = None) -
         return ProviderModels(models=await _compatible_models(url, key, refresh=True), needs_context_size=True)
     if provider == "anthropic":
         return ProviderModels(models=await _anthropic_models(key, refresh=True))
+    if provider in {"llama_cpp", "lmstudio", "omlx"} and not use_proxy(url):
+        return await _local_family_models(provider, url, key)
     if provider != "openai" and provider in LLM_PROVIDER_NAMES:
         return await _family_models(provider, url, key, settings=settings)
     rows = await _pages(OPENAI_API_ROOT, {"Authorization": f"Bearer {key}"}, "after")

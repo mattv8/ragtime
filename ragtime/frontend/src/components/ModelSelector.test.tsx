@@ -57,6 +57,168 @@ describe('ModelSelector placement', () => {
     rectSpy.mockReset();
   });
 
+  it.each([400, 560, 700])('keeps a full-width submenu inside a %ipx viewport', (width) => {
+    setViewport(width, 600);
+    rectSpy.mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('model-selector-dropdown')) {
+        return rect({ left: 8, top: 80, width: width - 16, height: 200 });
+      }
+      return rect({ left: 8, top: 100, width: width - 16, height: 40 });
+    });
+    render(
+      <ModelSelector models={models} selectedModelId="openai::gpt-5" onModelChange={vi.fn()} variant="full" />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /openai gpt-5/i }));
+    fireEvent.click(screen.getByRole('button', { name: /show openai models/i }));
+
+    const submenu = document.querySelector('[data-model-selector-submenu="1"]') as HTMLElement;
+    expect(submenu).toBeTruthy();
+    const left = parseFloat(submenu.style.left);
+    const maxWidth = parseFloat(submenu.style.maxWidth);
+    expect(left).toBeGreaterThanOrEqual(8);
+    expect(left + maxWidth).toBeLessThanOrEqual(width - 8);
+  });
+
+  it('keeps a 1-row submenu aligned with its parent row near the bottom edge', () => {
+    setViewport(1000, 800);
+    rectSpy.mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('model-selector-dropdown')) {
+        return rect({ left: 700, top: 690, width: 220, height: 70 });
+      }
+      if (this.hasAttribute('data-model-selector-group-row')) {
+        return rect({ left: 700, top: 720, width: 220, height: 34 });
+      }
+      return rect({ left: 700, top: 760, width: 220, height: 28 });
+    });
+    render(
+      <ModelSelector
+        models={[
+          {
+            id: 'gpt-6.2-sol',
+            name: 'GPT 6.2 Sol',
+            provider: 'openai_codex',
+            model_provider_label: 'OpenAI Codex',
+            group: 'GPT',
+          },
+          {
+            id: 'claude-sonnet-4',
+            name: 'Claude Sonnet 4',
+            provider: 'anthropic',
+            model_provider_label: 'Anthropic',
+            group: 'Claude Sonnet 4',
+          },
+        ]}
+        selectedModelId="openai_codex::gpt-6.2-sol"
+        onModelChange={vi.fn()}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+        placement="top-end"
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /gpt 6\.2 sol/i }));
+    fireEvent.mouseEnter(
+      within(document.querySelector('.model-selector-dropdown-inner') as HTMLElement).getByRole('button', {
+        name: 'OpenAI Codex',
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: /show openai codex models/i }));
+    const firstSubmenu = document.querySelector('[data-model-selector-submenu="1"]') as HTMLElement;
+    expect(firstSubmenu.style.top).toBe('720px');
+    expect(firstSubmenu.style.bottom).toBe('');
+  });
+
+  it('opens a tall submenu upward when near the bottom of the viewport', () => {
+    setViewport(1000, 800);
+    rectSpy.mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('model-selector-dropdown')) {
+        return rect({ left: 700, top: 690, width: 220, height: 70 });
+      }
+      if (this.hasAttribute('data-model-selector-group-row')) {
+        return rect({ left: 700, top: 720, width: 220, height: 34 });
+      }
+      return rect({ left: 700, top: 760, width: 220, height: 28 });
+    });
+    const manyModels = [
+      ...Array.from({ length: 8 }, (_, index) => ({
+        id: `m-${index}`,
+        name: `Model ${index}`,
+        provider: 'openai_compatible',
+        host_provider_label: 'A2Agent',
+        model_provider_label: 'A2Agent',
+        group: 'A2Agent',
+      })),
+      {
+        id: 'claude-sonnet-4',
+        name: 'Claude Sonnet 4',
+        provider: 'anthropic',
+        model_provider_label: 'Anthropic',
+        group: 'Claude Sonnet 4',
+      },
+    ];
+    render(
+      <ModelSelector
+        models={manyModels}
+        selectedModelId="openai_compatible::m-0"
+        onModelChange={vi.fn()}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+        placement="top-end"
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /model 0/i }));
+    fireEvent.click(screen.getByRole('button', { name: /show a2agent models/i }));
+
+    const submenu = document.querySelector('[data-model-selector-submenu="1"]') as HTMLElement;
+    const inner = submenu.querySelector('.model-selector-submenu-inner') as HTMLElement;
+    expect(submenu.style.top).toBe('');
+    expect(submenu.style.bottom).toBe('46px');
+    expect(inner.style.maxHeight).toBe('350px');
+  });
+
+  it('flips a rendered submenu upward when its measured bottom overflows the viewport', () => {
+    setViewport(1000, 800);
+    rectSpy.mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute('data-model-selector-submenu')) {
+        return rect({ left: 458, top: 720, width: 240, height: 140 });
+      }
+      if (this.classList.contains('model-selector-dropdown')) {
+        return rect({ left: 700, top: 690, width: 220, height: 70 });
+      }
+      if (this.hasAttribute('data-model-selector-group-row')) {
+        return rect({ left: 700, top: 720, width: 220, height: 34 });
+      }
+      return rect({ left: 700, top: 760, width: 220, height: 28 });
+    });
+    render(
+      <ModelSelector
+        models={[
+          {
+            id: 'gpt-6.2-sol',
+            name: 'GPT 6.2 Sol',
+            provider: 'openai_codex',
+            model_provider_label: 'OpenAI Codex',
+            group: 'GPT',
+          },
+          {
+            id: 'claude-sonnet-4',
+            name: 'Claude Sonnet 4',
+            provider: 'anthropic',
+            model_provider_label: 'Anthropic',
+            group: 'Claude Sonnet 4',
+          },
+        ]}
+        selectedModelId="openai_codex::gpt-6.2-sol"
+        onModelChange={vi.fn()}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+        placement="top-end"
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /gpt 6\.2 sol/i }));
+    fireEvent.click(screen.getByRole('button', { name: /show openai codex models/i }));
+
+    const submenu = document.querySelector('[data-model-selector-submenu="1"]') as HTMLElement;
+    expect(submenu.style.top).toBe('');
+    expect(submenu.style.bottom).toBe('46px');
+  });
+
   it('opens below and start-aligned by default', () => {
     setViewport(500, 500);
     rectSpy.mockImplementation(function (this: HTMLElement) {
@@ -397,7 +559,7 @@ describe('ModelSelector accessibility and compact display', () => {
     });
   }
 
-  it('exposes ARIA state on the trigger, hides the chevron, and marks the selected row', async () => {
+  it('exposes ARIA state on the trigger, omits the chevron, and marks the selected row', async () => {
     mockMenuGeometry();
     render(
       <ModelSelector
@@ -428,7 +590,7 @@ describe('ModelSelector accessibility and compact display', () => {
     const trigger = screen.getByRole('button', { name: 'Model: OpenAI GPT-4.1' });
     expect(trigger.getAttribute('aria-haspopup')).toBe('dialog');
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
-    expect(trigger.querySelector('.model-selector-arrow')?.getAttribute('aria-hidden')).toBe('true');
+    expect(trigger.querySelector('.model-selector-arrow')).toBeNull();
 
     fireEvent.click(trigger);
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
@@ -442,7 +604,7 @@ describe('ModelSelector accessibility and compact display', () => {
     expect(selectedItem.getAttribute('aria-current')).toBe('true');
   });
 
-  it('dismisses on Escape and restores focus even without a search input', async () => {
+  it('clears single-model search before Escape closes and restores focus', async () => {
     mockMenuGeometry();
     render(
       <ModelSelector
@@ -455,11 +617,54 @@ describe('ModelSelector accessibility and compact display', () => {
     const trigger = screen.getByRole('button', { name: 'Model: Solo Model' });
     fireEvent.click(trigger);
     await waitFor(() => expect(document.querySelector('.model-selector-dropdown')).toBeTruthy());
-    expect(screen.queryByLabelText('Filter models')).toBeNull();
+    const search = screen.getByLabelText('Filter models');
+    fireEvent.change(search, { target: { value: 'Solo' } });
+    fireEvent.keyDown(search, { key: 'Escape' });
+    expect((search as HTMLInputElement).value).toBe('');
+    expect(document.querySelector('.model-selector-dropdown')).toBeTruthy();
 
-    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.keyDown(search, { key: 'Escape' });
     expect(document.querySelector('.model-selector-dropdown')).toBeNull();
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it.each([[models], [[]]])('applies form accessibility attributes for active and empty states', (availableModels) => {
+    render(
+      <>
+        <span id="model-label">Choose model</span>
+        <span id="model-help">Help</span>
+        <ModelSelector models={availableModels} selectedModelId={models[0].id}
+          onModelChange={vi.fn()} triggerId="model-trigger" ariaLabelledBy="model-label"
+          describedBy="model-help" invalid />
+      </>,
+    );
+    const trigger = screen.getByRole('button', { name: /Choose model .*gpt-5/i });
+    expect(trigger.id).toBe('model-trigger');
+    expect(trigger.getAttribute('aria-label')).toBeNull();
+    const value = trigger.querySelector('.model-selector-text') as HTMLElement;
+    expect(value.id).toBeTruthy();
+    expect(trigger.getAttribute('aria-labelledby')).toBe(`model-label ${value.id}`);
+    expect(trigger.getAttribute('aria-describedby')).toBe('model-help');
+    expect(trigger.getAttribute('aria-invalid')).toBe('true');
+  });
+
+  it('uses an explicit aria label on the trigger', () => {
+    render(<ModelSelector models={models} selectedModelId={models[0].id} onModelChange={vi.fn()} ariaLabel="Custom model" />);
+    expect(screen.getByRole('button', { name: 'Custom model' })).toBeTruthy();
+  });
+
+  it('marks selected groups and sizes the full-width portal to the trigger', () => {
+    setViewport(500, 500);
+    rectSpy.mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('model-selector-dropdown')
+        ? rect({ left: 0, top: 0, width: 180, height: 160 })
+        : rect({ left: 20, top: 20, width: 240, height: 28 });
+    });
+    render(<ModelSelector models={models} selectedModelId={models[0].id} onModelChange={vi.fn()} variant="full" />);
+    fireEvent.click(screen.getByRole('button', { name: /openai gpt-5/i }));
+    const dropdown = screen.getByRole('dialog');
+    expect(dropdown.style.minWidth).toBe('240px');
+    expect(dropdown.querySelector('.model-selector-group.is-selected > button')?.getAttribute('aria-current')).toBe('true');
   });
 
   it('navigates into and out of submenus with arrow keys and returns focus on selection', async () => {
@@ -474,7 +679,7 @@ describe('ModelSelector accessibility and compact display', () => {
             display_name: 'GPT 5.2',
             selector_label: 'OpenAI Codex GPT 5.2',
             provider: 'openai_codex',
-            host_provider_label: 'OpenAI Codex',
+            host_provider_label: 'OpenAI',
             model_provider_label: 'OpenAI',
             group: 'GPT',
             is_latest: true,
@@ -485,9 +690,17 @@ describe('ModelSelector accessibility and compact display', () => {
             display_name: 'GPT 5.1',
             selector_label: 'OpenAI Codex GPT 5.1',
             provider: 'openai_codex',
-            host_provider_label: 'OpenAI Codex',
+            host_provider_label: 'OpenAI',
             model_provider_label: 'OpenAI',
             group: 'GPT',
+          },
+          {
+            id: 'claude-sonnet-4',
+            name: 'Claude Sonnet 4',
+            provider: 'anthropic',
+            host_provider_label: 'Anthropic',
+            model_provider_label: 'Anthropic',
+            group: 'Claude Sonnet 4',
           },
         ]}
         selectedModelId="openai_codex::gpt-5.2"
@@ -511,6 +724,7 @@ describe('ModelSelector accessibility and compact display', () => {
       expect(document.querySelectorAll('.model-selector-submenu').length).toBe(1);
       expect(document.activeElement?.textContent).toContain('GPT');
     });
+    expect(document.querySelector('.model-selector-submenu .model-selector-group.is-selected > button')?.getAttribute('aria-current')).toBe('true');
     expect(disclosure.getAttribute('aria-expanded')).toBe('true');
     expect(disclosure.getAttribute('aria-controls')).toBe(document.querySelector('[data-model-selector-submenu="1"]')?.id);
 
@@ -550,12 +764,20 @@ describe('ModelSelector accessibility and compact display', () => {
     mockMenuGeometry();
     const user = userEvent.setup();
     const onModelChange = vi.fn();
-    const keyboardModels = ['5.2', '5.1'].map((version, index) => ({
-      id: `gpt-${version}`, name: `GPT ${version}`, display_name: `GPT ${version}`,
-      selector_label: `OpenAI Codex GPT ${version}`, provider: 'openai_codex',
-      host_provider_label: 'OpenAI Codex', model_provider_label: 'OpenAI',
-      group: 'GPT', is_latest: index === 0,
-    }));
+    const keyboardModels = [
+      ...['5.2', '5.1'].map((version, index) => ({
+        id: `gpt-${version}`, name: `GPT ${version}`, display_name: `GPT ${version}`,
+        selector_label: `OpenAI Codex GPT ${version}`, provider: 'openai_codex',
+        host_provider_label: 'OpenAI', model_provider_label: 'OpenAI',
+        group: 'GPT', is_latest: index === 0,
+      })),
+      {
+        id: 'grok-4', name: 'Grok 4', display_name: 'Grok 4',
+        selector_label: 'xAI Grok 4', provider: 'xai',
+        host_provider_label: 'xAI', model_provider_label: 'xAI',
+        group: 'Grok', is_latest: false,
+      },
+    ];
     render(<ModelSelector models={keyboardModels} selectedModelId="openai_codex::gpt-5.2"
       onModelChange={onModelChange} getModelSelectionKey={(model) => `${model.provider}::${model.id}`} />);
     const trigger = screen.getByRole('button', { name: 'Model: OpenAI Codex GPT 5.2' });
@@ -585,12 +807,20 @@ describe('ModelSelector accessibility and compact display', () => {
     mockMenuGeometry();
     const user = userEvent.setup();
     const onModelChange = vi.fn();
-    const keyboardModels = ['5.2', '5.1'].map((version, index) => ({
-      id: `gpt-${version}`, name: `GPT ${version}`, display_name: `GPT ${version}`,
-      selector_label: `OpenAI Codex GPT ${version}`, provider: 'openai_codex',
-      host_provider_label: 'OpenAI Codex', model_provider_label: 'OpenAI',
-      group: 'GPT', is_latest: index === 0,
-    }));
+    const keyboardModels = [
+      ...['5.2', '5.1'].map((version, index) => ({
+        id: `gpt-${version}`, name: `GPT ${version}`, display_name: `GPT ${version}`,
+        selector_label: `OpenAI Codex GPT ${version}`, provider: 'openai_codex',
+        host_provider_label: 'OpenAI', model_provider_label: 'OpenAI',
+        group: 'GPT', is_latest: index === 0,
+      })),
+      {
+        id: 'grok-4', name: 'Grok 4', display_name: 'Grok 4',
+        selector_label: 'xAI Grok 4', provider: 'xai',
+        host_provider_label: 'xAI', model_provider_label: 'xAI',
+        group: 'Grok', is_latest: false,
+      },
+    ];
     render(<ModelSelector models={keyboardModels} selectedModelId="openai_codex::gpt-5.2"
       onModelChange={onModelChange} getModelSelectionKey={(model) => `${model.provider}::${model.id}`} />);
     const trigger = screen.getByRole('button', { name: 'Model: OpenAI Codex GPT 5.2' });
@@ -705,5 +935,282 @@ describe('ModelSelector accessibility and compact display', () => {
     expect(document.querySelector('.model-selector-text-responsive')?.textContent).toBe(
       'Unavailable: old',
     );
+  });
+
+  it('omits the chevron on the empty-state trigger', () => {
+    render(<ModelSelector models={[]} selectedModelId="" onModelChange={vi.fn()} />);
+
+    const trigger = screen.getByRole('button', { name: 'Model: Select model' });
+    expect(trigger.querySelector('.model-selector-arrow')).toBeNull();
+  });
+});
+
+describe('ModelSelector single-provider flattening', () => {
+  afterEach(() => {
+    cleanup();
+    rectSpy.mockReset();
+  });
+
+  function mockFlatGeometry() {
+    setViewport(1000, 900);
+    rectSpy.mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('model-selector-dropdown')) {
+        return rect({ left: 600, top: 200, width: 240, height: 220 });
+      }
+      return rect({ left: 600, top: 820, width: 240, height: 32 });
+    });
+  }
+
+  it('renders single-provider models flat without submenus and caps list height at 360px', async () => {
+    mockFlatGeometry();
+    const onModelChange = vi.fn();
+    render(
+      <ModelSelector
+        models={[
+          {
+            id: 'gpt-6.2-sol',
+            name: 'GPT 6.2 Sol',
+            selector_label: 'OpenAI Codex GPT 6.2 Sol',
+            provider: 'openai_codex',
+            host_provider_label: 'OpenAI Codex',
+            model_provider_label: 'OpenAI Codex',
+            group: 'GPT',
+            is_latest: true,
+          },
+          {
+            id: 'gpt-6-sol',
+            name: 'GPT 6 Sol',
+            selector_label: 'OpenAI Codex GPT 6 Sol',
+            provider: 'openai_codex',
+            host_provider_label: 'OpenAI Codex',
+            model_provider_label: 'OpenAI Codex',
+            group: 'GPT',
+          },
+          {
+            id: 'gpt-6-luna',
+            name: 'GPT 6 Luna',
+            selector_label: 'OpenAI Codex GPT 6 Luna',
+            provider: 'openai_codex',
+            host_provider_label: 'OpenAI Codex',
+            model_provider_label: 'OpenAI Codex',
+            group: 'GPT',
+          },
+        ]}
+        selectedModelId="openai_codex::gpt-6.2-sol"
+        onModelChange={onModelChange}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+        placement="top-end"
+      />,
+    );
+
+    const trigger = screen.getByRole('button', { name: 'Model: OpenAI Codex GPT 6.2 Sol' });
+    fireEvent.click(trigger);
+
+    const list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
+    expect(parseFloat(list.style.maxHeight)).toBeLessThanOrEqual(360);
+    expect(document.querySelectorAll('.model-selector-group')).toHaveLength(0);
+    expect(document.querySelectorAll('.model-selector-submenu')).toHaveLength(0);
+    expect(screen.queryByRole('button', { name: /Show .* models/i })).toBeNull();
+
+    const rows = within(list).getAllByRole('button');
+    expect(rows.map((row) => row.textContent?.trim())).toEqual([
+      'GPT 6.2 SolLatest',
+      'GPT 6 Sol',
+      'GPT 6 Luna',
+    ]);
+    expect(rows[0].getAttribute('aria-current')).toBe('true');
+
+    fireEvent.keyDown(rows[0], { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(rows[1]);
+    fireEvent.click(rows[1]);
+    expect(onModelChange).toHaveBeenCalledWith('openai_codex::gpt-6-sol');
+    expect(document.querySelector('.model-selector-dropdown')).toBeNull();
+  });
+
+  it('renders single-provider multi-family OpenAI and local Ollama lists flat with family labels preserved', () => {
+    mockFlatGeometry();
+    const { rerender } = render(
+      <ModelSelector
+        models={[
+          {
+            id: 'gpt-5.2',
+            name: 'GPT 5.2',
+            selector_label: 'OpenAI GPT 5.2',
+            provider: 'openai',
+            host_provider_label: 'OpenAI',
+            model_provider_label: 'OpenAI',
+            group: 'GPT',
+          },
+          {
+            id: 'o3',
+            name: 'o3',
+            selector_label: 'OpenAI o3',
+            provider: 'openai',
+            host_provider_label: 'OpenAI',
+            model_provider_label: 'OpenAI',
+            group: 'O-Series',
+          },
+        ]}
+        selectedModelId="openai::gpt-5.2"
+        onModelChange={vi.fn()}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Model: OpenAI GPT 5.2' }));
+    let list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
+    expect(document.querySelectorAll('.model-selector-group')).toHaveLength(0);
+    expect(within(list).getAllByRole('button').map((row) => row.textContent?.trim())).toEqual([
+      'GPT 5.2',
+      'o3',
+    ]);
+
+    rerender(
+      <ModelSelector
+        models={[
+          {
+            id: 'llama3.2:3b',
+            name: 'Llama 3.2 3B',
+            selector_label: 'Ollama Llama 3.2 3B',
+            provider: 'ollama',
+            host_provider_label: 'Ollama',
+            model_provider_label: 'Meta',
+            group: 'Llama',
+          },
+          {
+            id: 'qwen2.5:7b',
+            name: 'Qwen 2.5 7B',
+            selector_label: 'Ollama Qwen 2.5 7B',
+            provider: 'ollama',
+            host_provider_label: 'Ollama',
+            model_provider_label: 'Qwen',
+            group: 'Qwen',
+          },
+        ]}
+        selectedModelId="ollama::llama3.2:3b"
+        onModelChange={vi.fn()}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+      />,
+    );
+
+    list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
+    expect(document.querySelectorAll('.model-selector-group')).toHaveLength(0);
+    expect(within(list).getAllByRole('button').map((row) => row.textContent?.trim())).toEqual([
+      'Llama 3.2 3B',
+      'Qwen 2.5 7B',
+    ]);
+  });
+
+  it('keeps publisher submenus for multi-publisher OpenRouter and flattens when narrowed to one publisher', () => {
+    mockFlatGeometry();
+    const openRouterAnthropic = {
+      id: 'anthropic/claude-sonnet-4.5',
+      name: 'Claude Sonnet 4.5',
+      selector_label: 'Anthropic Claude Sonnet 4.5',
+      provider: 'openrouter',
+      host_provider_label: 'OpenRouter',
+      model_provider_label: 'Anthropic',
+      group: 'Claude',
+    };
+    const openRouterOpenAi = {
+      id: 'openai/gpt-5',
+      name: 'GPT-5',
+      selector_label: 'OpenAI GPT-5',
+      provider: 'openrouter',
+      host_provider_label: 'OpenRouter',
+      model_provider_label: 'OpenAI',
+      group: 'GPT',
+    };
+
+    const { rerender } = render(
+      <ModelSelector
+        models={[openRouterAnthropic, openRouterOpenAi]}
+        selectedModelId="openrouter::anthropic/claude-sonnet-4.5"
+        onModelChange={vi.fn()}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Model: Anthropic Claude Sonnet 4.5' }));
+    let list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
+    expect(within(list).getByRole('button', { name: 'Anthropic' })).toBeTruthy();
+    expect(within(list).getByRole('button', { name: 'OpenAI' })).toBeTruthy();
+    expect(document.querySelectorAll('.model-selector-group')).toHaveLength(2);
+
+    rerender(
+      <ModelSelector
+        models={[openRouterAnthropic]}
+        selectedModelId="openrouter::anthropic/claude-sonnet-4.5"
+        onModelChange={vi.fn()}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+      />,
+    );
+
+    list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
+    expect(document.querySelectorAll('.model-selector-group')).toHaveLength(0);
+    expect(within(list).getAllByRole('button').map((row) => row.textContent?.trim())).toEqual([
+      'Claude Sonnet 4.5',
+    ]);
+  });
+
+  it('preserves eponymous provider names inside single-provider flat model labels', () => {
+    mockFlatGeometry();
+    const { rerender } = render(
+      <ModelSelector
+        models={[
+          {
+            id: 'mistral-large-latest',
+            name: 'Mistral Large',
+            provider: 'mistral',
+            host_provider_label: 'Mistral',
+            model_provider_label: 'Mistral',
+            model_family: 'Mistral',
+          },
+          {
+            id: 'mistral-small-latest',
+            name: 'Mistral Small',
+            selector_label: 'Mistral Small',
+            provider: 'mistral',
+            host_provider_label: 'Mistral',
+            model_provider_label: 'Mistral',
+            model_family: 'Mistral',
+          },
+        ]}
+        selectedModelId="mistral::mistral-large-latest"
+        onModelChange={vi.fn()}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Model: Mistral Mistral Large' }));
+    let list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
+    expect(within(list).getAllByRole('button').map((row) => row.textContent?.trim())).toEqual([
+      'Mistral Large',
+      'Mistral Small',
+    ]);
+
+    rerender(
+      <ModelSelector
+        models={[
+          {
+            id: 'deepseek-r1',
+            name: 'DeepSeek R1',
+            selector_label: 'DeepSeek R1',
+            provider: 'deepseek',
+            host_provider_label: 'DeepSeek',
+            model_provider_label: 'DeepSeek',
+            model_family: 'DeepSeek',
+          },
+        ]}
+        selectedModelId="deepseek::deepseek-r1"
+        onModelChange={vi.fn()}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+      />,
+    );
+
+    list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
+    expect(within(list).getAllByRole('button').map((row) => row.textContent?.trim())).toEqual([
+      'DeepSeek R1',
+    ]);
   });
 });

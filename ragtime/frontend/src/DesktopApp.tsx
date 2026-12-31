@@ -34,7 +34,11 @@ import { DesktopEngineering } from '@/components/DesktopEngineering';
 import { DesktopFolders } from '@/components/DesktopFolders';
 import type { ProviderDestination } from '@/components/DesktopModelSetup';
 import { DesktopOnboardingPage } from '@/components/DesktopOnboardingPage';
-import { DesktopAiModels } from '@/components/settings/DesktopAiModels';
+import {
+  DesktopAiModels,
+  type DesktopProviderFocusRequest,
+} from '@/components/settings/DesktopAiModels';
+import { createPreferenceSaveQueue } from '@/components/settings/desktopModelPreferences';
 import { DesktopSupport } from '@/components/DesktopSupport';
 import { DesktopUpdates } from '@/components/DesktopUpdates';
 import { DesktopWindowControls } from '@/components/DesktopWindowControls';
@@ -110,26 +114,6 @@ function providerFailureMessage(failure: DesktopProviderError, provider: Provide
   }
 }
 
-function focusProviderSetting(failure: DesktopProviderError, provider: Provider) {
-  const settings = document.getElementById('desktop-provider-settings');
-  const signIn =
-    desktopProviderGroups[provider] === 'subscription'
-      ? settings?.querySelector<HTMLElement>(`#desktop-provider-sign-in-${provider} button`)
-      : null;
-  const field =
-    failure === 'credentials'
-      ? settings?.querySelector<HTMLElement>('#desktop-provider-key')
-      : failure === 'offline' || failure === 'other'
-        ? settings?.querySelector<HTMLElement>('#desktop-provider-url')
-        : null;
-  const controls = [
-    signIn,
-    field,
-    settings?.querySelector<HTMLElement>('#desktop-provider-select'),
-    settings?.querySelector<HTMLElement>('#desktop-setup-step-provider-trigger'),
-  ];
-  controls.find((element) => element && !element.closest('[hidden]'))?.focus();
-}
 function focusOnboardingControl() {
   requestAnimationFrame(() => {
     const route = document.getElementById('workbench-onboarding-route');
@@ -192,6 +176,11 @@ function Workbench({
 }) {
   const { owner, profile } = session;
   const { activity } = lifecycle;
+  const launchId = activity?.launch_id;
+  const preferencesQueue = useMemo(() => {
+    void launchId;
+    return createPreferenceSaveQueue();
+  }, [launchId]);
   const historyKey = `desktop-chat:${owner.id}`;
   const initial = localStorage.getItem(historyKey);
   const [providerFailure, setProviderFailure] = useState<{
@@ -242,6 +231,10 @@ function Workbench({
   const confirmedZoom = useRef(zoom);
   const zoomRequest = useRef(0);
   const [settingsRequest, setSettingsRequest] = useState<DesktopSettingsRequest>();
+  const [providerFocusRequest, setProviderFocusRequest] = useState<DesktopProviderFocusRequest>();
+  const providerFocusSeq = useRef(0);
+  const [catalogRevision, setCatalogRevision] = useState(0);
+  const handleCatalogMutated = useCallback(() => setCatalogRevision((value) => value + 1), []);
   const recipient = destination && model ? providerNames[destination.provider] : undefined;
   const desktopToolsCapabilities = useMemo(
     () => createDesktopToolsCapabilities({ recipient }),
@@ -277,6 +270,7 @@ function Workbench({
     // A launch that leaves takes its DesktopData or DesktopUpdates operation with it.
     setTransferBusy(false);
     setUpdateBusy(false);
+    setCatalogRevision(0);
   }, [activity?.launch_id]);
   useEffect(() => {
     if (lifecycle.state !== 'ready' || reconnecting) return;
@@ -759,16 +753,17 @@ function Workbench({
                 type="button"
                 className="btn btn-sm btn-secondary"
                 onClick={() => {
+                  setSettingsVisited(true);
                   setActive('settings');
                   setSettingsRequest((previous) => ({
                     id: 'llm-providers',
                     request: (previous?.request ?? 0) + 1,
                   }));
-                  requestAnimationFrame(() =>
-                    requestAnimationFrame(() =>
-                      focusProviderSetting(providerFailure.kind, failureProvider),
-                    ),
-                  );
+                  setProviderFocusRequest({
+                    provider: failureProvider,
+                    kind: providerFailure.kind,
+                    request: ++providerFocusSeq.current,
+                  });
                 }}
               >
                 AI Models settings
@@ -918,18 +913,24 @@ function Workbench({
                 requestedSection={settingsRequest}
                 sections={{
                   'llm-providers': {
+                    status: model ? (
+                      <span className="desktop-ai-models-status">
+                        <span>Default: <strong>{modelDisplayName}</strong></span>
+                        {recipient && <> <span>{recipient}</span></>}
+                      </span>
+                    ) : undefined,
                     content: (
                       <div id="desktop-provider-settings">
-                        {model && (
-                          <p className="desktop-provider-summary">
-                            <span>Default model: {modelDisplayName}</span>
-                            <span>Default provider: {recipient}</span>
-                          </p>
-                        )}
                         {settingsActive && (
                           <DesktopAiModels
                             key={activity?.launch_id}
                             initial={destination}
+                            providerFailure={providerFailure ? { kind: providerFailure.kind, provider: failureProvider } : null}
+                            focusRequest={providerFocusRequest}
+                            catalogRevision={catalogRevision}
+                            onCatalogMutated={handleCatalogMutated}
+                            preferencesQueue={preferencesQueue}
+                            onFocusRequestHandled={() => setProviderFocusRequest(undefined)}
                             onboardingActive={onboardingMounted}
                             onContinueSetup={() => {
                               openChatView({ showOnboarding: true });
