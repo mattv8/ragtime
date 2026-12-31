@@ -199,7 +199,7 @@ export function DesktopPairedServers({
     if (!resource) {
       setError({
         code: 'invalid_url',
-        message: 'Enter the server address, starting with https://.',
+        message: 'Enter the server address, such as https://ragtime.example.com.',
       });
       restoreFocus.current = ADDRESS_ID;
       return;

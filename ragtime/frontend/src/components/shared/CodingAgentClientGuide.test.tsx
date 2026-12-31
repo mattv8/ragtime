@@ -79,6 +79,8 @@ describe('CodingAgentClientGuide', () => {
     );
 
     const troubleshooting = screen.getByText('Troubleshooting').closest('details');
+    expect(troubleshooting?.textContent).toContain('MCP Configuration');
+    expect(troubleshooting?.textContent).not.toContain('Require authentication');
     expect(troubleshooting?.textContent).toContain(
       'existing workspace access required for the development tools you use',
     );
@@ -114,7 +116,9 @@ describe('CodingAgentClientGuide', () => {
     );
 
     const troubleshooting = screen.getByText(/Troubleshooting and changes/i).closest('details');
-    expect(troubleshooting?.textContent).toContain('shared /mcp route uses OAuth2');
+    expect(troubleshooting?.textContent).toContain('MCP Configuration');
+    expect(troubleshooting?.textContent).toContain('Authentication Method is OAuth2');
+    expect(troubleshooting?.textContent).not.toContain('Require authentication');
     expect(troubleshooting?.textContent).toContain('already has access to this workspace');
   });
 

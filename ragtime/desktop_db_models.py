@@ -339,7 +339,6 @@ class AppSettings(Record):
     exportPasswordRequireSpecial: bool
     toolOutputMode: str
     mcpEnabled: bool
-    mcpDefaultRouteAuth: bool
     mcpDefaultRouteAuthMethod: McpAuthMethod
     mcpDefaultRoutePassword: str | None = Field(repr=False)
     mcpDefaultRouteClientId: str | None

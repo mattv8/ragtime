@@ -95,7 +95,6 @@ class DevelopmentTransportRuntimeTests(unittest.IsolatedAsyncioTestCase):
             app.router.routes.append(route)
         settings = {
             "mcp_enabled": True,
-            "mcp_default_route_auth": True,
             "mcp_default_route_auth_method": "oauth2",
             "server_name": "byo-transport-smoke",
         }
@@ -162,7 +161,6 @@ class DevelopmentTransportRuntimeTests(unittest.IsolatedAsyncioTestCase):
             app.router.routes.append(route)
         settings = {
             "mcp_enabled": True,
-            "mcp_default_route_auth": True,
             "mcp_default_route_auth_method": "oauth2",
             "server_name": "byo-account-transport-smoke",
         }

@@ -23,6 +23,8 @@ import httpx
 
 _MCP_VERSION = "2025-06-18"
 _MAX_REPLY = 2 * 1024 * 1024
+# Plain HTTP is accepted only for names that mean this computer. Keep in sync with desktop/src-tauri/src/company.rs.
+_LOOPBACK_HTTP_HOSTS = frozenset({"localhost", "127.0.0.1", "app.lvh.me"})
 
 
 class PairingError(Exception):
@@ -40,12 +42,12 @@ class PairingError(Exception):
 
 
 def normalize_server_origin(raw: str) -> str:
-    """Normalize an HTTPS server address to its origin."""
+    """Normalize an HTTPS or permitted loopback HTTP server address to its origin."""
     try:
         url = urlsplit(raw)
         port = url.port
         if (
-            url.scheme != "https"
+            (url.scheme != "https" and not (url.scheme == "http" and url.hostname in _LOOPBACK_HTTP_HOSTS))
             or not url.hostname
             or url.username is not None
             or url.password is not None
@@ -58,12 +60,13 @@ def normalize_server_origin(raw: str) -> str:
             or any(c.isspace() or c == "\\" or not c.isprintable() for c in raw)
         ):
             raise ValueError
-        host = url.hostname.lower()
+        host = "127.0.0.1" if url.scheme == "http" else url.hostname.lower()
         if ":" in host:
             host = f"[{host}]"
-        return f"https://{host}{f':{port}' if port and port != 443 else ''}"
+        default_port = 443 if url.scheme == "https" else 80
+        return f"{url.scheme}://{host}{f':{port}' if port and port != default_port else ''}"
     except (ValueError, TypeError):
-        raise PairingError("invalid_url", "Enter a valid HTTPS server address.") from None
+        raise PairingError("invalid_url", "Enter a valid HTTPS server address, or an http://localhost address for a server on this computer.") from None
 
 
 def _origin(resource: str) -> str:
@@ -495,14 +498,20 @@ def _token_set(payload: dict[str, Any] | None, *, fallback_refresh: str = "") ->
 
 def _check_issuer(origin: str, server_meta: dict[str, Any]) -> None:
     issuer = server_meta.get("issuer")
-    if not isinstance(issuer, str) or urlsplit(issuer).scheme != "https":
+    if urlsplit(origin).scheme == "http" and issuer == f"{origin}/mcp":
+        return
+    if urlsplit(origin).scheme == "https" and (not isinstance(issuer, str) or urlsplit(issuer).scheme != "https"):
         return
     try:
+        if not isinstance(issuer, str):
+            raise ValueError
         canonical = normalize_server_origin(issuer)
-    except PairingError:
+    except (PairingError, ValueError):
         raise PairingError("not_ragtime_server", _NOT_RAGTIME_MESSAGE) from None
     if canonical != origin:
         raise PairingError("origin_mismatch", f"This server identifies itself as {canonical}.", canonical_origin=canonical)
+    if urlsplit(origin).scheme == "http" and issuer != origin:
+        raise PairingError("origin_mismatch", f"This server identifies itself as {issuer}. For local HTTP pairing, it must advertise {origin}.")
 
 
 def _check_oauth_enabled(origin: str, resource_meta: dict[str, Any], server_meta: dict[str, Any]) -> None:

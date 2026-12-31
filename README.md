@@ -923,13 +923,17 @@ An agent that acts for a verified Ragtime user can propose skills with `propose_
 
 Ragtime exposes an MCP endpoint at `/mcp` that supports the Streamable HTTP transport. Add this to your MCP client configuration:
 
+On upgrade, previously open default routes switch to OAuth2 and their dormant
+password, client ID, and allowed group are cleared. Previously anonymous clients
+must authenticate; configure any desired credentials or group again.
+
 ```json
 {
 	"servers": {
 		"ragtime": {
 			"url": "http://localhost:8000/mcp",
 			"type": "http",
-      // If you've enabled MCP authentication in the Ragtime Settings UI (Settings > MCP Configuration), add headers for your configured auth method.
+      // /mcp requires sign-in. In OAuth mode, OAuth-capable clients need no headers.
       // Password mode supports either `MCP-Password` or `Authorization: Bearer <password>`:
 			// "headers": {
       //   "MCP-Password": "your-mcp-password-here"
@@ -991,7 +995,7 @@ from the registry. Pull requests run validation only and do not publish images.
 - **Run behind a reverse proxy or firewall.** Avoid exposing port 8000 directly to the public internet.
 - **Set `API_KEY`** to protect the `/v1/chat/completions` endpoint. When unset (the default), anyone with network access can call the chat API and invoke your configured tools.
 - **Restrict `ALLOWED_ORIGINS`** to trusted domains. The application default is loopback-only when unset; avoid using `*` in network-accessible deployments because it is permissive with `allow_credentials=True`.
-- **Enable MCP route authentication** via Settings UI if `/mcp` is network-accessible. MCP is disabled by default; when MCP is enabled, the default route is open unless you turn on route authentication.
+- **Configure MCP sign-in** under Settings > MCP Configuration. The default `/mcp` route always requires sign-in; custom routes have their own authentication setting and can be open. MCP is disabled by default.
 - MCP authentication supports password-based headers (including `MCP-Password` and bearer form) and OAuth2/client_credentials route modes.
 - **Trust forwarded headers narrowly.** If a reverse proxy forwards client details, configure `FORWARDED_ALLOW_IPS` with only that proxy's peer IPs. The proxy must remove client-supplied forwarded headers before adding its own; never use `*`.
 - **Protect workspace external-agent URLs.** These URLs contain revocable bearer tokens. Use them only in private sessions with trusted agents, keep them out of generated files and public issue trackers, and rotate or disable a URL when access is no longer needed.

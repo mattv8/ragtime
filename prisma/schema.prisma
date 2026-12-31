@@ -358,8 +358,7 @@ model AppSettings {
 
   // MCP Configuration
   mcpEnabled                  Boolean       @default(false) @map("mcp_enabled") // Enable/disable MCP server
-  mcpDefaultRouteAuth         Boolean       @default(false) @map("mcp_default_route_auth") // Require auth for default /mcp route
-  mcpDefaultRouteAuthMethod   McpAuthMethod @default(password) @map("mcp_default_route_auth_method") // Auth method for default route
+  mcpDefaultRouteAuthMethod   McpAuthMethod @default(oauth2) @map("mcp_default_route_auth_method") // Auth method for default route
   mcpDefaultRoutePassword     String?       @map("mcp_default_route_password") // Password or OAuth2 client secret for default /mcp route (encrypted)
   mcpDefaultRouteClientId     String?       @map("mcp_default_route_client_id") // OAuth2 client_id for default /mcp route (plaintext, public identifier)
   mcpDefaultRouteAllowedGroup String?       @map("mcp_default_route_allowed_group") // LDAP group DN for OAuth2 access (optional)

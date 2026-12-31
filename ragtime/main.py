@@ -728,7 +728,7 @@ async def oauth_discovery(request: Request):
     logger.info(f"OAuth authorization server metadata requested from {request.client.host if request.client else 'unknown'}")
 
     app_settings = await get_app_settings()
-    if app_settings.get("mcp_default_route_auth") and app_settings.get("mcp_default_route_auth_method") == "client_credentials":
+    if app_settings.get("mcp_default_route_auth_method") == "client_credentials":
         return build_authorization_server_metadata(base_url, None)
 
     return build_interactive_authorization_server_metadata(base_url)
@@ -759,7 +759,7 @@ async def oauth_protected_resource(request: Request, path: str = ""):
 
     app_settings = await get_app_settings()
     if route_path is None:
-        if app_settings.get("mcp_default_route_auth") and app_settings.get("mcp_default_route_auth_method") == "client_credentials":
+        if app_settings.get("mcp_default_route_auth_method") == "client_credentials":
             logger.debug("OAuth protected-resource discovery resolved default /mcp route to client_credentials metadata")
             return build_protected_resource_metadata(base_url, None)
     else:

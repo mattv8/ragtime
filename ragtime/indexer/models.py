@@ -46,7 +46,6 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_MAX_ITERATIONS,
     DEFAULT_MAX_QUERY_RESULTS,
     DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-    DEFAULT_MCP_DEFAULT_ROUTE_AUTH,
     DEFAULT_MCP_DEFAULT_ROUTE_AUTH_METHOD,
     DEFAULT_MCP_ENABLED,
     DEFAULT_OCR_CONCURRENCY_LIMIT,
@@ -1048,10 +1047,6 @@ class AppSettings(BaseModel):
         default=DEFAULT_MCP_ENABLED,
         description="If True, enable the MCP (Model Context Protocol) server endpoints.",
     )
-    mcp_default_route_auth: bool = Field(
-        default=DEFAULT_MCP_DEFAULT_ROUTE_AUTH,
-        description="If True, require Bearer token authentication for the default /mcp route.",
-    )
     mcp_default_route_auth_method: str = Field(
         default=DEFAULT_MCP_DEFAULT_ROUTE_AUTH_METHOD,
         description="Authentication method for default MCP route: 'oauth2' for local or LDAP OAuth2 sign-in with optional MCP-Password fallback, 'password' for Bearer token, or 'client_credentials' for the OAuth2 client_credentials grant.",
@@ -1810,7 +1805,6 @@ class UpdateSettingsRequest(BaseModel):
     )
     # MCP configuration
     mcp_enabled: Optional[bool] = None
-    mcp_default_route_auth: Optional[bool] = None
     mcp_default_route_auth_method: Optional[str] = Field(
         default=None,
         description="Authentication method for default MCP route: 'password', 'oauth2', or 'client_credentials'.",

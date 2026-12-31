@@ -170,7 +170,7 @@ class McpOauthPasswordFallbackTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
-            mock.patch("ragtime.mcp.routes._check_default_route_auth", mock.AsyncMock(return_value=(True, "oauth2", None, "cn=restricted", None))),
+            mock.patch("ragtime.mcp.routes._get_default_route_auth_config", mock.AsyncMock(return_value=("oauth2", None, "cn=restricted", None))),
             mock.patch("ragtime.mcp.routes._validate_oauth2_or_password_fallback", mock.AsyncMock(return_value=(True, "oauth2_development", None))),
             mock.patch("ragtime.mcp.routes._resolve_default_development_principal", mock.AsyncMock(return_value=None)),
             mock.patch("ragtime.mcp.routes._log_mcp", mock.AsyncMock()),
@@ -278,8 +278,8 @@ class McpOauthPasswordFallbackTests(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
             mock.patch(
-                "ragtime.mcp.routes._check_default_route_auth",
-                mock.AsyncMock(return_value=(True, "oauth2", "enc::pw", "cn=restricted,dc=example,dc=com", None)),
+                "ragtime.mcp.routes._get_default_route_auth_config",
+                mock.AsyncMock(return_value=("oauth2", "enc::pw", "cn=restricted,dc=example,dc=com", None)),
             ),
             mock.patch(
                 "ragtime.mcp.routes._validate_oauth2_or_password_fallback",
@@ -304,8 +304,8 @@ class McpOauthPasswordFallbackTests(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
             mock.patch(
-                "ragtime.mcp.routes._check_default_route_auth",
-                mock.AsyncMock(return_value=(True, "oauth2", "enc::pw", "cn=restricted,dc=example,dc=com", None)),
+                "ragtime.mcp.routes._get_default_route_auth_config",
+                mock.AsyncMock(return_value=("oauth2", "enc::pw", "cn=restricted,dc=example,dc=com", None)),
             ),
             mock.patch(
                 "ragtime.mcp.routes._validate_oauth2_or_password_fallback",
@@ -326,11 +326,10 @@ class McpOauthPasswordFallbackTests(unittest.IsolatedAsyncioTestCase):
         session_manager.handle_request.assert_not_awaited()
         log_mcp.assert_awaited_once_with(scope, auth_method="oauth2")
 
-    async def test_check_default_route_auth_uses_shared_default_auth_method_constant(self) -> None:
+    async def test_default_route_auth_config_uses_shared_default_auth_method_constant(self) -> None:
         with mock.patch("ragtime.mcp.routes.get_app_settings", mock.AsyncMock(return_value={})):
-            require_auth, auth_method, encrypted_password, allowed_group, client_id = await mcp_routes._check_default_route_auth()
+            auth_method, encrypted_password, allowed_group, client_id = await mcp_routes._get_default_route_auth_config()
 
-        self.assertFalse(require_auth)
         self.assertEqual(auth_method, "oauth2")
         self.assertIsNone(encrypted_password)
         self.assertIsNone(allowed_group)
@@ -342,8 +341,8 @@ class McpOauthPasswordFallbackTests(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
             mock.patch(
-                "ragtime.mcp.routes._check_default_route_auth",
-                mock.AsyncMock(return_value=(True, "oauth2", "enc::pw", None, None)),
+                "ragtime.mcp.routes._get_default_route_auth_config",
+                mock.AsyncMock(return_value=("oauth2", "enc::pw", None, None)),
             ),
             mock.patch(
                 "ragtime.mcp.routes._validate_oauth2_or_password_fallback",
@@ -406,8 +405,8 @@ class McpOauthPasswordFallbackTests(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
             mock.patch(
-                "ragtime.mcp.routes._check_default_route_auth",
-                mock.AsyncMock(return_value=(True, "oauth2", None, None, None)),
+                "ragtime.mcp.routes._get_default_route_auth_config",
+                mock.AsyncMock(return_value=("oauth2", None, None, None)),
             ),
             mock.patch(
                 "ragtime.mcp.routes._validate_oauth2_or_password_fallback",
@@ -462,8 +461,8 @@ class McpOauthPasswordFallbackTests(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
             mock.patch(
-                "ragtime.mcp.routes._check_default_route_auth",
-                mock.AsyncMock(return_value=(True, "oauth2", None, None, None)),
+                "ragtime.mcp.routes._get_default_route_auth_config",
+                mock.AsyncMock(return_value=("oauth2", None, None, None)),
             ),
             mock.patch(
                 "ragtime.mcp.routes._validate_oauth2_or_password_fallback",

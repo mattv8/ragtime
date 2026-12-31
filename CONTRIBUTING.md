@@ -40,6 +40,8 @@ The launcher records the database volume's identity under the primary checkout's
 
 For editor type checking, run **Bootstrap Python Dev Environment** or `bash scripts/bootstrap-dev-python.sh` in each checkout that needs it. This installs the Python 3.12 environment separately from the Docker startup.
 
+To pair Desktop with this stack, check that **Authentication Method** is **OAuth2** in the server's MCP settings. In Desktop, enter the local development URL `http://app.lvh.me:8000` under **Settings > Ragtime servers**. Desktop opens OAuth sign-in at `127.0.0.1` on the same port, in a browser session separate from the `app.lvh.me` page.
+
 ## Build Ragtime Desktop
 
 Build on the target OS with Git, Python 3.12, Node.js 22 and npm, Rust, the Tauri 2 CLI and `uv`. The builder downloads pinned inputs, so allow network access during the build. See the [native build workflow](.github/workflows/desktop-ci.yml) for tool versions and platform packages.

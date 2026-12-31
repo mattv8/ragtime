@@ -60,7 +60,6 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_MAX_ITERATIONS,
     DEFAULT_MAX_QUERY_RESULTS,
     DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-    DEFAULT_MCP_DEFAULT_ROUTE_AUTH,
     DEFAULT_MCP_DEFAULT_ROUTE_AUTH_METHOD,
     DEFAULT_MCP_ENABLED,
     DEFAULT_OCR_CONCURRENCY_LIMIT,
@@ -2108,11 +2107,6 @@ class IndexerRepository:
             tool_output_mode=ToolOutputMode(getattr(settings, "toolOutputMode", DEFAULT_TOOL_OUTPUT_MODE) or DEFAULT_TOOL_OUTPUT_MODE),
             # MCP configuration
             mcp_enabled=getattr(settings, "mcpEnabled", DEFAULT_MCP_ENABLED),
-            mcp_default_route_auth=getattr(
-                settings,
-                "mcpDefaultRouteAuth",
-                DEFAULT_MCP_DEFAULT_ROUTE_AUTH,
-            ),
             mcp_default_route_auth_method=getattr(
                 settings,
                 "mcpDefaultRouteAuthMethod",
@@ -2381,7 +2375,6 @@ class IndexerRepository:
             "tool_output_mode": "toolOutputMode",
             # MCP configuration
             "mcp_enabled": "mcpEnabled",
-            "mcp_default_route_auth": "mcpDefaultRouteAuth",
             "mcp_default_route_auth_method": "mcpDefaultRouteAuthMethod",
             "mcp_default_route_password": "mcpDefaultRoutePassword",
             "mcp_default_route_client_id": "mcpDefaultRouteClientId",

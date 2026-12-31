@@ -11,7 +11,7 @@ use tokio::{
 };
 
 const ERROR: &str = "Could not verify the Ragtime sign-in";
-const INVALID_URL: &str = "Enter an HTTPS server address such as https://ragtime.example.com.";
+const INVALID_URL: &str = "Enter an HTTPS server address such as https://ragtime.example.com. For a server on this computer, http://localhost also works.";
 const SIGNED_IN_PAGE: &str = "Return to Ragtime to finish signing in.";
 const DENIED_PAGE: &str = "Sign-in was cancelled. You can close this tab and return to Ragtime.";
 
@@ -45,15 +45,27 @@ fn pairing_error(body: &Value) -> String {
     }
 }
 
-fn https_origin(resource: &str) -> Option<Url> {
-    let url = Url::parse(resource).ok()?;
-    let bare = url.scheme() == "https"
-        && url.host_str().is_some()
+// Plain HTTP is accepted only for names that mean this computer. Keep in sync
+// with ragtime/tools/ragtime_connection.py.
+const LOOPBACK_HTTP_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "app.lvh.me"];
+
+fn server_origin(resource: &str) -> Option<Url> {
+    let mut url = Url::parse(resource).ok()?;
+    let host = url.host_str()?;
+    let allowed_scheme =
+        url.scheme() == "https" || (url.scheme() == "http" && LOOPBACK_HTTP_HOSTS.contains(&host));
+    let bare = allowed_scheme
         && url.username().is_empty()
         && url.password().is_none()
         && url.query().is_none()
         && url.fragment().is_none();
-    bare.then_some(url)
+    if !bare {
+        return None;
+    }
+    if url.scheme() == "http" {
+        url.set_host(Some("127.0.0.1")).ok()?;
+    }
+    Some(url)
 }
 
 fn operation_id_valid(operation_id: &str) -> bool {
@@ -197,7 +209,7 @@ pub async fn desktop_connect_company(
     state: State<'_, Shared>,
 ) -> Result<Value, String> {
     let route =
-        https_origin(&resource).ok_or_else(|| coded_error("invalid_url", INVALID_URL, None))?;
+        server_origin(&resource).ok_or_else(|| coded_error("invalid_url", INVALID_URL, None))?;
     if !operation_id_valid(&operation_id) {
         return Err(verification_error());
     }
@@ -574,17 +586,31 @@ mod tests {
     }
 
     #[test]
-    fn server_addresses_must_be_bare_https_origins() {
-        assert!(https_origin("https://ragtime.example.com").is_some());
+    fn server_addresses_must_be_bare_allowed_origins() {
+        assert!(server_origin("https://ragtime.example.com").is_some());
+        for good in [
+            "http://app.lvh.me:8000/",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        ] {
+            assert_eq!(
+                server_origin(good).unwrap().origin().ascii_serialization(),
+                "http://127.0.0.1:8000",
+                "{good}"
+            );
+        }
         for bad in [
             "http://ragtime.example.com",
+            "http://192.168.1.5:8000",
+            "http://app.lvh.me.example.com",
+            "http://user@app.lvh.me:8000",
             "https://user@ragtime.example.com",
             "https://user:secret@ragtime.example.com",
             "https://ragtime.example.com?x=1",
             "https://ragtime.example.com#top",
             "not a url",
         ] {
-            assert!(https_origin(bad).is_none(), "{bad}");
+            assert!(server_origin(bad).is_none(), "{bad}");
         }
     }
 

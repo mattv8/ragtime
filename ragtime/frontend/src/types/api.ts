@@ -1190,7 +1190,6 @@ export interface AppSettings {
   tool_output_mode: ToolOutputMode;
   // MCP Configuration
   mcp_enabled: boolean;
-  mcp_default_route_auth: boolean;
   mcp_default_route_auth_method: 'password' | 'oauth2' | 'client_credentials';
   mcp_default_route_allowed_group: string | null;
   mcp_default_route_client_id?: string | null;
@@ -1357,7 +1356,6 @@ export interface UpdateSettingsRequest {
   tool_output_mode?: ToolOutputMode;
   // MCP settings
   mcp_enabled?: boolean;
-  mcp_default_route_auth?: boolean;
   mcp_default_route_auth_method?: 'password' | 'oauth2' | 'client_credentials';
   mcp_default_route_allowed_group?: string | null;
   mcp_default_route_client_id?: string | null;

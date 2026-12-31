@@ -233,7 +233,7 @@ class McpStreamableHttpTests(unittest.IsolatedAsyncioTestCase):
         adapter._tool_definitions.update(self.definitions)
         stack.enter_context(mock.patch.object(adapter, "get_available_tools", mock.AsyncMock(return_value=definitions)))
         stack.enter_context(mock.patch.object(adapter, "_get_configs_for_name_resolution", mock.AsyncMock(return_value=[])))
-        # Seeded tools are not ToolConfig rows, so grant them to the open /mcp caller without a database.
+        # Seeded tools are not ToolConfig rows, so grant them without a database.
         stack.enter_context(
             mock.patch.object(MCPToolAdapter, "resolve_effective_route_filter", mock.AsyncMock(return_value=(McpRouteFilter(tool_config_ids=[]), None)))
         )
@@ -243,7 +243,10 @@ class McpStreamableHttpTests(unittest.IsolatedAsyncioTestCase):
         stack.enter_context(mock.patch("ragtime.mcp.server.get_default_route_skills", mock.AsyncMock(return_value=[])))
         stack.enter_context(mock.patch.object(routes, "get_session_manager", mock.AsyncMock(return_value=manager)))
         stack.enter_context(mock.patch.object(routes, "_check_mcp_enabled", mock.AsyncMock(return_value=True)))
-        self.auth = stack.enter_context(mock.patch.object(routes, "_check_default_route_auth", mock.AsyncMock(return_value=(False, "none", None, None, None))))
+        self.auth = stack.enter_context(
+            mock.patch.object(routes, "_get_default_route_auth_config", mock.AsyncMock(return_value=("password", "secret", None, None)))
+        )
+        stack.enter_context(mock.patch.object(routes, "_validate_route_password", mock.AsyncMock(return_value=True)))
         stack.enter_context(mock.patch.object(routes, "_resolve_default_development_principal", mock.AsyncMock(return_value=None)))
         stack.enter_context(mock.patch.object(routes, "_log_mcp", mock.AsyncMock()))
         stack.enter_context(mock.patch.object(routes, "get_custom_route_server_cached", mock.AsyncMock(return_value=(server, False, None, "none", None, None))))
@@ -277,7 +280,7 @@ class McpStreamableHttpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self._call(STREAM, "long", path), "300")
                 self.assertEqual(await self._call(JSON, "long", path), "80")
                 if path.endswith("custom"):
-                    self.auth.return_value = (True, "oauth2", None, None, None)
+                    self.auth.return_value = ("oauth2", None, None, None)
 
     async def test_streamed_calls_honor_shorter_requests_and_zero_means_tool_default(self) -> None:
         async with self.manager.run():

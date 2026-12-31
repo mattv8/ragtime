@@ -31,7 +31,7 @@ def dependencies(monkeypatch):
     user = SimpleNamespace(id="user-1", username="alice", displayName="Alice", role="user")
     token = SimpleNamespace(grant_id="grant-1", exp=datetime(2030, 1, 1, tzinfo=timezone.utc))
     validator = AsyncMock(return_value=(token, user))
-    settings = {"mcp_enabled": True, "mcp_default_route_auth": True, "aggregate_search": True}
+    settings = {"mcp_enabled": True, "aggregate_search": True}
     rows = AsyncMock(return_value=[])
     monkeypatch.setattr(auth, "validate_mcp_token_and_fetch_user", validator)
     monkeypatch.setattr(auth, "get_app_settings", AsyncMock(return_value=settings))
@@ -69,9 +69,7 @@ async def test_invalid_token_rejected(dependencies):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "key,value", [("mcp_enabled", False), ("mcp_default_route_auth", False), ("mcp_default_route_auth_method", "password"), ("mcp_enabled", 1)]
-)
+@pytest.mark.parametrize("key,value", [("mcp_enabled", False), ("mcp_default_route_auth_method", "password"), ("mcp_enabled", 1)])
 async def test_disabled_admission_rejected(key, value, dependencies):
     dependencies.settings[key] = value
     with pytest.raises(HTTPException) as exc:

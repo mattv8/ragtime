@@ -117,11 +117,7 @@ async def normalize_mcp_resource(resource: str | None, *, base_url: str) -> str:
     path = parsed.path.rstrip("/") or "/"
     if path == "/mcp":
         app_settings = await get_app_settings()
-        if (
-            app_settings.get("mcp_enabled", False)
-            and app_settings.get("mcp_default_route_auth", False)
-            and _enum_value(app_settings.get("mcp_default_route_auth_method", "oauth2")) == "oauth2"
-        ):
+        if app_settings.get("mcp_enabled", False) and _enum_value(app_settings.get("mcp_default_route_auth_method", "oauth2")) == "oauth2":
             return f"{origin}/mcp"
         raise McpOAuthError("invalid_target", "MCP resource is not eligible for interactive authorization")
     if not path.startswith("/mcp/") or path.count("/") != 2:

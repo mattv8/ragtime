@@ -18,11 +18,23 @@ class ServerOriginTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(normalize_server_origin(value), "https://example.com")
         self.assertEqual(normalize_server_origin("https://example.com:8443/mcp"), "https://example.com:8443")
+        self.assertEqual(normalize_server_origin("http://APP.lvh.me:8000/"), "http://127.0.0.1:8000")
+        self.assertEqual(normalize_server_origin("http://localhost:80/mcp"), "http://127.0.0.1")
+        self.assertEqual(normalize_server_origin("http://127.0.0.1:8000"), "http://127.0.0.1:8000")
 
     def test_rejects_invalid_server_origins(self) -> None:
         from ragtime.tools.ragtime_connection import PairingError, normalize_server_origin
 
-        for value in ("http://example.com", "https://example.com/mcp/custom", "https://u@example.com", "https://example.com?x=1", "https://example.com:bad"):
+        for value in (
+            "http://example.com",
+            "http://192.168.1.5:8000",
+            "http://app.lvh.me.example.com",
+            "http://user@app.lvh.me:8000",
+            "https://example.com/mcp/custom",
+            "https://u@example.com",
+            "https://example.com?x=1",
+            "https://example.com:bad",
+        ):
             with self.subTest(value=value), self.assertRaises(PairingError) as error:
                 normalize_server_origin(value)
             self.assertEqual(error.exception.code, "invalid_url")
@@ -221,7 +233,7 @@ class FakeRagtime:
 
     def __init__(self, host: str) -> None:
         self.origin = f"https://{host}"
-        self.issuer = self.origin
+        self.issuer: object = self.origin
         self.code_methods = ["S256"]
         self.user_id = "user-1"
         self.down = False
@@ -355,6 +367,24 @@ async def _pair(manager: PairedServersManager, origin: str, operation_id: str, *
 
 
 class PairedServersManagerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pairs_loopback_http_server(self) -> None:
+        for host in ("app.lvh.me", "localhost", "127.0.0.1"):
+            with self.subTest(host=host):
+                internet = FakeInternet("127.0.0.1")
+                server = internet.servers["127.0.0.1"]
+                server.origin = server.issuer = "http://127.0.0.1:8000"
+                async with internet.client() as client:
+                    manager = PairedServersManager(client)
+                    started = await manager.begin(f"http://{host}:8000", CALLBACK, operation_id="op")
+                    authorization = urlsplit(started["authorization"])
+                    self.assertEqual(started["server_origin"], server.origin)
+                    self.assertEqual(f"{authorization.scheme}://{authorization.netloc}{authorization.path}", f"{server.origin}/authorize")
+                    query = parse_qs(authorization.query)
+                    self.assertEqual(query["resource"], [f"{server.origin}/mcp"])
+                    paired = await manager.finish(operation_id="op", code="synthetic-code", state=query["state"][0])
+                    self.assertEqual(paired["origin"], server.origin)
+                    await manager.close()
+
     async def test_background_retries_tombstones_without_paired_servers(self) -> None:
         internet = FakeInternet("ragtime-a.example")
         server = internet.servers["ragtime-a.example"]
@@ -497,6 +527,48 @@ class PairedServersManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.code, "origin_mismatch")
         self.assertEqual(error.exception.canonical_origin, "https://other.example")
 
+    async def test_http_issuer_must_match_origin(self) -> None:
+        internet = FakeInternet("app.lvh.me")
+        server = internet.servers["app.lvh.me"]
+        server.origin = "http://127.0.0.1:8000"
+        server.issuer = "http://app.lvh.me:8000"
+        internet.servers["127.0.0.1"] = server
+        async with internet.client() as client:
+            manager = PairedServersManager(client)
+            with self.assertRaises(PairingError) as error:
+                await manager.begin(server.origin, CALLBACK, operation_id="op")
+        self.assertEqual(error.exception.code, "origin_mismatch")
+        self.assertIsNone(error.exception.canonical_origin)
+        self.assertIn(server.origin, error.exception.message)
+
+        server.issuer = "https://other.example"
+        async with internet.client() as client:
+            manager = PairedServersManager(client)
+            with self.assertRaises(PairingError) as error:
+                await manager.begin(server.origin, CALLBACK, operation_id="op")
+        self.assertEqual(error.exception.code, "origin_mismatch")
+        self.assertEqual(error.exception.canonical_origin, "https://other.example")
+
+    async def test_malformed_http_issuer_returns_structured_error(self) -> None:
+        internet = FakeInternet("127.0.0.1")
+        server = internet.servers["127.0.0.1"]
+        server.origin = "http://127.0.0.1:8000"
+        for issuer in (None, 123, "http://[broken"):
+            with self.subTest(issuer=issuer):
+                server.issuer = issuer
+                async with internet.client() as client:
+                    with self.assertRaises(PairingError) as error:
+                        await PairedServersManager(client).begin(server.origin, CALLBACK, operation_id="op")
+                self.assertEqual(error.exception.code, "not_ragtime_server")
+
+    async def test_https_origin_accepts_proxy_http_issuer(self) -> None:
+        internet = FakeInternet("ragtime-a.example")
+        internet.servers["ragtime-a.example"].issuer = "http://internal.example"
+        async with internet.client() as client:
+            manager = PairedServersManager(client)
+            self.assertEqual((await _pair(manager, ORIGIN_A, "op"))["origin"], ORIGIN_A)
+            await manager.close()
+
     async def test_oauth_disabled_metadata_is_rejected(self) -> None:
         internet = FakeInternet("ragtime-a.example")
         internet.servers["ragtime-a.example"].code_methods = ["plain"]
@@ -504,6 +576,23 @@ class PairedServersManagerTests(unittest.IsolatedAsyncioTestCase):
             manager = PairedServersManager(client)
             with self.assertRaises(PairingError) as error:
                 await manager.begin(ORIGIN_A, CALLBACK, operation_id="op-a")
+        self.assertEqual(error.exception.code, "oauth_not_enabled")
+
+    async def test_loopback_client_credentials_metadata_reports_oauth_disabled(self) -> None:
+        from ragtime.mcp.oauth import build_authorization_server_metadata
+
+        internet = FakeInternet("127.0.0.1")
+        origin = "http://127.0.0.1:8000"
+        internet.servers["127.0.0.1"].origin = origin
+
+        def handle(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/.well-known/oauth-authorization-server":
+                return httpx.Response(200, json=build_authorization_server_metadata(origin, None))
+            return internet.handle(request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            with self.assertRaises(PairingError) as error:
+                await PairedServersManager(client).begin(origin, CALLBACK, operation_id="op")
         self.assertEqual(error.exception.code, "oauth_not_enabled")
 
     async def test_wrong_state_fails_verification_without_consuming_a_token(self) -> None:

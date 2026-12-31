@@ -109,7 +109,7 @@ async def authenticate_paired_desktop(request: Request) -> PairedPrincipal:
 
     settings = await get_app_settings()
     method = settings.get("mcp_default_route_auth_method", "oauth2")
-    if settings.get("mcp_enabled") is not True or settings.get("mcp_default_route_auth") is not True or str(getattr(method, "value", method)) != "oauth2":
+    if settings.get("mcp_enabled") is not True or str(getattr(method, "value", method)) != "oauth2":
         raise HTTPException(status_code=403, detail={"code": "pairing_admission_denied", "message": "Interactive MCP pairing is disabled on this server"})
     is_admin = user.role == "admin"
     allowed_group = str(settings.get("mcp_default_route_allowed_group") or "").strip()

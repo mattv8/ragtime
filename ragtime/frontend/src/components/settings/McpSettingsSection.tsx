@@ -8,6 +8,7 @@ import {
   withRequirement,
 } from '@/api/contentProtection';
 import { Eye, EyeOff } from 'lucide-react';
+import { InfoPopover } from '../shared/InfoPopover';
 import { InlineCopyButton } from '../shared/InlineCopyButton';
 import { LdapGroupChips, LdapGroupSelect, type LdapGroup } from '../LdapGroupSelect';
 import { SettingsAccordionSection } from './SettingsAccordionSection';
@@ -57,7 +58,6 @@ export function McpSettingsSection(props: McpSettingsSectionProps): JSX.Element 
   } = props;
   const [contentProtectionConfig, setContentProtectionConfig] =
     useState<ContentProtectionConfig | null>(null);
-  const authEnabled = formData.mcp_default_route_auth ?? settings?.mcp_default_route_auth ?? false;
   const authMethod =
     formData.mcp_default_route_auth_method ?? settings?.mcp_default_route_auth_method ?? 'oauth2';
   const selectedMcpAllowedGroup =
@@ -118,32 +118,6 @@ export function McpSettingsSection(props: McpSettingsSectionProps): JSX.Element 
         {/* Only show other MCP settings when enabled */}
         {(formData.mcp_enabled ?? settings?.mcp_enabled ?? false) && (
           <>
-            <div className="form-group">
-              <label className="checkbox-label">
-                <input
-                  type="checkbox"
-                  checked={
-                    formData.mcp_default_route_auth ?? settings?.mcp_default_route_auth ?? false
-                  }
-                  onChange={(e) =>
-                    setFormData({ ...formData, mcp_default_route_auth: e.target.checked })
-                  }
-                  style={{ marginRight: '0.5rem' }}
-                />
-                <span>Require authentication for default /mcp route</span>
-              </label>
-              <p className="field-help">
-                When enabled, the default <code>/mcp</code> endpoint requires authentication.
-                {authMethod === 'oauth2'
-                  ? ' MCP clients authenticate through OAuth2 sign-in, and you can optionally allow MCP-Password as a fallback.'
-                  : authMethod === 'client_credentials'
-                    ? ' MCP clients must authenticate with a client ID and client secret, either via HTTP Basic or the per-route token endpoint.'
-                    : settings?.has_mcp_default_password
-                      ? ' A password is configured - MCP clients should use this password as the Bearer token.'
-                      : ' Set a password below to enable password-based authentication.'}
-              </p>
-            </div>
-
             {contentProtectionConfig?.enabled && (
               <div className="form-group" id="mcp-default-route-content-protection">
                 <label htmlFor="mcp-default-route-require-classification">
@@ -170,65 +144,82 @@ export function McpSettingsSection(props: McpSettingsSectionProps): JSX.Element 
               </div>
             )}
 
-            {/* Auth method selection - always show when auth is enabled. LDAP-only OAuth2 is conditional. */}
-            {authEnabled && (
-              <div className="form-group" style={{ marginTop: '1rem' }}>
-                <label>Authentication Method</label>
-                <div
-                  style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', marginTop: '0.5rem' }}
-                >
-                  <label className="radio-label">
-                    <input
-                      type="radio"
-                      name="mcp_auth_method"
-                      value="oauth2"
-                      checked={authMethod === 'oauth2'}
-                      onChange={() =>
-                        setFormData({ ...formData, mcp_default_route_auth_method: 'oauth2' })
-                      }
-                    />
-                    <span>OAuth2</span>
-                  </label>
-                  <label className="radio-label">
-                    <input
-                      type="radio"
-                      name="mcp_auth_method"
-                      value="password"
-                      checked={authMethod === 'password'}
-                      onChange={() =>
-                        setFormData({ ...formData, mcp_default_route_auth_method: 'password' })
-                      }
-                    />
-                    <span>Password</span>
-                  </label>
-                  <label className="radio-label">
-                    <input
-                      type="radio"
-                      name="mcp_auth_method"
-                      value="client_credentials"
-                      checked={authMethod === 'client_credentials'}
-                      onChange={() =>
-                        setFormData({
-                          ...formData,
-                          mcp_default_route_auth_method: 'client_credentials',
-                        })
-                      }
-                    />
-                    <span>Client Credentials</span>
-                  </label>
-                </div>
+            <div className="form-group" id="mcp-auth-method" style={{ marginTop: '1rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-xs)' }}>
+                <label id="mcp-auth-method-label" style={{ marginBottom: 0 }}>
+                  Authentication Method
+                </label>
+                <InfoPopover id="mcp-auth-required-help" label="About authentication">
+                  Authentication is always required for the default <code>/mcp</code> route. Custom
+                  routes have their own setting.
+                </InfoPopover>
+              </div>
+              <div
+                role="radiogroup"
+                aria-labelledby="mcp-auth-method-label"
+                aria-describedby="mcp-auth-method-help"
+                style={{ display: 'flex', flexWrap: 'wrap', gap: '1rem', marginTop: '0.5rem' }}
+              >
+                <label className="radio-label">
+                  <input
+                    type="radio"
+                    name="mcp_auth_method"
+                    value="oauth2"
+                    checked={authMethod === 'oauth2'}
+                    onChange={() =>
+                      setFormData({ ...formData, mcp_default_route_auth_method: 'oauth2' })
+                    }
+                  />
+                  <span>OAuth2</span>
+                </label>
+                <label className="radio-label">
+                  <input
+                    type="radio"
+                    name="mcp_auth_method"
+                    value="password"
+                    checked={authMethod === 'password'}
+                    onChange={() =>
+                      setFormData({ ...formData, mcp_default_route_auth_method: 'password' })
+                    }
+                  />
+                  <span>Password</span>
+                </label>
+                <label className="radio-label">
+                  <input
+                    type="radio"
+                    name="mcp_auth_method"
+                    value="client_credentials"
+                    checked={authMethod === 'client_credentials'}
+                    onChange={() =>
+                      setFormData({
+                        ...formData,
+                        mcp_default_route_auth_method: 'client_credentials',
+                      })
+                    }
+                  />
+                  <span>Client Credentials</span>
+                </label>
+              </div>
+              <div id="mcp-auth-method-help" aria-live="polite">
                 <p className="field-help">
                   {authMethod === 'oauth2'
-                    ? 'Local and LDAP users can sign in through OAuth2. Optionally configure MCP-Password below as a fallback header.'
+                    ? 'Local and LDAP users sign in with their Ragtime account. Use this method for coding agents that sign in with OAuth2 and for Ragtime Desktop pairing. Optionally configure MCP-Password below as a fallback header.'
                     : authMethod === 'client_credentials'
                       ? 'MCP clients authenticate with client_id/client_secret over HTTP Basic, or exchange them at the token endpoint for a short-lived Bearer token.'
-                      : 'MCP clients use a static password as the Bearer token or MCP-Password header.'}
+                      : 'MCP clients send the password as the Bearer token or in the MCP-Password header.'}
                 </p>
+                {authMethod !== 'oauth2' && (
+                  <div className="field-warning">
+                    Coding agents cannot sign in with OAuth2 under this method, and Ragtime Desktop
+                    cannot pair. Agents that use a workspace credential (starts with{' '}
+                    <code>rtdev_</code>) still work.
+                  </div>
+                )}
               </div>
-            )}
+            </div>
 
             {/* LDAP Group restriction - only for OAuth2 auth method */}
-            {authEnabled && ldapConfigured && authMethod === 'oauth2' && (
+            {ldapConfigured && authMethod === 'oauth2' && (
               <div className="form-group" style={{ marginTop: '1rem' }}>
                 <label htmlFor="mcp-allowed-group">Allowed LDAP Group (Optional)</label>
                 <div style={{ maxWidth: '500px' }}>
@@ -273,7 +264,7 @@ export function McpSettingsSection(props: McpSettingsSectionProps): JSX.Element 
               </div>
             )}
 
-            {authEnabled && authMethod === 'client_credentials' && (
+            {authMethod === 'client_credentials' && (
               <>
                 <div className="form-group" style={{ marginTop: '1rem' }}>
                   <label htmlFor="mcp-client-id">Client ID</label>
@@ -413,7 +404,7 @@ export function McpSettingsSection(props: McpSettingsSectionProps): JSX.Element 
                   </div>
                   <p className="field-help">
                     {settings?.has_mcp_default_password
-                      ? 'Client secret is set. Leave blank to keep the current secret, or enter a new one to rotate it. Clear and save to remove client credentials protection.'
+                      ? 'Client secret is set. Leave blank to keep the current secret, or enter a new one to rotate it. If you clear and save it, MCP clients cannot sign in with client credentials until you set a new secret.'
                       : 'Set a client secret for MCP clients. Minimum 8 characters.'}
                   </p>
                   {window.location.protocol === 'http:' && (
@@ -423,23 +414,12 @@ export function McpSettingsSection(props: McpSettingsSectionProps): JSX.Element 
                       production deployments.
                     </div>
                   )}
-                  {mcpError && <p className="field-error">{mcpError}</p>}
                 </div>
               </>
             )}
 
-            {/* Warning when auth is disabled */}
-            {!(formData.mcp_default_route_auth ?? settings?.mcp_default_route_auth) && (
-              <div className="field-warning">
-                <strong>Security Notice:</strong> The <code>/mcp</code> endpoint is currently open
-                without authentication. Anyone with network access can invoke your configured tools.
-                Consider enabling authentication if this server is accessible beyond localhost or a
-                trusted network.
-              </div>
-            )}
-
             {/* Password for default MCP route - only show for password auth method */}
-            {authEnabled && (authMethod === 'password' || authMethod === 'oauth2') && (
+            {(authMethod === 'password' || authMethod === 'oauth2') && (
               <div className="form-group" style={{ marginTop: '1rem' }}>
                 <label htmlFor="mcp-password">
                   {authMethod === 'oauth2' ? 'MCP Password Fallback (Optional)' : 'MCP Password'}
@@ -514,8 +494,8 @@ export function McpSettingsSection(props: McpSettingsSectionProps): JSX.Element 
                       ? 'Fallback password is set. Leave blank to keep current password, or enter a new one to change it. Clear and save to remove the MCP-Password fallback.'
                       : 'Optionally set an MCP-Password fallback header for clients that cannot sign in with OAuth2. Minimum 8 characters.'
                     : settings?.has_mcp_default_password
-                      ? 'Password is set. Leave blank to keep current password, or enter a new one to change it. Clear and save to remove password protection.'
-                      : 'Set a password that MCP clients will use as their Bearer token. Minimum 8 characters.'}
+                      ? 'Password is set. Leave blank to keep current password, or enter a new one to change it. If you clear and save it, MCP clients need a valid Ragtime session token as the Bearer token.'
+                      : 'No password is set. Until you save one, MCP clients need a valid Ragtime session token as the Bearer token. Minimum 8 characters.'}
                 </p>
                 {window.location.protocol === 'http:' && (
                   <div className="field-warning">
@@ -524,19 +504,16 @@ export function McpSettingsSection(props: McpSettingsSectionProps): JSX.Element 
                     production deployments.
                   </div>
                 )}
-                {mcpError && <p className="field-error">{mcpError}</p>}
               </div>
-            )}
-
-            {/* Show MCP error when password field is not visible */}
-            {!(formData.mcp_default_route_auth ?? settings?.mcp_default_route_auth) && mcpError && (
-              <p className="field-error" style={{ marginTop: '0.5rem' }}>
-                {mcpError}
-              </p>
             )}
           </>
         )}
 
+        {mcpError && (
+          <p className="field-error" id="mcp-settings-error" role="alert">
+            {mcpError}
+          </p>
+        )}
         <div className="form-actions">
           <button type="button" className="btn" onClick={handleSaveMcp} disabled={mcpSaving}>
             {mcpSaving ? 'Saving...' : 'Save MCP Configuration'}
