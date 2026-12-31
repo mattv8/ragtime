@@ -1001,3 +1001,48 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(row.selector_label for row in available.models))
         finally:
             model_limits.invalidate_cache()
+
+    async def test_catalog_marks_latest_without_reordering_default(self):
+        from ragtime.core import model_limits
+
+        older = "claude-opus-4-5"
+        newer = "claude-opus-4-6"
+        self.saved.allowed_chat_models = [f"anthropic::{older}", f"anthropic::{newer}"]
+        self.saved.default_chat_model = f"anthropic::{older}"
+        verified = {f"anthropic::{newer}": 200000, f"anthropic::{older}": 200000}
+        with (
+            patch.object(providers, "read_verified_models", return_value=verified),
+            patch.dict(model_limits._model_freshness_cache, {older: 20251101, newer: 20260201}, clear=True),
+        ):
+            response = await self.client.get(ROOT + "/catalog")
+            self.assertEqual(response.status_code, 200)
+            catalog = response.json()
+            available = await providers.desktop_available_models()
+
+        for models in (catalog["models"], [row.model_dump() for row in available.models]):
+            by_id = {row["id"]: row for row in models}
+            self.assertLess(by_id[older]["freshness_rank"], by_id[newer]["freshness_rank"])
+            self.assertFalse(by_id[older]["is_latest"])
+            self.assertTrue(by_id[newer]["is_latest"])
+        self.assertEqual(available.models[0].id, older)
+
+    async def test_available_models_single_selection_fallback_marks_latest(self):
+        from ragtime.core import model_limits
+
+        model_id = "claude-opus-4-6"
+        selection = providers.ProviderSelection(
+            configured=True,
+            provider="anthropic",
+            model=model_id,
+            context_limit=200000,
+        )
+        with (
+            patch.object(providers, "read_verified_models", return_value=None),
+            patch.object(providers, "_read_selection", return_value=selection),
+            patch.dict(model_limits._model_freshness_cache, {model_id: 20260201}, clear=True),
+        ):
+            available = await providers.desktop_available_models()
+
+        self.assertEqual(len(available.models), 1)
+        self.assertEqual(available.models[0].id, model_id)
+        self.assertTrue(available.models[0].is_latest)

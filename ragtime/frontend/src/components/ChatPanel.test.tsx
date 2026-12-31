@@ -2691,6 +2691,9 @@ describe('ChatPanel standalone first-paint loading', () => {
     fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
     const send = screen.getByRole('button', { name: 'Connect a model first' });
     expect(document.querySelector('[data-chat-composer-model]')?.textContent).toContain('No model');
+    expect(
+      document.querySelector('[data-chat-composer-model] button.model-selector-trigger[disabled]'),
+    ).not.toBeNull();
     expect(send.hasAttribute('disabled')).toBe(true);
     expect(send.getAttribute('aria-describedby')).toBe('desktop-chat-needs-model');
     await user.click(screen.getByRole('button', { name: 'Connect a model' }));
@@ -2702,6 +2705,9 @@ describe('ChatPanel standalone first-paint loading', () => {
     expect(document.querySelector('[data-chat-composer-model]')?.textContent).toContain(
       'fixture-fastener',
     );
+    expect(
+      document.querySelector('[data-chat-composer-model] button.model-selector-trigger[disabled]'),
+    ).not.toBeNull();
     expect(document.activeElement).toBe(input);
     expect(input.textContent).toBe('First draft');
     expect(apiMock.sendMessageBackground).not.toHaveBeenCalled();

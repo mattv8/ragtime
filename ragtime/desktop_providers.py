@@ -658,7 +658,7 @@ def _desktop_available_model(provider: str, model_id: str, context: int | None, 
 
 
 async def _catalog_response(settings: Any, verified: dict[str, int], *, allowed_only: bool) -> AvailableModelsResponse:
-    from ragtime.indexer.routes import AvailableModelsResponse, ProviderModelState  # inline-import: keep
+    from ragtime.indexer.routes import AvailableModelsResponse, ProviderModelState, _mark_latest_models  # inline-import: keep
 
     allowed = [model for model in (getattr(settings, "allowed_chat_models", None) or []) if model in verified]
     default = getattr(settings, "default_chat_model", None)
@@ -670,6 +670,7 @@ async def _catalog_response(settings: Any, verified: dict[str, int], *, allowed_
     for scoped, context in selected.items():
         provider, _, model = scoped.partition("::")
         models.append(_desktop_available_model(provider, model, context, settings))
+    _mark_latest_models(models, "")
     return AvailableModelsResponse(
         models=models,
         default_model=default,
@@ -843,7 +844,7 @@ async def disconnect_provider(provider: str, request: Request) -> AvailableModel
 
 
 async def desktop_available_models() -> AvailableModelsResponse:
-    from ragtime.indexer.routes import AvailableModelsResponse, ProviderModelState  # inline-import: keep
+    from ragtime.indexer.routes import AvailableModelsResponse, ProviderModelState, _mark_latest_models  # inline-import: keep
 
     async with desktop_models.selection_lock:
         db = await get_db()
@@ -864,8 +865,10 @@ async def desktop_available_models() -> AvailableModelsResponse:
     provider, model = selection.provider, selection.model
     scoped = f"{provider}::{model}"
     context = (verified[1] if verified and verified[0] == scoped else None) or selection.context_limit
+    models = [_desktop_available_model(provider, model, context, settings)]
+    _mark_latest_models(models, provider)
     return AvailableModelsResponse(
-        models=[_desktop_available_model(provider, model, context, settings)],
+        models=models,
         default_model=model,
         automatic_default_model=scoped,
         current_model=model,

@@ -148,6 +148,89 @@ describe('ModelSelector placement', () => {
     fireEvent.mouseDown(document.body);
     expect(document.querySelector('.model-selector-dropdown')).toBeNull();
   });
+  it('displays the selected model, placeholder, and loading state when models are empty', () => {
+    const onModelChange = vi.fn();
+    const { rerender } = render(
+      <ModelSelector
+        models={[]}
+        selectedModelId="fixture-model"
+        onModelChange={onModelChange}
+        placeholder="No model"
+      />,
+    );
+    let wrapper = document.querySelector('.model-selector.is-disabled');
+    let trigger = document.querySelector('button.model-selector-trigger[disabled]');
+    expect(wrapper?.getAttribute('title')).toBe('fixture-model');
+    expect(trigger?.textContent).toContain('fixture-model');
+    expect(trigger?.getAttribute('title')).toBe('fixture-model');
+    expect(trigger?.getAttribute('aria-label')).toBe('Model: fixture-model');
+
+    rerender(
+      <ModelSelector models={[]} selectedModelId="" onModelChange={onModelChange} placeholder="No model" />,
+    );
+    wrapper = document.querySelector('.model-selector.is-disabled');
+    trigger = document.querySelector('button.model-selector-trigger[disabled]');
+    expect(wrapper?.getAttribute('title')).toBe('No model');
+    expect(trigger?.textContent).toContain('No model');
+    expect(trigger?.getAttribute('title')).toBe('No model');
+    expect(trigger?.getAttribute('aria-label')).toBe('Model: No model');
+
+    rerender(
+      <ModelSelector models={[]} selectedModelId="fixture-model" onModelChange={onModelChange} loading />,
+    );
+    wrapper = document.querySelector('.model-selector.is-disabled');
+    trigger = document.querySelector('button.model-selector-trigger[disabled]');
+    expect(wrapper?.getAttribute('title')).toBe('Loading models...');
+    expect(trigger?.textContent).toContain('Loading...');
+    expect(trigger?.getAttribute('title')).toBe('Loading models...');
+  });
+
+  it('closes an open dropdown and blocks selection when disabled becomes true', () => {
+    const onModelChange = vi.fn();
+    const models = [
+      {
+        id: 'gpt-6.2-sol',
+        name: 'GPT 6.2 Sol',
+        selector_label: 'OpenAI Codex GPT 6.2 Sol',
+        provider: 'openai_codex',
+        model_provider_label: 'OpenAI Codex',
+      },
+      {
+        id: 'gpt-5.2',
+        name: 'GPT 5.2',
+        selector_label: 'OpenAI Codex GPT 5.2',
+        provider: 'openai_codex',
+        model_provider_label: 'OpenAI Codex',
+      },
+    ];
+    const { rerender } = render(
+      <ModelSelector
+        models={models}
+        selectedModelId="openai_codex::gpt-6.2-sol"
+        onModelChange={onModelChange}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Model: OpenAI Codex GPT 6.2 Sol' }));
+    expect(document.querySelector('.model-selector-dropdown')).not.toBeNull();
+
+    rerender(
+      <ModelSelector
+        models={models}
+        selectedModelId="openai_codex::gpt-6.2-sol"
+        onModelChange={onModelChange}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+        disabled
+      />,
+    );
+
+    expect(document.querySelector('.model-selector-dropdown')).toBeNull();
+    expect(document.querySelector('.model-selector.is-disabled')?.getAttribute('title')).toBe(
+      'OpenAI Codex GPT 6.2 Sol',
+    );
+    expect(onModelChange).not.toHaveBeenCalled();
+  });
 });
 
 describe('ModelSelector generic provider labels', () => {
