@@ -20,6 +20,7 @@ from ragtime.core.openai_codex_auth import (
     OPENAI_CODEX_RESPONSES_ENDPOINT,
     ensure_openai_codex_token_fresh,
     extract_openai_codex_account_id,
+    resolve_openai_codex_account_id,
 )
 from ragtime.core.openai_codex_transport import build_codex_responses_request, codex_response_headers
 from ragtime.indexer import routes as indexer_routes
@@ -44,7 +45,10 @@ def test_codex_account_claim_precedence_and_organizations():
     access = _jwt_with_payload({"chatgpt_account_id": "access"})
     assert extract_openai_codex_account_id({"access_token": access}) == "access"
     assert extract_openai_codex_account_id({"id_token": _jwt_with_payload(orgs), "access_token": access}) == "access"
-    assert extract_openai_codex_account_id({"chatgpt_account_id": {}, "id_token": _jwt_with_payload({"chatgpt_account_id": 123}), "access_token": access}) == "access"
+    assert (
+        extract_openai_codex_account_id({"chatgpt_account_id": {}, "id_token": _jwt_with_payload({"chatgpt_account_id": 123}), "access_token": access})
+        == "access"
+    )
 
 
 def test_codex_skips_malformed_account_and_organization_claims():
@@ -59,8 +63,6 @@ def test_codex_skips_malformed_account_and_organization_claims():
 
 
 def test_codex_snapshot_account_resolution():
-    from ragtime.core.openai_codex_auth import resolve_openai_codex_account_id
-
     token = _jwt_with_payload({"chatgpt_account_id": "recovered"})
     for stored in ("bad\r\nid", "bad\nid", "Valid_Id\r\n", "   ", "valid"):
         assert resolve_openai_codex_account_id(stored, token) == stored

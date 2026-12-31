@@ -44,7 +44,13 @@ type Editor = {
   initialDestination?: ProviderDestination;
   state?: CatalogProviderState;
 };
-const contextProviders: Provider[] = ['openai_compatible', 'llama_cpp', 'lmstudio', 'omlx', 'openai'];
+const contextProviders: Provider[] = [
+  'openai_compatible',
+  'llama_cpp',
+  'lmstudio',
+  'omlx',
+  'openai',
+];
 const REFRESH_TIMEOUT_MS = 20_000;
 const CATALOG_LOAD_TIMEOUT_MS = 20_000;
 
@@ -77,7 +83,9 @@ export function DesktopAiModels({
   const [confirmDisconnect, setConfirmDisconnect] = useState<Provider | null>(null);
   const [disconnecting, setDisconnecting] = useState(false);
   const [refreshingProvider, setRefreshingProvider] = useState<Provider | null>(null);
-  const [missingContextByProvider, setMissingContextByProvider] = useState<Partial<Record<Provider, number>>>({});
+  const [missingContextByProvider, setMissingContextByProvider] = useState<
+    Partial<Record<Provider, number>>
+  >({});
   const generation = useRef(0);
   const mounted = useRef(false);
   const handledRequest = useRef<number | null>(null);
@@ -107,14 +115,22 @@ export function DesktopAiModels({
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), CATALOG_LOAD_TIMEOUT_MS);
     const aborted = new Promise<never>((_, reject) => {
-      controller.signal.addEventListener('abort', () => reject(new DOMException('Catalog load timed out', 'AbortError')), { once: true });
+      controller.signal.addEventListener(
+        'abort',
+        () => reject(new DOMException('Catalog load timed out', 'AbortError')),
+        { once: true },
+      );
     });
     try {
-      const response = await Promise.race([apiFetch('/desktop/provider/catalog', { signal: controller.signal }), aborted]);
+      const response = await Promise.race([
+        apiFetch('/desktop/provider/catalog', { signal: controller.signal }),
+        aborted,
+      ]);
       if (!response.ok) throw new Error('Catalog unavailable');
       const next = parseDesktopCatalog(await Promise.race([response.json(), aborted]));
       if (mounted.current && generation.current === current) {
-        if (!activeQueue.mutating && !activeQueue.inFlight) publishCatalogToQueue(activeQueue, next);
+        if (!activeQueue.mutating && !activeQueue.inFlight)
+          publishCatalogToQueue(activeQueue, next);
         updateCatalog(next);
         setLoading(false);
       }
@@ -201,10 +217,19 @@ export function DesktopAiModels({
         focusField: 'key',
       });
     }
-  }, [catalog, focusRequest, initial, loading, onboardingActive, onFocusRequestHandled, missingContextByProvider]);
+  }, [
+    catalog,
+    focusRequest,
+    initial,
+    loading,
+    onboardingActive,
+    onFocusRequestHandled,
+    missingContextByProvider,
+  ]);
   function reconcileCatalog() {
     handleChanged();
-    if (mounted.current) void load(); else onCatalogMutated?.();
+    if (mounted.current) void load();
+    else onCatalogMutated?.();
   }
   async function refreshProvider(provider: Provider) {
     setRefreshingProvider(provider);
@@ -215,10 +240,20 @@ export function DesktopAiModels({
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), REFRESH_TIMEOUT_MS);
         const aborted = new Promise<never>((_, reject) => {
-          controller.signal.addEventListener('abort', () => reject(new DOMException('Refresh timed out', 'AbortError')), { once: true });
+          controller.signal.addEventListener(
+            'abort',
+            () => reject(new DOMException('Refresh timed out', 'AbortError')),
+            { once: true },
+          );
         });
         try {
-          const response = await Promise.race([apiFetch(`/desktop/provider/${encodeURIComponent(provider)}/refresh`, { method: 'POST', signal: controller.signal }), aborted]);
+          const response = await Promise.race([
+            apiFetch(`/desktop/provider/${encodeURIComponent(provider)}/refresh`, {
+              method: 'POST',
+              signal: controller.signal,
+            }),
+            aborted,
+          ]);
           if (!response.ok) throw new Error('Refresh failed');
           handleChanged();
           const body = await Promise.race([response.json(), aborted]);
@@ -232,9 +267,17 @@ export function DesktopAiModels({
           if (mounted.current) {
             updateCatalog(nextCatalog);
             setMissingContextByProvider((prev) => ({ ...prev, [provider]: missing }));
-            setStatus(added === 0 && removed === 0
-              ? `Models are up to date.${missing ? ` ${missingMessage}` : ''}`
-              : [added ? `${added} ${added === 1 ? 'model' : 'models'} added.` : '', removed ? `${removed} no longer available.` : '', missing ? missingMessage : ''].filter(Boolean).join(' '));
+            setStatus(
+              added === 0 && removed === 0
+                ? `Models are up to date.${missing ? ` ${missingMessage}` : ''}`
+                : [
+                    added ? `${added} ${added === 1 ? 'model' : 'models'} added.` : '',
+                    removed ? `${removed} no longer available.` : '',
+                    missing ? missingMessage : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' '),
+            );
           } else onCatalogMutated?.();
         } catch (error) {
           // Reconcile before the queue is released so a queued write built on the old catalog is never sent.
@@ -245,9 +288,15 @@ export function DesktopAiModels({
         }
       });
     } catch (error) {
-      if (typeof error === 'object' && error !== null && 'name' in error && error.name === 'AbortError') {
+      if (
+        typeof error === 'object' &&
+        error !== null &&
+        'name' in error &&
+        error.name === 'AbortError'
+      ) {
         if (mounted.current) setWarning('Refreshing models timed out. Reloading saved models.');
-      } else if (mounted.current) setWarning('Models could not be refreshed. Check your connection and try again.');
+      } else if (mounted.current)
+        setWarning('Models could not be refreshed. Check your connection and try again.');
     } finally {
       if (mounted.current) {
         setRefreshingProvider(null);
@@ -282,7 +331,11 @@ export function DesktopAiModels({
       handleChanged();
       if (mounted.current) {
         setConfirmDisconnect(null);
-        setMissingContextByProvider((prev) => { const next = { ...prev }; delete next[provider]; return next; });
+        setMissingContextByProvider((prev) => {
+          const next = { ...prev };
+          delete next[provider];
+          return next;
+        });
         setStatus(`Disconnected ${providerLabel(provider)}.`);
         focusAfterLoad.current = '#desktop-providers-title';
         void load();
@@ -322,10 +375,15 @@ export function DesktopAiModels({
         </div>
       )}
       {catalog && catalog.models.length > 0 && (
-        <DesktopChatModels catalog={catalog} onCatalogUpdated={updateCatalog} onChanged={handleChanged}
+        <DesktopChatModels
+          catalog={catalog}
+          onCatalogUpdated={updateCatalog}
+          onChanged={handleChanged}
           refreshBusy={refreshingProvider !== null}
           getLatestCatalog={() => catalogRef.current ?? catalog}
-          onReconcileCatalog={reconcileCatalog} preferencesQueue={activeQueue} />
+          onReconcileCatalog={reconcileCatalog}
+          preferencesQueue={activeQueue}
+        />
       )}
       {onboardingActive ? (
         <section id="desktop-setup-pointer" aria-labelledby="desktop-provider-settings-title">
@@ -383,9 +441,12 @@ export function DesktopAiModels({
                                 provider === 'openai_compatible'
                               ? 'Address saved'
                               : 'API key saved';
-              const next = confirmDisconnect === provider ? catalog?.allowed
-                .map((id) => modelsByScopedId.get(id))
-                .find((model) => model && model.provider !== provider) : undefined;
+              const next =
+                confirmDisconnect === provider
+                  ? catalog?.allowed
+                      .map((id) => modelsByScopedId.get(id))
+                      .find((model) => model && model.provider !== provider)
+                  : undefined;
               const remainingModels = catalog?.models.some((model) => model.provider !== provider);
               const isDefault = catalog?.defaultModel?.startsWith(`${provider}::`);
               const promptId = `desktop-disconnect-prompt-${provider}`;
@@ -415,7 +476,11 @@ export function DesktopAiModels({
                     >
                       {badge}
                     </span>
-                    {missingCount > 0 && <span className="desktop-provider-badge" data-tone="warning">{missingCount} {missingCount === 1 ? 'needs' : 'need'} a context size</span>}
+                    {missingCount > 0 && (
+                      <span className="desktop-provider-badge" data-tone="warning">
+                        {missingCount} {missingCount === 1 ? 'needs' : 'need'} a context size
+                      </span>
+                    )}
                   </div>
                   <div className="desktop-provider-meta">
                     {state.baseUrl && (
@@ -475,20 +540,30 @@ export function DesktopAiModels({
                       className="desktop-provider-actions"
                       data-desktop-provider-actions={provider}
                     >
-                      <button id={`desktop-provider-refresh-${provider}`} type="button" className="btn btn-sm btn-secondary" disabled={!!editor || !!confirmDisconnect || !!refreshingProvider} onClick={() => void refreshProvider(provider)}>{refreshingProvider === provider ? 'Refreshing…' : 'Refresh models'}</button>
-                      {(missingCount > 0 || contextProviders.includes(provider)) && <button
-                        id={`desktop-provider-add-model-${provider}`}
+                      <button
+                        id={`desktop-provider-refresh-${provider}`}
                         type="button"
                         className="btn btn-sm btn-secondary"
                         disabled={!!editor || !!confirmDisconnect || !!refreshingProvider}
-                        onClick={() => {
-                          openerId.current = `desktop-provider-add-model-${provider}`;
-                          setStatus('');
-                          setEditor({ mode: 'add-model', provider, state });
-                        }}
+                        onClick={() => void refreshProvider(provider)}
                       >
-                        Set context size
-                      </button>}
+                        {refreshingProvider === provider ? 'Refreshing…' : 'Refresh models'}
+                      </button>
+                      {(missingCount > 0 || contextProviders.includes(provider)) && (
+                        <button
+                          id={`desktop-provider-add-model-${provider}`}
+                          type="button"
+                          className="btn btn-sm btn-secondary"
+                          disabled={!!editor || !!confirmDisconnect || !!refreshingProvider}
+                          onClick={() => {
+                            openerId.current = `desktop-provider-add-model-${provider}`;
+                            setStatus('');
+                            setEditor({ mode: 'add-model', provider, state });
+                          }}
+                        >
+                          Set context size
+                        </button>
+                      )}
                       <button
                         id={`desktop-provider-edit-${provider}`}
                         type="button"
@@ -557,7 +632,11 @@ export function DesktopAiModels({
                 if (result.becameDefault) onConnected(result.displayName, result.destination);
                 handleChanged();
                 if (mounted.current) {
-                  if (typeof result.missingContextCount === 'number') setMissingContextByProvider((prev) => ({ ...prev, [result.destination.provider]: result.missingContextCount! }));
+                  if (typeof result.missingContextCount === 'number')
+                    setMissingContextByProvider((prev) => ({
+                      ...prev,
+                      [result.destination.provider]: result.missingContextCount!,
+                    }));
                   setEditor(null);
                   setStatus(result.message || `${result.displayName} added.`);
                   focusAfterLoad.current = `[data-desktop-provider="${result.destination.provider}"]`;

@@ -66,7 +66,12 @@ describe('ModelSelector placement', () => {
       return rect({ left: 8, top: 100, width: width - 16, height: 40 });
     });
     render(
-      <ModelSelector models={models} selectedModelId="openai::gpt-5" onModelChange={vi.fn()} variant="full" />,
+      <ModelSelector
+        models={models}
+        selectedModelId="openai::gpt-5"
+        onModelChange={vi.fn()}
+        variant="full"
+      />,
     );
     fireEvent.click(screen.getByRole('button', { name: /openai gpt-5/i }));
     fireEvent.click(screen.getByRole('button', { name: /show openai models/i }));
@@ -116,9 +121,12 @@ describe('ModelSelector placement', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: /gpt 6\.2 sol/i }));
     fireEvent.mouseEnter(
-      within(document.querySelector('.model-selector-dropdown-inner') as HTMLElement).getByRole('button', {
-        name: 'OpenAI Codex',
-      }),
+      within(document.querySelector('.model-selector-dropdown-inner') as HTMLElement).getByRole(
+        'button',
+        {
+          name: 'OpenAI Codex',
+        },
+      ),
     );
     fireEvent.click(screen.getByRole('button', { name: /show openai codex models/i }));
     const firstSubmenu = document.querySelector('[data-model-selector-submenu="1"]') as HTMLElement;
@@ -328,7 +336,12 @@ describe('ModelSelector placement', () => {
     expect(trigger?.getAttribute('aria-label')).toBe('Model: fixture-model');
 
     rerender(
-      <ModelSelector models={[]} selectedModelId="" onModelChange={onModelChange} placeholder="No model" />,
+      <ModelSelector
+        models={[]}
+        selectedModelId=""
+        onModelChange={onModelChange}
+        placeholder="No model"
+      />,
     );
     wrapper = document.querySelector('.model-selector.is-disabled');
     trigger = document.querySelector('button.model-selector-trigger[disabled]');
@@ -338,7 +351,12 @@ describe('ModelSelector placement', () => {
     expect(trigger?.getAttribute('aria-label')).toBe('Model: No model');
 
     rerender(
-      <ModelSelector models={[]} selectedModelId="fixture-model" onModelChange={onModelChange} loading />,
+      <ModelSelector
+        models={[]}
+        selectedModelId="fixture-model"
+        onModelChange={onModelChange}
+        loading
+      />,
     );
     wrapper = document.querySelector('.model-selector.is-disabled');
     trigger = document.querySelector('button.model-selector-trigger[disabled]');
@@ -594,7 +612,9 @@ describe('ModelSelector accessibility and compact display', () => {
 
     fireEvent.click(trigger);
     expect(trigger.getAttribute('aria-expanded')).toBe('true');
-    expect(trigger.getAttribute('aria-controls')).toBe(screen.getByRole('dialog', { name: 'Select model' }).id);
+    expect(trigger.getAttribute('aria-controls')).toBe(
+      screen.getByRole('dialog', { name: 'Select model' }).id,
+    );
     expect(screen.getByRole('dialog').getAttribute('data-model-selector-popup')).toBe('true');
 
     fireEvent.change(screen.getByLabelText('Filter models'), { target: { value: '4.1' } });
@@ -608,7 +628,9 @@ describe('ModelSelector accessibility and compact display', () => {
     mockMenuGeometry();
     render(
       <ModelSelector
-        models={[{ id: 'solo', name: 'Solo Model', selector_label: 'Solo Model', provider: 'openai' }]}
+        models={[
+          { id: 'solo', name: 'Solo Model', selector_label: 'Solo Model', provider: 'openai' },
+        ]}
         selectedModelId="solo"
         onModelChange={vi.fn()}
       />,
@@ -628,28 +650,44 @@ describe('ModelSelector accessibility and compact display', () => {
     expect(document.activeElement).toBe(trigger);
   });
 
-  it.each([[models], [[]]])('applies form accessibility attributes for active and empty states', (availableModels) => {
-    render(
-      <>
-        <span id="model-label">Choose model</span>
-        <span id="model-help">Help</span>
-        <ModelSelector models={availableModels} selectedModelId={models[0].id}
-          onModelChange={vi.fn()} triggerId="model-trigger" ariaLabelledBy="model-label"
-          describedBy="model-help" invalid />
-      </>,
-    );
-    const trigger = screen.getByRole('button', { name: /Choose model .*gpt-5/i });
-    expect(trigger.id).toBe('model-trigger');
-    expect(trigger.getAttribute('aria-label')).toBeNull();
-    const value = trigger.querySelector('.model-selector-text') as HTMLElement;
-    expect(value.id).toBeTruthy();
-    expect(trigger.getAttribute('aria-labelledby')).toBe(`model-label ${value.id}`);
-    expect(trigger.getAttribute('aria-describedby')).toBe('model-help');
-    expect(trigger.getAttribute('aria-invalid')).toBe('true');
-  });
+  it.each([[models], [[]]])(
+    'applies form accessibility attributes for active and empty states',
+    (availableModels) => {
+      render(
+        <>
+          <span id="model-label">Choose model</span>
+          <span id="model-help">Help</span>
+          <ModelSelector
+            models={availableModels}
+            selectedModelId={models[0].id}
+            onModelChange={vi.fn()}
+            triggerId="model-trigger"
+            ariaLabelledBy="model-label"
+            describedBy="model-help"
+            invalid
+          />
+        </>,
+      );
+      const trigger = screen.getByRole('button', { name: /Choose model .*gpt-5/i });
+      expect(trigger.id).toBe('model-trigger');
+      expect(trigger.getAttribute('aria-label')).toBeNull();
+      const value = trigger.querySelector('.model-selector-text') as HTMLElement;
+      expect(value.id).toBeTruthy();
+      expect(trigger.getAttribute('aria-labelledby')).toBe(`model-label ${value.id}`);
+      expect(trigger.getAttribute('aria-describedby')).toBe('model-help');
+      expect(trigger.getAttribute('aria-invalid')).toBe('true');
+    },
+  );
 
   it('uses an explicit aria label on the trigger', () => {
-    render(<ModelSelector models={models} selectedModelId={models[0].id} onModelChange={vi.fn()} ariaLabel="Custom model" />);
+    render(
+      <ModelSelector
+        models={models}
+        selectedModelId={models[0].id}
+        onModelChange={vi.fn()}
+        ariaLabel="Custom model"
+      />,
+    );
     expect(screen.getByRole('button', { name: 'Custom model' })).toBeTruthy();
   });
 
@@ -660,11 +698,22 @@ describe('ModelSelector accessibility and compact display', () => {
         ? rect({ left: 0, top: 0, width: 180, height: 160 })
         : rect({ left: 20, top: 20, width: 240, height: 28 });
     });
-    render(<ModelSelector models={models} selectedModelId={models[0].id} onModelChange={vi.fn()} variant="full" />);
+    render(
+      <ModelSelector
+        models={models}
+        selectedModelId={models[0].id}
+        onModelChange={vi.fn()}
+        variant="full"
+      />,
+    );
     fireEvent.click(screen.getByRole('button', { name: /openai gpt-5/i }));
     const dropdown = screen.getByRole('dialog');
     expect(dropdown.style.minWidth).toBe('240px');
-    expect(dropdown.querySelector('.model-selector-group.is-selected > button')?.getAttribute('aria-current')).toBe('true');
+    expect(
+      dropdown
+        .querySelector('.model-selector-group.is-selected > button')
+        ?.getAttribute('aria-current'),
+    ).toBe('true');
   });
 
   it('navigates into and out of submenus with arrow keys and returns focus on selection', async () => {
@@ -724,9 +773,15 @@ describe('ModelSelector accessibility and compact display', () => {
       expect(document.querySelectorAll('.model-selector-submenu').length).toBe(1);
       expect(document.activeElement?.textContent).toContain('GPT');
     });
-    expect(document.querySelector('.model-selector-submenu .model-selector-group.is-selected > button')?.getAttribute('aria-current')).toBe('true');
+    expect(
+      document
+        .querySelector('.model-selector-submenu .model-selector-group.is-selected > button')
+        ?.getAttribute('aria-current'),
+    ).toBe('true');
     expect(disclosure.getAttribute('aria-expanded')).toBe('true');
-    expect(disclosure.getAttribute('aria-controls')).toBe(document.querySelector('[data-model-selector-submenu="1"]')?.id);
+    expect(disclosure.getAttribute('aria-controls')).toBe(
+      document.querySelector('[data-model-selector-submenu="1"]')?.id,
+    );
 
     const familyButton = document.activeElement as HTMLElement;
     fireEvent.keyDown(familyButton, { key: 'ArrowRight' });
@@ -766,20 +821,36 @@ describe('ModelSelector accessibility and compact display', () => {
     const onModelChange = vi.fn();
     const keyboardModels = [
       ...['5.2', '5.1'].map((version, index) => ({
-        id: `gpt-${version}`, name: `GPT ${version}`, display_name: `GPT ${version}`,
-        selector_label: `OpenAI Codex GPT ${version}`, provider: 'openai_codex',
-        host_provider_label: 'OpenAI', model_provider_label: 'OpenAI',
-        group: 'GPT', is_latest: index === 0,
+        id: `gpt-${version}`,
+        name: `GPT ${version}`,
+        display_name: `GPT ${version}`,
+        selector_label: `OpenAI Codex GPT ${version}`,
+        provider: 'openai_codex',
+        host_provider_label: 'OpenAI',
+        model_provider_label: 'OpenAI',
+        group: 'GPT',
+        is_latest: index === 0,
       })),
       {
-        id: 'grok-4', name: 'Grok 4', display_name: 'Grok 4',
-        selector_label: 'xAI Grok 4', provider: 'xai',
-        host_provider_label: 'xAI', model_provider_label: 'xAI',
-        group: 'Grok', is_latest: false,
+        id: 'grok-4',
+        name: 'Grok 4',
+        display_name: 'Grok 4',
+        selector_label: 'xAI Grok 4',
+        provider: 'xai',
+        host_provider_label: 'xAI',
+        model_provider_label: 'xAI',
+        group: 'Grok',
+        is_latest: false,
       },
     ];
-    render(<ModelSelector models={keyboardModels} selectedModelId="openai_codex::gpt-5.2"
-      onModelChange={onModelChange} getModelSelectionKey={(model) => `${model.provider}::${model.id}`} />);
+    render(
+      <ModelSelector
+        models={keyboardModels}
+        selectedModelId="openai_codex::gpt-5.2"
+        onModelChange={onModelChange}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+      />,
+    );
     const trigger = screen.getByRole('button', { name: 'Model: OpenAI Codex GPT 5.2' });
     await user.tab();
     expect(document.activeElement).toBe(trigger);
@@ -809,27 +880,47 @@ describe('ModelSelector accessibility and compact display', () => {
     const onModelChange = vi.fn();
     const keyboardModels = [
       ...['5.2', '5.1'].map((version, index) => ({
-        id: `gpt-${version}`, name: `GPT ${version}`, display_name: `GPT ${version}`,
-        selector_label: `OpenAI Codex GPT ${version}`, provider: 'openai_codex',
-        host_provider_label: 'OpenAI', model_provider_label: 'OpenAI',
-        group: 'GPT', is_latest: index === 0,
+        id: `gpt-${version}`,
+        name: `GPT ${version}`,
+        display_name: `GPT ${version}`,
+        selector_label: `OpenAI Codex GPT ${version}`,
+        provider: 'openai_codex',
+        host_provider_label: 'OpenAI',
+        model_provider_label: 'OpenAI',
+        group: 'GPT',
+        is_latest: index === 0,
       })),
       {
-        id: 'grok-4', name: 'Grok 4', display_name: 'Grok 4',
-        selector_label: 'xAI Grok 4', provider: 'xai',
-        host_provider_label: 'xAI', model_provider_label: 'xAI',
-        group: 'Grok', is_latest: false,
+        id: 'grok-4',
+        name: 'Grok 4',
+        display_name: 'Grok 4',
+        selector_label: 'xAI Grok 4',
+        provider: 'xai',
+        host_provider_label: 'xAI',
+        model_provider_label: 'xAI',
+        group: 'Grok',
+        is_latest: false,
       },
     ];
-    render(<ModelSelector models={keyboardModels} selectedModelId="openai_codex::gpt-5.2"
-      onModelChange={onModelChange} getModelSelectionKey={(model) => `${model.provider}::${model.id}`} />);
+    render(
+      <ModelSelector
+        models={keyboardModels}
+        selectedModelId="openai_codex::gpt-5.2"
+        onModelChange={onModelChange}
+        getModelSelectionKey={(model) => `${model.provider}::${model.id}`}
+      />,
+    );
     const trigger = screen.getByRole('button', { name: 'Model: OpenAI Codex GPT 5.2' });
     await user.tab();
     await user.keyboard('{Enter}{Tab}');
-    const rootRow = screen.getByRole('button', { name: 'OpenAI' }).closest('[data-model-selector-group-row]');
+    const rootRow = screen
+      .getByRole('button', { name: 'OpenAI' })
+      .closest('[data-model-selector-group-row]');
     expect(rootRow).not.toBeNull();
     await user.keyboard('{ArrowRight}');
-    const nestedRow = screen.getByRole('button', { name: 'GPT' }).closest('[data-model-selector-group-row]');
+    const nestedRow = screen
+      .getByRole('button', { name: 'GPT' })
+      .closest('[data-model-selector-group-row]');
     expect(nestedRow).not.toBeNull();
     await user.keyboard('{ArrowRight}');
     const submenu = document.querySelector('[data-model-selector-submenu="2"]') as HTMLElement;
@@ -852,8 +943,12 @@ describe('ModelSelector accessibility and compact display', () => {
 
   it('closes when focus moves outside without restoring focus', () => {
     mockMenuGeometry();
-    render(<><ModelSelector models={models} selectedModelId="openai::gpt-5" onModelChange={vi.fn()} />
-      <button>External</button></>);
+    render(
+      <>
+        <ModelSelector models={models} selectedModelId="openai::gpt-5" onModelChange={vi.fn()} />
+        <button>External</button>
+      </>,
+    );
     fireEvent.click(screen.getByRole('button', { name: /model: openai gpt-5/i }));
     const external = screen.getByRole('button', { name: 'External' });
     act(() => external.focus());
@@ -864,20 +959,36 @@ describe('ModelSelector accessibility and compact display', () => {
   it('closes when the route deactivates without restoring focus', () => {
     mockMenuGeometry();
     const onModelChange = vi.fn();
-    const { rerender } = render(<ModelSelector models={models} selectedModelId="openai::gpt-5"
-      onModelChange={onModelChange} routeActive />);
+    const { rerender } = render(
+      <ModelSelector
+        models={models}
+        selectedModelId="openai::gpt-5"
+        onModelChange={onModelChange}
+        routeActive
+      />,
+    );
     const trigger = screen.getByRole('button', { name: /model: openai gpt-5/i });
     fireEvent.click(trigger);
-    rerender(<ModelSelector models={models} selectedModelId="openai::gpt-5"
-      onModelChange={onModelChange} routeActive={false} />);
+    rerender(
+      <ModelSelector
+        models={models}
+        selectedModelId="openai::gpt-5"
+        onModelChange={onModelChange}
+        routeActive={false}
+      />,
+    );
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(document.activeElement).not.toBe(trigger);
   });
 
   it('does not intercept Escape from an unrelated focused control', () => {
     mockMenuGeometry();
-    render(<><ModelSelector models={models} selectedModelId="openai::gpt-5" onModelChange={vi.fn()} />
-      <button>External</button></>);
+    render(
+      <>
+        <ModelSelector models={models} selectedModelId="openai::gpt-5" onModelChange={vi.fn()} />
+        <button>External</button>
+      </>,
+    );
     const trigger = screen.getByRole('button', { name: /model: openai gpt-5/i });
     fireEvent.click(trigger);
     const external = screen.getByRole('button', { name: 'External' });
@@ -1060,10 +1171,11 @@ describe('ModelSelector single-provider flattening', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Model: OpenAI GPT 5.2' }));
     let list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
     expect(document.querySelectorAll('.model-selector-group')).toHaveLength(0);
-    expect(within(list).getAllByRole('button').map((row) => row.textContent?.trim())).toEqual([
-      'GPT 5.2',
-      'o3',
-    ]);
+    expect(
+      within(list)
+        .getAllByRole('button')
+        .map((row) => row.textContent?.trim()),
+    ).toEqual(['GPT 5.2', 'o3']);
 
     rerender(
       <ModelSelector
@@ -1095,10 +1207,11 @@ describe('ModelSelector single-provider flattening', () => {
 
     list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
     expect(document.querySelectorAll('.model-selector-group')).toHaveLength(0);
-    expect(within(list).getAllByRole('button').map((row) => row.textContent?.trim())).toEqual([
-      'Llama 3.2 3B',
-      'Qwen 2.5 7B',
-    ]);
+    expect(
+      within(list)
+        .getAllByRole('button')
+        .map((row) => row.textContent?.trim()),
+    ).toEqual(['Llama 3.2 3B', 'Qwen 2.5 7B']);
   });
 
   it('keeps publisher submenus for multi-publisher OpenRouter and flattens when narrowed to one publisher', () => {
@@ -1148,9 +1261,11 @@ describe('ModelSelector single-provider flattening', () => {
 
     list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
     expect(document.querySelectorAll('.model-selector-group')).toHaveLength(0);
-    expect(within(list).getAllByRole('button').map((row) => row.textContent?.trim())).toEqual([
-      'Claude Sonnet 4.5',
-    ]);
+    expect(
+      within(list)
+        .getAllByRole('button')
+        .map((row) => row.textContent?.trim()),
+    ).toEqual(['Claude Sonnet 4.5']);
   });
 
   it('preserves eponymous provider names inside single-provider flat model labels', () => {
@@ -1184,10 +1299,11 @@ describe('ModelSelector single-provider flattening', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Model: Mistral Mistral Large' }));
     let list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
-    expect(within(list).getAllByRole('button').map((row) => row.textContent?.trim())).toEqual([
-      'Mistral Large',
-      'Mistral Small',
-    ]);
+    expect(
+      within(list)
+        .getAllByRole('button')
+        .map((row) => row.textContent?.trim()),
+    ).toEqual(['Mistral Large', 'Mistral Small']);
 
     rerender(
       <ModelSelector
@@ -1209,8 +1325,10 @@ describe('ModelSelector single-provider flattening', () => {
     );
 
     list = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
-    expect(within(list).getAllByRole('button').map((row) => row.textContent?.trim())).toEqual([
-      'DeepSeek R1',
-    ]);
+    expect(
+      within(list)
+        .getAllByRole('button')
+        .map((row) => row.textContent?.trim()),
+    ).toEqual(['DeepSeek R1']);
   });
 });

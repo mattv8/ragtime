@@ -365,8 +365,9 @@ async def test_provider(config: ProviderRequest) -> ProviderModels:
     if config.provider == "openai_compatible":
         saved = await repository.get_settings()
         try:
-            if desktop_provider_catalog._canonical_endpoint(config.base_url) == desktop_provider_catalog._canonical_endpoint(
-                getattr(saved, "openai_compatible_base_url", None)
+            saved_endpoint = getattr(saved, "openai_compatible_base_url", None)
+            if saved_endpoint is not None and desktop_provider_catalog._canonical_endpoint(config.base_url) == desktop_provider_catalog._canonical_endpoint(
+                saved_endpoint
             ):
                 host_name = getattr(saved, "openai_compatible_provider_name", None)
         except (TypeError, ValueError):
@@ -467,15 +468,17 @@ async def _resolve_discovered_verified_models(
 
 
 def _fit_catalog_limits(
-    entries: dict[str, dict[str, Any]], provider: str, *,
-    required_models: set[str], allowed_models: set[str], latest_models: set[str]
+    entries: dict[str, dict[str, Any]], provider: str, *, required_models: set[str], allowed_models: set[str], latest_models: set[str]
 ) -> None:
     models = entries[provider]["models"]
     count = sum(len(entry["models"]) for entry in entries.values())
-    size = len(json.dumps(
-        {"version": desktop_provider_catalog._VERSION, "providers": entries},
-        ensure_ascii=True, separators=(",", ":"),
-    ).encode())
+    size = len(
+        json.dumps(
+            {"version": desktop_provider_catalog._VERSION, "providers": entries},
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode()
+    )
     candidates = [
         model
         for tier in (
@@ -498,8 +501,12 @@ def _fit_catalog_limits(
 
 
 def _merge_allowed_models(
-    prev_allowed: list[str], all_models: dict[str, int], new_provider_models: dict[str, int],
-    prior_provider_models: set[str], *, force_include: Iterable[str] = (),
+    prev_allowed: list[str],
+    all_models: dict[str, int],
+    new_provider_models: dict[str, int],
+    prior_provider_models: set[str],
+    *,
+    force_include: Iterable[str] = (),
 ) -> list[str]:
     allowed = [model for model in prev_allowed if model in all_models]
     seen = set(allowed)
@@ -544,8 +551,14 @@ def _connection_identity_for(config: ProviderRequest, checked: _CheckedProvider)
 
 
 def _plan_save(
-    locked: Any, raw_entries: dict[str, Any], config: SaveProviderRequest, identity: str | None,
-    checked: _CheckedProvider, verified: dict[str, int], latest_models: set[str], updates: dict[str, Any],
+    locked: Any,
+    raw_entries: dict[str, Any],
+    config: SaveProviderRequest,
+    identity: str | None,
+    checked: _CheckedProvider,
+    verified: dict[str, int],
+    latest_models: set[str],
+    updates: dict[str, Any],
 ) -> _SavePlan:
     """Compute the saved catalog and selection without database access; ``updates`` is updated in place."""
     entries = _valid_catalog(raw_entries, locked)
@@ -555,8 +568,7 @@ def _plan_save(
         saved_endpoint, _ = _connection_fields(locked, config.provider)
         try:
             same_endpoint = bool(saved_endpoint) and (
-                desktop_provider_catalog._canonical_endpoint(config.base_url)
-                == desktop_provider_catalog._canonical_endpoint(saved_endpoint)
+                desktop_provider_catalog._canonical_endpoint(config.base_url) == desktop_provider_catalog._canonical_endpoint(saved_endpoint)
             )
         except (TypeError, ValueError):
             same_endpoint = False
@@ -612,7 +624,10 @@ def _plan_save(
             if field and hasattr(locked, field):
                 connection_settings[field] = getattr(locked, field)
     allowed = _merge_allowed_models(
-        prev_allowed, all_models, models, prior_provider_models,
+        prev_allowed,
+        all_models,
+        models,
+        prior_provider_models,
         force_include=[scoped] if config.model is not None else [],
     )
     if config.model is None and (previous_default not in all_models or previous_default not in allowed):
@@ -633,8 +648,11 @@ def _plan_save(
 
 
 async def _stage_save_default(
-    config: SaveProviderRequest, checked: _CheckedProvider, updates: dict[str, Any],
-    verified: dict[str, int], latest_models: set[str],
+    config: SaveProviderRequest,
+    checked: _CheckedProvider,
+    updates: dict[str, Any],
+    verified: dict[str, int],
+    latest_models: set[str],
 ) -> _StagedDefault | None:
     """Rebuild the kept default outside the locks when this save would keep it selected."""
     db = await get_db()
@@ -650,8 +668,14 @@ async def _stage_save_default(
         return None
     projected_updates = dict(updates)
     plan = _plan_save(
-        locked, raw_entries, config, _connection_identity_for(config, checked), checked,
-        verified, latest_models, projected_updates,
+        locked,
+        raw_entries,
+        config,
+        _connection_identity_for(config, checked),
+        checked,
+        verified,
+        latest_models,
+        projected_updates,
     )
     if plan.selected != previous_default:
         return None
@@ -665,8 +689,12 @@ async def _stage_save_default(
 
 
 async def _persist(
-    config: SaveProviderRequest, checked: _CheckedProvider, updates: dict[str, Any], verified: dict[str, int],
-    latest_models: set[str], staged_default: _StagedDefault | None,
+    config: SaveProviderRequest,
+    checked: _CheckedProvider,
+    updates: dict[str, Any],
+    verified: dict[str, int],
+    latest_models: set[str],
+    staged_default: _StagedDefault | None,
 ) -> tuple[dict[str, int], dict[str, Any], Any]:
     db = await get_db()
     async with db.tx() as tx:
@@ -752,7 +780,11 @@ async def _check_subscription_identity(provider: str, identity: str | None) -> N
 
 
 async def _commit_selection(
-    app: FastAPI, config: SaveProviderRequest, checked: _CheckedProvider, updates: dict[str, Any], staged: Any,
+    app: FastAPI,
+    config: SaveProviderRequest,
+    checked: _CheckedProvider,
+    updates: dict[str, Any],
+    staged: Any,
     staged_default: _StagedDefault | None,
 ) -> None:
     async with desktop_models.selection_lock:
@@ -778,7 +810,11 @@ async def _commit_selection(
 
 
 async def _finish_commit(
-    app: FastAPI, config: SaveProviderRequest, checked: _CheckedProvider, updates: dict[str, Any], staged: Any,
+    app: FastAPI,
+    config: SaveProviderRequest,
+    checked: _CheckedProvider,
+    updates: dict[str, Any],
+    staged: Any,
     staged_default: _StagedDefault | None,
 ) -> None:
     commit = asyncio.create_task(_commit_selection(app, config, checked, updates, staged, staged_default))
@@ -843,8 +879,10 @@ async def _save_checked(app: FastAPI, config: SaveProviderRequest, checked: _Che
         if not verified_models:
             raise _error("context_size_required" if catalog.models else "model_unavailable")
         saved_default = getattr(await repository.get_settings(), "default_chat_model", None)
-        anchor_scoped = saved_default if saved_default in verified_models else next(
-            (model for model in verified_models if model in latest_models), next(iter(verified_models))
+        anchor_scoped = (
+            saved_default
+            if saved_default in verified_models
+            else next((model for model in verified_models if model in latest_models), next(iter(verified_models)))
         )
         anchor_model = anchor_scoped.partition("::")[2]
     scoped = f"{config.provider}::{anchor_model}"
@@ -977,10 +1015,16 @@ async def _catalog_response(settings: Any, verified: dict[str, int], *, allowed_
                 except ValueError:
                     pass
         if configured:
-            states.append(ProviderModelState(
-                provider=provider, base_url=_safe_endpoint_url(settings, provider),
-                configured=True, connected=connected, available=connected, has_key=has_key,
-            ))
+            states.append(
+                ProviderModelState(
+                    provider=provider,
+                    base_url=_safe_endpoint_url(settings, provider),
+                    configured=True,
+                    connected=connected,
+                    available=connected,
+                    has_key=has_key,
+                )
+            )
     return AvailableModelsResponse(
         models=models,
         default_model=default,
@@ -1022,7 +1066,12 @@ async def _commit_preferences(app: FastAPI, preferences: ProviderPreferences) ->
                     allowed.append(preferences.default_model)
             else:
                 raw_allowed = preferences.allowed_models
-                if not verified or len(set(raw_allowed)) != len(raw_allowed) or preferences.default_model not in raw_allowed or any(model not in verified for model in raw_allowed):
+                if (
+                    not verified
+                    or len(set(raw_allowed)) != len(raw_allowed)
+                    or preferences.default_model not in raw_allowed
+                    or any(model not in verified for model in raw_allowed)
+                ):
                     raise _error("model_unavailable")
                 allowed = list(raw_allowed)
                 if preferences.known_models is not None:
@@ -1180,8 +1229,13 @@ class _RefreshPlan:
 
 
 def _compute_refresh_plan(
-    locked: Any, raw_entries: dict[str, Any], provider: str, identity: str | None,
-    checked: _CheckedProvider, discovered: dict[str, int], latest: set[str],
+    locked: Any,
+    raw_entries: dict[str, Any],
+    provider: str,
+    identity: str | None,
+    checked: _CheckedProvider,
+    discovered: dict[str, int],
+    latest: set[str],
 ) -> _RefreshPlan:
     """Compute the refreshed catalog and selection without database writes or client builds."""
     entries = _valid_catalog(raw_entries, locked)
@@ -1195,10 +1249,7 @@ def _compute_refresh_plan(
     previous_limits = getattr(locked, "openai_compatible_model_limits", None) or {}
     for row in checked.catalog.models:
         scoped = f"{provider}::{row.id}"
-        if (
-            not row.id or len(scoped) > 512 or any(ord(char) < 32 for char in scoped)
-            or row.id != row.id.strip() or scoped in refreshed
-        ):
+        if not row.id or len(scoped) > 512 or any(ord(char) < 32 for char in scoped) or row.id != row.id.strip() or scoped in refreshed:
             continue
         context = None
         if provider == "openai_compatible":
@@ -1216,8 +1267,7 @@ def _compute_refresh_plan(
     priority = set(prev_allowed)
     if previous_default:
         priority.add(previous_default)
-    _fit_catalog_limits(entries, provider, required_models={previous_default} if previous_default else set(),
-                        allowed_models=priority, latest_models=latest)
+    _fit_catalog_limits(entries, provider, required_models={previous_default} if previous_default else set(), allowed_models=priority, latest_models=latest)
     final_models = entries[provider]["models"]
     verified = {model: limit for entry in entries.values() for model, limit in entry["models"].items()}
     identities = {name: entry["identity"] for name, entry in entries.items()}
@@ -1225,30 +1275,39 @@ def _compute_refresh_plan(
     updates: dict[str, Any] = {"allowed_chat_models": allowed}
     if provider == "openai_compatible":
         live_ids = {row.id for row in checked.catalog.models}
-        updates["openai_compatible_model_limits"] = {
-            model: limit for model, limit in previous_limits.items()
-            if model in live_ids
-        }
+        updates["openai_compatible_model_limits"] = {model: limit for model, limit in previous_limits.items() if model in live_ids}
     return _RefreshPlan(
-        entries=entries, final_models=final_models, prior_models=prior_models, verified=verified,
-        identities=identities, allowed=allowed, updates=updates, missing=missing,
-        identity_changed=identity_changed, old_models=old_models, previous_default=previous_default,
+        entries=entries,
+        final_models=final_models,
+        prior_models=prior_models,
+        verified=verified,
+        identities=identities,
+        allowed=allowed,
+        updates=updates,
+        missing=missing,
+        identity_changed=identity_changed,
+        old_models=old_models,
+        previous_default=previous_default,
         default_changed=previous_default not in allowed,
     )
 
 
 def _refresh_snapshot(settings: Any, plan: _RefreshPlan) -> dict[str, Any]:
     return {
-        **_settings_dict(settings), **plan.updates,
-        "_desktop_verified_models": plan.verified, "_desktop_verified_identities": plan.identities,
+        **_settings_dict(settings),
+        **plan.updates,
+        "_desktop_verified_models": plan.verified,
+        "_desktop_verified_identities": plan.identities,
     }
 
 
 def _refresh_needs_rebuild(plan: _RefreshPlan, provider: str) -> bool:
     previous = plan.previous_default
-    return bool(previous and previous.startswith(f"{provider}::") and (
-        rag.llm is None or plan.identity_changed or plan.old_models.get(previous) != plan.final_models.get(previous)
-    ))
+    return bool(
+        previous
+        and previous.startswith(f"{provider}::")
+        and (rag.llm is None or plan.identity_changed or plan.old_models.get(previous) != plan.final_models.get(previous))
+    )
 
 
 def _selection_for(model: str) -> dict[str, Any]:
@@ -1257,9 +1316,7 @@ def _selection_for(model: str) -> dict[str, Any]:
 
 
 def _is_provider_wide_failure(exc: Exception) -> bool:
-    return isinstance(exc, httpx.ConnectError) or (
-        isinstance(exc, desktop_models.ProviderFailure) and exc.code in _PROVIDER_WIDE_FAILURE_CODES
-    )
+    return isinstance(exc, httpx.ConnectError) or (isinstance(exc, desktop_models.ProviderFailure) and exc.code in _PROVIDER_WIDE_FAILURE_CODES)
 
 
 def _candidate_key(model: str, plan: _RefreshPlan) -> tuple[str, int | None, str | None]:
@@ -1282,7 +1339,8 @@ async def _promote_refresh_default(saved: Any, plan: _RefreshPlan, provider: str
                 if candidate_provider in attempted_providers:
                     continue
                 snapshot = {
-                    **_refresh_snapshot(saved, plan), **_selection_for(candidate),
+                    **_refresh_snapshot(saved, plan),
+                    **_selection_for(candidate),
                 }
                 try:
                     staged = await asyncio.wait_for(_prepare_client(snapshot), timeout=_REFRESH_ATTEMPT_TIMEOUT_SECONDS)
@@ -1296,8 +1354,11 @@ async def _promote_refresh_default(saved: Any, plan: _RefreshPlan, provider: str
                         attempted_providers.add(candidate_provider)
                     continue
                 return _StagedRefreshClient(
-                    mode="promote", model=candidate, context=plan.verified.get(candidate),
-                    identity=plan.identities.get(candidate_provider), staged=staged,
+                    mode="promote",
+                    model=candidate,
+                    context=plan.verified.get(candidate),
+                    identity=plan.identities.get(candidate_provider),
+                    staged=staged,
                     projected_candidates=_projected_candidates(plan),
                 )
     except TimeoutError:
@@ -1307,8 +1368,12 @@ async def _promote_refresh_default(saved: Any, plan: _RefreshPlan, provider: str
 
 
 async def _stage_refresh(
-    saved: Any, raw_entries: dict[str, Any], config: ProviderRequest, checked: _CheckedProvider,
-    discovered: dict[str, int], latest: set[str],
+    saved: Any,
+    raw_entries: dict[str, Any],
+    config: ProviderRequest,
+    checked: _CheckedProvider,
+    discovered: dict[str, int],
+    latest: set[str],
 ) -> _StagedRefreshClient:
     """Build the refreshed default client outside the locks; commit validates it."""
     provider = config.provider
@@ -1318,8 +1383,11 @@ async def _stage_refresh(
     if _refresh_needs_rebuild(plan, provider):
         staged = await asyncio.wait_for(_prepare_client(_refresh_snapshot(saved, plan)), timeout=_REBUILD_TIMEOUT_SECONDS)
         return _StagedRefreshClient(
-            mode="default", model=plan.previous_default, context=plan.verified.get(plan.previous_default),
-            identity=plan.identities.get(provider), staged=staged,
+            mode="default",
+            model=plan.previous_default,
+            context=plan.verified.get(plan.previous_default) if plan.previous_default is not None else None,
+            identity=plan.identities.get(provider),
+            staged=staged,
         )
     return _StagedRefreshClient(mode="none")
 
@@ -1327,7 +1395,9 @@ async def _stage_refresh(
 def _promotion_is_current(pre_staged: _StagedRefreshClient, plan: _RefreshPlan) -> bool:
     model = pre_staged.model
     return (
-        pre_staged.mode == "promote" and model is not None and model in plan.allowed
+        pre_staged.mode == "promote"
+        and model is not None
+        and model in plan.allowed
         and pre_staged.context == plan.verified.get(model)
         and pre_staged.identity == plan.identities.get(model.partition("::")[0])
     )
@@ -1338,23 +1408,27 @@ def _clear_is_current(pre_staged: _StagedRefreshClient, plan: _RefreshPlan) -> b
     if pre_staged.mode != "clear":
         return False
     survivors_unchanged = all(_candidate_key(model, plan) in pre_staged.projected_candidates for model in plan.allowed)
-    attempted_identities_unchanged = all(
-        plan.identities.get(model.partition("::")[0]) == identity for model, _, identity in pre_staged.projected_candidates
-    )
+    attempted_identities_unchanged = all(plan.identities.get(model.partition("::")[0]) == identity for model, _, identity in pre_staged.projected_candidates)
     return survivors_unchanged and attempted_identities_unchanged
 
 
 def _default_rebuild_is_current(pre_staged: _StagedRefreshClient, plan: _RefreshPlan, provider: str) -> bool:
     return (
-        pre_staged.mode == "default" and pre_staged.model == plan.previous_default
-        and pre_staged.context == plan.verified.get(plan.previous_default)
+        pre_staged.mode == "default"
+        and pre_staged.model == plan.previous_default
+        and pre_staged.context == (plan.verified.get(plan.previous_default) if plan.previous_default is not None else None)
         and pre_staged.identity == plan.identities.get(provider)
     )
 
 
 async def _commit_refresh(
-    app: FastAPI, config: ProviderRequest, checked: _CheckedProvider,
-    discovered: dict[str, int], latest: set[str], had_catalog_entry: bool, pre_staged: _StagedRefreshClient,
+    app: FastAPI,
+    config: ProviderRequest,
+    checked: _CheckedProvider,
+    discovered: dict[str, int],
+    latest: set[str],
+    had_catalog_entry: bool,
+    pre_staged: _StagedRefreshClient,
 ) -> RefreshProviderResponse:
     provider = config.provider
     async with desktop_models.selection_lock:
@@ -1375,8 +1449,7 @@ async def _commit_refresh(
             else:
                 endpoint = _safe_endpoint_url(locked, provider)
                 if MODEL_PROVIDERS[provider].llm_connection and (
-                    not endpoint or desktop_provider_catalog._canonical_endpoint(endpoint)
-                    != desktop_provider_catalog._canonical_endpoint(config.base_url)
+                    not endpoint or desktop_provider_catalog._canonical_endpoint(endpoint) != desktop_provider_catalog._canonical_endpoint(config.base_url)
                 ):
                     raise _error("settings_changed", 409)
                 _, saved_key = _connection_fields(locked, provider)
@@ -1391,6 +1464,8 @@ async def _commit_refresh(
             staged_llm, staged_context = rag.llm, rag.desktop_context
             if plan.default_changed:
                 if _promotion_is_current(pre_staged, plan):
+                    if pre_staged.staged is None:
+                        raise _error("settings_changed", 409)
                     updates.update(_selection_for(str(pre_staged.model)))
                     staged_llm, staged_context = pre_staged.staged.llm, pre_staged.staged.desktop_context
                 elif not plan.allowed or _clear_is_current(pre_staged, plan):
@@ -1399,7 +1474,7 @@ async def _commit_refresh(
                 else:
                     raise _error("settings_changed", 409)
             elif _refresh_needs_rebuild(plan, provider):
-                if not _default_rebuild_is_current(pre_staged, plan, provider):
+                if not _default_rebuild_is_current(pre_staged, plan, provider) or pre_staged.staged is None:
                     raise _error("settings_changed", 409)
                 staged_llm, staged_context = pre_staged.staged.llm, pre_staged.staged.desktop_context
             snapshot = _refresh_snapshot(locked, plan)
@@ -1420,7 +1495,8 @@ async def _commit_refresh(
             catalog=await _catalog_response(locked, plan.verified, allowed_only=False),
             added_count=len(set(plan.final_models) - plan.prior_models),
             removed_count=len(plan.prior_models - set(plan.final_models)),
-            missing_context_count=plan.missing, default_changed=plan.default_changed,
+            missing_context_count=plan.missing,
+            default_changed=plan.default_changed,
         )
 
 
@@ -1438,7 +1514,7 @@ async def refresh_provider(provider: str, request: Request) -> RefreshProviderRe
     had_catalog_entry = provider in raw_entries
     descriptor = MODEL_PROVIDERS[provider]
     endpoint = _safe_endpoint_url(saved, provider) if descriptor.llm_connection else ""
-    if descriptor.llm_connection and not endpoint:
+    if endpoint is None:
         raise _error("invalid_settings")
     if provider not in valid_entries:
         _, key = _connection_fields(saved, provider)
@@ -1535,7 +1611,9 @@ async def desktop_available_models() -> AvailableModelsResponse:
         current_model=model,
         discovered_model_identifiers=[scoped],
         allowed_models=[scoped],
-        provider_states=[ProviderModelState(
-            provider=provider, base_url=_safe_endpoint_url(settings, provider), configured=True, connected=True, available=True, has_key=selection.has_key
-        )],
+        provider_states=[
+            ProviderModelState(
+                provider=provider, base_url=_safe_endpoint_url(settings, provider), configured=True, connected=True, available=True, has_key=selection.has_key
+            )
+        ],
     )

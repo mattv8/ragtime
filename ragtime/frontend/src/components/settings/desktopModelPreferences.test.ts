@@ -2,8 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiFetch } from '@/api/client';
 import type { AvailableModelsResponse } from '@/types';
 import {
-  createPreferenceSaveQueue, enqueuePreferenceSave, parseDesktopCatalog, savePreferencesNow,
-  withPendingPreferences, enqueueDefaultModelSave, runSerializedCatalogMutation,
+  createPreferenceSaveQueue,
+  enqueuePreferenceSave,
+  parseDesktopCatalog,
+  savePreferencesNow,
+  withPendingPreferences,
+  enqueueDefaultModelSave,
+  runSerializedCatalogMutation,
   publishCatalogToQueue,
 } from './desktopModelPreferences';
 
@@ -11,7 +16,14 @@ vi.mock('@/api/client', () => ({ apiFetch: vi.fn() }));
 const fetchMock = vi.mocked(apiFetch);
 const payload = {
   models: [
-    { provider: 'openai', id: 'a', name: 'A', display_name: 'Display', selector_label: 'Selector', context_limit: 8192 },
+    {
+      provider: 'openai',
+      id: 'a',
+      name: 'A',
+      display_name: 'Display',
+      selector_label: 'Selector',
+      context_limit: 8192,
+    },
     { provider: 'anthropic', id: 'a', name: 'B' },
   ],
   default_model: 'openai::a',
@@ -24,10 +36,15 @@ const preferences = { defaultModel: 'openai::a', allowed: ['openai::a'] };
 const response = () => ({ ok: true, json: async () => payload }) as Response;
 const deferred = () => {
   let resolve!: (response: Response) => void;
-  const promise = new Promise<Response>((done) => { resolve = done; });
+  const promise = new Promise<Response>((done) => {
+    resolve = done;
+  });
   return { promise, resolve };
 };
-afterEach(() => { vi.useRealTimers(); vi.resetAllMocks(); });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.resetAllMocks();
+});
 
 describe('desktop model preferences', () => {
   it('publishes refreshed preferences and rejects a vanished queued default locally', async () => {
@@ -66,7 +83,9 @@ describe('desktop model preferences', () => {
     gate.resolve(response());
     await mutation;
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ default_model: 'openai::a' });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      default_model: 'openai::a',
+    });
   });
 
   it('omits allowed_models on default save after an old catalog publish so late refresh additions survive', async () => {
@@ -81,13 +100,25 @@ describe('desktop model preferences', () => {
     fetchMock.mockResolvedValue({ ok: true, json: async () => lateRefreshed } as Response);
     const onSynced = vi.fn();
     queue.subscriber = { onSynced, onSaved: vi.fn(), onError: vi.fn() };
-    await expect(runSerializedCatalogMutation(queue, async () => { throw new Error('timed out'); })).rejects.toThrow('timed out');
+    await expect(
+      runSerializedCatalogMutation(queue, async () => {
+        throw new Error('timed out');
+      }),
+    ).rejects.toThrow('timed out');
     enqueueDefaultModelSave(queue, 'openai::a', () => oldCatalog, vi.fn());
     expect(fetchMock).not.toHaveBeenCalled();
     publishCatalogToQueue(queue, oldCatalog);
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({ default_model: 'openai::a' });
-    await vi.waitFor(() => expect(queue.authoritativeCatalog?.allowed).toEqual(['openai::a', 'anthropic::a', 'openai::new']));
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      default_model: 'openai::a',
+    });
+    await vi.waitFor(() =>
+      expect(queue.authoritativeCatalog?.allowed).toEqual([
+        'openai::a',
+        'anthropic::a',
+        'openai::new',
+      ]),
+    );
     expect(onSynced).toHaveBeenCalledWith(parseDesktopCatalog(lateRefreshed));
   });
 
@@ -109,7 +140,11 @@ describe('desktop model preferences', () => {
     const queue = createPreferenceSaveQueue();
     const onMutatingChange = vi.fn();
     queue.subscriber = { onSynced: vi.fn(), onSaved: vi.fn(), onError: vi.fn(), onMutatingChange };
-    await expect(runSerializedCatalogMutation(queue, async () => { throw new Error('timed out'); })).rejects.toThrow('timed out');
+    await expect(
+      runSerializedCatalogMutation(queue, async () => {
+        throw new Error('timed out');
+      }),
+    ).rejects.toThrow('timed out');
     expect(queue.reconciling).toBe(true);
     expect(onMutatingChange).toHaveBeenLastCalledWith(true);
     enqueuePreferenceSave(queue, preferences, vi.fn());
@@ -122,13 +157,30 @@ describe('desktop model preferences', () => {
 
   it('preserves presentation fields and raw ids and rejects invalid catalogs', () => {
     expect(parseDesktopCatalog(payload).models[0]).toEqual(payload.models[0]);
-    const prefixed = { ...payload, models: [{ ...payload.models[0], id: 'openai::a' }], default_model: 'openai::openai::a', allowed_models: ['openai::openai::a'] };
+    const prefixed = {
+      ...payload,
+      models: [{ ...payload.models[0], id: 'openai::a' }],
+      default_model: 'openai::openai::a',
+      allowed_models: ['openai::openai::a'],
+    };
     expect(parseDesktopCatalog(prefixed).models[0].id).toBe('openai::a');
     expect(() => parseDesktopCatalog({ ...payload, allowed_models: ['a'] })).toThrow();
-    expect(() => parseDesktopCatalog({ ...payload, models: [payload.models[0], payload.models[0]] })).toThrow();
-    expect(() => parseDesktopCatalog({ ...payload, default_model: 'anthropic::a', allowed_models: ['openai::a'] })).toThrow();
-    expect(() => parseDesktopCatalog({ ...payload, models: [{ ...payload.models[0], name: '' }] })).toThrow();
-    expect(() => parseDesktopCatalog({ ...payload, models: null } as unknown as AvailableModelsResponse)).toThrow();
+    expect(() =>
+      parseDesktopCatalog({ ...payload, models: [payload.models[0], payload.models[0]] }),
+    ).toThrow();
+    expect(() =>
+      parseDesktopCatalog({
+        ...payload,
+        default_model: 'anthropic::a',
+        allowed_models: ['openai::a'],
+      }),
+    ).toThrow();
+    expect(() =>
+      parseDesktopCatalog({ ...payload, models: [{ ...payload.models[0], name: '' }] }),
+    ).toThrow();
+    expect(() =>
+      parseDesktopCatalog({ ...payload, models: null } as unknown as AvailableModelsResponse),
+    ).toThrow();
   });
 
   it('coalesces rapid writes, overlays pending values, and rejects superseded saves', async () => {
@@ -140,7 +192,9 @@ describe('desktop model preferences', () => {
     const rejected = expect(superseded).rejects.toThrow('superseded');
     const latest = { defaultModel: 'anthropic::a', allowed: ['anthropic::a', 'removed::id'] };
     const saved = savePreferencesNow(queue, latest, vi.fn());
-    expect(withPendingPreferences(parseDesktopCatalog(payload), queue).allowed).toEqual(['anthropic::a']);
+    expect(withPendingPreferences(parseDesktopCatalog(payload), queue).allowed).toEqual([
+      'anthropic::a',
+    ]);
     first.resolve(response());
     await rejected;
     await expect(saved).resolves.toEqual(parseDesktopCatalog(payload));
@@ -154,24 +208,43 @@ describe('desktop model preferences', () => {
     const queue = createPreferenceSaveQueue();
     const original = parseDesktopCatalog(payload);
     queue.syncConfirmed(original);
-    let current = { ...original, models: original.models.slice(1), providerStates: [{
-      provider: 'openai' as const, baseUrl: null, configured: true, connected: true, available: true, hasKey: true,
-    }] };
+    let current = {
+      ...original,
+      models: original.models.slice(1),
+      providerStates: [
+        {
+          provider: 'openai' as const,
+          baseUrl: null,
+          configured: true,
+          connected: true,
+          available: true,
+          hasKey: true,
+        },
+      ],
+    };
     queue.subscriber = {
-      onSynced: vi.fn(), onSaved: vi.fn(),
-      onError: (_message, rollback) => { current = { ...current, ...rollback }; },
+      onSynced: vi.fn(),
+      onSaved: vi.fn(),
+      onError: (_message, rollback) => {
+        current = { ...current, ...rollback };
+      },
     };
     enqueuePreferenceSave(queue, preferences, vi.fn());
     first.resolve({ ok: false } as Response);
     await vi.waitFor(() => expect(queue.inFlight).toBe(false));
     expect(current.models).toEqual(original.models.slice(1));
     expect(current.providerStates).toHaveLength(1);
-    expect(queue.confirmed).toEqual({ defaultModel: original.defaultModel, allowed: original.allowed });
+    expect(queue.confirmed).toEqual({
+      defaultModel: original.defaultModel,
+      allowed: original.allowed,
+    });
   });
 
   it('rejects failed saves', async () => {
     fetchMock.mockResolvedValue({ ok: false } as Response);
-    await expect(savePreferencesNow(createPreferenceSaveQueue(), preferences, vi.fn())).rejects.toThrow('could not be saved');
+    await expect(
+      savePreferencesNow(createPreferenceSaveQueue(), preferences, vi.fn()),
+    ).rejects.toThrow('could not be saved');
   });
 
   it('aborts a timed out save', async () => {

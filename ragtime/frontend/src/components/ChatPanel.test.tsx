@@ -669,7 +669,9 @@ describe('ChatPanel message navigation region', () => {
     apiMock.getConversation.mockResolvedValue(conversation);
     apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(conversation));
     apiMock.getConversationMessageWindow.mockResolvedValue(makeWindow(conversation));
-    renderChatPanel(<ChatPanel currentUser={currentUser} initialConversationId={conversation.id} />);
+    renderChatPanel(
+      <ChatPanel currentUser={currentUser} initialConversationId={conversation.id} />,
+    );
   }
 
   it('exposes the transcript as a labelled, keyboard-focusable region', async () => {
@@ -2592,8 +2594,13 @@ describe('ChatPanel standalone first-paint loading', () => {
     apiMock.getConversation.mockResolvedValue(created);
     const panel = (active: boolean) => (
       <AvailableModelsProvider>
-        <ChatPanel currentUser={currentUser} personalOnly needsModel={!active}
-          desktopRouteActive={active} onActiveConversationChange={onChange} />
+        <ChatPanel
+          currentUser={currentUser}
+          personalOnly
+          needsModel={!active}
+          desktopRouteActive={active}
+          onActiveConversationChange={onChange}
+        />
       </AvailableModelsProvider>
     );
     const { rerender } = render(panel(false));
@@ -2614,7 +2621,13 @@ describe('ChatPanel standalone first-paint loading', () => {
     apiMock.createConversation.mockResolvedValueOnce(created);
     apiMock.getConversation.mockResolvedValue(created);
     const { unmount } = renderChatPanel(
-      <ChatPanel currentUser={currentUser} desktop personalOnly needsModel onHasPersistedChatsChange={onChange} />,
+      <ChatPanel
+        currentUser={currentUser}
+        desktop
+        personalOnly
+        needsModel
+        onHasPersistedChatsChange={onChange}
+      />,
     );
     await screen.findByLabelText('Message');
     expect(onChange).toHaveBeenLastCalledWith(false);
@@ -2625,8 +2638,13 @@ describe('ChatPanel standalone first-paint loading', () => {
       makeWindow(makeConversation('restored', 'Restored')),
     );
     renderChatPanel(
-      <ChatPanel currentUser={currentUser} desktop personalOnly desktopRouteActive={false}
-        onHasPersistedChatsChange={onChange} />,
+      <ChatPanel
+        currentUser={currentUser}
+        desktop
+        personalOnly
+        desktopRouteActive={false}
+        onHasPersistedChatsChange={onChange}
+      />,
     );
     await waitFor(() => expect(onChange).toHaveBeenLastCalledWith(true));
   });
@@ -2640,8 +2658,13 @@ describe('ChatPanel standalone first-paint loading', () => {
         : [makeSummary('archived', 'Archived', { message_count: 2, updated_at: archivedAt })],
     );
     renderChatPanel(
-      <ChatPanel currentUser={currentUser} personalOnly needsModel desktopRouteActive={false}
-        onHasPersistedChatsChange={onHasPersistedChatsChange} />,
+      <ChatPanel
+        currentUser={currentUser}
+        personalOnly
+        needsModel
+        desktopRouteActive={false}
+        onHasPersistedChatsChange={onHasPersistedChatsChange}
+      />,
     );
     await waitFor(() => expect(onHasPersistedChatsChange).toHaveBeenCalledWith(true));
   });
@@ -2656,8 +2679,13 @@ describe('ChatPanel standalone first-paint loading', () => {
         : [],
     );
     renderChatPanel(
-      <ChatPanel currentUser={currentUser} personalOnly needsModel desktopRouteActive={false}
-        onHasPersistedChatsChange={onHasPersistedChatsChange} />,
+      <ChatPanel
+        currentUser={currentUser}
+        personalOnly
+        needsModel
+        desktopRouteActive={false}
+        onHasPersistedChatsChange={onHasPersistedChatsChange}
+      />,
     );
     await waitFor(() => expect(apiMock.listConversationSummaries).toHaveBeenCalled());
     await waitFor(() => expect(onHasPersistedChatsChange).toHaveBeenLastCalledWith(false));
@@ -2730,7 +2758,9 @@ describe('ChatPanel standalone first-paint loading', () => {
     apiMock.getConversationMessageWindow.mockImplementation(async (id: string) =>
       makeWindow(conversations.get(id) ?? opened),
     );
-    apiMock.getConversation.mockImplementation(async (id: string) => conversations.get(id) ?? opened);
+    apiMock.getConversation.mockImplementation(
+      async (id: string) => conversations.get(id) ?? opened,
+    );
     renderChatPanel(
       <ChatPanel
         currentUser={currentUser}
@@ -2768,13 +2798,20 @@ describe('ChatPanel standalone first-paint loading', () => {
     apiMock.getConversationMessageWindow.mockResolvedValue(makeWindow(emptyConversation));
     apiMock.getConversation.mockResolvedValue(emptyConversation);
     renderChatPanel(
-      <ChatPanel currentUser={currentUser} personalOnly needsModel desktopRouteActive={false}
-        onHasPersistedChatsChange={onHasPersistedChatsChange} />,
+      <ChatPanel
+        currentUser={currentUser}
+        personalOnly
+        needsModel
+        desktopRouteActive={false}
+        onHasPersistedChatsChange={onHasPersistedChatsChange}
+      />,
     );
     await waitFor(() => expect(onHasPersistedChatsChange).toHaveBeenCalledWith(false));
     await waitFor(() =>
       expect(
-        apiMock.listConversationSummaries.mock.calls.some(([, options]) => !options || !('since' in options)),
+        apiMock.listConversationSummaries.mock.calls.some(
+          ([, options]) => !options || !('since' in options),
+        ),
       ).toBe(true),
     );
     expect(onHasPersistedChatsChange).not.toHaveBeenCalledWith(true);
@@ -2784,12 +2821,22 @@ describe('ChatPanel standalone first-paint loading', () => {
     const created = makeConversation('delayed', '', { messages: [] });
     let resolve!: (conversation: Conversation) => void;
     apiMock.listConversationSummaries.mockResolvedValue([]);
-    apiMock.createConversation.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    apiMock.createConversation.mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
     apiMock.getConversation.mockResolvedValue(created);
     const panel = (request: number) => (
       <AvailableModelsProvider>
-        <ChatPanel currentUser={currentUser} desktop personalOnly desktopRouteActive needsModel
-          focusComposerRequest={request} />
+        <ChatPanel
+          currentUser={currentUser}
+          desktop
+          personalOnly
+          desktopRouteActive
+          needsModel
+          focusComposerRequest={request}
+        />
       </AvailableModelsProvider>
     );
     const { rerender } = render(panel(0));
@@ -4242,7 +4289,9 @@ describe('ChatPanel standalone first-paint loading', () => {
     });
     apiMock.getConversation.mockResolvedValue(emptyChat);
     apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(emptyChat));
-    apiMock.listConversationSummaries.mockResolvedValue([makeSummary(emptyChat.id, 'Untitled Chat')]);
+    apiMock.listConversationSummaries.mockResolvedValue([
+      makeSummary(emptyChat.id, 'Untitled Chat'),
+    ]);
     vi.mocked(globalThis.fetch).mockResolvedValueOnce({
       ok: true,
       json: async () => ({
@@ -4370,7 +4419,9 @@ describe('ChatPanel standalone first-paint loading', () => {
     });
     apiMock.getConversation.mockResolvedValue(claudeChat);
     apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(claudeChat));
-    apiMock.listConversationSummaries.mockResolvedValue([makeSummary(claudeChat.id, 'Claude chat')]);
+    apiMock.listConversationSummaries.mockResolvedValue([
+      makeSummary(claudeChat.id, 'Claude chat'),
+    ]);
     apiMock.streamChatTask.mockImplementationOnce(async function* () {
       yield {
         type: 'completion',
@@ -4428,7 +4479,9 @@ describe('ChatPanel standalone first-paint loading', () => {
       provider: 'claude_code',
     });
 
-    await userEvent.setup().click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
+    await userEvent
+      .setup()
+      .click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
     expect(await screen.findByText(/Inputs & results go to/)).toBeTruthy();
     expect(document.body.textContent).toContain('Inputs & results go to Claude Code.');
 
@@ -4475,14 +4528,20 @@ describe('ChatPanel standalone first-paint loading', () => {
     expect(modelTrigger?.getAttribute('title')).toBe('Loading models...');
     expect(modelTrigger?.textContent).toContain('Loading...');
     expect(modelTrigger?.textContent).not.toContain('GPT 6.2 Sol');
-    await userEvent.setup().click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
+    await userEvent
+      .setup()
+      .click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
     expect(document.body.textContent).toContain('Inputs & results go to the chosen model.');
     expect(onDesktopActiveModelChange).toHaveBeenCalledWith({
-      status: 'checking', modelId: 'claude-opus-4-6', provider: 'claude_code',
+      status: 'checking',
+      modelId: 'claude-opus-4-6',
+      provider: 'claude_code',
     });
     const input = screen.getByLabelText('Message');
     await userEvent.setup().type(input, 'Hello');
-    expect(screen.getByRole('button', { name: 'Checking available models…' }).hasAttribute('disabled')).toBe(true);
+    expect(
+      screen.getByRole('button', { name: 'Checking available models…' }).hasAttribute('disabled'),
+    ).toBe(true);
     fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
     expect(apiMock.sendMessageBackground).not.toHaveBeenCalled();
 
@@ -4506,12 +4565,19 @@ describe('ChatPanel standalone first-paint loading', () => {
       } as Response);
     });
     expect(await screen.findByTitle('Claude Code Claude Opus 4.6')).toBeDefined();
-    await userEvent.setup().click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
+    await userEvent
+      .setup()
+      .click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
     expect(document.body.textContent).toContain('Inputs & results go to Claude Code.');
     expect(onDesktopActiveModelChange).toHaveBeenCalledWith({
-      status: 'ready', modelId: 'claude-opus-4-6', modelName: 'Claude Opus 4.6', provider: 'claude_code',
+      status: 'ready',
+      modelId: 'claude-opus-4-6',
+      modelName: 'Claude Opus 4.6',
+      provider: 'claude_code',
     });
-    expect(screen.getByRole('button', { name: 'Send message' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Send message' }).hasAttribute('disabled')).toBe(
+      false,
+    );
   });
 
   it('reports checking before restored history and catalog settle, then ready', async () => {
@@ -4520,24 +4586,47 @@ describe('ChatPanel standalone first-paint loading', () => {
     });
     let resolveHistory!: (value: ReturnType<typeof makeLatestExchange>) => void;
     let resolveModels!: (value: Response) => void;
-    apiMock.getConversationLatestExchange.mockReturnValue(new Promise((resolve) => { resolveHistory = resolve; }));
-    vi.mocked(globalThis.fetch).mockReturnValueOnce(new Promise((resolve) => { resolveModels = resolve; }));
+    apiMock.getConversationLatestExchange.mockReturnValue(
+      new Promise((resolve) => {
+        resolveHistory = resolve;
+      }),
+    );
+    vi.mocked(globalThis.fetch).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveModels = resolve;
+      }),
+    );
     const onDesktopActiveModelChange = vi.fn();
-    renderChatPanel(<ChatPanel desktop currentUser={currentUser} personalOnly
-      initialConversationId={chat.id} onDesktopActiveModelChange={onDesktopActiveModelChange} />);
+    renderChatPanel(
+      <ChatPanel
+        desktop
+        currentUser={currentUser}
+        personalOnly
+        initialConversationId={chat.id}
+        onDesktopActiveModelChange={onDesktopActiveModelChange}
+      />,
+    );
     await waitFor(() => expect(apiMock.getConversationLatestExchange).toHaveBeenCalled());
     expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({ status: 'checking' });
     await act(async () => {
       resolveHistory(makeLatestExchange(chat));
-      resolveModels(Response.json({
-        models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6', provider: 'claude_code' }],
-        default_model: 'claude-opus-4-6', allowed_models: ['claude_code::claude-opus-4-6'],
-        allowed_openapi_models: [],
-      }));
+      resolveModels(
+        Response.json({
+          models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6', provider: 'claude_code' }],
+          default_model: 'claude-opus-4-6',
+          allowed_models: ['claude_code::claude-opus-4-6'],
+          allowed_openapi_models: [],
+        }),
+      );
     });
-    await waitFor(() => expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({
-      status: 'ready', modelId: 'claude-opus-4-6', modelName: 'Claude Opus 4.6', provider: 'claude_code',
-    }));
+    await waitFor(() =>
+      expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({
+        status: 'ready',
+        modelId: 'claude-opus-4-6',
+        modelName: 'Claude Opus 4.6',
+        provider: 'claude_code',
+      }),
+    );
   });
 
   it('reports a restored chat as unverified when the catalog fails', async () => {
@@ -4547,27 +4636,43 @@ describe('ChatPanel standalone first-paint loading', () => {
     apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(chat));
     vi.mocked(globalThis.fetch).mockRejectedValueOnce(new TypeError('offline'));
     const onDesktopActiveModelChange = vi.fn();
-    renderChatPanel(<ChatPanel desktop currentUser={currentUser} personalOnly
-      desktopRecipient="Compatible server" initialConversationId={chat.id}
-      onDesktopActiveModelChange={onDesktopActiveModelChange} />);
-    await waitFor(() => expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({
-      status: 'unverified', modelId: 'claude-opus-4-6', provider: 'claude_code',
-    }));
+    renderChatPanel(
+      <ChatPanel
+        desktop
+        currentUser={currentUser}
+        personalOnly
+        desktopRecipient="Compatible server"
+        initialConversationId={chat.id}
+        onDesktopActiveModelChange={onDesktopActiveModelChange}
+      />,
+    );
+    await waitFor(() =>
+      expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({
+        status: 'unverified',
+        modelId: 'claude-opus-4-6',
+        provider: 'claude_code',
+      }),
+    );
     expect(onDesktopActiveModelChange).not.toHaveBeenCalledWith(null);
   });
 
   it('keeps an unavailable chat blocked until a refresh admits its model', async () => {
-    const chat = makeConversation('desktop-refresh-unavailable', 'Old reply', { model: 'ollama::old' });
+    const chat = makeConversation('desktop-refresh-unavailable', 'Old reply', {
+      model: 'ollama::old',
+    });
     apiMock.getConversation.mockResolvedValue(chat);
     apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(chat));
     let resolveRefresh!: (response: Response) => void;
-    const response = (models: Array<{ id: string; name: string; provider: string }>) => ({
-      ok: true,
-      json: async () => ({
-        models, default_model: 'gpt-6.2-sol', allowed_models: models.map((model) => `${model.provider}::${model.id}`),
-        allowed_openapi_models: [],
-      }),
-    }) as Response;
+    const response = (models: Array<{ id: string; name: string; provider: string }>) =>
+      ({
+        ok: true,
+        json: async () => ({
+          models,
+          default_model: 'gpt-6.2-sol',
+          allowed_models: models.map((model) => `${model.provider}::${model.id}`),
+          allowed_openapi_models: [],
+        }),
+      }) as Response;
     let modelRequests = 0;
     const previousFetch = vi.mocked(globalThis.fetch).getMockImplementation();
     vi.mocked(globalThis.fetch).mockImplementation((input) => {
@@ -4577,24 +4682,53 @@ describe('ChatPanel standalone first-paint loading', () => {
       modelRequests += 1;
       return modelRequests === 1
         ? Promise.resolve(response([{ id: 'gpt-6.2-sol', name: 'Sol', provider: 'openai_codex' }]))
-        : new Promise<Response>((resolve) => { resolveRefresh = resolve; });
+        : new Promise<Response>((resolve) => {
+            resolveRefresh = resolve;
+          });
     });
     function RefreshButton() {
       const { refresh } = useAvailableModels();
       return <button onClick={() => refresh(true)}>Refresh catalog</button>;
     }
     const onDesktopActiveModelChange = vi.fn();
-    renderChatPanel(<><RefreshButton /><ChatPanel desktop currentUser={currentUser} personalOnly
-      initialConversationId={chat.id} onDesktopActiveModelChange={onDesktopActiveModelChange} /></>);
+    renderChatPanel(
+      <>
+        <RefreshButton />
+        <ChatPanel
+          desktop
+          currentUser={currentUser}
+          personalOnly
+          initialConversationId={chat.id}
+          onDesktopActiveModelChange={onDesktopActiveModelChange}
+        />
+      </>,
+    );
     await screen.findByRole('button', { name: 'Choose another model to continue' });
     fireEvent.click(screen.getByRole('button', { name: 'Refresh catalog' }));
     await waitFor(() => expect(modelRequests).toBe(2));
     expect(document.getElementById('desktop-chat-model-unavailable')).not.toBeNull();
-    expect(screen.getByRole('button', { name: 'Choose another model to continue' }).hasAttribute('disabled')).toBe(true);
-    expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({ status: 'unavailable', modelId: 'old', provider: 'ollama' });
-    await act(async () => resolveRefresh(response([{ id: 'old', name: 'Old', provider: 'ollama' }])));
-    await waitFor(() => expect(document.getElementById('desktop-chat-model-unavailable')).toBeNull());
-    expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({ status: 'ready', modelId: 'old', modelName: 'Old', provider: 'ollama' });
+    expect(
+      screen
+        .getByRole('button', { name: 'Choose another model to continue' })
+        .hasAttribute('disabled'),
+    ).toBe(true);
+    expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({
+      status: 'unavailable',
+      modelId: 'old',
+      provider: 'ollama',
+    });
+    await act(async () =>
+      resolveRefresh(response([{ id: 'old', name: 'Old', provider: 'ollama' }])),
+    );
+    await waitFor(() =>
+      expect(document.getElementById('desktop-chat-model-unavailable')).toBeNull(),
+    );
+    expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({
+      status: 'ready',
+      modelId: 'old',
+      modelName: 'Old',
+      provider: 'ollama',
+    });
     if (previousFetch) vi.mocked(globalThis.fetch).mockImplementation(previousFetch);
   });
 
@@ -8616,7 +8750,9 @@ describe('ChatPanel resize and mobile sidebar integration', () => {
     const toggle = await screen.findByRole('button', { name: 'Open chat sidebar' });
     fireEvent.click(toggle);
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    expect(screen.getByRole('dialog', { name: 'Chat history' }).getAttribute('aria-modal')).toBe('true');
+    expect(screen.getByRole('dialog', { name: 'Chat history' }).getAttribute('aria-modal')).toBe(
+      'true',
+    );
     expect(document.activeElement?.closest('#chat-workbench-sidebar')).toBeTruthy();
     await userEvent.setup().tab({ shift: true });
     expect(document.activeElement?.closest('#chat-workbench-sidebar')).toBeTruthy();
@@ -8642,7 +8778,9 @@ describe('ChatPanel resize and mobile sidebar integration', () => {
     const chat = makeConversation('desktop-archive', 'Prior answer');
     apiMock.listConversationSummaries.mockResolvedValue([]);
     apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(chat));
-    renderChatPanel(<ChatPanel currentUser={currentUser} initialConversationId={chat.id} desktop />);
+    renderChatPanel(
+      <ChatPanel currentUser={currentUser} initialConversationId={chat.id} desktop />,
+    );
     const toggle = await screen.findByRole('button', { name: 'Open chat sidebar' });
     fireEvent.click(toggle);
     fireEvent.click(await screen.findByRole('button', { name: 'Show Older' }));
@@ -8877,13 +9015,19 @@ describe('ChatPanel resize and mobile sidebar integration', () => {
     geometry.footerHeight = 30;
     notifyComposerResize();
     expect(area.style.height).toBe('80px');
-    fireEvent.keyDown(screen.getByRole('separator', { name: 'Resize chat messages and composer' }), {
-      key: 'ArrowDown',
-    });
+    fireEvent.keyDown(
+      screen.getByRole('separator', { name: 'Resize chat messages and composer' }),
+      {
+        key: 'ArrowDown',
+      },
+    );
     expect(area.style.height).toBe('72px');
-    fireEvent.keyDown(screen.getByRole('separator', { name: 'Resize chat messages and composer' }), {
-      key: 'ArrowDown',
-    });
+    fireEvent.keyDown(
+      screen.getByRole('separator', { name: 'Resize chat messages and composer' }),
+      {
+        key: 'ArrowDown',
+      },
+    );
     const restore = screen.getByRole('separator', { name: 'Restore chat composer' });
     expect(area.style.display).toBe('none');
     fireEvent.keyDown(restore, { key: 'Enter' });

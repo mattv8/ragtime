@@ -20,12 +20,20 @@ beforeEach(() => vi.resetAllMocks());
 afterEach(cleanup);
 
 it('retains refreshed allowlist across settings remount with a queued default', async () => {
-  const refreshed = { ...catalog, models: [...catalog.models, { id: 'c', name: 'Gamma', provider: 'openai' }], allowed_models: [...catalog.allowed_models, 'openai::c'] };
+  const refreshed = {
+    ...catalog,
+    models: [...catalog.models, { id: 'c', name: 'Gamma', provider: 'openai' }],
+    allowed_models: [...catalog.allowed_models, 'openai::c'],
+  };
   const queue = createPreferenceSaveQueue();
   let finish!: (value: Response) => void;
   vi.mocked(apiFetch).mockImplementation(async (url, options) => {
-    if (String(url).endsWith('/refresh')) return new Promise<Response>((resolve) => { finish = resolve; });
-    if (options?.method === 'PATCH') return response({ ...refreshed, default_model: 'anthropic::b' });
+    if (String(url).endsWith('/refresh'))
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    if (options?.method === 'PATCH')
+      return response({ ...refreshed, default_model: 'anthropic::b' });
     return response(catalog);
   });
   const view = render(<DesktopAiModels onConnected={vi.fn()} preferencesQueue={queue} />);
@@ -38,7 +46,11 @@ it('retains refreshed allowlist across settings remount with a queued default', 
   fireEvent.change(screen.getByLabelText('Filter models'), { target: { value: 'Beta' } });
   fireEvent.click(screen.getByRole('button', { name: /Anthropic Beta/i }));
   await act(async () => finish(response({ catalog: refreshed })));
-  await waitFor(() => expect(vi.mocked(apiFetch).mock.calls.some(([, options]) => options?.method === 'PATCH')).toBe(true));
+  await waitFor(() =>
+    expect(vi.mocked(apiFetch).mock.calls.some(([, options]) => options?.method === 'PATCH')).toBe(
+      true,
+    ),
+  );
   const patch = vi.mocked(apiFetch).mock.calls.find(([, options]) => options?.method === 'PATCH')!;
   expect(JSON.parse(String(patch[1]?.body))).toEqual({ default_model: 'anthropic::b' });
   expect(await screen.findByText('3 of 3 shown in chat')).toBeTruthy();
@@ -47,16 +59,21 @@ it('retains refreshed allowlist across settings remount with a queued default', 
 it('times out refresh, releases the queue, and reconciles', async () => {
   const queue = createPreferenceSaveQueue();
   vi.mocked(apiFetch).mockImplementation(async (url) =>
-    String(url).endsWith('/refresh') ? new Promise<Response>(() => {}) : response(catalog));
+    String(url).endsWith('/refresh') ? new Promise<Response>(() => {}) : response(catalog),
+  );
   render(<DesktopAiModels onConnected={vi.fn()} preferencesQueue={queue} />);
   await screen.findAllByText('API key saved');
   vi.useFakeTimers();
   try {
     fireEvent.click(within(record('openai')).getByRole('button', { name: 'Refresh models' }));
-    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
     expect(queue.mutating).toBe(false);
     expect(screen.getByText('Refreshing models timed out. Reloading saved models.')).toBeTruthy();
-    expect(vi.mocked(apiFetch).mock.calls.filter(([url]) => url === '/desktop/provider/catalog')).toHaveLength(2);
+    expect(
+      vi.mocked(apiFetch).mock.calls.filter(([url]) => url === '/desktop/provider/catalog'),
+    ).toHaveLength(2);
   } finally {
     vi.useRealTimers();
   }
@@ -66,14 +83,20 @@ it('keeps chat filter configuration disabled across a remount during refresh', a
   const queue = createPreferenceSaveQueue();
   let finish!: (value: Response) => void;
   vi.mocked(apiFetch).mockImplementation(async (url) =>
-    String(url).endsWith('/refresh') ? new Promise<Response>((resolve) => { finish = resolve; }) : response(catalog));
+    String(url).endsWith('/refresh')
+      ? new Promise<Response>((resolve) => {
+          finish = resolve;
+        })
+      : response(catalog),
+  );
   const first = render(<DesktopAiModels onConnected={vi.fn()} preferencesQueue={queue} />);
   await screen.findAllByText('API key saved');
   fireEvent.click(within(record('openai')).getByRole('button', { name: 'Refresh models' }));
   first.unmount();
   render(<DesktopAiModels onConnected={vi.fn()} preferencesQueue={queue} />);
   await screen.findByRole('button', { name: 'Configure chat models' });
-  const configure = () => document.querySelector<HTMLButtonElement>('#desktop-chat-models-configure')!;
+  const configure = () =>
+    document.querySelector<HTMLButtonElement>('#desktop-chat-models-configure')!;
   expect(configure().disabled).toBe(true);
   await act(async () => finish(response({ catalog })));
   await waitFor(() => expect(configure().disabled).toBe(false));
@@ -82,7 +105,8 @@ it('keeps chat filter configuration disabled across a remount during refresh', a
 it('discards a default change queued behind a timed out refresh', async () => {
   const queue = createPreferenceSaveQueue();
   vi.mocked(apiFetch).mockImplementation(async (url) =>
-    String(url).endsWith('/refresh') ? new Promise<Response>(() => {}) : response(catalog));
+    String(url).endsWith('/refresh') ? new Promise<Response>(() => {}) : response(catalog),
+  );
   render(<DesktopAiModels onConnected={vi.fn()} preferencesQueue={queue} />);
   await screen.findAllByText('API key saved');
   vi.useFakeTimers();
@@ -92,13 +116,19 @@ it('discards a default change queued behind a timed out refresh', async () => {
     fireEvent.change(screen.getByLabelText('Filter models'), { target: { value: 'Beta' } });
     fireEvent.click(screen.getByRole('button', { name: /Anthropic Beta/i }));
     expect(queue.queued).not.toBeNull();
-    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
-    expect(vi.mocked(apiFetch).mock.calls.filter(([, options]) => options?.method === 'PATCH')).toHaveLength(0);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(
+      vi.mocked(apiFetch).mock.calls.filter(([, options]) => options?.method === 'PATCH'),
+    ).toHaveLength(0);
     expect(queue.mutating).toBe(false);
     expect(queue.queued).toBeNull();
     expect(screen.getByText('Refreshing models timed out. Reloading saved models.')).toBeTruthy();
     expect(screen.getByText('Models are reloading. Try again.')).toBeTruthy();
-    expect(vi.mocked(apiFetch).mock.calls.filter(([url]) => url === '/desktop/provider/catalog')).toHaveLength(2);
+    expect(
+      vi.mocked(apiFetch).mock.calls.filter(([url]) => url === '/desktop/provider/catalog'),
+    ).toHaveLength(2);
   } finally {
     vi.useRealTimers();
   }
@@ -133,17 +163,23 @@ it('preserves late refresh additions when reload returns old catalog before defa
       return response({ ...lateServerCatalog, default_model: body.default_model });
     }
     if (url === '/desktop/provider/catalog' && ++catalogReads === 2)
-      return new Promise<Response>((resolve) => { finishReload = resolve; });
+      return new Promise<Response>((resolve) => {
+        finishReload = resolve;
+      });
     return response(initial);
   });
   render(<DesktopAiModels onConnected={vi.fn()} />);
   await screen.findAllByText('API key saved');
-  const configure = () => document.querySelector<HTMLButtonElement>('#desktop-chat-models-configure')!;
-  const patches = () => vi.mocked(apiFetch).mock.calls.filter(([, options]) => options?.method === 'PATCH');
+  const configure = () =>
+    document.querySelector<HTMLButtonElement>('#desktop-chat-models-configure')!;
+  const patches = () =>
+    vi.mocked(apiFetch).mock.calls.filter(([, options]) => options?.method === 'PATCH');
   vi.useFakeTimers();
   try {
     fireEvent.click(within(record('openai')).getByRole('button', { name: 'Refresh models' }));
-    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
     expect(screen.getByText('Refreshing models timed out. Reloading saved models.')).toBeTruthy();
     expect(configure().disabled).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: /Default chat model/ }));
@@ -159,7 +195,9 @@ it('preserves late refresh additions when reload returns old catalog before defa
     expect(patches()).toHaveLength(1);
     expect(JSON.parse(String(patches()[0][1]?.body))).toEqual({ default_model: 'openai::a' });
     expect(configure().disabled).toBe(false);
-    expect(document.querySelector('#desktop-available-models-summary')?.textContent).toBe('3 of 4 shown in chat');
+    expect(document.querySelector('#desktop-available-models-summary')?.textContent).toBe(
+      '3 of 4 shown in chat',
+    );
   } finally {
     vi.useRealTimers();
   }
@@ -185,31 +223,44 @@ it('sends known_models when saving filter after reload returns old catalog befor
     if (String(url).endsWith('/refresh')) return new Promise<Response>(() => {});
     if (options?.method === 'PATCH') {
       const body = JSON.parse(String(options.body));
-      const allowed = lateRefreshCommitted ? [...body.allowed_models, 'openai::new'] : body.allowed_models;
+      const allowed = lateRefreshCommitted
+        ? [...body.allowed_models, 'openai::new']
+        : body.allowed_models;
       return response({
         ...initial,
-        models: lateRefreshCommitted ? [...initial.models, { id: 'new', name: 'New', provider: 'openai' }] : initial.models,
+        models: lateRefreshCommitted
+          ? [...initial.models, { id: 'new', name: 'New', provider: 'openai' }]
+          : initial.models,
         default_model: body.default_model,
         allowed_models: allowed,
       });
     }
     if (url === '/desktop/provider/catalog' && ++catalogReads === 2)
-      return new Promise<Response>((resolve) => { finishReload = resolve; });
+      return new Promise<Response>((resolve) => {
+        finishReload = resolve;
+      });
     return response(initial);
   });
   render(<DesktopAiModels onConnected={vi.fn()} />);
   await screen.findAllByText('API key saved');
-  const patches = () => vi.mocked(apiFetch).mock.calls.filter(([, options]) => options?.method === 'PATCH');
+  const patches = () =>
+    vi.mocked(apiFetch).mock.calls.filter(([, options]) => options?.method === 'PATCH');
   vi.useFakeTimers();
   try {
     fireEvent.click(within(record('openai')).getByRole('button', { name: 'Refresh models' }));
-    await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
     await act(async () => {
       finishReload(response(initial));
       await vi.advanceTimersByTimeAsync(0);
     });
     fireEvent.click(screen.getByRole('button', { name: 'Configure chat models' }));
-    fireEvent.click(document.querySelector<HTMLInputElement>('[data-model-id="anthropic::b"] input[type="checkbox"]')!);
+    fireEvent.click(
+      document.querySelector<HTMLInputElement>(
+        '[data-model-id="anthropic::b"] input[type="checkbox"]',
+      )!,
+    );
     lateRefreshCommitted = true;
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Save Filter' }));
@@ -221,7 +272,9 @@ it('sends known_models when saving filter after reload returns old catalog befor
       allowed_models: ['openai::a'],
       known_models: ['openai::a', 'anthropic::b'],
     });
-    expect(document.querySelector('#desktop-available-models-summary')?.textContent).toBe('2 of 3 shown in chat');
+    expect(document.querySelector('#desktop-available-models-summary')?.textContent).toBe(
+      '2 of 3 shown in chat',
+    );
   } finally {
     vi.useRealTimers();
   }
@@ -261,7 +314,9 @@ it('confirms disconnection inline and restores focus on cancellation', async () 
   fireEvent.click(opener);
   const cancel = within(record).getByRole('button', { name: 'Cancel' });
   expect(document.activeElement).toBe(cancel);
-  const prompt = within(record).getByText(/You will need to connect another model/).closest('p')!;
+  const prompt = within(record)
+    .getByText(/You will need to connect another model/)
+    .closest('p')!;
   const confirm = within(record).getByRole('button', { name: 'Disconnect OpenAI' });
   expect(prompt.id).not.toBe('');
   expect(confirm.getAttribute('aria-describedby')).toBe(prompt.id);
@@ -338,8 +393,12 @@ it('shows chat models before providers and counts scoped raw model IDs', async (
   const chat = container.querySelector('#desktop-chat-models')!;
   const providers = container.querySelector('#desktop-providers')!;
   expect(chat.compareDocumentPosition(providers) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  expect(record('openai').querySelector('[data-provider-model-count]')?.textContent).toBe('1 model');
-  expect(record('openai').querySelector('[data-provider-chat-count]')?.textContent).toBe('1 in chat');
+  expect(record('openai').querySelector('[data-provider-model-count]')?.textContent).toBe(
+    '1 model',
+  );
+  expect(record('openai').querySelector('[data-provider-chat-count]')?.textContent).toBe(
+    '1 in chat',
+  );
   expect(record('anthropic').querySelector('#desktop-provider-add-model-anthropic')).toBeNull();
   fireEvent.click(within(record('openai')).getByRole('button', { name: 'Disconnect' }));
   expect(within(record('openai')).getByText(/Beta will become the default/)).toBeTruthy();
@@ -349,67 +408,106 @@ it('refreshes models and exposes missing context actions', async () => {
   let resolveRefresh!: (value: Response) => void;
   vi.mocked(apiFetch).mockImplementation(async (url) =>
     String(url).endsWith('/refresh')
-      ? new Promise<Response>((resolve) => { resolveRefresh = resolve; })
+      ? new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        })
       : response(catalog),
   );
   render(<DesktopAiModels onConnected={vi.fn()} />);
   await screen.findAllByText('API key saved');
   fireEvent.click(within(record('anthropic')).getByRole('button', { name: 'Refresh models' }));
-  expect(within(record('anthropic')).getByRole('button', { name: 'Refreshing…' })).toHaveProperty('disabled', true);
-  await act(async () => resolveRefresh(response({ catalog, added_count: 2, removed_count: 1, missing_context_count: 1 })));
-  expect(await screen.findByText('2 models added. 1 no longer available. 1 needs a context size.')).toBeTruthy();
-  expect(within(record('anthropic')).getByRole('button', { name: 'Set context size' })).toBeTruthy();
+  expect(within(record('anthropic')).getByRole('button', { name: 'Refreshing…' })).toHaveProperty(
+    'disabled',
+    true,
+  );
+  await act(async () =>
+    resolveRefresh(
+      response({ catalog, added_count: 2, removed_count: 1, missing_context_count: 1 }),
+    ),
+  );
+  expect(
+    await screen.findByText('2 models added. 1 no longer available. 1 needs a context size.'),
+  ).toBeTruthy();
+  expect(
+    within(record('anthropic')).getByRole('button', { name: 'Set context size' }),
+  ).toBeTruthy();
 });
 
-it.each(['refresh-first', 'save-first'])('serializes refresh and default change (%s)', async (order) => {
-  const refreshed = {
-    ...catalog,
-    models: [...catalog.models, { id: 'c', name: 'Gamma', provider: 'openai' }],
-    allowed_models: [...catalog.allowed_models, 'openai::c'],
-  };
-  let finishRefresh!: (value: Response) => void;
-  let finishSave!: (value: Response) => void;
-  vi.mocked(apiFetch).mockImplementation(async (url, options) => {
-    if (String(url).endsWith('/refresh')) return new Promise<Response>((resolve) => { finishRefresh = resolve; });
-    if (options?.method === 'PATCH') return new Promise<Response>((resolve) => { finishSave = resolve; });
-    return response(catalog);
-  });
-  render(<DesktopAiModels onConnected={vi.fn()} />);
-  await screen.findAllByText('API key saved');
-  const refresh = () => fireEvent.click(within(record('openai')).getByRole('button', { name: 'Refresh models' }));
-  const choose = () => {
-    fireEvent.click(screen.getByRole('button', { name: /Default chat model/ }));
-    fireEvent.change(screen.getByLabelText('Filter models'), { target: { value: 'Beta' } });
-    fireEvent.click(screen.getByRole('button', { name: /Anthropic Beta/i }));
-  };
-  if (order === 'refresh-first') {
-    refresh();
-    choose();
-    expect(vi.mocked(apiFetch).mock.calls.filter(([, options]) => options?.method === 'PATCH')).toHaveLength(0);
-    await act(async () => finishRefresh(response({ catalog: refreshed })));
-    await waitFor(() => expect(finishSave).toBeDefined());
-    const patch = vi.mocked(apiFetch).mock.calls.find(([, options]) => options?.method === 'PATCH')!;
-    expect(JSON.parse(String(patch[1]?.body))).toEqual({ default_model: 'anthropic::b' });
-    await act(async () => finishSave(response({ ...refreshed, default_model: 'anthropic::b' })));
-  } else {
-    choose();
-    refresh();
-    expect(finishRefresh).toBeUndefined();
-    await act(async () => finishSave(response({ ...catalog, default_model: 'anthropic::b' })));
-    await waitFor(() => expect(finishRefresh).toBeDefined());
-    await act(async () => finishRefresh(response({ catalog: { ...refreshed, default_model: 'anthropic::b' } })));
-  }
-  expect(screen.getByText('3 of 3 shown in chat')).toBeTruthy();
-});
+it.each(['refresh-first', 'save-first'])(
+  'serializes refresh and default change (%s)',
+  async (order) => {
+    const refreshed = {
+      ...catalog,
+      models: [...catalog.models, { id: 'c', name: 'Gamma', provider: 'openai' }],
+      allowed_models: [...catalog.allowed_models, 'openai::c'],
+    };
+    let finishRefresh!: (value: Response) => void;
+    let finishSave!: (value: Response) => void;
+    vi.mocked(apiFetch).mockImplementation(async (url, options) => {
+      if (String(url).endsWith('/refresh'))
+        return new Promise<Response>((resolve) => {
+          finishRefresh = resolve;
+        });
+      if (options?.method === 'PATCH')
+        return new Promise<Response>((resolve) => {
+          finishSave = resolve;
+        });
+      return response(catalog);
+    });
+    render(<DesktopAiModels onConnected={vi.fn()} />);
+    await screen.findAllByText('API key saved');
+    const refresh = () =>
+      fireEvent.click(within(record('openai')).getByRole('button', { name: 'Refresh models' }));
+    const choose = () => {
+      fireEvent.click(screen.getByRole('button', { name: /Default chat model/ }));
+      fireEvent.change(screen.getByLabelText('Filter models'), { target: { value: 'Beta' } });
+      fireEvent.click(screen.getByRole('button', { name: /Anthropic Beta/i }));
+    };
+    if (order === 'refresh-first') {
+      refresh();
+      choose();
+      expect(
+        vi.mocked(apiFetch).mock.calls.filter(([, options]) => options?.method === 'PATCH'),
+      ).toHaveLength(0);
+      await act(async () => finishRefresh(response({ catalog: refreshed })));
+      await waitFor(() => expect(finishSave).toBeDefined());
+      const patch = vi
+        .mocked(apiFetch)
+        .mock.calls.find(([, options]) => options?.method === 'PATCH')!;
+      expect(JSON.parse(String(patch[1]?.body))).toEqual({ default_model: 'anthropic::b' });
+      await act(async () => finishSave(response({ ...refreshed, default_model: 'anthropic::b' })));
+    } else {
+      choose();
+      refresh();
+      expect(finishRefresh).toBeUndefined();
+      await act(async () => finishSave(response({ ...catalog, default_model: 'anthropic::b' })));
+      await waitFor(() => expect(finishRefresh).toBeDefined());
+      await act(async () =>
+        finishRefresh(response({ catalog: { ...refreshed, default_model: 'anthropic::b' } })),
+      );
+    }
+    expect(screen.getByText('3 of 3 shown in chat')).toBeTruthy();
+  },
+);
 
 it('notifies both listeners when refresh finishes after unmount', async () => {
   let finish!: (value: Response) => void;
   vi.mocked(apiFetch).mockImplementation(async (url) =>
-    String(url).endsWith('/refresh') ? new Promise<Response>((resolve) => { finish = resolve; }) : response(catalog),
+    String(url).endsWith('/refresh')
+      ? new Promise<Response>((resolve) => {
+          finish = resolve;
+        })
+      : response(catalog),
   );
   const onSelectionChanged = vi.fn();
   const onCatalogMutated = vi.fn();
-  const view = render(<DesktopAiModels onConnected={vi.fn()} onSelectionChanged={onSelectionChanged} onCatalogMutated={onCatalogMutated} />);
+  const view = render(
+    <DesktopAiModels
+      onConnected={vi.fn()}
+      onSelectionChanged={onSelectionChanged}
+      onCatalogMutated={onCatalogMutated}
+    />,
+  );
   await screen.findAllByText('API key saved');
   fireEvent.click(within(record('openai')).getByRole('button', { name: 'Refresh models' }));
   view.unmount();
@@ -421,7 +519,11 @@ it('notifies both listeners when refresh finishes after unmount', async () => {
 it('restores refresh button focus after it is disabled', async () => {
   let finish!: (value: Response) => void;
   vi.mocked(apiFetch).mockImplementation(async (url) =>
-    String(url).endsWith('/refresh') ? new Promise<Response>((resolve) => { finish = resolve; }) : response(catalog),
+    String(url).endsWith('/refresh')
+      ? new Promise<Response>((resolve) => {
+          finish = resolve;
+        })
+      : response(catalog),
   );
   render(<DesktopAiModels onConnected={vi.fn()} />);
   await screen.findAllByText('API key saved');
@@ -435,7 +537,9 @@ it('restores refresh button focus after it is disabled', async () => {
 
 it('reports refresh failures safely and up-to-date results', async () => {
   vi.mocked(apiFetch).mockImplementation(async (url) =>
-    String(url).endsWith('/refresh') ? response({ detail: { message: 'secret' } }, 500) : response(catalog),
+    String(url).endsWith('/refresh')
+      ? response({ detail: { message: 'secret' } }, 500)
+      : response(catalog),
   );
   render(<DesktopAiModels onConnected={vi.fn()} />);
   await screen.findAllByText('API key saved');

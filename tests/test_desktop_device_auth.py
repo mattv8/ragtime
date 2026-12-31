@@ -133,7 +133,9 @@ def test_codex_poll_persists_nested_account_claim(monkeypatch):
 
     def respond(request):
         if request.url.path == "/oauth/token":
-            return httpx.Response(200, json={"access_token": "stub", "refresh_token": "stub-refresh", "id_token": f"header.{payload}.signature", "expires_in": 3600})
+            return httpx.Response(
+                200, json={"access_token": "stub", "refresh_token": "stub-refresh", "id_token": f"header.{payload}.signature", "expires_in": 3600}
+            )
         return handler(request)
 
     install_http(monkeypatch, respond)

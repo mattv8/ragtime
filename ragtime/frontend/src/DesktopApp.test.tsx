@@ -32,10 +32,18 @@ vi.mock('@/auth/sessionLifecycle', () => ({
   sessionLifecycle: { adoptSession: vi.fn(), capture: vi.fn() },
 }));
 const mockAvailableModels = vi.hoisted(() => ({ current: [] as Array<Record<string, unknown>> }));
-const mockAvailableReadiness = vi.hoisted(() => ({ current: undefined as { provider_states: Array<{ provider: string; base_url: string }> } | undefined }));
+const mockAvailableReadiness = vi.hoisted(() => ({
+  current: undefined as
+    | { provider_states: Array<{ provider: string; base_url: string }> }
+    | undefined,
+}));
 vi.mock('@/contexts/AvailableModelsContext', () => ({
   AvailableModelsProvider: ({ children }: { children: React.ReactNode }) => children,
-  useAvailableModels: () => ({ models: mockAvailableModels.current, readiness: mockAvailableReadiness.current, refresh: vi.fn() }),
+  useAvailableModels: () => ({
+    models: mockAvailableModels.current,
+    readiness: mockAvailableReadiness.current,
+    refresh: vi.fn(),
+  }),
 }));
 vi.mock('@/components/settings/DesktopMcpServers', () => ({
   DesktopMcpServers: () => <div id="desktop-mcp-test" />,
@@ -119,53 +127,88 @@ vi.mock('@/components/ChatPanel', () => ({
       if (focusComposerRequest && desktopRouteActive) input.current?.focus();
     }, [focusComposerRequest, desktopRouteActive]);
     return (
-    <section
-      id="chat-workbench-panel"
-      aria-busy={desktopReconnecting}
-      data-route-active={String(desktopRouteActive)}
-    >
-      <input ref={input} aria-label="Draft" />
-      <button onClick={() => onActiveConversationChange?.('auto-empty')}>Set empty chat</button>
-      <button onClick={() => onHasPersistedChatsChange?.(true)}>Report persisted chats</button>
-      <a href="https://manual.example/help">Help</a>
-      {needsModel && onOpenModelSetup && <button type="button" onClick={onOpenModelSetup}>Connect a model</button>}
-      <button onClick={() => onDesktopProviderError('credentials')}>Reject key</button>
-      <button onClick={() => onDesktopProviderError('credentials', 'anthropic')}>
-        Reject Anthropic key
-      </button>
-      <button onClick={() => onDesktopActiveModelChange?.({ status: 'ready', modelId: 'custom-chat', modelName: 'Custom Chat', provider: 'openai_compatible' })}>Switch chat to compatible</button>
-      <button onClick={() => onDesktopActiveModelChange?.({ status: 'checking', modelId: 'claude-opus-4-6', provider: 'claude_code' })}>Check chat model</button>
-      <button onClick={() => onDesktopActiveModelChange?.({ status: 'unverified', modelId: 'claude-opus-4-6', provider: 'claude_code' })}>Mark chat unverified</button>
-      <button onClick={() => onDesktopProviderError('rate_limited')}>Throttle</button>
-      <button onClick={() => onDesktopProviderError('offline')}>Offline</button>
-      <button onClick={() => onDesktopProviderError('quota')}>Out of credit</button>
-      <button
-        onClick={() =>
-          onDesktopActiveModelChange?.({
-            status: 'ready',
-            modelId: 'claude-opus-4-6',
-            modelName: 'Claude Opus 4.6',
-            provider: 'claude_code',
-          })
-        }
+      <section
+        id="chat-workbench-panel"
+        aria-busy={desktopReconnecting}
+        data-route-active={String(desktopRouteActive)}
       >
-        Switch chat to Claude Code
-      </button>
-      <button
-        onClick={() =>
-          onDesktopActiveModelChange?.({
-            status: 'unavailable',
-            modelId: 'old',
-            provider: 'ollama',
-          })
-        }
-      >
-        Mark chat model unavailable
-      </button>
-      <button onClick={() => onDesktopProviderError('model_unavailable', 'claude_code')}>
-        Report Claude unavailable
-      </button>
-    </section>
+        <input ref={input} aria-label="Draft" />
+        <button onClick={() => onActiveConversationChange?.('auto-empty')}>Set empty chat</button>
+        <button onClick={() => onHasPersistedChatsChange?.(true)}>Report persisted chats</button>
+        <a href="https://manual.example/help">Help</a>
+        {needsModel && onOpenModelSetup && (
+          <button type="button" onClick={onOpenModelSetup}>
+            Connect a model
+          </button>
+        )}
+        <button onClick={() => onDesktopProviderError('credentials')}>Reject key</button>
+        <button onClick={() => onDesktopProviderError('credentials', 'anthropic')}>
+          Reject Anthropic key
+        </button>
+        <button
+          onClick={() =>
+            onDesktopActiveModelChange?.({
+              status: 'ready',
+              modelId: 'custom-chat',
+              modelName: 'Custom Chat',
+              provider: 'openai_compatible',
+            })
+          }
+        >
+          Switch chat to compatible
+        </button>
+        <button
+          onClick={() =>
+            onDesktopActiveModelChange?.({
+              status: 'checking',
+              modelId: 'claude-opus-4-6',
+              provider: 'claude_code',
+            })
+          }
+        >
+          Check chat model
+        </button>
+        <button
+          onClick={() =>
+            onDesktopActiveModelChange?.({
+              status: 'unverified',
+              modelId: 'claude-opus-4-6',
+              provider: 'claude_code',
+            })
+          }
+        >
+          Mark chat unverified
+        </button>
+        <button onClick={() => onDesktopProviderError('rate_limited')}>Throttle</button>
+        <button onClick={() => onDesktopProviderError('offline')}>Offline</button>
+        <button onClick={() => onDesktopProviderError('quota')}>Out of credit</button>
+        <button
+          onClick={() =>
+            onDesktopActiveModelChange?.({
+              status: 'ready',
+              modelId: 'claude-opus-4-6',
+              modelName: 'Claude Opus 4.6',
+              provider: 'claude_code',
+            })
+          }
+        >
+          Switch chat to Claude Code
+        </button>
+        <button
+          onClick={() =>
+            onDesktopActiveModelChange?.({
+              status: 'unavailable',
+              modelId: 'old',
+              provider: 'ollama',
+            })
+          }
+        >
+          Mark chat model unavailable
+        </button>
+        <button onClick={() => onDesktopProviderError('model_unavailable', 'claude_code')}>
+          Report Claude unavailable
+        </button>
+      </section>
     );
   },
 }));
@@ -179,7 +222,11 @@ const status = {
   activity: { ...grant, mode: 'ordinary', pending: false },
 };
 const configuredProvider = {
-  configured: true, provider: 'openai', model: 'gpt-4.1', base_url: null, has_key: true,
+  configured: true,
+  provider: 'openai',
+  model: 'gpt-4.1',
+  base_url: null,
+  has_key: true,
 };
 
 it('keeps Windows window controls usable during startup', async () => {
@@ -250,8 +297,12 @@ it('opens Data and backups from first-run onboarding', async () => {
   render(<DesktopApp />);
   fireEvent.click(await screen.findByRole('button', { name: 'Open Data & backups' }));
   await waitFor(() => {
-    expect(screen.getByRole('button', { name: /Data & backups/i }).getAttribute('aria-expanded')).toBe('true');
-    expect(document.activeElement).toBe(document.querySelector('#desktop-settings-item-data .settings-accordion-header'));
+    expect(
+      screen.getByRole('button', { name: /Data & backups/i }).getAttribute('aria-expanded'),
+    ).toBe('true');
+    expect(document.activeElement).toBe(
+      document.querySelector('#desktop-settings-item-data .settings-accordion-header'),
+    );
   });
 });
 
@@ -279,7 +330,10 @@ it('offers existing chats when restored persisted history is reported without a 
 
 it('allows recovery profiles to view chats and return to setup', async () => {
   fixture(null, ['chat'], ['chat', 'settings'], {
-    configured: false, provider: 'openai', needs: 'openai_key', base_url: null,
+    configured: false,
+    provider: 'openai',
+    needs: 'openai_key',
+    base_url: null,
   });
   native.mockResolvedValue(status);
   render(<DesktopApp />);
@@ -303,7 +357,9 @@ it('keeps settings setup open after disconnect until returning to chat', async (
   Object.assign(provider, { configured: false, provider: null, model: null, has_key: false });
   fireEvent.click(screen.getByText('Selection changed'));
   await waitFor(() => expect(screen.getByRole('button', { name: 'No model' })).toBeTruthy());
-  expect(screen.getByRole('button', { name: /AI models/i }).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByRole('button', { name: /AI models/i }).getAttribute('aria-expanded')).toBe(
+    'true',
+  );
   expect(document.getElementById('desktop-provider-settings')?.closest('[hidden]')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Chat' }));
   expect(screen.getByRole('heading', { name: 'Connect a model' })).toBeTruthy();
@@ -493,7 +549,9 @@ it('keeps desktop chat transcript scrollbar and gutter contracts', () => {
     '#desktop-shell[data-platform] .chat-message-region:is(:hover, :focus-within) > .chat-messages::-webkit-scrollbar-thumb {',
   );
   const forcedColorsBody = getRuleBody(
-    css.slice(css.indexOf('@media (forced-colors: active) {', css.indexOf('prefers-contrast: more'))),
+    css.slice(
+      css.indexOf('@media (forced-colors: active) {', css.indexOf('prefers-contrast: more')),
+    ),
     '@media (forced-colors: active)',
   );
   expect(forcedColorsBody).toMatch(
@@ -1409,7 +1467,12 @@ it.each([
   ['anthropic', 'Reject key', /Anthropic.*API key/, '#desktop-settings-provider-key'],
   ['openai_compatible', 'Offline', /server/i, '#desktop-settings-provider-url'],
   ['anthropic', 'Throttle', /Anthropic.*minute/, '[data-desktop-provider="anthropic"]'],
-  ['openai_compatible', 'Throttle', /^Your server.*minute/, '[data-desktop-provider="openai_compatible"]'],
+  [
+    'openai_compatible',
+    'Throttle',
+    /^Your server.*minute/,
+    '[data-desktop-provider="openai_compatible"]',
+  ],
   [
     'openai_compatible',
     'Out of credit',
@@ -1435,11 +1498,16 @@ it.each([
           ? Response.json({
               models: [],
               allowed_models: [],
-              provider_states: [{
-                provider, configured: true, connected: true, available: true,
-                base_url: provider === 'anthropic' ? null : 'https://example.org/v1',
-                has_key: true,
-              }],
+              provider_states: [
+                {
+                  provider,
+                  configured: true,
+                  connected: true,
+                  available: true,
+                  base_url: provider === 'anthropic' ? null : 'https://example.org/v1',
+                  has_key: true,
+                },
+              ],
             })
           : previous(path, ...args),
     );
@@ -1468,12 +1536,13 @@ it.each(['claude_code', 'openai_codex'] as const)(
           })
         : path === '/desktop/provider/catalog'
           ? Response.json({
-              models: [], allowed_models: [],
+              models: [],
+              allowed_models: [],
               provider_states: [{ provider, configured: true, connected: true, available: true }],
             })
-        : path.startsWith('/desktop/provider-auth/')
-          ? Response.json({ connected: false, installed: true })
-          : previous(path, ...args),
+          : path.startsWith('/desktop/provider-auth/')
+            ? Response.json({ connected: false, installed: true })
+            : previous(path, ...args),
     );
     render(<DesktopApp />);
     fireEvent.click(await screen.findByRole('button', { name: 'Reject key' }));
@@ -1494,9 +1563,14 @@ it('routes a non-default provider failure to that provider', async () => {
   vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
     path === '/desktop/provider/catalog'
       ? Response.json({
-          models: [], allowed_models: [],
+          models: [],
+          allowed_models: [],
           provider_states: ['openai', 'anthropic'].map((provider) => ({
-            provider, configured: true, connected: true, available: true, has_key: true,
+            provider,
+            configured: true,
+            connected: true,
+            available: true,
+            has_key: true,
           })),
         })
       : previous(path, ...args),
@@ -1505,9 +1579,11 @@ it('routes a non-default provider failure to that provider', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Reject Anthropic key' }));
   fireEvent.click(screen.getByRole('button', { name: 'AI Models settings' }));
   await waitFor(() => expect(document.activeElement?.id).toBe('desktop-settings-provider-key'));
-  expect(aiModelsCalls.some((call) =>
-    (call.focusRequest as { provider?: string } | undefined)?.provider === 'anthropic',
-  )).toBe(true);
+  expect(
+    aiModelsCalls.some(
+      (call) => (call.focusRequest as { provider?: string } | undefined)?.provider === 'anthropic',
+    ),
+  ).toBe(true);
   expect(document.getElementById('desktop-provider-editor')?.textContent).toContain('Anthropic');
 });
 
@@ -1518,10 +1594,17 @@ it('consumes a provider failure deep link only once across Settings visits', asy
   vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
     path === '/desktop/provider/catalog'
       ? Response.json({
-          models: [], allowed_models: [],
-          provider_states: [{
-            provider: 'openai', configured: true, connected: true, available: true, has_key: true,
-          }],
+          models: [],
+          allowed_models: [],
+          provider_states: [
+            {
+              provider: 'openai',
+              configured: true,
+              connected: true,
+              available: true,
+              has_key: true,
+            },
+          ],
         })
       : previous(path, ...args),
   );
@@ -1544,10 +1627,17 @@ it('reopens and focuses the provider editor on repeated failure links', async ()
   vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
     path === '/desktop/provider/catalog'
       ? Response.json({
-          models: [], allowed_models: [],
-          provider_states: [{
-            provider: 'openai', configured: true, connected: true, available: true, has_key: true,
-          }],
+          models: [],
+          allowed_models: [],
+          provider_states: [
+            {
+              provider: 'openai',
+              configured: true,
+              connected: true,
+              available: true,
+              has_key: true,
+            },
+          ],
         })
       : previous(path, ...args),
   );
@@ -1567,16 +1657,23 @@ it('refreshes reopened Settings when a pending provider save completes', async (
   native.mockResolvedValue(status);
   const previous = vi.mocked(apiFetch).getMockImplementation()!;
   const stale = {
-    models: [], allowed_models: [],
+    models: [],
+    allowed_models: [],
     provider_states: [{ provider: 'openai', configured: true, connected: true, available: true }],
   };
   const updated = {
     ...stale,
     models: [{ id: 'new-model', name: 'New Model', provider: 'anthropic' }],
     allowed_models: ['anthropic::new-model'],
-    provider_states: [...stale.provider_states, {
-      provider: 'anthropic', configured: true, connected: true, available: true,
-    }],
+    provider_states: [
+      ...stale.provider_states,
+      {
+        provider: 'anthropic',
+        configured: true,
+        connected: true,
+        available: true,
+      },
+    ],
   };
   let resolvePut!: (response: Response) => void;
   let saved = false;
@@ -1587,9 +1684,13 @@ it('refreshes reopened Settings when a pending provider save completes', async (
       return Response.json(saved ? updated : stale);
     }
     if (path === '/desktop/provider/test')
-      return Response.json({ models: [{ id: 'new-model', name: 'New Model', context_limit: 8192 }] });
+      return Response.json({
+        models: [{ id: 'new-model', name: 'New Model', context_limit: 8192 }],
+      });
     if (path === '/desktop/provider' && args[0]?.method === 'PUT')
-      return new Promise<Response>((resolve) => { resolvePut = resolve; });
+      return new Promise<Response>((resolve) => {
+        resolvePut = resolve;
+      });
     return previous(path, ...args);
   });
   render(<DesktopApp />);
@@ -1606,13 +1707,23 @@ it('refreshes reopened Settings when a pending provider save completes', async (
   await screen.findByRole('button', { name: 'Add provider' });
   const callsBeforeSave = catalogCalls;
   saved = true;
-  await act(async () => resolvePut(Response.json({
-    configured: true, provider: 'anthropic', model: 'new-model', base_url: null, has_key: true,
-  })));
+  await act(async () =>
+    resolvePut(
+      Response.json({
+        configured: true,
+        provider: 'anthropic',
+        model: 'new-model',
+        base_url: null,
+        has_key: true,
+      }),
+    ),
+  );
   await waitFor(() => expect(catalogCalls).toBeGreaterThan(callsBeforeSave));
   expect(await screen.findByText('1 model')).toBeTruthy();
   expect(document.querySelector('[data-desktop-provider="anthropic"]')).toBeTruthy();
-  expect(document.querySelector('[data-provider-chat-count="anthropic"]')?.textContent).toBe('1 in chat');
+  expect(document.querySelector('[data-provider-chat-count="anthropic"]')?.textContent).toBe(
+    '1 in chat',
+  );
 });
 
 it('preserves queued model choices after leaving and reopening Settings', async () => {
@@ -1631,12 +1742,18 @@ it('preserves queued model choices after leaving and reopening Settings', async 
     provider_states: [{ provider: 'openai', configured: true, connected: true, available: true }],
   };
   let resolveFirst!: (response: Response) => void;
-  const first = new Promise<Response>((resolve) => { resolveFirst = resolve; });
-  const patches: Array<{ default_model: string; allowed_models: string[]; known_models?: string[] }> = [];
+  const first = new Promise<Response>((resolve) => {
+    resolveFirst = resolve;
+  });
+  const patches: Array<{
+    default_model: string;
+    allowed_models: string[];
+    known_models?: string[];
+  }> = [];
   vi.mocked(apiFetch).mockImplementation(async (path, ...args) => {
     if (path === '/desktop/provider/catalog') return Response.json(catalog);
     if (path === '/desktop/provider/preferences') {
-      const body = JSON.parse(String(args[0]?.body)) as typeof patches[number];
+      const body = JSON.parse(String(args[0]?.body)) as (typeof patches)[number];
       patches.push(body);
       const { known_models: _known, ...applied } = body;
       return patches.length === 1 ? first : Response.json({ ...catalog, ...applied });
@@ -1647,7 +1764,9 @@ it('preserves queued model choices after leaving and reopening Settings', async 
   fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
   fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
   const modelCheckbox = (id: string) =>
-    document.querySelector<HTMLInputElement>(`[data-model-id="openai::${id}"] input[type="checkbox"]`)!;
+    document.querySelector<HTMLInputElement>(
+      `[data-model-id="openai::${id}"] input[type="checkbox"]`,
+    )!;
   fireEvent.click(await screen.findByRole('button', { name: 'Configure chat models' }));
   fireEvent.click(modelCheckbox('two'));
   fireEvent.click(modelCheckbox('three'));
@@ -1661,9 +1780,14 @@ it('preserves queued model choices after leaving and reopening Settings', async 
   fireEvent.click(modelCheckbox('four'));
   fireEvent.click(screen.getByRole('button', { name: 'Save Filter' }));
   expect(patches).toHaveLength(1);
-  await act(async () => resolveFirst(Response.json({
-    ...catalog, allowed_models: ['openai::one', 'openai::two'],
-  })));
+  await act(async () =>
+    resolveFirst(
+      Response.json({
+        ...catalog,
+        allowed_models: ['openai::one', 'openai::two'],
+      }),
+    ),
+  );
   await waitFor(() => expect(patches).toHaveLength(2));
   expect(patches[1]).toEqual({
     default_model: 'openai::one',
@@ -1758,11 +1882,18 @@ it('opens a replacement in Settings with only its newly bootstrapped endpoint', 
         })
       : path === '/desktop/provider/catalog'
         ? Response.json({
-            models: [], allowed_models: [],
-            provider_states: [{
-              provider: 'openai_compatible', configured: true, connected: true, available: true,
-              base_url: `https://${name}.invalid/v1`, has_key: true,
-            }],
+            models: [],
+            allowed_models: [],
+            provider_states: [
+              {
+                provider: 'openai_compatible',
+                configured: true,
+                connected: true,
+                available: true,
+                base_url: `https://${name}.invalid/v1`,
+                has_key: true,
+              },
+            ],
           })
         : previous(path, ...args),
   );
@@ -2014,10 +2145,15 @@ it('does not claim the default recipient while checking a chat model', async () 
 
 it('hides the default destination while restoring a saved chat', async () => {
   fixture(null, ['chat'], ['chat', 'settings'], {
-    configured: true, provider: 'openai_compatible', model: 'local-model',
-    base_url: 'http://localhost:9999/v1', has_key: false,
+    configured: true,
+    provider: 'openai_compatible',
+    model: 'local-model',
+    base_url: 'http://localhost:9999/v1',
+    has_key: false,
   });
-  vi.mocked(localStorage.getItem).mockImplementation((key) => key === 'desktop-chat:owner' ? 'saved-chat' : null);
+  vi.mocked(localStorage.getItem).mockImplementation((key) =>
+    key === 'desktop-chat:owner' ? 'saved-chat' : null,
+  );
   native.mockResolvedValue(status);
   render(<DesktopApp />);
   fireEvent.click(await screen.findByRole('button', { name: 'Ready' }));
@@ -2029,8 +2165,11 @@ it('hides the default destination while restoring a saved chat', async () => {
 
 it('hides the default destination for an unverified chat', async () => {
   fixture(null, ['chat'], ['chat', 'settings'], {
-    configured: true, provider: 'openai_compatible', model: 'local-model',
-    base_url: 'http://localhost:9999/v1', has_key: false,
+    configured: true,
+    provider: 'openai_compatible',
+    model: 'local-model',
+    base_url: 'http://localhost:9999/v1',
+    has_key: false,
   });
   native.mockResolvedValue(status);
   render(<DesktopApp />);
@@ -2044,7 +2183,9 @@ it('hides the default destination for an unverified chat', async () => {
 });
 
 it('shows the non-default compatible server address for its active chat', async () => {
-  mockAvailableReadiness.current = { provider_states: [{ provider: 'openai_compatible', base_url: 'http://localhost:8088/v1' }] };
+  mockAvailableReadiness.current = {
+    provider_states: [{ provider: 'openai_compatible', base_url: 'http://localhost:8088/v1' }],
+  };
   try {
     fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
     native.mockResolvedValue(status);
@@ -2071,9 +2212,7 @@ it('blames the reported provider for model_unavailable errors', async () => {
   render(<DesktopApp />);
   fireEvent.click(await screen.findByRole('button', { name: 'Report Claude unavailable' }));
   const alert = await screen.findByRole('alert');
-  expect(alert.textContent).toContain(
-    "This chat's model is no longer available on Claude Code.",
-  );
+  expect(alert.textContent).toContain("This chat's model is no longer available on Claude Code.");
   expect(alert.textContent).not.toContain('OpenAI Codex');
 });
 

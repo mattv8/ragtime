@@ -75,8 +75,12 @@ function ModelFilterDialogInner({
     onEscape: onClose,
   });
   useEffect(() => {
-    if (previouslyLoadingRef.current && !modelsLoading && allModels.length > 0 &&
-        dialogRef.current?.contains(document.activeElement)) {
+    if (
+      previouslyLoadingRef.current &&
+      !modelsLoading &&
+      allModels.length > 0 &&
+      dialogRef.current?.contains(document.activeElement)
+    ) {
       searchInputRef.current?.focus();
     }
     previouslyLoadingRef.current = modelsLoading;
@@ -130,10 +134,7 @@ function ModelFilterDialogInner({
   }, [filteredAllowed]);
 
   return (
-    <div
-      className="modal-overlay"
-      onClick={onClose}
-    >
+    <div className="modal-overlay" onClick={onClose}>
       <div
         ref={dialogRef}
         role="dialog"
@@ -185,7 +186,10 @@ function ModelFilterDialogInner({
                 <button
                   type="button"
                   className="btn btn-sm btn-secondary"
-                  disabled={Boolean(savingAllowed) || (Boolean(filterText.trim()) && filteredAllowed.length === 0)}
+                  disabled={
+                    Boolean(savingAllowed) ||
+                    (Boolean(filterText.trim()) && filteredAllowed.length === 0)
+                  }
                   onClick={() => selectAll(filterText.trim() ? filteredAllowed : allModels)}
                 >
                   {filterText.trim() ? `Select ${filteredAllowed.length} shown` : 'Select all'}
@@ -193,7 +197,10 @@ function ModelFilterDialogInner({
                 <button
                   type="button"
                   className="btn btn-sm btn-secondary"
-                  disabled={Boolean(savingAllowed) || (Boolean(filterText.trim()) && filteredAllowed.length === 0)}
+                  disabled={
+                    Boolean(savingAllowed) ||
+                    (Boolean(filterText.trim()) && filteredAllowed.length === 0)
+                  }
                   onClick={() => deselectAll(filterText.trim() ? filteredAllowed : allModels)}
                 >
                   {filterText.trim() ? `Deselect ${filteredAllowed.length} shown` : 'Deselect all'}
@@ -221,7 +228,9 @@ function ModelFilterDialogInner({
                             .map((groupName) => (
                               <div
                                 key={groupName || '__default_family__'}
-                                data-model-filter-group={formatCombinedGroupLabel(modelProvider, groupName) || 'default'}
+                                data-model-filter-group={
+                                  formatCombinedGroupLabel(modelProvider, groupName) || 'default'
+                                }
                               >
                                 {formatCombinedGroupLabel(modelProvider, groupName) && (
                                   <div className="model-group-header">
@@ -275,20 +284,12 @@ function ModelFilterDialogInner({
 
         <div className="model-filter-feedback">
           <div className="model-filter-live-status" role="status">
-            {nextDefaultNotice && (
-              <p className="model-filter-notice">
-                {nextDefaultNotice}
-              </p>
-            )}
+            {nextDefaultNotice && <p className="model-filter-notice">{nextDefaultNotice}</p>}
             {minSelected > 0 && selectedModels.size < minSelected && (
-              <p className="model-filter-validation">
-                Select at least one model to show in chat.
-              </p>
+              <p className="model-filter-validation">Select at least one model to show in chat.</p>
             )}
             {minSelected <= 0 && selectedModels.size === 0 && allModels.length > 0 && (
-              <p className="model-filter-validation">
-                With none selected, every model is allowed.
-              </p>
+              <p className="model-filter-validation">With none selected, every model is allowed.</p>
             )}
           </div>
           {saveError && (
@@ -299,11 +300,7 @@ function ModelFilterDialogInner({
         </div>
 
         <div className="modal-footer">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={onClose}
-          >
+          <button type="button" className="btn btn-secondary" onClick={onClose}>
             Cancel
           </button>
           <button

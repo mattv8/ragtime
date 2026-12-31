@@ -110,7 +110,8 @@ function singleProviderModelLabel(model: BaseModel, omitLabels: string[]): strin
   for (const omit of omitLabels) {
     const normalizedOmit = omit.trim().toLowerCase();
     const duplicatedPrefix = Boolean(
-      normalizedOmit && label.trim().toLowerCase().startsWith(`${normalizedOmit} ${normalizedOmit} `),
+      normalizedOmit &&
+      label.trim().toLowerCase().startsWith(`${normalizedOmit} ${normalizedOmit} `),
     );
     const preservePrefix =
       !duplicatedPrefix &&
@@ -352,7 +353,11 @@ export function ModelSelector<T extends BaseModel>({
             omit.push(providerLabel);
           }
         }
-        return { menuTree: [] as MenuNode<T>[], isSingleProvider: true, singleProviderOmitLabels: omit };
+        return {
+          menuTree: [] as MenuNode<T>[],
+          isSingleProvider: true,
+          singleProviderOmitLabels: omit,
+        };
       }
     }
 
@@ -601,7 +606,10 @@ export function ModelSelector<T extends BaseModel>({
   }, []);
 
   const isNodeInsidePicker = useCallback(
-    (node: Node | null) => Boolean(node && (containerRef.current?.contains(node) || dropdownRef.current?.contains(node))),
+    (node: Node | null) =>
+      Boolean(
+        node && (containerRef.current?.contains(node) || dropdownRef.current?.contains(node)),
+      ),
     [],
   );
 
@@ -643,7 +651,9 @@ export function ModelSelector<T extends BaseModel>({
     function handleEscape(event: KeyboardEvent) {
       if (event.key !== 'Escape') return;
       const activeEl = document.activeElement;
-      const insidePicker = isNodeInsidePicker(activeEl) || isNodeInsidePicker(event.target instanceof Node ? event.target : null);
+      const insidePicker =
+        isNodeInsidePicker(activeEl) ||
+        isNodeInsidePicker(event.target instanceof Node ? event.target : null);
       if (!insidePicker) {
         if (activeEl && activeEl !== document.body && activeEl !== document.documentElement) return;
         closeMenu(false);
@@ -673,7 +683,9 @@ export function ModelSelector<T extends BaseModel>({
       if (searchInputRef.current) {
         searchInputRef.current.focus();
       } else {
-        dropdownRef.current?.querySelector<HTMLButtonElement>('button.model-selector-item')?.focus();
+        dropdownRef.current
+          ?.querySelector<HTMLButtonElement>('button.model-selector-item')
+          ?.focus();
       }
     }
   }, [isOpen, dropdownPosition]);
@@ -905,20 +917,26 @@ export function ModelSelector<T extends BaseModel>({
     buttons[nextIndex]?.focus();
   }, []);
 
-  const handleVerticalRowKeyDown = useCallback((e: React.KeyboardEvent<HTMLElement>): boolean => {
-    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return false;
-    e.preventDefault();
-    focusSiblingItem(e.currentTarget, e.key === 'ArrowDown' ? 1 : -1);
-    return true;
-  }, [focusSiblingItem]);
+  const handleVerticalRowKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLElement>): boolean => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return false;
+      e.preventDefault();
+      focusSiblingItem(e.currentTarget, e.key === 'ArrowDown' ? 1 : -1);
+      return true;
+    },
+    [focusSiblingItem],
+  );
 
-  const collapseSubmenuFromLevel = useCallback((level: number) => {
-    cancelExpand();
-    cancelCollapse();
-    pendingFocusDepthRef.current = null;
-    setExpandedPath((prev) => prev.slice(0, level));
-    setSubmenuPositions((prev) => prev.slice(0, level));
-  }, [cancelExpand, cancelCollapse]);
+  const collapseSubmenuFromLevel = useCallback(
+    (level: number) => {
+      cancelExpand();
+      cancelCollapse();
+      pendingFocusDepthRef.current = null;
+      setExpandedPath((prev) => prev.slice(0, level));
+      setSubmenuPositions((prev) => prev.slice(0, level));
+    },
+    [cancelExpand, cancelCollapse],
+  );
 
   const collapseSubmenuToParent = useCallback((depth: number, parentNodeKey: string) => {
     pendingFocusDepthRef.current = null;
@@ -991,8 +1009,17 @@ export function ModelSelector<T extends BaseModel>({
           className={emptyTriggerClasses}
           disabled
           title={emptyTitle}
-          aria-label={ariaLabel ?? (ariaLabelledBy ? undefined : loading ? 'Model: Loading models' : `Model: ${selectedModelId || placeholder}`)}
-          aria-labelledby={!ariaLabel && ariaLabelledBy ? `${ariaLabelledBy} ${valueId}` : undefined}
+          aria-label={
+            ariaLabel ??
+            (ariaLabelledBy
+              ? undefined
+              : loading
+                ? 'Model: Loading models'
+                : `Model: ${selectedModelId || placeholder}`)
+          }
+          aria-labelledby={
+            !ariaLabel && ariaLabelledBy ? `${ariaLabelledBy} ${valueId}` : undefined
+          }
           aria-describedby={describedBy}
           aria-invalid={invalid || undefined}
         >
@@ -1058,11 +1085,15 @@ export function ModelSelector<T extends BaseModel>({
           </span>
         </button>
         {hasChildren && (
-          <button type="button" className="model-selector-expand-btn"
+          <button
+            type="button"
+            className="model-selector-expand-btn"
             aria-expanded={isExpanded}
             aria-controls={isExpanded ? `${idPrefix}-submenu-${level + 1}` : undefined}
             aria-label={`Show ${node.label} models`}
-            onClick={() => isExpanded ? collapseSubmenuFromLevel(level) : openSubmenuNow(level, node)}
+            onClick={() =>
+              isExpanded ? collapseSubmenuFromLevel(level) : openSubmenuNow(level, node)
+            }
             onKeyDown={(e) => {
               if (handleVerticalRowKeyDown(e)) return;
               if (e.key === (childSide === 'left' ? 'ArrowLeft' : 'ArrowRight')) {
@@ -1114,13 +1145,16 @@ export function ModelSelector<T extends BaseModel>({
             {triggerIcon}
           </span>
         ) : null}
-        <span id={valueId} className="model-selector-text model-selector-text-default">{displayText}</span>
+        <span id={valueId} className="model-selector-text model-selector-text-default">
+          {displayText}
+        </span>
         <span className="model-selector-text model-selector-text-responsive">
           {responsiveDisplayText}
         </span>
       </button>
 
-      {isOpen && !disabled &&
+      {isOpen &&
+        !disabled &&
         createPortal(
           <div
             id={popupId}
@@ -1136,7 +1170,10 @@ export function ModelSelector<T extends BaseModel>({
                     left: dropdownPosition.left,
                     maxHeight: dropdownPosition.maxHeight,
                     maxWidth: dropdownPosition.maxWidth,
-                    minWidth: variant === 'full' && triggerWidth ? Math.min(triggerWidth, dropdownPosition.maxWidth) : undefined,
+                    minWidth:
+                      variant === 'full' && triggerWidth
+                        ? Math.min(triggerWidth, dropdownPosition.maxWidth)
+                        : undefined,
                     visibility: 'visible',
                   }
                 : { visibility: 'hidden' }
@@ -1145,39 +1182,41 @@ export function ModelSelector<T extends BaseModel>({
             onMouseLeave={scheduleCollapseAll}
           >
             {/* Inline search filter */}
-              <div className="model-selector-search">
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  className="model-selector-search-input"
-                  placeholder="Search models..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      dropdownRef.current
-                        ?.querySelector<HTMLButtonElement>('.model-selector-dropdown-inner button.model-selector-item')
-                        ?.focus();
-                    }
+            <div className="model-selector-search">
+              <input
+                ref={searchInputRef}
+                type="text"
+                className="model-selector-search-input"
+                placeholder="Search models..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    dropdownRef.current
+                      ?.querySelector<HTMLButtonElement>(
+                        '.model-selector-dropdown-inner button.model-selector-item',
+                      )
+                      ?.focus();
+                  }
+                }}
+                aria-label="Filter models"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="model-selector-search-clear"
+                  onClick={() => {
+                    setSearchQuery('');
+                    searchInputRef.current?.focus();
                   }}
-                  aria-label="Filter models"
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    className="model-selector-search-clear"
-                    onClick={() => {
-                      setSearchQuery('');
-                      searchInputRef.current?.focus();
-                    }}
-                    title="Clear search"
-                    aria-label="Clear search"
-                  >
-                    <X size={12} />
-                  </button>
-                )}
-              </div>
+                  title="Clear search"
+                  aria-label="Clear search"
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
 
             {/* Scrollable inner container for root menu items */}
             <div
@@ -1254,7 +1293,8 @@ export function ModelSelector<T extends BaseModel>({
 
             {/* One submenu portal per open level. Each shows the children (or
               leaf models) of the corresponding expanded node. */}
-            {!isSearching && !isSingleProvider &&
+            {!isSearching &&
+              !isSingleProvider &&
               expandedNodes.map((node, idx) => {
                 const depth = idx + 1;
                 const position = submenuPositions[idx];
@@ -1357,11 +1397,19 @@ export function ModelSelector<T extends BaseModel>({
                                   <span className="model-selector-item-name">{child.label}</span>
                                 </button>
                                 {hasChildren && (
-                                  <button type="button" className="model-selector-expand-btn"
+                                  <button
+                                    type="button"
+                                    className="model-selector-expand-btn"
                                     aria-expanded={isExpanded}
-                                    aria-controls={isExpanded ? `${idPrefix}-submenu-${depth + 1}` : undefined}
+                                    aria-controls={
+                                      isExpanded ? `${idPrefix}-submenu-${depth + 1}` : undefined
+                                    }
                                     aria-label={`Show ${child.label} models`}
-                                    onClick={() => isExpanded ? collapseSubmenuFromLevel(depth) : openSubmenuNow(depth, child)}
+                                    onClick={() =>
+                                      isExpanded
+                                        ? collapseSubmenuFromLevel(depth)
+                                        : openSubmenuNow(depth, child)
+                                    }
                                     onKeyDown={(e) => {
                                       if (handleVerticalRowKeyDown(e)) return;
                                       if (e.key === expandKey) {
@@ -1373,7 +1421,10 @@ export function ModelSelector<T extends BaseModel>({
                                       }
                                     }}
                                   >
-                                    <span className="model-selector-expand-indicator" aria-hidden="true">
+                                    <span
+                                      className="model-selector-expand-indicator"
+                                      aria-hidden="true"
+                                    >
                                       {chevron}
                                     </span>
                                   </button>

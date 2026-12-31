@@ -1,6 +1,7 @@
 """Synthetic checks for desktop discovery of the provider families added beyond the original four."""
 
 import unittest
+from collections.abc import Mapping
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -101,11 +102,12 @@ class DiscoverNewFamilyTests(unittest.IsolatedAsyncioTestCase):
 
 class DiscoverOriginalBranchesTests(unittest.IsolatedAsyncioTestCase):
     async def test_loopback_families_accept_empty_lists(self) -> None:
-        for provider, payload in (
+        cases: tuple[tuple[str, dict[str, list[object]]], ...] = (
             ("llama_cpp", {"data": []}),
             ("lmstudio", {"models": []}),
             ("omlx", {"models": []}),
-        ):
+        )
+        for provider, payload in cases:
             with self.subTest(provider=provider):
                 response = SimpleNamespace(status_code=200, json=lambda: payload, raise_for_status=lambda: None)
                 client = AsyncMock()
@@ -205,7 +207,7 @@ class _FakeResponse:
 
 
 class _FakeClient:
-    def __init__(self, routes: dict[str, object]) -> None:
+    def __init__(self, routes: Mapping[str, object]) -> None:
         self._routes = routes
 
     async def __aenter__(self) -> "_FakeClient":
@@ -219,7 +221,7 @@ class _FakeClient:
 
 
 class LocalFamilyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
-    def _client(self, routes: dict[str, object]):
+    def _client(self, routes: Mapping[str, object]):
         return patch.object(desktop_models.httpx, "AsyncClient", lambda **_kwargs: _FakeClient(routes))
 
     async def test_omlx_empty_status_falls_back_to_live_models(self) -> None:
@@ -279,6 +281,13 @@ class LocalFamilyDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(openai_compatible.CompatibleProviderError) as caught:
                 await desktop_models._local_family_models("lmstudio", "http://lmstudio.test/v1", "")
         self.assertEqual(caught.exception.code, "unavailable")
+
+    async def test_omlx_embedding_only_catalog_is_empty_chat_catalog(self) -> None:
+        routes = {"http://omlx.test/v1/models/status": {"models": [{"id": "embed", "model_type": "embedding"}]}}
+        with self._client(routes):
+            result = await desktop_models._local_family_models("omlx", "http://omlx.test/v1", "")
+        self.assertEqual(result.models, [])
+        self.assertFalse(result.needs_context_size)
 
     async def test_numeric_upstream_display_name_falls_back_to_model_id(self) -> None:
         routes = {"http://127.0.0.1:9/v1/models": {"data": [{"id": "numeric", "display_name": 123}, {"id": "named", "name": 456}]}}

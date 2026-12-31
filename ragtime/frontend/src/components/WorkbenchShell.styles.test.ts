@@ -204,13 +204,20 @@ describe('Workbench shell styles contract', () => {
   it('scopes model selector overrides after the broad Modern selected-state rule', () => {
     const adminCss = readSource('src/styles/workbench-admin.css');
     const broadIndex = adminCss.indexOf("[data-theme-pack='modern'] :is(.btn:not(.btn-secondary");
-    const popupIndex = adminCss.search(/\[data-theme-pack='modern'\]\s+\[data-model-selector-popup\]/);
+    const popupIndex = adminCss.search(
+      /\[data-theme-pack='modern'\]\s+\[data-model-selector-popup\]/,
+    );
     expect(broadIndex).toBeGreaterThan(-1);
     expect(popupIndex).toBeGreaterThan(broadIndex);
-    const popupSlice = adminCss.slice(popupIndex, adminCss.indexOf('@media (min-width: 769px)', popupIndex));
+    const popupSlice = adminCss.slice(
+      popupIndex,
+      adminCss.indexOf('@media (min-width: 769px)', popupIndex),
+    );
     expect(popupSlice).toMatch(/\.model-selector-group\.is-selected/);
     expect(popupSlice).toMatch(/\.model-selector-group\s*>\s*\.model-selector-item\.is-selected/);
-    expect(popupSlice).toMatch(/:is\(\.model-selector-dropdown-inner,\s*\.model-selector-submenu-inner\)\s*>\s*\.model-selector-item\.is-selected/);
+    expect(popupSlice).toMatch(
+      /:is\(\.model-selector-dropdown-inner,\s*\.model-selector-submenu-inner\)\s*>\s*\.model-selector-item\.is-selected/,
+    );
     expect(popupSlice).toContain('var(--color-surface-hover)');
     expect(popupSlice).toContain('background: transparent;');
     expect(popupSlice).not.toMatch(/--color-primary/);

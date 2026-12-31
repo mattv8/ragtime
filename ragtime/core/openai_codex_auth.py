@@ -61,11 +61,7 @@ def _valid_account_id(value: Any) -> str:
 def _account_id_from_mapping(mapping: dict[str, Any]) -> str:
     auth_claim = mapping.get(_OPENAI_AUTH_CLAIM_KEY)
     nested = auth_claim.get("chatgpt_account_id") if isinstance(auth_claim, dict) else None
-    return (
-        _valid_account_id(mapping.get("chatgpt_account_id"))
-        or _valid_account_id(nested)
-        or _valid_account_id(mapping.get(_OPENAI_AUTH_ACCOUNT_FLAT_KEY))
-    )
+    return _valid_account_id(mapping.get("chatgpt_account_id")) or _valid_account_id(nested) or _valid_account_id(mapping.get(_OPENAI_AUTH_ACCOUNT_FLAT_KEY))
 
 
 def _organization_id_from_list(organizations: Any) -> str:

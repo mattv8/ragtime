@@ -541,7 +541,9 @@ describe('DesktopModelSetup', () => {
       />,
     );
     fireEvent.click(await screen.findByRole('button', { name: 'Show models' }));
-    expect((await screen.findByLabelText('Default model')).getAttribute('title')).toContain('Model Two');
+    expect((await screen.findByLabelText('Default model')).getAttribute('title')).toContain(
+      'Model Two',
+    );
   });
 
   it.each([
@@ -631,7 +633,9 @@ describe('DesktopModelSetup', () => {
     render(<DesktopModelSetup onConnected={vi.fn()} />);
     choose(/Ollama/);
     check();
-    expect((await screen.findByLabelText('Default model')).getAttribute('title')).toContain('Model One');
+    expect((await screen.findByLabelText('Default model')).getAttribute('title')).toContain(
+      'Model One',
+    );
     expect(screen.getByRole('status').textContent).toMatch(/1 model found.*Connect/);
     check();
     expect((await screen.findByLabelText('Default model')).textContent).toContain('Choose a model');
@@ -644,8 +648,14 @@ describe('DesktopModelSetup', () => {
     check();
     const picker = await screen.findByLabelText('Default model');
     expect(document.activeElement).toBe(picker);
-    expect(screen.getByText('Ragtime adds every model this provider offers. Choose the one new chats start with.')).toBeDefined();
-    expect(screen.getByText('1 model is ready. 1 needs a context size before you can use it.')).toBeDefined();
+    expect(
+      screen.getByText(
+        'Ragtime adds every model this provider offers. Choose the one new chats start with.',
+      ),
+    ).toBeDefined();
+    expect(
+      screen.getByText('1 model is ready. 1 needs a context size before you can use it.'),
+    ).toBeDefined();
     selectModel('Model Two');
     expect(picker.getAttribute('title')).toContain('Model Two');
   });
@@ -771,7 +781,9 @@ describe('DesktopModelSetup', () => {
       render(<DesktopModelSetup initial={initial} onConnected={vi.fn()} />);
       expect(screen.queryByLabelText(/address/)).toBeNull();
       check();
-      expect((await screen.findByLabelText('Default model')).getAttribute('title')).toContain('Model Two');
+      expect((await screen.findByLabelText('Default model')).getAttribute('title')).toContain(
+        'Model Two',
+      );
       expect(body(0)).toEqual({ provider });
       fireEvent.click(button('Save'));
       await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
@@ -792,7 +804,9 @@ describe('DesktopModelSetup', () => {
     expect(request).not.toHaveBeenCalled();
     edit(/^API key/, 'synthetic');
     check();
-    expect((await screen.findByLabelText('Default model')).getAttribute('title')).toContain('Model One');
+    expect((await screen.findByLabelText('Default model')).getAttribute('title')).toContain(
+      'Model One',
+    );
     expect(body(0)).toEqual({ provider: 'openai', api_key: 'synthetic' });
     expect(screen.queryByLabelText(/Context size/)).toBeNull();
   });

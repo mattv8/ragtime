@@ -17,7 +17,9 @@ def codex_jwt(account):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("stored,claim,expected", [("", "recovered", "recovered"), ("bad\nid", "valid", None), ("", "bad\nid", None), ("", "Valid_Id\r\n", None)])
+@pytest.mark.parametrize(
+    "stored,claim,expected", [("", "recovered", "recovered"), ("bad\nid", "valid", None), ("", "bad\nid", None), ("", "Valid_Id\r\n", None)]
+)
 async def test_codex_snapshot_account_recovery_and_validation(monkeypatch, stored, claim, expected):
     monkeypatch.setattr(components, "desktop_launch", lambda: object())
     rag = components.RAGComponents()

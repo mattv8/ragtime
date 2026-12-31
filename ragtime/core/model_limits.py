@@ -1225,9 +1225,7 @@ def _format_model_display_text(value: str) -> str:
     formatted_tokens: list[str] = []
     for token in tokens:
         if "DATEPLACEHOLDER" in token:
-            formatted_tokens.append(
-                re.sub(r"DATEPLACEHOLDER\d+", lambda match: dates.get(match.group(0), match.group(0)), token)
-            )
+            formatted_tokens.append(re.sub(r"DATEPLACEHOLDER\d+", lambda match: dates.get(match.group(0), match.group(0)), token))
         else:
             formatted_tokens.append(_format_model_variant_part(token))
     return " ".join(formatted_tokens)
@@ -1318,11 +1316,7 @@ def _lookup_provider_snapshot_display_name(provider: str, model_id: str) -> str 
         row = models_obj.get(target)
         if not isinstance(row, dict):
             row = next(
-                (
-                    candidate
-                    for key, candidate in models_obj.items()
-                    if isinstance(key, str) and key.lower() == target_lower and isinstance(candidate, dict)
-                ),
+                (candidate for key, candidate in models_obj.items() if isinstance(key, str) and key.lower() == target_lower and isinstance(candidate, dict)),
                 None,
             )
         if isinstance(row, dict):

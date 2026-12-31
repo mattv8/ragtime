@@ -24,18 +24,33 @@ describe('desktop provider connection', () => {
 
   it('reports the updated missing-context count after saving a model', async () => {
     vi.mocked(apiFetch)
-      .mockResolvedValueOnce(Response.json({
-        models: [{ id: 'custom', name: 'Custom', context_limit: null }],
-        needs_context_size: true,
-      }))
-      .mockResolvedValueOnce(Response.json({ configured: true, provider: 'openai', model: 'custom' }));
+      .mockResolvedValueOnce(
+        Response.json({
+          models: [{ id: 'custom', name: 'Custom', context_limit: null }],
+          needs_context_size: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ configured: true, provider: 'openai', model: 'custom' }),
+      );
     const onSaved = vi.fn();
-    const { result } = renderHook(() => useDesktopProviderConnection({
-      initialProvider: 'openai', hasSavedKey: true, actionLabel: 'Save model', onSaved,
-    }));
-    await act(async () => { await result.current.discoverModels(); });
-    act(() => { result.current.setSize('8192'); });
-    await act(async () => { await result.current.saveModel(); });
+    const { result } = renderHook(() =>
+      useDesktopProviderConnection({
+        initialProvider: 'openai',
+        hasSavedKey: true,
+        actionLabel: 'Save model',
+        onSaved,
+      }),
+    );
+    await act(async () => {
+      await result.current.discoverModels();
+    });
+    act(() => {
+      result.current.setSize('8192');
+    });
+    await act(async () => {
+      await result.current.saveModel();
+    });
     expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ missingContextCount: 0 }));
   });
 

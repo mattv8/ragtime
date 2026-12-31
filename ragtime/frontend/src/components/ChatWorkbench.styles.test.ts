@@ -62,14 +62,24 @@ describe('Chat workbench surface contract', () => {
     const tick = getRuleBody(css, "[data-theme-pack='modern'] .chat-message-navigator-tick");
     expect(tick).toContain('background: var(--color-text-muted);');
     expect(tick).toContain('opacity: 1;');
-    expect(css).toMatch(/\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick:hover,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick:focus-visible,[^{]*\{\s*background: var\(--color-text-primary\);/);
-    const forcedColors = getRuleBody(css, '@media (forced-colors: active)');
-    expect(getRuleBody(forcedColors, "[data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick:focus-visible")).toContain(
-      'background: CanvasText;',
+    expect(css).toMatch(
+      /\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick:hover,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick:focus-visible,[^{]*\{\s*background: var\(--color-text-primary\);/,
     );
-    expect(forcedColors).toMatch(/\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active:hover,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active:focus-visible\s*\{\s*background: Highlight;/);
+    const forcedColors = getRuleBody(css, '@media (forced-colors: active)');
+    expect(
+      getRuleBody(
+        forcedColors,
+        "[data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick:focus-visible",
+      ),
+    ).toContain('background: CanvasText;');
+    expect(forcedColors).toMatch(
+      /\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active:hover,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active:focus-visible\s*\{\s*background: Highlight;/,
+    );
     const responsive = read(responsiveCssPath);
-    const landscape = getRuleBody(responsive, '@media (max-height: 500px) and (orientation: landscape)');
+    const landscape = getRuleBody(
+      responsive,
+      '@media (max-height: 500px) and (orientation: landscape)',
+    );
     expect(getRuleBody(landscape, '.chat-messages')).toContain(
       'padding-inline-end: var(--chat-message-navigator-gutter, var(--space-sm));',
     );
@@ -318,7 +328,9 @@ describe('Chat workbench surface contract', () => {
       /\[data-theme-pack='modern'\]\s+\.chat-panel-embedded\s+\.chat-header-actions\s+:is\([\s\S]*?\.model-selector-trigger\)\s*\{[\s\S]*?background:\s*var\(--chat-embedded-control-surface\);/,
     );
     const editorFocus = '.chat-input-wrapper:has(.chat-rich-input:focus)';
-    expect(getRuleBody(read(chatCssPath), editorFocus)).toMatch(/border-color:\s*var\(--color-primary\)/);
+    expect(getRuleBody(read(chatCssPath), editorFocus)).toMatch(
+      /border-color:\s*var\(--color-primary\)/,
+    );
     expect(
       getRuleBody(css, `[data-theme-pack='modern'] .chat-panel-embedded ${editorFocus}`),
     ).toMatch(/border-color:\s*var\(--color-focus\)/);
@@ -337,7 +349,9 @@ describe('Chat workbench surface contract', () => {
     expect(css).toMatch(
       /\.chat-conversation-item\.active \.chat-conversation-title,[^{}]*\.chat-conversation-item\.active \.chat-conversation-meta,[^{}]*\.chat-action-btn[^{}]*\{\s*color: var\(--color-primary-text\);\s*\}/,
     );
-    expect(css).not.toMatch(/\.chat-conversation-item\.active \.chat-conversation-meta\s*\{\s*opacity/);
+    expect(css).not.toMatch(
+      /\.chat-conversation-item\.active \.chat-conversation-meta\s*\{\s*opacity/,
+    );
     expect(
       getRuleBody(
         css,

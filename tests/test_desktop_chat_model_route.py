@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, cast
@@ -8,6 +9,8 @@ from fastapi import HTTPException
 
 from ragtime import desktop_models
 from ragtime.indexer import routes
+from ragtime.indexer.repository import IndexerRepository
+from ragtime.rag import components as rag_components
 from ragtime.rag.components import RAGComponents
 
 
@@ -129,8 +132,6 @@ async def test_desktop_create_conversation_clears_stale_personal_default(monkeyp
 
 @pytest.mark.anyio
 async def test_desktop_compaction_accepts_non_default_verified_model(monkeypatch):
-    from ragtime.rag import components as rag_components
-
     runtime = RAGComponents()
     runtime._app_settings = {
         "llm_provider": "openai",
@@ -158,8 +159,6 @@ async def test_desktop_compaction_accepts_non_default_verified_model(monkeypatch
 
 @pytest.mark.anyio
 async def test_desktop_codex_context_headroom_uses_verified_catalog(monkeypatch):
-    from ragtime.rag import components as rag_components
-
     runtime = RAGComponents()
     runtime._app_settings = {
         "llm_provider": "openai_codex",
@@ -191,8 +190,6 @@ async def test_desktop_codex_context_headroom_uses_verified_catalog(monkeypatch)
     ],
 )
 async def test_desktop_compact_route_preserves_model_and_rejects_unavailable(monkeypatch, replace_marker, conv_model, admitted):
-    from ragtime.rag import components as rag_components
-
     runtime = RAGComponents()
     runtime._app_settings = {
         "llm_provider": "openai",
@@ -252,10 +249,6 @@ async def test_desktop_compact_route_preserves_model_and_rejects_unavailable(mon
 
 @pytest.mark.anyio
 async def test_desktop_update_model_reconciliation_atomic_and_explicit_preserved(monkeypatch):
-    from contextlib import asynccontextmanager
-
-    from ragtime.indexer.repository import IndexerRepository
-
     runtime = RAGComponents()
     runtime._app_settings = {
         "llm_provider": "openai_codex",
@@ -329,7 +322,9 @@ async def test_desktop_update_model_reconciliation_atomic_and_explicit_preserved
 
     repo = IndexerRepository()
     monkeypatch.setattr(repo, "_get_db", AsyncMock(return_value=FakeDb()))
-    monkeypatch.setattr(repo, "_prisma_conversation_to_model", lambda row: SimpleNamespace(model=row.model, messages=row.messages, active_task_id=row.active_task_id))
+    monkeypatch.setattr(
+        repo, "_prisma_conversation_to_model", lambda row: SimpleNamespace(model=row.model, messages=row.messages, active_task_id=row.active_task_id)
+    )
 
     conv, ok = await repo.reconcile_empty_conversation_model("c1", expected_model="gpt-4-turbo", new_model="openai_codex::gpt-6.2-sol")
     assert ok and conv is not None and conv.model == "openai_codex::gpt-6.2-sol" and tx_updates == 1

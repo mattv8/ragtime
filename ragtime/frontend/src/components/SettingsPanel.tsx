@@ -1,4 +1,8 @@
-import { toScopedModelIdentifier, toggleScopedModelSelection, initSelectedFromAllowed } from '@/utils/modelSelection';
+import {
+  toScopedModelIdentifier,
+  toggleScopedModelSelection,
+  initSelectedFromAllowed,
+} from '@/utils/modelSelection';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Lock, LockOpen, Info, KeyRound, Pencil } from 'lucide-react';
 import { api } from '@/api';
@@ -2349,13 +2353,21 @@ export function SettingsPanel({
   };
 
   const selectAllModels = (visibleModels?: AvailableModel[]) => {
-    setSelectedModels((previous) => new Set([...previous, ...(visibleModels ?? allAvailableModels).map(toScopedModelIdentifier)]));
+    setSelectedModels(
+      (previous) =>
+        new Set([
+          ...previous,
+          ...(visibleModels ?? allAvailableModels).map(toScopedModelIdentifier),
+        ]),
+    );
   };
 
   const deselectAllModels = (visibleModels?: AvailableModel[]) => {
     setSelectedModels((previous) => {
       const next = new Set(previous);
-      (visibleModels ?? allAvailableModels).forEach((model) => next.delete(toScopedModelIdentifier(model)));
+      (visibleModels ?? allAvailableModels).forEach((model) =>
+        next.delete(toScopedModelIdentifier(model)),
+      );
       return next;
     });
   };
@@ -2398,13 +2410,21 @@ export function SettingsPanel({
   };
 
   const selectAllOpenapiModels = (visibleModels?: AvailableModel[]) => {
-    setSelectedOpenapiModels((previous) => new Set([...previous, ...(visibleModels ?? openapiAvailableModels).map(toScopedModelIdentifier)]));
+    setSelectedOpenapiModels(
+      (previous) =>
+        new Set([
+          ...previous,
+          ...(visibleModels ?? openapiAvailableModels).map(toScopedModelIdentifier),
+        ]),
+    );
   };
 
   const deselectAllOpenapiModels = (visibleModels?: AvailableModel[]) => {
     setSelectedOpenapiModels((previous) => {
       const next = new Set(previous);
-      (visibleModels ?? openapiAvailableModels).forEach((model) => next.delete(toScopedModelIdentifier(model)));
+      (visibleModels ?? openapiAvailableModels).forEach((model) =>
+        next.delete(toScopedModelIdentifier(model)),
+      );
       return next;
     });
   };

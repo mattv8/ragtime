@@ -575,7 +575,10 @@ export function DesktopModelSetup({
           >
             {list && (
               <div id="desktop-model-selection">
-                <p>Ragtime adds every model this provider offers. Choose the one new chats start with.</p>
+                <p>
+                  Ragtime adds every model this provider offers. Choose the one new chats start
+                  with.
+                </p>
                 {missingContextCount > 0 && (
                   <p>
                     {readyModelCount} {readyModelCount === 1 ? 'model is' : 'models are'} ready.{' '}
@@ -584,7 +587,9 @@ export function DesktopModelSetup({
                   </p>
                 )}
                 <div className="form-group">
-                  <label id="desktop-model-label" htmlFor="desktop-model">Default model</label>
+                  <label id="desktop-model-label" htmlFor="desktop-model">
+                    Default model
+                  </label>
                   <ModelSelector
                     variant="full"
                     triggerId="desktop-model"

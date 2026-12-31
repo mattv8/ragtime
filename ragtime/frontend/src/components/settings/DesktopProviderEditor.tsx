@@ -101,7 +101,8 @@ export function DesktopProviderEditor({
     hasSavedKey:
       (selectedProvider === providerState?.provider && Boolean(providerState.hasKey)) ||
       (selectedProvider === initialDestination?.provider && Boolean(initialDestination.has_key)),
-    actionLabel: (readyCount) => mode === 'add-provider' && readyCount > 0 ? 'Add provider' : 'Save model',
+    actionLabel: (readyCount) =>
+      mode === 'add-provider' && readyCount > 0 ? 'Add provider' : 'Save model',
     onError: () => {
       reverify.current = false;
       reauthSave.current = false;
@@ -176,33 +177,43 @@ export function DesktopProviderEditor({
     () => existingModels.filter((item) => item.provider === provider),
     [existingModels, provider],
   );
-  const selectorModels = useMemo(() => list?.models.map((item) => ({
-    ...item,
-    provider: item.provider ?? provider,
-    group: item.group ?? undefined,
-    model_provider: item.model_provider ?? undefined,
-    model_provider_label: item.model_provider_label ?? undefined,
-    model_family: item.model_family ?? undefined,
-    display_name: item.display_name ?? undefined,
-    selector_label: item.selector_label ?? undefined,
-    host_provider_label: item.host_provider_label ?? undefined,
-    model_variant: item.model_variant ?? undefined,
-  })) ?? [], [list, provider]);
+  const selectorModels = useMemo(
+    () =>
+      list?.models.map((item) => ({
+        ...item,
+        provider: item.provider ?? provider,
+        group: item.group ?? undefined,
+        model_provider: item.model_provider ?? undefined,
+        model_provider_label: item.model_provider_label ?? undefined,
+        model_family: item.model_family ?? undefined,
+        display_name: item.display_name ?? undefined,
+        selector_label: item.selector_label ?? undefined,
+        host_provider_label: item.host_provider_label ?? undefined,
+        model_variant: item.model_variant ?? undefined,
+      })) ?? [],
+    [list, provider],
+  );
   const bulkAdd = mode === 'add-provider' && hasDefaultModel && readyModelCount > 0;
   const showPicker = !bulkAdd || makeDefault;
-  const defaultOwnedByProvider = Boolean(provider && currentDefaultModel?.startsWith(`${provider}::`));
+  const defaultOwnedByProvider = Boolean(
+    provider && currentDefaultModel?.startsWith(`${provider}::`),
+  );
   const canOmitModel =
     mode !== 'add-model' &&
     hasDefaultModel &&
     readyModelCount > 0 &&
     !makeDefault &&
     (mode === 'add-provider' || !defaultOwnedByProvider);
-  const defaultMatch = existingModels.find((item) =>
-    `${item.provider}::${getCatalogModelRawId(item)}` === currentDefaultModel);
+  const defaultMatch = existingModels.find(
+    (item) => `${item.provider}::${getCatalogModelRawId(item)}` === currentDefaultModel,
+  );
   const resolvedDefaultLabel = defaultMatch
     ? defaultMatch.selector_label || defaultMatch.name
-    : currentDefaultModel?.split('::').slice(1).join('::') || currentDefaultModel || 'the current model';
-  const primarySaveLabel = mode === 'add-provider' && readyModelCount > 0 ? 'Add provider' : 'Save model';
+    : currentDefaultModel?.split('::').slice(1).join('::') ||
+      currentDefaultModel ||
+      'the current model';
+  const primarySaveLabel =
+    mode === 'add-provider' && readyModelCount > 0 ? 'Add provider' : 'Save model';
   const busySaveLabel = bulkAdd ? 'Adding…' : 'Saving…';
   const chooseOpenAi = error?.target === 'switch-openai';
 
@@ -250,7 +261,9 @@ export function DesktopProviderEditor({
   useEffect(() => {
     if (!list?.models.length || focusedList.current === list) return;
     focusedList.current = list;
-    document.getElementById(showPicker ? 'desktop-settings-model' : 'desktop-settings-provider-save')?.focus();
+    document
+      .getElementById(showPicker ? 'desktop-settings-model' : 'desktop-settings-provider-save')
+      ?.focus();
   }, [list, showPicker]);
   useEffect(() => {
     if (!error) return;
@@ -479,19 +492,24 @@ export function DesktopProviderEditor({
           )}
           {list && (
             <>
-              {mode === 'add-provider' && (bulkAdd ? (
-                <p>
-                  {missingContextCount > 0
-                    ? `${readyModelCount} ${readyModelCount === 1 ? 'model is' : 'models are'} ready and will be added to chat. ${missingContextCount} ${missingContextCount === 1 ? 'needs' : 'need'} a context size before you can use ${missingContextCount === 1 ? 'it' : 'them'}.`
-                    : `All ${readyModelCount} ${readyModelCount === 1 ? 'model' : 'models'} will be added to chat.`}
-                  {!makeDefault && ` Your default stays ${resolvedDefaultLabel}.`}
-                </p>
-              ) : !hasDefaultModel && (
-                <p>
-                  Ragtime adds every model this provider offers. Choose the one new chats start with.
-                  {missingContextCount > 0 && ` ${missingContextCount} ${missingContextCount === 1 ? 'model needs' : 'models need'} a context size before use.`}
-                </p>
-              ))}
+              {mode === 'add-provider' &&
+                (bulkAdd ? (
+                  <p>
+                    {missingContextCount > 0
+                      ? `${readyModelCount} ${readyModelCount === 1 ? 'model is' : 'models are'} ready and will be added to chat. ${missingContextCount} ${missingContextCount === 1 ? 'needs' : 'need'} a context size before you can use ${missingContextCount === 1 ? 'it' : 'them'}.`
+                      : `All ${readyModelCount} ${readyModelCount === 1 ? 'model' : 'models'} will be added to chat.`}
+                    {!makeDefault && ` Your default stays ${resolvedDefaultLabel}.`}
+                  </p>
+                ) : (
+                  !hasDefaultModel && (
+                    <p>
+                      Ragtime adds every model this provider offers. Choose the one new chats start
+                      with.
+                      {missingContextCount > 0 &&
+                        ` ${missingContextCount} ${missingContextCount === 1 ? 'model needs' : 'models need'} a context size before use.`}
+                    </p>
+                  )
+                ))}
               {showPicker && (
                 <>
                   <div className="form-group">
@@ -502,7 +520,9 @@ export function DesktopProviderEditor({
                       variant="full"
                       triggerId="desktop-settings-model"
                       ariaLabelledBy="desktop-settings-model-label"
-                      describedBy={error?.target === 'model' ? 'desktop-settings-provider-error' : undefined}
+                      describedBy={
+                        error?.target === 'model' ? 'desktop-settings-provider-error' : undefined
+                      }
                       invalid={error?.target === 'model'}
                       models={selectorModels}
                       selectedModelId={model}
@@ -586,7 +606,10 @@ export function DesktopProviderEditor({
             onClick={() => {
               reauthSave.current = false;
               omittedModelSave.current = canOmitModel;
-              void saveModel({ setDefault: !hasDefaultModel || makeDefault, omitModel: canOmitModel });
+              void saveModel({
+                setDefault: !hasDefaultModel || makeDefault,
+                omitModel: canOmitModel,
+              });
             }}
           >
             {saving ? busySaveLabel : primarySaveLabel}

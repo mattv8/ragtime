@@ -293,9 +293,10 @@ export function useDesktopProviderConnection(options: UseDesktopProviderConnecti
       ? list.models.length
       : list.models.filter((item) => item.context_limit !== null && item.context_limit > 0).length;
   const missingContextCount = !list || local ? 0 : list.models.length - readyModelCount;
-  const actionLabel = typeof options.actionLabel === 'function'
-    ? options.actionLabel(readyModelCount)
-    : options.actionLabel;
+  const actionLabel =
+    typeof options.actionLabel === 'function'
+      ? options.actionLabel(readyModelCount)
+      : options.actionLabel;
   const subscription = !!provider && desktopProviderGroups[provider] === 'subscription';
   const subscriptionReady = subscription && signIn?.provider === provider && signIn.ready;
   const acceptsKey = !subscription && !['ollama', 'llama_cpp'].includes(provider);
@@ -527,9 +528,10 @@ export function useDesktopProviderConnection(options: UseDesktopProviderConnecti
           displayName,
           destination: result,
           setDefault: saveOptions.setDefault !== false,
-          missingContextCount: !omitModel && chosen?.context_limit === null && !local
-            ? Math.max(0, missingContextCount - 1)
-            : missingContextCount,
+          missingContextCount:
+            !omitModel && chosen?.context_limit === null && !local
+              ? Math.max(0, missingContextCount - 1)
+              : missingContextCount,
         });
         if (!mountedRef.current) return;
         setKey('');

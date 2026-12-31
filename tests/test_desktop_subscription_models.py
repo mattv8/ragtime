@@ -22,9 +22,16 @@ def codex_jwt(account):
 async def test_codex_discovery_recovers_account_from_snapshot(monkeypatch):
     requests = []
     client = httpx.AsyncClient
-    monkeypatch.setattr(discovery.httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(
-        lambda request: (requests.append(request), httpx.Response(200, json={"models": [{"slug": "codex", "context_window": 1234}]}))[1]
-    ), **kwargs))
+    monkeypatch.setattr(
+        discovery.httpx,
+        "AsyncClient",
+        lambda **kwargs: client(
+            transport=httpx.MockTransport(
+                lambda request: (requests.append(request), httpx.Response(200, json={"models": [{"slug": "codex", "context_window": 1234}]}))[1]
+            ),
+            **kwargs,
+        ),
+    )
     monkeypatch.setattr(discovery, "connection_identity", lambda provider, endpoint, credential: credential)
     token = codex_jwt("recovered")
     snapshot = settings("openai_codex") | {"openai_codex_access_token": token, "openai_codex_account_id": ""}

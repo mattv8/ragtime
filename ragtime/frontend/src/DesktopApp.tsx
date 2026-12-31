@@ -130,11 +130,15 @@ function focusOnboardingControl() {
 }
 
 function focusSettingsSection(sectionId: DesktopSettingsSectionId) {
-  requestAnimationFrame(() => requestAnimationFrame(() => {
-    const section = document.getElementById(`desktop-settings-item-${sectionId}`);
-    (section?.querySelector<HTMLElement>('.settings-accordion-header') ??
-      section?.querySelector<HTMLElement>('button'))?.focus();
-  }));
+  requestAnimationFrame(() =>
+    requestAnimationFrame(() => {
+      const section = document.getElementById(`desktop-settings-item-${sectionId}`);
+      (
+        section?.querySelector<HTMLElement>('.settings-accordion-header') ??
+        section?.querySelector<HTMLElement>('button')
+      )?.focus();
+    }),
+  );
 }
 type Session = {
   profile: ProfileView;
@@ -189,8 +193,8 @@ function Workbench({
     kind: DesktopProviderError;
     provider?: Provider;
   } | null>(null);
-  const [activeChatModel, setActiveChatModel] = useState<DesktopActiveChatModel>(
-    () => (initial ? { status: 'checking' } : null),
+  const [activeChatModel, setActiveChatModel] = useState<DesktopActiveChatModel>(() =>
+    initial ? { status: 'checking' } : null,
   );
   const handleDesktopProviderError = useCallback(
     (kind: DesktopProviderError | null, provider?: Provider) => {
@@ -218,9 +222,12 @@ function Workbench({
     persistedHistory.launchId === activity?.launch_id &&
     persistedHistory.hasChats;
   const [focusComposerRequest, setFocusComposerRequest] = useState(0);
-  const reportPersistedChats = useCallback((hasChats: boolean) => {
-    setPersistedHistory({ session, launchId: activity?.launch_id, hasChats });
-  }, [session, activity?.launch_id]);
+  const reportPersistedChats = useCallback(
+    (hasChats: boolean) => {
+      setPersistedHistory({ session, launchId: activity?.launch_id, hasChats });
+    },
+    [session, activity?.launch_id],
+  );
   const [visitedTools, setVisitedTools] = useState(false);
   const platform = lifecycle.platform;
   const startup = useDesktopStartup(platform, activity?.launch_id);
@@ -334,7 +341,11 @@ function Workbench({
       );
     }
   }, [session]);
-  const { models: availableModels = [], refresh, readiness: modelsReadiness } = useAvailableModels();
+  const {
+    models: availableModels = [],
+    refresh,
+    readiness: modelsReadiness,
+  } = useAvailableModels();
   const modelDisplayName = useMemo(() => {
     if (!model) return model;
     const targetId = destination?.model || model;
@@ -408,12 +419,15 @@ function Workbench({
     );
     window.dispatchEvent(new Event('ragtime-desktop-tools-changed'));
   };
-  const openChatView = useCallback((options?: { showOnboarding?: boolean }) => {
-    setStatusOpen(false);
-    setActive('chat');
-    if (!model) setOnboardingLatched(true);
-    if (options?.showOnboarding) setBrowsingChatsWithoutModel(false);
-  }, [model]);
+  const openChatView = useCallback(
+    (options?: { showOnboarding?: boolean }) => {
+      setStatusOpen(false);
+      setActive('chat');
+      if (!model) setOnboardingLatched(true);
+      if (options?.showOnboarding) setBrowsingChatsWithoutModel(false);
+    },
+    [model],
+  );
   const changeZoom = useCallback(
     (value: number) => {
       const percent = Math.max(80, Math.min(200, Math.round(value)));
@@ -542,20 +556,28 @@ function Workbench({
       : destination?.provider;
   const popoverCompatibleBaseUrl = useMemo(() => {
     if (popoverProvider !== 'openai_compatible') return undefined;
-    const stateUrl = modelsReadiness?.provider_states?.find(
-      (entry) => providersSame(entry.provider, 'openai_compatible'),
+    const stateUrl = modelsReadiness?.provider_states?.find((entry) =>
+      providersSame(entry.provider, 'openai_compatible'),
     )?.base_url;
     if (stateUrl) return stateUrl;
     return destination?.provider === 'openai_compatible'
       ? (destination.base_url ?? undefined)
       : undefined;
-  }, [destination?.base_url, destination?.provider, modelsReadiness?.provider_states, popoverProvider]);
+  }, [
+    destination?.base_url,
+    destination?.provider,
+    modelsReadiness?.provider_states,
+    popoverProvider,
+  ]);
   const popoverRecipient =
     popoverProvider && popoverModelName ? providerNames[popoverProvider] : undefined;
   const onboardingMounted = onboardingLatched && !model && !reconnecting;
   const onboardingActive = onboardingMounted && !browsingChatsWithoutModel;
   const hasExistingProfile =
-    destination?.needs === 'openai_key' || Boolean(destination?.provider) || hadModelInSession || hasPersistedChats;
+    destination?.needs === 'openai_key' ||
+    Boolean(destination?.provider) ||
+    hadModelInSession ||
+    hasPersistedChats;
   const stateLabel = reconnecting
     ? 'Reconnecting…'
     : activity?.pending
@@ -716,8 +738,9 @@ function Workbench({
                       : 'Choose a model to start chatting.'}
                   </span>
                   {popoverRecipient && <span>Messages go to: {popoverRecipient}</span>}
-                  {popoverProvider === 'openai_compatible' &&
-                    popoverCompatibleBaseUrl && <span>Address: {popoverCompatibleBaseUrl}</span>}
+                  {popoverProvider === 'openai_compatible' && popoverCompatibleBaseUrl && (
+                    <span>Address: {popoverCompatibleBaseUrl}</span>
+                  )}
                   {popoverRecipient && <span>Model availability is checked when you send.</span>}
                 </>
               )}
@@ -918,8 +941,15 @@ function Workbench({
                   'llm-providers': {
                     status: model ? (
                       <span className="desktop-ai-models-status">
-                        <span>Default: <strong>{modelDisplayName}</strong></span>
-                        {recipient && <> <span>{recipient}</span></>}
+                        <span>
+                          Default: <strong>{modelDisplayName}</strong>
+                        </span>
+                        {recipient && (
+                          <>
+                            {' '}
+                            <span>{recipient}</span>
+                          </>
+                        )}
                       </span>
                     ) : undefined,
                     content: (
@@ -928,7 +958,11 @@ function Workbench({
                           <DesktopAiModels
                             key={activity?.launch_id}
                             initial={destination}
-                            providerFailure={providerFailure ? { kind: providerFailure.kind, provider: failureProvider } : null}
+                            providerFailure={
+                              providerFailure
+                                ? { kind: providerFailure.kind, provider: failureProvider }
+                                : null
+                            }
                             focusRequest={providerFocusRequest}
                             catalogRevision={catalogRevision}
                             onCatalogMutated={handleCatalogMutated}

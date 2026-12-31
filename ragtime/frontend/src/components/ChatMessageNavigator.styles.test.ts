@@ -27,7 +27,9 @@ describe('ChatMessageNavigator styles contract', () => {
     expect(getRuleBody(css, '.chat-message-navigator')).toContain(
       '--chat-message-navigator-active-tick-width: 1.25rem;',
     );
-    expect(getRuleBody(css, '.chat-message-navigator-rail')).toContain('padding: var(--space-sm) 0;');
+    expect(getRuleBody(css, '.chat-message-navigator-rail')).toContain(
+      'padding: var(--space-sm) 0;',
+    );
     expect(css).toMatch(
       /\.chat-message-navigator-trigger\s*\{[\s\S]*pointer-events:\s*auto;[\s\S]*top:\s*50%;[\s\S]*max-height:\s*min\(100%,\s*var\(--chat-message-navigator-panel-height\)\);[\s\S]*transform:\s*translateY\(-50%\);/,
     );
@@ -52,7 +54,9 @@ describe('ChatMessageNavigator styles contract', () => {
       /\.chat-message-navigator-ticks\s*\{[\s\S]*flex:\s*0\s+1\s+auto;[\s\S]*max-height:\s*100%;[\s\S]*overflow-y:\s*auto;/,
     );
     const ticks = getRuleBody(css, '.chat-message-navigator-ticks');
-    expect(ticks).toContain('padding: var(--space-xs) calc((100% - var(--chat-message-navigator-active-tick-width)) / 2);');
+    expect(ticks).toContain(
+      'padding: var(--space-xs) calc((100% - var(--chat-message-navigator-active-tick-width)) / 2);',
+    );
     expect(ticks).toContain('scroll-padding-block: var(--space-xs);');
     expect(css).toMatch(/\.chat-message-navigator-list\s*\{[\s\S]*overflow-y:\s*auto;/);
     expect(navigatorItemRule).toMatch(/flex:\s*0\s+0\s+auto;/);
@@ -97,7 +101,8 @@ describe('ChatMessageNavigator styles contract', () => {
     const css = readFileSync(join(cwd(), 'src/styles/chat.css'), 'utf8');
     const region = getRuleBody(css, '.chat-message-region');
     const navigator = getRuleBody(css, '.chat-message-navigator');
-    const gutterSelector = ".chat-message-region[data-message-navigation-gutter='true'] > .chat-messages";
+    const gutterSelector =
+      ".chat-message-region[data-message-navigation-gutter='true'] > .chat-messages";
 
     for (const name of ['offset', 'gap', 'rail-width']) {
       expect(region).toContain(`--chat-message-navigator-${name}:`);
@@ -127,7 +132,9 @@ describe('ChatMessageNavigator styles contract', () => {
       expect(rule).not.toMatch(/(?:^|[\s;])height:\s*/);
       expect(rule).toContain('flex-direction: column;');
     }
-    const listCss = css.slice(css.indexOf('\n.chat-message-navigator-list {\n  display: flex;') + 1);
+    const listCss = css.slice(
+      css.indexOf('\n.chat-message-navigator-list {\n  display: flex;') + 1,
+    );
     expect(getRuleBody(listCss, '.chat-message-navigator-list')).toContain('flex: 0 1 auto;');
   });
 
@@ -137,10 +144,19 @@ describe('ChatMessageNavigator styles contract', () => {
     const tick = getRuleBody(css, '.chat-message-navigator-tick');
     expect(tick).toContain('background: var(--color-text-secondary);');
     expect(tick).toContain('opacity: 1;');
-    expect(css).toMatch(/^\.chat-message-navigator-tick:focus-visible \{\s*outline: 2px solid var\(--color-focus\);/m);
-    const forcedColors = getRuleBody(css, '@media (forced-colors: active)');
-    expect(forcedColors).toMatch(/\.chat-message-navigator-tick,\s*\.chat-message-navigator-tick:hover,\s*\.chat-message-navigator-tick:focus-visible\s*\{\s*forced-color-adjust: none;\s*background: CanvasText;\s*opacity: 1;/);
-    expect(forcedColors).toMatch(/\.chat-message-navigator-tick\.is-active,\s*\.chat-message-navigator-tick\.is-active:hover,\s*\.chat-message-navigator-tick\.is-active:focus-visible\s*\{\s*background: Highlight;/);
-    expect(forcedColors).toMatch(/\.chat-message-navigator-tick:focus-visible\s*\{\s*outline: 2px solid Highlight;/);
+    expect(css).toMatch(
+      /^\.chat-message-navigator-tick:focus-visible \{\s*outline: 2px solid var\(--color-focus\);/m,
+    );
+    const navigatorCss = css.slice(css.indexOf('\n.chat-message-navigator-tick {'));
+    const forcedColors = getRuleBody(navigatorCss, '@media (forced-colors: active)');
+    expect(forcedColors).toMatch(
+      /\.chat-message-navigator-tick,\s*\.chat-message-navigator-tick:hover,\s*\.chat-message-navigator-tick:focus-visible\s*\{\s*forced-color-adjust: none;\s*background: CanvasText;\s*opacity: 1;/,
+    );
+    expect(forcedColors).toMatch(
+      /\.chat-message-navigator-tick\.is-active,\s*\.chat-message-navigator-tick\.is-active:hover,\s*\.chat-message-navigator-tick\.is-active:focus-visible\s*\{\s*background: Highlight;/,
+    );
+    expect(forcedColors).toMatch(
+      /\.chat-message-navigator-tick:focus-visible\s*\{\s*outline: 2px solid Highlight;/,
+    );
   });
 });

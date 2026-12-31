@@ -587,7 +587,9 @@ def _openai_model(model: str, row: dict[str, Any]) -> ProviderModel:
     limits = row.get("limit") or {}
     raw_name = _safe_raw_name(row.get("name"))
     name = model_limits.resolve_model_presentation("openai", model, raw_name).friendly_name
-    return ProviderModel(id=model, name=name, raw_name=raw_name, context_limit=_positive(limits.get("context")), max_output_tokens=_positive(limits.get("output")))
+    return ProviderModel(
+        id=model, name=name, raw_name=raw_name, context_limit=_positive(limits.get("context")), max_output_tokens=_positive(limits.get("output"))
+    )
 
 
 def _chat_model(model: str, row: dict[str, Any]) -> bool:
@@ -626,9 +628,7 @@ _OLLAMA_CACHE_MAX_ENTRIES = 64
 _ollama_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 
-async def ollama_details(
-    url: str, model: str, *, refresh: bool = False, client: httpx.AsyncClient | None = None
-) -> dict[str, Any]:
+async def ollama_details(url: str, model: str, *, refresh: bool = False, client: httpx.AsyncClient | None = None) -> dict[str, Any]:
     key = (url, model)
     cached = _ollama_cache.get(key)
     if not refresh and cached and cached[0] > time.monotonic():
@@ -651,9 +651,7 @@ async def ollama_details(
     return details
 
 
-async def ollama_context(
-    url: str, model: str, *, refresh: bool = False, client: httpx.AsyncClient | None = None
-) -> int | None:
+async def ollama_context(url: str, model: str, *, refresh: bool = False, client: httpx.AsyncClient | None = None) -> int | None:
     from ragtime.core.ollama import extract_effective_context_length  # inline-import: keep
 
     return extract_effective_context_length(await ollama_details(url, model, refresh=refresh, client=client))
@@ -823,7 +821,9 @@ async def _local_family_models(provider: str, url: str, key: str) -> ProviderMod
                     if provider != "omlx" or endpoint == endpoints[-1]:
                         return ProviderModels(models=[])
                     continue
-                rows = (llama_cpp._extract_rows if provider == "llama_cpp" else lmstudio._extract_rows if provider == "lmstudio" else omlx._extract_rows)(payload)
+                rows = (llama_cpp._extract_rows if provider == "llama_cpp" else lmstudio._extract_rows if provider == "lmstudio" else omlx._extract_rows)(
+                    payload
+                )
                 if rows:
                     break
             except Exception as exc:
@@ -834,8 +834,9 @@ async def _local_family_models(provider: str, url: str, key: str) -> ProviderMod
         if last_error is not None:
             raise last_error
         raise _unavailable_models_error()
+    parsed: list[llama_cpp.LlamaCppModelInfo | lmstudio.LmStudioModelInfo | omlx.OmlxModelInfo]
     if provider == "llama_cpp":
-        identified = [
+        llama_models = [
             llama_cpp.LlamaCppModelInfo(
                 id=str(row.get("id") or row.get("name") or row.get("model") or "").strip(),
                 name=str(row.get("name") or row.get("id") or row.get("model") or ""),
@@ -843,21 +844,24 @@ async def _local_family_models(provider: str, url: str, key: str) -> ProviderMod
             )
             for row in rows
         ]
-        identified = [model for model in identified if model.id]
-        parsed = identified
+        llama_models = [model for model in llama_models if model.id]
+        identified = bool(llama_models)
+        parsed = list(llama_models)
     elif provider == "lmstudio":
-        identified = [model for row in rows if (model := lmstudio.parse_model_row(row))]
-        parsed = [model for model in identified if model.model_type in lmstudio.CHAT_MODEL_TYPES]
+        lmstudio_models = [lm_model for row in rows if (lm_model := lmstudio.parse_model_row(row))]
+        identified = bool(lmstudio_models)
+        parsed = [item for item in lmstudio_models if item.model_type in lmstudio.CHAT_MODEL_TYPES]
     else:
         parser = omlx._parse_status_model_row if endpoint.endswith("/status") else omlx._parse_model_row
-        identified = [model for row in rows if (model := parser(row))]
-        typed = [model for model in identified if omlx._is_chat_model(model)]
-        parsed = typed or [model for model in identified if not omlx._is_embedding_model(model)]
+        omlx_models = [omlx_model for row in rows if (omlx_model := parser(row))]
+        identified = bool(omlx_models)
+        typed = [item for item in omlx_models if omlx._is_chat_model(item)]
+        parsed = [*typed] if typed else [item for item in omlx_models if not omlx._is_embedding_model(item)]
     if not identified:
         # Rows arrived but none carried a model id (e.g. an error object): never treat that as an empty catalog.
         raise _unavailable_models_error()
     # Identified models that capability filtering removed (e.g. embedding-only) are a valid empty chat catalog.
-    models = [model for row in parsed if (model := _provider_model(row, provider=provider)) is not None]
+    models = [result for row in parsed if (result := _provider_model(row, provider=provider)) is not None]
     return ProviderModels(models=models, needs_context_size=any(not model.context_limit for model in models))
 
 

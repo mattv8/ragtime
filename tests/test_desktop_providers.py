@@ -209,13 +209,14 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_bulk_save_and_hidden_model_diff(self):
         def catalog(ids):
-            return providers.ProviderModels(models=[
-                providers.desktop_models.ProviderModel(id=model, name=model, context_limit=8192) for model in ids
-            ])
+            return providers.ProviderModels(models=[providers.desktop_models.ProviderModel(id=model, name=model, context_limit=8192) for model in ids])
 
         staged = SimpleNamespace(llm=object(), desktop_context=None)
         config = {"provider": "lmstudio", "base_url": self.url, "model": "one"}
-        with patch.object(providers, "discover", side_effect=[catalog(["one", "two", "three"]), catalog(["one", "two", "three", "four"])]), patch.object(providers, "_prepare_client", return_value=staged):
+        with (
+            patch.object(providers, "discover", side_effect=[catalog(["one", "two", "three"]), catalog(["one", "two", "three", "four"])]),
+            patch.object(providers, "_prepare_client", return_value=staged),
+        ):
             first = await self.client.put(ROOT, json=config)
             self.assertEqual(first.status_code, 200, first.text)
             self.assertEqual(self.saved.allowed_chat_models, ["lmstudio::one", "lmstudio::two", "lmstudio::three"])
@@ -259,7 +260,10 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         row = providers.desktop_models.ProviderModel
         initial = providers.ProviderModels(models=[row(id=name, name=name, context_limit=8192) for name in ("one", "hidden")])
         live = providers.ProviderModels(models=[row(id="hidden", name="hidden", context_limit=8192)])
-        with patch.object(providers, "discover", side_effect=[initial, live]), patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)):
+        with (
+            patch.object(providers, "discover", side_effect=[initial, live]),
+            patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)),
+        ):
             await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "model": "one"})
             self.saved.allowed_chat_models = ["lmstudio::one"]
             result = await self.client.post(ROOT + "/lmstudio/refresh")
@@ -273,9 +277,11 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post(ROOT + "/ollama/refresh")).status_code, 422)
         row = providers.desktop_models.ProviderModel(id="chat", name="chat", context_limit=8192)
         models = providers.ProviderModels(models=[row])
+
         async def changed(*args, **kwargs):
             self.saved.openai_compatible_api_key = "changed"
             return models
+
         staged = SimpleNamespace(llm=object(), desktop_context=None)
         with patch.object(providers, "discover", return_value=models), patch.object(providers, "_prepare_client", return_value=staged):
             await self.client.put(ROOT, json={**self.config, "model": "chat"})
@@ -295,25 +301,29 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
     async def test_refresh_rejects_disconnect_during_discovery(self):
         row = providers.desktop_models.ProviderModel(id="chat", name="chat", context_limit=8192)
         models = providers.ProviderModels(models=[row])
-        with patch.object(providers, "discover", return_value=models), patch.object(
-            providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)
+        with (
+            patch.object(providers, "discover", return_value=models),
+            patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)),
         ):
             await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "model": "chat"})
 
             async def disconnect(*args, **kwargs):
+                assert self.db.catalog is not None
                 self.db.catalog["providers"].pop("lmstudio")
                 return models
 
             with patch.object(providers, "discover", side_effect=disconnect):
                 result = await self.client.post(ROOT + "/lmstudio/refresh")
         self.assertEqual(result.status_code, 409)
+        assert self.db.catalog is not None
         self.assertNotIn("lmstudio", self.db.catalog["providers"])
 
     async def test_refresh_empty_discovery_clears_default(self):
         row = providers.desktop_models.ProviderModel(id="chat", name="chat", context_limit=8192)
-        with patch.object(providers, "discover", side_effect=[
-            providers.ProviderModels(models=[row]), providers.ProviderModels(models=[])
-        ]), patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)):
+        with (
+            patch.object(providers, "discover", side_effect=[providers.ProviderModels(models=[row]), providers.ProviderModels(models=[])]),
+            patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)),
+        ):
             await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "model": "chat"})
             result = await self.client.post(ROOT + "/lmstudio/refresh")
         self.assertEqual(result.status_code, 200, result.text)
@@ -366,33 +376,40 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             calls.append(kwargs["refresh"])
             return None if failed and model == "two" else 8192
 
-        with patch.object(providers, "discover", return_value=models), patch.object(
-            providers.desktop_models, "ollama_context", side_effect=context
-        ), patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)):
+        with (
+            patch.object(providers, "discover", return_value=models),
+            patch.object(providers.desktop_models, "ollama_context", side_effect=context),
+            patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)),
+        ):
             await self.client.put(ROOT, json={"provider": "ollama", "base_url": self.url, "model": "one"})
             failed = True
             calls.clear()
             result = await self.client.post(ROOT + "/ollama/refresh")
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(calls, [True, True])
+        assert self.db.catalog is not None
         self.assertEqual(self.db.catalog["providers"]["ollama"]["models"]["ollama::two"], 8192)
 
     async def test_refresh_typed_override_does_not_trust_stale_limits(self):
         from ragtime.core.openai_compatible import ModelLimitOverride
 
         row = providers.desktop_models.ProviderModel
-        initial = providers.ProviderModels(models=[
-            row(id="stale", name="stale", context_limit=8192),
-            row(id="selected", name="selected", context_limit=8192),
-        ])
+        initial = providers.ProviderModels(
+            models=[
+                row(id="stale", name="stale", context_limit=8192),
+                row(id="selected", name="selected", context_limit=8192),
+            ]
+        )
         live = providers.ProviderModels(models=[row(id=name, name=name) for name in ("stale", "manual")])
-        with patch.object(providers, "discover", side_effect=[initial, live]), patch.object(
-            providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)
+        with (
+            patch.object(providers, "discover", side_effect=[initial, live]),
+            patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)),
         ):
             await self.client.put(ROOT, json={**self.config, "model": "selected"})
             self.saved.openai_compatible_model_limits = {"manual": ModelLimitOverride(context_limit=16384)}
             result = await self.client.post(ROOT + "/openai_compatible/refresh")
         self.assertEqual(result.status_code, 200, result.text)
+        assert self.db.catalog is not None
         self.assertEqual(self.db.catalog["providers"]["openai_compatible"]["models"], {"openai_compatible::manual": 16384})
         self.assertEqual(result.json()["missing_context_count"], 1)
 
@@ -400,8 +417,9 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         row = providers.desktop_models.ProviderModel
         initial = providers.ProviderModels(models=[row(id=name, name=name, context_limit=8192) for name in ("one", "hidden")])
         live = providers.ProviderModels(models=[row(id=name, name=name, context_limit=8192) for name in ("one", "hidden", "new")])
-        with patch.object(providers, "discover", side_effect=[initial, live]), patch.object(
-            providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)
+        with (
+            patch.object(providers, "discover", side_effect=[initial, live]),
+            patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)),
         ):
             await self.client.put(ROOT, json={**self.config, "model": "one"})
             self.saved.allowed_chat_models = ["openai_compatible::one"]
@@ -414,9 +432,10 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         row = providers.desktop_models.ProviderModel
         initial = providers.ProviderModels(models=[row(id=name, name=name, context_limit=8192) for name in ("one", "two", "three")])
         live = providers.ProviderModels(models=[row(id=name, name=name, context_limit=8192) for name in ("two", "three")])
-        with patch.object(providers, "discover", side_effect=[initial, live]), patch.object(
-            providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)
-        ) as prepare:
+        with (
+            patch.object(providers, "discover", side_effect=[initial, live]),
+            patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)) as prepare,
+        ):
             await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "model": "one"})
             prepare.reset_mock()
             prepare.side_effect = httpx.ConnectError("provider unreachable")
@@ -430,9 +449,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         initial = providers.ProviderModels(models=[row(id=name, name=name, context_limit=8192) for name in ("one", "two", "three")])
         live = providers.ProviderModels(models=[row(id=name, name=name, context_limit=8192) for name in ("two", "three")])
         staged = SimpleNamespace(llm=object(), desktop_context=None)
-        with patch.object(providers, "discover", side_effect=[initial, live]), patch.object(
-            providers, "_prepare_client", return_value=staged
-        ) as prepare:
+        with patch.object(providers, "discover", side_effect=[initial, live]), patch.object(providers, "_prepare_client", return_value=staged) as prepare:
             saved = await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "model": "one"})
             self.assertEqual(saved.status_code, 200, saved.text)
             prepare.reset_mock()
@@ -480,6 +497,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         fallback_url = "https://fallback.example.test/v1"
         old_identity = catalog_module.connection_identity("openai_compatible", fallback_url, "old-key")
         new_identity = catalog_module.connection_identity("openai_compatible", fallback_url, "new-key")
+        assert self.db.catalog is not None
         self.db.catalog["providers"]["openai_compatible"] = {"identity": old_identity, "models": {"openai_compatible::fallback": 8192}}
         self.saved.openai_compatible_base_url = fallback_url
         self.saved.openai_compatible_api_key = "old-key"
@@ -488,12 +506,11 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         async def fail_while_fallback_reconnects(snapshot):
             if snapshot["llm_provider"] == "openai_compatible":
                 # The fallback provider is reconnected with a new key while the old-key attempt is failing.
+                assert self.db.catalog is not None
                 self.db.catalog["providers"]["openai_compatible"]["identity"] = new_identity
             raise ValueError("model unavailable")
 
-        with patch.object(providers, "discover", return_value=live), patch.object(
-            providers, "_prepare_client", side_effect=fail_while_fallback_reconnects
-        ):
+        with patch.object(providers, "discover", return_value=live), patch.object(providers, "_prepare_client", side_effect=fail_while_fallback_reconnects):
             result = await self.client.post(ROOT + "/lmstudio/refresh")
         self.assertEqual(result.status_code, 409, result.text)
         self.assertIn("settings_changed", result.text)
@@ -537,8 +554,9 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_omitted_model_never_changes_missing_default(self):
         catalog = providers.ProviderModels(models=[providers.desktop_models.ProviderModel(id="chat", name="chat", context_limit=8192)])
-        with patch.object(providers, "discover", return_value=catalog), patch.object(
-            providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)
+        with (
+            patch.object(providers, "discover", return_value=catalog),
+            patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)),
         ):
             invalid = await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "set_default": True})
             missing = await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "set_default": False})
@@ -563,26 +581,33 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             return None if model == "transient" and failed else 8192
 
         failed = False
-        with patch.object(providers, "discover", side_effect=[catalog("selected", "transient", "gone"), catalog("selected", "transient")]), \
-             patch.object(providers.desktop_models, "ollama_context", side_effect=context), \
-             patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)):
+        with (
+            patch.object(providers, "discover", side_effect=[catalog("selected", "transient", "gone"), catalog("selected", "transient")]),
+            patch.object(providers.desktop_models, "ollama_context", side_effect=context),
+            patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)),
+        ):
             first = await self.client.put(ROOT, json={"provider": "ollama", "base_url": self.url, "model": "selected"})
             failed = True
             second = await self.client.put(ROOT, json={"provider": "ollama", "base_url": self.url, "model": "selected"})
         self.assertEqual((first.status_code, second.status_code), (200, 200), second.text)
+        assert self.db.catalog is not None
         models = self.db.catalog["providers"]["ollama"]["models"]
         self.assertEqual(set(models), {"ollama::selected", "ollama::transient"})
         self.assertEqual(models["ollama::transient"], 8192)
 
     async def test_ollama_bulk_resolution_isolates_failures(self):
-        catalog = providers.ProviderModels(models=[
-            providers.desktop_models.ProviderModel(id=model, name=model) for model in ("good", "bad", "also-good")
-        ])
+        catalog = providers.ProviderModels(models=[providers.desktop_models.ProviderModel(id=model, name=model) for model in ("good", "bad", "also-good")])
+
         async def context(_base, model, **_kwargs):
             if model == "bad":
                 raise ValueError("failed")
             return 8192
-        with patch.object(providers, "discover", return_value=catalog), patch.object(providers.desktop_models, "ollama_context", side_effect=context), patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)):
+
+        with (
+            patch.object(providers, "discover", return_value=catalog),
+            patch.object(providers.desktop_models, "ollama_context", side_effect=context),
+            patch.object(providers, "_prepare_client", return_value=SimpleNamespace(llm=object(), desktop_context=None)),
+        ):
             good = await self.client.put(ROOT, json={"provider": "ollama", "base_url": self.url, "model": "good"})
             bad = await self.client.put(ROOT, json={"provider": "ollama", "base_url": self.url, "model": "bad"})
         self.assertEqual(good.status_code, 200, good.text)
@@ -593,7 +618,9 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         models = {f"lmstudio::{i}": 8192 for i in range(6)}
         entries = {"lmstudio": {"identity": "a" * 64, "models": models}}
         with patch.object(providers.desktop_provider_catalog, "_MAX_MODELS", 4):
-            providers._fit_catalog_limits(entries, "lmstudio", required_models={"lmstudio::0"}, allowed_models={"lmstudio::1", "lmstudio::2"}, latest_models={"lmstudio::3"})
+            providers._fit_catalog_limits(
+                entries, "lmstudio", required_models={"lmstudio::0"}, allowed_models={"lmstudio::1", "lmstudio::2"}, latest_models={"lmstudio::3"}
+            )
         self.assertEqual(set(models), {f"lmstudio::{i}" for i in range(4)})
         entries = {"lmstudio": {"identity": "a" * 64, "models": {f"lmstudio::{i}": 8192 for i in range(6)}}}
         with patch.object(providers.desktop_provider_catalog, "_MAX_BYTES", 180):
@@ -603,24 +630,24 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
     def test_catalog_cap_protects_required_across_providers(self):
         entries = {
             "openai": {"identity": "a" * 64, "models": {"openai::other": 8192}},
-            "lmstudio": {"identity": "b" * 64, "models": {
-                f"lmstudio::{name}": 8192 for name in ("selected", "allowed", "latest", "other")
-            }},
+            "lmstudio": {"identity": "b" * 64, "models": {f"lmstudio::{name}": 8192 for name in ("selected", "allowed", "latest", "other")}},
         }
         with patch.object(providers.desktop_provider_catalog, "_MAX_MODELS", 2):
-            providers._fit_catalog_limits(entries, "lmstudio", required_models={"lmstudio::selected"},
-                                          allowed_models={"lmstudio::allowed"}, latest_models={"lmstudio::latest"})
+            providers._fit_catalog_limits(
+                entries, "lmstudio", required_models={"lmstudio::selected"}, allowed_models={"lmstudio::allowed"}, latest_models={"lmstudio::latest"}
+            )
         self.assertEqual(set(entries["lmstudio"]["models"]), {"lmstudio::selected"})
         with patch.object(providers.desktop_provider_catalog, "_MAX_MODELS", 1):
             with self.assertRaises(providers.HTTPException) as error:
-                providers._fit_catalog_limits(entries, "lmstudio", required_models={"lmstudio::selected"},
-                                              allowed_models=set(), latest_models=set())
-        self.assertEqual((error.exception.status_code, error.exception.detail["code"]), (422, "catalog_full"))
+                providers._fit_catalog_limits(entries, "lmstudio", required_models={"lmstudio::selected"}, allowed_models=set(), latest_models=set())
+        detail: object = getattr(error.exception, "detail")
+        assert isinstance(detail, dict)
+        self.assertEqual((error.exception.status_code, detail["code"]), (422, "catalog_full"))
 
     async def test_nondefault_save_preserves_other_provider_and_falls_back_without_default(self):
-        models = providers.ProviderModels(models=[
-            providers.desktop_models.ProviderModel(id=name, name=name, context_limit=8192) for name in ("first", "second")
-        ])
+        models = providers.ProviderModels(
+            models=[providers.desktop_models.ProviderModel(id=name, name=name, context_limit=8192) for name in ("first", "second")]
+        )
         staged = SimpleNamespace(llm=object(), desktop_context=object())
         with patch.object(providers, "discover", return_value=models), patch.object(providers, "_prepare_client", return_value=staged):
             await self.client.put(ROOT, json={"provider": "lmstudio", "base_url": self.url, "model": "first"})
@@ -636,9 +663,9 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.saved.default_chat_model, "openai_compatible::second")
 
     async def test_rotated_active_provider_rebuilds_or_falls_back(self):
-        models = providers.ProviderModels(models=[
-            providers.desktop_models.ProviderModel(id=name, name=name, context_limit=8192) for name in ("first", "second")
-        ])
+        models = providers.ProviderModels(
+            models=[providers.desktop_models.ProviderModel(id=name, name=name, context_limit=8192) for name in ("first", "second")]
+        )
         first = SimpleNamespace(llm=object(), desktop_context=object())
         rebuilt = SimpleNamespace(llm=object(), desktop_context=object())
         with patch.object(providers, "discover", return_value=models), patch.object(providers, "_prepare_client", return_value=first):
@@ -674,9 +701,9 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         return prepare, calls, violations
 
     async def test_save_rebuilds_kept_default_outside_transaction_and_lock(self):
-        models = providers.ProviderModels(models=[
-            providers.desktop_models.ProviderModel(id=name, name=name, context_limit=8192) for name in ("first", "second")
-        ])
+        models = providers.ProviderModels(
+            models=[providers.desktop_models.ProviderModel(id=name, name=name, context_limit=8192) for name in ("first", "second")]
+        )
         first = SimpleNamespace(llm=object(), desktop_context=object())
         rebuilt = SimpleNamespace(llm=object(), desktop_context=object())
         with patch.object(providers, "discover", return_value=models), patch.object(providers, "_prepare_client", return_value=first):
@@ -771,6 +798,7 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(providers, "discover", return_value=live), patch.object(providers, "_prepare_client", return_value=staged):
             response = await self.client.put(ROOT, json={**self.config, "api_key": "rotated", "model": "new"})
         self.assertEqual(response.status_code, 200, response.text)
+        assert providers.rag._app_settings is not None
         self.assertEqual(providers.rag._app_settings["_desktop_verified_models"], {"openai_compatible::keep": 16384, "openai_compatible::new": 8192})
         self.assertNotIn("remove", self.saved.openai_compatible_model_limits)
 
@@ -778,10 +806,12 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         self.saved.openai_api_key = SECRET
         self.saved.openai_compatible_api_key = SECRET
         self.saved.openai_compatible_base_url = self.url
+
         def identity(provider, snapshot):
             if provider == "github_copilot":
                 return "signed-in"
             raise ValueError("not signed in")
+
         with patch.object(providers.desktop_subscription_models, "identity_for_snapshot", side_effect=identity):
             catalog = (await self.client.get(ROOT + "/catalog")).json()
             available = (await providers.desktop_available_models()).model_dump()
@@ -860,11 +890,10 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
                 response = await self.client.put(ROOT, json={"provider": "github_copilot", "model": model})
                 self.assertEqual(response.status_code, 200, response.text)
             self.saved.github_copilot_access_token = "second"
-            models = providers.ProviderModels(models=[
-                row(id="keep", name="keep", context_limit=16384), row(id="new", name="new", context_limit=8192)
-            ])
+            models = providers.ProviderModels(models=[row(id="keep", name="keep", context_limit=16384), row(id="new", name="new", context_limit=8192)])
             response = await self.client.put(ROOT, json={"provider": "github_copilot", "model": "new"})
         self.assertEqual(response.status_code, 200, response.text)
+        assert providers.rag._app_settings is not None
         self.assertEqual(providers.rag._app_settings["_desktop_verified_models"], {"github_copilot::keep": 16384, "github_copilot::new": 8192})
 
     async def test_save_persists_verified_context_in_same_transaction(self):

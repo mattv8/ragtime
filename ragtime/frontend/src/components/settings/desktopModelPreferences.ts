@@ -20,8 +20,13 @@ export interface CatalogData {
 }
 
 export type Preferences = Pick<CatalogData, 'defaultModel' | 'allowed'>;
-export type ResolvedPreferences = Preferences & { omitAllowedModels?: boolean; knownModels?: string[] };
-export type PreferencesResolver = (catalog: CatalogData | null) => ResolvedPreferences | { error: string } | null;
+export type ResolvedPreferences = Preferences & {
+  omitAllowedModels?: boolean;
+  knownModels?: string[];
+};
+export type PreferencesResolver = (
+  catalog: CatalogData | null,
+) => ResolvedPreferences | { error: string } | null;
 export interface PreferenceSubscriber {
   onSynced: (catalog: CatalogData) => void;
   onError: (message: string, rollback?: Preferences) => void;
@@ -95,11 +100,16 @@ function notifyBusy(queue: PreferenceSaveQueue): void {
   queue.subscriber?.onMutatingChange?.(isQueueBusy(queue));
 }
 
-export function publishCatalogToQueue(queue: PreferenceSaveQueue, catalog: CatalogData, options?: { notifySubscriber?: boolean }): void {
+export function publishCatalogToQueue(
+  queue: PreferenceSaveQueue,
+  catalog: CatalogData,
+  options?: { notifySubscriber?: boolean },
+): void {
   queue.reconciling = false;
   queue.authoritativeCatalog = catalog;
   queue.syncConfirmed(catalog);
-  if (options?.notifySubscriber && !queue.inFlight && !queue.queued) queue.subscriber?.onSynced(catalog);
+  if (options?.notifySubscriber && !queue.inFlight && !queue.queued)
+    queue.subscriber?.onSynced(catalog);
   notifyBusy(queue);
   if (!queue.mutating && !queue.inFlight && queue.queued) void flushPreferences(queue);
 }
@@ -108,15 +118,26 @@ export function parseDesktopCatalog(data: AvailableModelsResponse): CatalogData 
   if (!data || !Array.isArray(data.models) || !Array.isArray(data.allowed_models))
     throw new Error('Invalid catalog');
   const models = data.models.map((model) => {
-    if (!model || !isDesktopProviderId(model.provider) || typeof model.id !== 'string' ||
-        !model.id.trim() || typeof model.name !== 'string' || !model.name.trim())
+    if (
+      !model ||
+      !isDesktopProviderId(model.provider) ||
+      typeof model.id !== 'string' ||
+      !model.id.trim() ||
+      typeof model.name !== 'string' ||
+      !model.name.trim()
+    )
       throw new Error('Invalid model');
     return model;
   });
   const ids = new Set(models.map(toScopedModelIdentifier));
-  if (ids.size !== models.length || data.allowed_models.some((id) => typeof id !== 'string' || !ids.has(id)) ||
-      (data.default_model != null && (typeof data.default_model !== 'string' ||
-        !ids.has(data.default_model) || !data.allowed_models.includes(data.default_model))))
+  if (
+    ids.size !== models.length ||
+    data.allowed_models.some((id) => typeof id !== 'string' || !ids.has(id)) ||
+    (data.default_model != null &&
+      (typeof data.default_model !== 'string' ||
+        !ids.has(data.default_model) ||
+        !data.allowed_models.includes(data.default_model)))
+  )
     throw new Error('Invalid preferences');
   const providerStates = (data.provider_states ?? [])
     .filter((state) => isDesktopProviderId(state.provider))
@@ -128,7 +149,12 @@ export function parseDesktopCatalog(data: AvailableModelsResponse): CatalogData 
       available: Boolean(state.available),
       hasKey: Boolean(state.has_key),
     }));
-  return { models, defaultModel: data.default_model ?? null, allowed: [...data.allowed_models], providerStates };
+  return {
+    models,
+    defaultModel: data.default_model ?? null,
+    allowed: [...data.allowed_models],
+    providerStates,
+  };
 }
 
 export function withPendingPreferences(base: CatalogData, queue: PreferenceSaveQueue): CatalogData {
@@ -136,8 +162,10 @@ export function withPendingPreferences(base: CatalogData, queue: PreferenceSaveQ
   if (!pending) return base;
   const ids = new Set(base.models.map(toScopedModelIdentifier));
   const allowed = pending.allowed.filter((id) => ids.has(id));
-  const defaultModel = pending.defaultModel && ids.has(pending.defaultModel)
-    ? pending.defaultModel : base.defaultModel;
+  const defaultModel =
+    pending.defaultModel && ids.has(pending.defaultModel)
+      ? pending.defaultModel
+      : base.defaultModel;
   if (defaultModel && !allowed.includes(defaultModel)) allowed.push(defaultModel);
   return { ...base, defaultModel, allowed };
 }
@@ -180,22 +208,27 @@ async function flushPreferences(queue: PreferenceSaveQueue): Promise<void> {
         const payload = item.omitAllowedModels
           ? { default_model: item.preferences.defaultModel }
           : {
-            default_model: item.preferences.defaultModel,
-            allowed_models: item.preferences.allowed,
-            ...(item.knownModels ? { known_models: item.knownModels } : {}),
-          };
-        response = await Promise.race([apiFetch('/desktop/provider/preferences', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify(payload),
-        }), aborted]);
+              default_model: item.preferences.defaultModel,
+              allowed_models: item.preferences.allowed,
+              ...(item.knownModels ? { known_models: item.knownModels } : {}),
+            };
+        response = await Promise.race([
+          apiFetch('/desktop/provider/preferences', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify(payload),
+          }),
+          aborted,
+        ]);
         if (!response.ok) {
           if (response.status === 409 || response.status === 422) item.onReconcile?.();
           throw new Error('Save failed');
         }
       } catch {
-        const error = item.signal?.aborted ? abortError() : new Error('Preferences could not be saved. Try again.');
+        const error = item.signal?.aborted
+          ? abortError()
+          : new Error('Preferences could not be saved. Try again.');
         queue.active = null;
         item.reject?.(error);
         if (controller.signal.aborted || item.signal?.aborted) item.onReconcile?.();
@@ -218,11 +251,16 @@ async function flushPreferences(queue: PreferenceSaveQueue): Promise<void> {
           else item.onReconcile?.();
         }
       } catch {
-        const error = item.signal?.aborted ? abortError() : new Error('Preferences were saved, but the updated model list could not be read. Reload models.');
+        const error = item.signal?.aborted
+          ? abortError()
+          : new Error(
+              'Preferences were saved, but the updated model list could not be read. Reload models.',
+            );
         queue.active = null;
         item.reject?.(error);
         if (controller.signal.aborted || item.signal?.aborted) item.onReconcile?.();
-        else if (!queue.queued && !item.reject) queue.subscriber?.onError(error.message, queue.confirmed ?? undefined);
+        else if (!queue.queued && !item.reject)
+          queue.subscriber?.onError(error.message, queue.confirmed ?? undefined);
       }
     } finally {
       clearTimeout(timeout);
@@ -251,7 +289,10 @@ function discardQueuedWrite(queue: PreferenceSaveQueue): void {
   queue.subscriber?.onError(RELOADING_MESSAGE);
 }
 
-export async function runSerializedCatalogMutation<T>(queue: PreferenceSaveQueue, task: () => Promise<T>): Promise<T> {
+export async function runSerializedCatalogMutation<T>(
+  queue: PreferenceSaveQueue,
+  task: () => Promise<T>,
+): Promise<T> {
   while (queue.inFlight || queue.mutating)
     await new Promise<void>((resolve) => queue.idleResolvers.push(resolve));
   setMutating(queue, true);
@@ -276,11 +317,21 @@ function enqueue(queue: PreferenceSaveQueue, item: QueueItem): void {
   void flushPreferences(queue);
 }
 
-export function enqueuePreferenceSave(queue: PreferenceSaveQueue, next: Preferences, onChanged: () => void): void {
+export function enqueuePreferenceSave(
+  queue: PreferenceSaveQueue,
+  next: Preferences,
+  onChanged: () => void,
+): void {
   enqueue(queue, { preferences: copyPreferences(next), onChanged });
 }
 
-export function enqueueDefaultModelSave(queue: PreferenceSaveQueue, defaultModel: string, getLatestCatalog: () => CatalogData, onChanged: () => void, onReconcile?: () => void): void {
+export function enqueueDefaultModelSave(
+  queue: PreferenceSaveQueue,
+  defaultModel: string,
+  getLatestCatalog: () => CatalogData,
+  onChanged: () => void,
+  onReconcile?: () => void,
+): void {
   const resolvePreferences = (authoritative: CatalogData | null) => {
     const catalog = authoritative ?? getLatestCatalog();
     if (!catalog.models.some((model) => toScopedModelIdentifier(model) === defaultModel))
@@ -290,18 +341,36 @@ export function enqueueDefaultModelSave(queue: PreferenceSaveQueue, defaultModel
     return { defaultModel, allowed, omitAllowedModels: true };
   };
   const initial = getLatestCatalog();
-  enqueue(queue, { preferences: { defaultModel, allowed: [...initial.allowed] }, omitAllowedModels: true, resolvePreferences, onChanged, onReconcile });
+  enqueue(queue, {
+    preferences: { defaultModel, allowed: [...initial.allowed] },
+    omitAllowedModels: true,
+    resolvePreferences,
+    onChanged,
+    onReconcile,
+  });
 }
 
 export function savePreferencesNow(
-  queue: PreferenceSaveQueue, next: Preferences, onChanged: () => void,
-  signal?: AbortSignal, onReconcile?: () => void, resolvePreferences?: PreferencesResolver,
+  queue: PreferenceSaveQueue,
+  next: Preferences,
+  onChanged: () => void,
+  signal?: AbortSignal,
+  onReconcile?: () => void,
+  resolvePreferences?: PreferencesResolver,
 ): Promise<CatalogData> {
   return new Promise((resolve, reject) => {
-    if (signal?.aborted) { reject(abortError()); return; }
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
     const item: QueueItem = {
-      preferences: copyPreferences(next), onChanged, resolve, reject, signal,
-      onReconcile: onReconcile ?? queue.subscriber?.onReconcile, resolvePreferences,
+      preferences: copyPreferences(next),
+      onChanged,
+      resolve,
+      reject,
+      signal,
+      onReconcile: onReconcile ?? queue.subscriber?.onReconcile,
+      resolvePreferences,
     };
     const cancelQueued = () => {
       if (queue.queued === item) {

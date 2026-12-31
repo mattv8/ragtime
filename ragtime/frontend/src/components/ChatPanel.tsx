@@ -11199,9 +11199,7 @@ export function ChatPanel({
   const hasMessageNavigationGutter =
     !isConversationSwitchLoading &&
     !isCreatingFreshConversation &&
-    visibleMessageEntries.some(
-      (entry) => entry.state === 'ready' && entry.message.role === 'user',
-    );
+    visibleMessageEntries.some((entry) => entry.state === 'ready' && entry.message.role === 'user');
   const persistedUserMessageEntriesRef = useRef<ChatMessageNavigationEntry[]>([]);
   const [activeUserMessageNavigationKey, setActiveUserMessageNavigationKey] = useState<
     string | null
@@ -12105,11 +12103,21 @@ export function ChatPanel({
     if (desktopModelUnavailable || desktopModelChecking || desktopChatRestoring) return undefined;
     if (personalOnly && renderedConversation?.model) {
       const parsed = parseScopedModelIdentifier(renderedConversation.model);
-      if (parsed.provider && isDesktopProviderId(parsed.provider)) return providerNames[parsed.provider];
+      if (parsed.provider && isDesktopProviderId(parsed.provider))
+        return providerNames[parsed.provider];
       if (modelsError) return undefined;
     }
     return desktopRecipient;
-  }, [activeDesktopAdmittedModel, desktopModelUnavailable, desktopModelChecking, desktopChatRestoring, desktopRecipient, modelsError, personalOnly, renderedConversation?.model]);
+  }, [
+    activeDesktopAdmittedModel,
+    desktopModelUnavailable,
+    desktopModelChecking,
+    desktopChatRestoring,
+    desktopRecipient,
+    modelsError,
+    personalOnly,
+    renderedConversation?.model,
+  ]);
   const desktopActiveChatModel = useMemo<DesktopActiveChatModel>(() => {
     if (!personalOnly || needsModel) return null;
     if (desktopChatRestoring) {
@@ -12126,11 +12134,21 @@ export function ChatPanel({
     }
     const parsed = parseScopedModelIdentifier(renderedConversation.model);
     const modelId = parsed.modelId || renderedConversation.model;
-    const provider = parsed.provider && isDesktopProviderId(parsed.provider) ? parsed.provider : undefined;
+    const provider =
+      parsed.provider && isDesktopProviderId(parsed.provider) ? parsed.provider : undefined;
     if (desktopModelUnavailable) return { status: 'unavailable', modelId, provider };
     if (desktopModelChecking) return { status: 'checking', modelId, provider };
     return { status: 'unverified', modelId, provider };
-  }, [activeDesktopAdmittedModel, desktopModelUnavailable, desktopModelChecking, desktopChatRestoring, needsModel, personalOnly, renderedConversation?.model, standaloneWindow.initialError]);
+  }, [
+    activeDesktopAdmittedModel,
+    desktopModelUnavailable,
+    desktopModelChecking,
+    desktopChatRestoring,
+    needsModel,
+    personalOnly,
+    renderedConversation?.model,
+    standaloneWindow.initialError,
+  ]);
   const activeModelCallback = useRef(onDesktopActiveModelChange);
   useLayoutEffect(() => {
     activeModelCallback.current = onDesktopActiveModelChange;
@@ -12138,9 +12156,12 @@ export function ChatPanel({
   useEffect(() => {
     activeModelCallback.current?.(desktopActiveChatModel);
   }, [desktopActiveChatModel]);
-  useEffect(() => () => {
-    activeModelCallback.current?.(null);
-  }, []);
+  useEffect(
+    () => () => {
+      activeModelCallback.current?.(null);
+    },
+    [],
+  );
   const sendBlockReason = desktopReconnecting
     ? 'Reconnecting…'
     : needsModel
@@ -12177,7 +12198,11 @@ export function ChatPanel({
     activeConversationMetadata,
   ]);
   const reportDesktopProviderError = useCallback(
-    (kind: DesktopProviderError | null, modelHint?: string | null, conversationId?: string | null) => {
+    (
+      kind: DesktopProviderError | null,
+      modelHint?: string | null,
+      conversationId?: string | null,
+    ) => {
       if (kind === null) {
         providerCallback.current?.(null);
         return;
@@ -12190,7 +12215,7 @@ export function ChatPanel({
             : activeConversationMetadataRef.current?.id === conversationId
               ? activeConversationMetadataRef.current.model
               : undefined
-          : activeConversationRef.current?.model ?? activeConversationMetadataRef.current?.model);
+          : (activeConversationRef.current?.model ?? activeConversationMetadataRef.current?.model));
       const admitted = resolveDesktopAdmittedModel(
         targetModel,
         availableModelsRef.current,
@@ -12980,7 +13005,13 @@ export function ChatPanel({
       handledFocusComposerRequestRef.current = focusComposerRequest;
       inputRef.current.focus();
     }
-  }, [focusComposerRequest, desktopRouteActive, activeConversation?.id, isInputAreaCollapsed, needsModel]);
+  }, [
+    focusComposerRequest,
+    desktopRouteActive,
+    activeConversation?.id,
+    isInputAreaCollapsed,
+    needsModel,
+  ]);
   useEffect(() => {
     if (needsModel) {
       setIsInputAreaCollapsed(false);
@@ -15874,7 +15905,9 @@ export function ChatPanel({
         availableModels,
         modelsMeta?.default_model,
       );
-      return matched ? { model: toProviderScopedModelKey(matched.provider, matched.id) } : undefined;
+      return matched
+        ? { model: toProviderScopedModelKey(matched.provider, matched.id) }
+        : undefined;
     }
     const selection = resolveConversationModelSelection(activeModel, availableModels);
     return activeModel && selection.matchedModel ? { model: activeModel } : undefined;
@@ -15917,7 +15950,17 @@ export function ChatPanel({
       void createNewConversation();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [desktopRouteActive, standaloneBootstrapPending, isConversationListLoading, isCreatingFreshConversation, activeConversation, standaloneSelectedId, conversationSummaries.length, initialConversationLoadError, workspaceId]);
+  }, [
+    desktopRouteActive,
+    standaloneBootstrapPending,
+    isConversationListLoading,
+    isCreatingFreshConversation,
+    activeConversation,
+    standaloneSelectedId,
+    conversationSummaries.length,
+    initialConversationLoadError,
+    workspaceId,
+  ]);
 
   // Listen for conversation events (auto-generated titles + chat task
   // lifecycle) per active conversation using SSE.
@@ -16380,8 +16423,8 @@ export function ChatPanel({
           console.error('Task stream error:', err);
           const switchedAwayOnError = Boolean(
             ownerConversationId &&
-              activeConversationRef.current &&
-              activeConversationRef.current.id !== ownerConversationId,
+            activeConversationRef.current &&
+            activeConversationRef.current.id !== ownerConversationId,
           );
           if (!abortController.signal.aborted && !switchedAwayOnError)
             reportDesktopProviderError(desktopProviderError(err), null, ownerConversationId);
@@ -17574,13 +17617,19 @@ export function ChatPanel({
                   settledModels,
                   settledMeta?.default_model,
                 );
-                if (refreshed.messages.length === 0 && !refreshed.active_task_id && refreshedAdmitted) {
+                if (
+                  refreshed.messages.length === 0 &&
+                  !refreshed.active_task_id &&
+                  refreshedAdmitted
+                ) {
                   conversation = refreshed;
                   completeConversation = refreshed;
                 } else {
                   const stillSelected = standaloneSelectedIdRef.current === conversation.id;
                   if (stillSelected) {
-                    setError('Conversation changed before sending. Review the selected model and try again.');
+                    setError(
+                      'Conversation changed before sending. Review the selected model and try again.',
+                    );
                   }
                   return false;
                 }
@@ -17689,11 +17738,7 @@ export function ChatPanel({
       if (personalOnly && isDesktopDeliveryUnconfirmed(err)) {
         markDeliveryUnconfirmed(personalDraftKey(currentUser.id, conversation.id));
       } else if (stillSelected) {
-        reportDesktopProviderError(
-          desktopProviderError(err),
-          conversation.model,
-          conversation.id,
-        );
+        reportDesktopProviderError(desktopProviderError(err), conversation.model, conversation.id);
         setIsConnectionError(isConnError);
         setError(errorMessage);
       }
@@ -22258,7 +22303,11 @@ export function ChatPanel({
                   </span>
                 )}
                 {needsModel && !desktopReconnecting && (
-                  <div id="desktop-chat-needs-model" className="desktop-chat-needs-model" role="status">
+                  <div
+                    id="desktop-chat-needs-model"
+                    className="desktop-chat-needs-model"
+                    role="status"
+                  >
                     <span>Connect a model to send messages.</span>
                     {onOpenModelSetup && (
                       <button
@@ -22278,7 +22327,8 @@ export function ChatPanel({
                     role="status"
                   >
                     <span>
-                      This chat&apos;s model is no longer available. Choose another model to continue.
+                      This chat&apos;s model is no longer available. Choose another model to
+                      continue.
                     </span>
                   </div>
                 )}
@@ -22439,8 +22489,8 @@ export function ChatPanel({
                             <>
                               <span>
                                 Inputs &amp; results go to{' '}
-                                <strong>{effectiveDesktopRecipient || 'the chosen model'}</strong>. Reset on
-                                quit.
+                                <strong>{effectiveDesktopRecipient || 'the chosen model'}</strong>.
+                                Reset on quit.
                               </span>
                               {desktopChatTools.error && (
                                 <div role="alert" className="userspace-tool-dropdown-error">

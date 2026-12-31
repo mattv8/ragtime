@@ -113,7 +113,9 @@ describe('DesktopProviderEditor', () => {
     expect(JSON.parse(String(vi.mocked(apiFetch).mock.calls[1][1]?.body))).toMatchObject({
       set_default: false,
     });
-    expect(JSON.parse(String(vi.mocked(apiFetch).mock.calls[1][1]?.body))).not.toHaveProperty('model');
+    expect(JSON.parse(String(vi.mocked(apiFetch).mock.calls[1][1]?.body))).not.toHaveProperty(
+      'model',
+    );
     expect(onSaved.mock.calls[0][0].becameDefault).toBe(false);
   });
 
@@ -184,14 +186,29 @@ describe('DesktopProviderEditor', () => {
   it('allows choosing a new default when adding a provider', async () => {
     const { apiFetch } = await import('@/api/client');
     vi.mocked(apiFetch)
-      .mockResolvedValueOnce(response(discovery([
-        { id: 'one', name: 'One', context_limit: 8192 },
-        { id: 'two', name: 'Two', context_limit: 8192 },
-      ])))
-      .mockResolvedValueOnce(response({ configured: true, provider: 'openai', model: 'two', base_url: null }));
+      .mockResolvedValueOnce(
+        response(
+          discovery([
+            { id: 'one', name: 'One', context_limit: 8192 },
+            { id: 'two', name: 'Two', context_limit: 8192 },
+          ]),
+        ),
+      )
+      .mockResolvedValueOnce(
+        response({ configured: true, provider: 'openai', model: 'two', base_url: null }),
+      );
     const onSaved = vi.fn();
-    render(<DesktopProviderEditor mode="add-provider" provider="openai" existingModels={[]}
-      hasDefaultModel currentDefaultModel="anthropic::old" onSaved={onSaved} onCancel={vi.fn()} />);
+    render(
+      <DesktopProviderEditor
+        mode="add-provider"
+        provider="openai"
+        existingModels={[]}
+        hasDefaultModel
+        currentDefaultModel="anthropic::old"
+        onSaved={onSaved}
+        onCancel={vi.fn()}
+      />,
+    );
     fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'secret' } });
     fireEvent.click(screen.getByRole('button', { name: 'Show models' }));
     fireEvent.click(await screen.findByLabelText('Change the default model'));
@@ -208,35 +225,68 @@ describe('DesktopProviderEditor', () => {
   it('reports models missing context and forwards the count', async () => {
     const { apiFetch } = await import('@/api/client');
     vi.mocked(apiFetch)
-      .mockResolvedValueOnce(response({ models: [
-        { id: 'one', name: 'One', context_limit: 8192 },
-        { id: 'two', name: 'Two', context_limit: null },
-      ], needs_context_size: true }))
-      .mockResolvedValueOnce(response({ configured: true, provider: 'openai', model: 'one', base_url: null }));
+      .mockResolvedValueOnce(
+        response({
+          models: [
+            { id: 'one', name: 'One', context_limit: 8192 },
+            { id: 'two', name: 'Two', context_limit: null },
+          ],
+          needs_context_size: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        response({ configured: true, provider: 'openai', model: 'one', base_url: null }),
+      );
     const onSaved = vi.fn();
-    render(<DesktopProviderEditor mode="add-provider" provider="openai"
-      existingModels={[{ id: 'anthropic::old', name: 'Old model', provider: 'anthropic', context_limit: 8192 }]}
-      hasDefaultModel currentDefaultModel="anthropic::old"
-      onSaved={onSaved} onCancel={vi.fn()} />);
+    render(
+      <DesktopProviderEditor
+        mode="add-provider"
+        provider="openai"
+        existingModels={[
+          { id: 'anthropic::old', name: 'Old model', provider: 'anthropic', context_limit: 8192 },
+        ]}
+        hasDefaultModel
+        currentDefaultModel="anthropic::old"
+        onSaved={onSaved}
+        onCancel={vi.fn()}
+      />,
+    );
     fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'secret' } });
     fireEvent.click(screen.getByRole('button', { name: 'Show models' }));
-    expect(await screen.findByText('1 model is ready and will be added to chat. 1 needs a context size before you can use it. Your default stays Old model.')).toBeTruthy();
+    expect(
+      await screen.findByText(
+        '1 model is ready and will be added to chat. 1 needs a context size before you can use it. Your default stays Old model.',
+      ),
+    ).toBeTruthy();
     expect(screen.queryByText(/Choose one\./)).toBeNull();
     fireEvent.click(screen.getByLabelText('Change the default model'));
     expect(screen.queryByText(/Your default stays/)).toBeNull();
     fireEvent.click(screen.getByLabelText('Change the default model'));
     fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
-    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ missingContextCount: 1 })));
+    await waitFor(() =>
+      expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ missingContextCount: 1 })),
+    );
   });
 
   it('requires a model and context when no discovered model is ready', async () => {
     const { apiFetch } = await import('@/api/client');
-    vi.mocked(apiFetch).mockResolvedValueOnce(response({
-      models: [{ id: 'custom', name: 'Custom', context_limit: null }],
-      needs_context_size: true,
-    }));
-    render(<DesktopProviderEditor mode="add-provider" provider="openai" existingModels={[]}
-      hasDefaultModel currentDefaultModel="anthropic::old" onSaved={vi.fn()} onCancel={vi.fn()} />);
+    vi.mocked(apiFetch).mockResolvedValueOnce(
+      response({
+        models: [{ id: 'custom', name: 'Custom', context_limit: null }],
+        needs_context_size: true,
+      }),
+    );
+    render(
+      <DesktopProviderEditor
+        mode="add-provider"
+        provider="openai"
+        existingModels={[]}
+        hasDefaultModel
+        currentDefaultModel="anthropic::old"
+        onSaved={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
     fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'secret' } });
     fireEvent.click(screen.getByRole('button', { name: 'Show models' }));
     expect(await screen.findByLabelText('Default model')).toBeTruthy();
@@ -249,8 +299,17 @@ describe('DesktopProviderEditor', () => {
   it('uses the Add provider label in discovery status when a model is ready', async () => {
     const { apiFetch } = await import('@/api/client');
     vi.mocked(apiFetch).mockResolvedValueOnce(response(discovery()));
-    render(<DesktopProviderEditor mode="add-provider" provider="openai" existingModels={[]}
-      hasDefaultModel={false} currentDefaultModel={null} onSaved={vi.fn()} onCancel={vi.fn()} />);
+    render(
+      <DesktopProviderEditor
+        mode="add-provider"
+        provider="openai"
+        existingModels={[]}
+        hasDefaultModel={false}
+        currentDefaultModel={null}
+        onSaved={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
     fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'secret' } });
     fireEvent.click(screen.getByRole('button', { name: 'Show models' }));
     expect(await screen.findByRole('button', { name: 'Add provider' })).toBeTruthy();
@@ -439,9 +498,7 @@ describe('DesktopProviderEditor', () => {
           available: true,
           hasKey: true,
         }}
-        existingModels={[
-          { ...savedModel, id: 'openai::model-2', provider: 'openai' },
-        ]}
+        existingModels={[{ ...savedModel, id: 'openai::model-2', provider: 'openai' }]}
         hasDefaultModel
         currentDefaultModel="openai::old"
         onSaved={vi.fn()}
@@ -900,18 +957,38 @@ describe('DesktopProviderEditor', () => {
   it('saves a selected model with a manual context size', async () => {
     const { apiFetch } = await import('@/api/client');
     vi.mocked(apiFetch)
-      .mockResolvedValueOnce(response({ models: [{ id: 'custom', name: 'Custom', context_limit: null }], needs_context_size: true }))
-      .mockResolvedValueOnce(response({ configured: true, provider: 'openai', model: 'custom', base_url: null }));
+      .mockResolvedValueOnce(
+        response({
+          models: [{ id: 'custom', name: 'Custom', context_limit: null }],
+          needs_context_size: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        response({ configured: true, provider: 'openai', model: 'custom', base_url: null }),
+      );
     const onSaved = vi.fn();
-    render(<DesktopProviderEditor mode="add-model" provider="openai"
-      initialDestination={{ provider: 'openai', base_url: null, has_key: true }}
-      existingModels={[]} hasDefaultModel currentDefaultModel="anthropic::old"
-      onSaved={onSaved} onCancel={vi.fn()} />);
-    expect(await screen.findByRole('heading', { name: 'Set context size for OpenAI' })).toBeTruthy();
+    render(
+      <DesktopProviderEditor
+        mode="add-model"
+        provider="openai"
+        initialDestination={{ provider: 'openai', base_url: null, has_key: true }}
+        existingModels={[]}
+        hasDefaultModel
+        currentDefaultModel="anthropic::old"
+        onSaved={onSaved}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(
+      await screen.findByRole('heading', { name: 'Set context size for OpenAI' }),
+    ).toBeTruthy();
     fireEvent.change(await screen.findByLabelText('Context size'), { target: { value: '8192' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save model' }));
     await waitFor(() => expect(onSaved).toHaveBeenCalled());
-    expect(JSON.parse(String(vi.mocked(apiFetch).mock.calls[1][1]?.body)))
-      .toMatchObject({ model: 'custom', context_limit: 8192, set_default: false });
+    expect(JSON.parse(String(vi.mocked(apiFetch).mock.calls[1][1]?.body))).toMatchObject({
+      model: 'custom',
+      context_limit: 8192,
+      set_default: false,
+    });
   });
 });

@@ -65,7 +65,9 @@ describe('ModelFilterModal', () => {
     const p = props({ savingAllowed: true });
     render(<ModelFilterModal {...p} />);
     expect((screen.getByText('Saving...') as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getAllByRole('checkbox').every((checkbox) => (checkbox as HTMLInputElement).disabled)).toBe(true);
+    expect(
+      screen.getAllByRole('checkbox').every((checkbox) => (checkbox as HTMLInputElement).disabled),
+    ).toBe(true);
     expect((screen.getByText('Select all') as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByText('Deselect all') as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByLabelText('Close') as HTMLButtonElement).disabled).toBe(false);
@@ -114,10 +116,14 @@ describe('ModelFilterModal', () => {
     expect(feedback.previousElementSibling?.className).toBe('modal-body');
     expect(feedback.nextElementSibling?.className).toBe('modal-footer');
     expect(feedback.contains(screen.getByText('Next default'))).toBe(true);
-    expect(feedback.contains(screen.getByText('Select at least one model to show in chat.'))).toBe(true);
+    expect(feedback.contains(screen.getByText('Select at least one model to show in chat.'))).toBe(
+      true,
+    );
     expect(feedback.contains(screen.getByRole('alert'))).toBe(true);
     expect(dialog.querySelector('.modal-body')!.contains(feedback)).toBe(false);
-    expect(dialog.querySelectorAll('[data-model-filter-group="default"]').length).toBeGreaterThan(0);
+    expect(dialog.querySelectorAll('[data-model-filter-group="default"]').length).toBeGreaterThan(
+      0,
+    );
     expect(row.textContent).not.toContain('via ');
     view.rerender(<ModelFilterModal {...p} minSelected={0} />);
     expect(screen.getByText('With none selected, every model is allowed.')).toBeTruthy();
