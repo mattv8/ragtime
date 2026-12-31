@@ -159,7 +159,12 @@ from ragtime.core.ollama import (
     has_capability,
     warmup_model,
 )
-from ragtime.core.openai_codex_auth import OPENAI_CODEX_DEFAULT_BASE_URL, ensure_openai_codex_token_fresh, resolve_openai_codex_account_id
+from ragtime.core.openai_codex_auth import (
+    OPENAI_CODEX_DEFAULT_BASE_URL,
+    ensure_openai_codex_token_fresh,
+    is_valid_openai_codex_account_id,
+    resolve_openai_codex_account_id,
+)
 from ragtime.core.openai_codex_transport import (
     OpenAICodexAsyncTransport as _OpenAICodexAsyncTransport,
 )
@@ -4348,7 +4353,7 @@ class RAGComponents:
                     except ValueError:
                         return None
                 if (
-                    not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", account)
+                    not is_valid_openai_codex_account_id(account)
                     or not isinstance(expires, datetime)
                     or expires.utcoffset() is None
                     or expires <= datetime.now(timezone.utc)

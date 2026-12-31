@@ -146,12 +146,15 @@ describe('DesktopModelSetup', () => {
     expect(document.activeElement?.id).toBe('desktop-setup-step-model-trigger');
   });
 
-  it('focuses discovery after reauthorizing an already ready subscription', () => {
+  it('advances to model choice when reauthorizing an already ready subscription', async () => {
     signIn.ready = true;
+    request.mockResolvedValueOnce(Response.json({ models }));
     render(<DesktopModelSetup onConnected={vi.fn()} />);
     choose(/^GitHub Copilot$/);
     fireEvent.click(button('Connect github_copilot'));
-    expect(document.activeElement?.id).toBe('desktop-provider-check');
+    await screen.findByLabelText('Model');
+    expect(document.getElementById('desktop-setup-step-model-trigger')?.getAttribute('aria-expanded')).toBe('true');
+    await waitFor(() => expect(document.activeElement?.id).toBe('desktop-model'));
   });
 
   it('summarizes provider and connection without exposing the key', async () => {
@@ -210,11 +213,77 @@ describe('DesktopModelSetup', () => {
     expect(document.getElementById('desktop-setup-step-connect-trigger')?.getAttribute('aria-expanded')).toBe('true');
   });
 
-  it('focuses discovery when subscription sign-in completes', () => {
+  it('discovers models, collapses sign-in, and opens model choice when subscription sign-in completes', async () => {
+    request.mockResolvedValueOnce(Response.json({ models }));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    fireEvent.click(button('Connect github_copilot'));
+    await screen.findByLabelText('Model');
+    expect(request).toHaveBeenCalledOnce();
+    expect(request.mock.calls[0][0]).toBe('/desktop/provider/test');
+    expect(body(0)).toEqual({ provider: 'github_copilot' });
+    expect(document.getElementById('desktop-setup-step-connect')?.getAttribute('data-step-state')).toBe('done');
+    const connect = document.getElementById('desktop-setup-step-connect-trigger');
+    expect(connect?.getAttribute('aria-expanded')).toBe('false');
+    expect(connect?.textContent).toContain('Signed in');
+    expect(document.getElementById('desktop-setup-step-model-trigger')?.getAttribute('aria-expanded')).toBe('true');
+    await waitFor(() => expect(document.activeElement?.id).toBe('desktop-model'));
+  });
+
+  it('keeps sign-in open with an alert and focuses Show models when automatic discovery fails', async () => {
+    request.mockResolvedValueOnce(failure('credentials'));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    fireEvent.click(button('Connect github_copilot'));
+    expect((await screen.findByRole('alert')).closest('[hidden]')).toBeNull();
+    expect(document.getElementById('desktop-setup-step-connect-trigger')?.getAttribute('aria-expanded')).toBe('true');
+    await waitFor(() => expect(document.activeElement?.id).toBe('desktop-provider-check'));
+  });
+
+  it('keeps focus and announces automatic discovery outside busy regions', () => {
+    request.mockImplementationOnce(() => new Promise(() => {}));
     render(<DesktopModelSetup onConnected={vi.fn()} />);
     choose(/^GitHub Copilot$/);
     fireEvent.click(button('Connect github_copilot'));
     expect(document.activeElement?.id).toBe('desktop-provider-check');
+    expect(button('Finding models…')).toBeDefined();
+    expect(document.getElementById('desktop-provider-status')?.closest('[aria-busy="true"]')).toBeNull();
+    expect(document.getElementById('desktop-setup-step-connect-body')?.getAttribute('aria-busy')).toBe('true');
+  });
+
+  it('shows one subscription privacy note before and after sign-in', () => {
+    request.mockImplementationOnce(() => new Promise(() => {}));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    const note = document.getElementById('desktop-provider-note')!;
+    expect(note.closest('[hidden]')).toBeNull();
+    expect(note.textContent).toContain('GitHub Copilot');
+    fireEvent.click(button('Connect github_copilot'));
+    expect(document.querySelectorAll('#desktop-provider-note')).toHaveLength(1);
+  });
+
+  it('focuses discovery and keeps sign-in open on a provider error', async () => {
+    request.mockResolvedValueOnce(failure('provider_error'));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    fireEvent.click(button('Connect github_copilot'));
+    expect((await screen.findByRole('alert')).textContent).toContain('returned an error');
+    expect(document.getElementById('desktop-setup-step-connect-trigger')?.getAttribute('aria-expanded')).toBe('true');
+    expect(document.activeElement?.id).toBe('desktop-provider-check');
+  });
+
+  it('aborts discovery when a sign-in prompt opens and ignores its late response', async () => {
+    let resolve!: (response: Response) => void;
+    request.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    render(<DesktopModelSetup onConnected={vi.fn()} />);
+    choose(/^GitHub Copilot$/);
+    fireEvent.click(button('Connect github_copilot'));
+    const signal = request.mock.calls[0][1]?.signal as AbortSignal;
+    fireEvent.click(button('Open sign-in prompt github_copilot'));
+    expect(signal.aborted).toBe(true);
+    await act(async () => { resolve(Response.json({ models })); });
+    expect(document.getElementById('desktop-setup-step-connect-trigger')?.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.queryByLabelText('Model')).toBeNull();
   });
 
   it('labels settings and offers Save instead of Connect', async () => {
@@ -294,19 +363,20 @@ describe('DesktopModelSetup', () => {
     expect(document.activeElement?.id).toBe('desktop-provider-check');
   });
 
-  it('hides discovery until subscription sign-in succeeds', () => {
+  it('hides discovery until subscription sign-in succeeds', async () => {
+    request.mockResolvedValueOnce(Response.json({ models }));
     render(<DesktopModelSetup onConnected={vi.fn()} />);
     choose(/^GitHub Copilot$/);
     expect(screen.queryByRole('button', { name: 'Show models' })).toBeNull();
+    expect(request).not.toHaveBeenCalled();
     fireEvent.click(button('Connect github_copilot'));
-    expect(button('Show models')).toBeDefined();
+    await screen.findByLabelText('Model');
   });
 
   it('makes Show models secondary while a sign-in prompt is open on a ready subscription', () => {
     signIn.ready = true;
     render(<DesktopModelSetup onConnected={vi.fn()} />);
     choose(/^GitHub Copilot$/);
-    fireEvent.click(button('Connect github_copilot'));
     expect(button('Show models').className).toContain('btn-primary');
 
     fireEvent.click(button('Open sign-in prompt github_copilot'));
@@ -322,7 +392,6 @@ describe('DesktopModelSetup', () => {
     request.mockResolvedValueOnce(Response.json({ models }));
     render(<DesktopModelSetup onConnected={vi.fn()} />);
     choose(/^GitHub Copilot$/);
-    fireEvent.click(button('Connect github_copilot'));
     check();
     await screen.findByLabelText('Model');
     fireEvent.click(document.getElementById('desktop-setup-step-connect-trigger')!);
@@ -344,7 +413,6 @@ describe('DesktopModelSetup', () => {
     expect(button('Show models').className).toContain('btn-secondary');
 
     choose(/^OpenAI Codex$/);
-    fireEvent.click(button('Connect openai_codex'));
     expect(button('Show models').className).toContain('btn-primary');
   });
 
@@ -363,7 +431,7 @@ describe('DesktopModelSetup', () => {
     choose(/^OpenAI Codex$/);
     act(() => copilotReport?.({ provider: 'github_copilot', ready: true }));
     expect(screen.queryByRole('button', { name: 'Show models' })).toBeNull();
-    fireEvent.click(button('Connect openai_codex'));
+    act(() => signIn.reporters.get('openai_codex')?.({ provider: 'openai_codex', ready: true }));
     expect(button('Show models')).toBeDefined();
   });
 

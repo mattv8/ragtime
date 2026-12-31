@@ -262,7 +262,8 @@ export function DesktopModelSetup({
   const [error, setError] = useState<Problem>();
   const [saved, setSaved] = useState('');
   const [pending, setPending] = useState<'check' | 'save' | null>(null);
-  const [signInFocusTick, setSignInFocusTick] = useState(0);
+  // Set only by a live sign-in completing; discovery then runs once the sign-in reports ready.
+  const [autoDiscoverProvider, setAutoDiscoverProvider] = useState<Provider | null>(null);
   // Readiness comes only from the sign-in child; it is tagged with its provider so a stale report never applies.
   const [signIn, setSignIn] = useState<DesktopSignInReadiness | null>(null);
   // While a sign-in authorization prompt is open, Show models is secondary so only one primary action shows.
@@ -287,10 +288,10 @@ export function DesktopModelSetup({
   const selected = list?.models.find((item) => item.id === model);
   const needsSize = list?.needs_context_size && selected?.context_limit === null;
   const request = useRef<AbortController | null>(null);
+  const pendingActionRef = useRef<'check' | 'save' | null>(null);
   const browsingSelectRef = useRef(false);
   const pendingFocusModelRef = useRef(false);
   const pendingErrorFocusRef = useRef(false);
-  const handledSignInFocusTickRef = useRef(0);
   const stepFocusRef = useRef<SetupStep | null>(null);
   function openStep(step: SetupStep) {
     stepFocusRef.current = step;
@@ -307,6 +308,7 @@ export function DesktopModelSetup({
   const handleSignInReadiness = useCallback((readiness: DesktopSignInReadiness) => {
     request.current?.abort();
     request.current = null;
+    pendingActionRef.current = null;
     setPending(null);
     setList(undefined);
     setModel('');
@@ -314,7 +316,19 @@ export function DesktopModelSetup({
     setError(undefined);
     setSaved('');
     setSignIn(readiness);
-    if (!readiness.ready) setExpandedStep((step) => step === 'model' ? 'connect' : step);
+    if (!readiness.ready) {
+      setAutoDiscoverProvider(null);
+      setExpandedStep((step) => step === 'model' ? 'connect' : step);
+    }
+  }, []);
+  const handleAuthPromptChange = useCallback((open: boolean) => {
+    setSignInPromptOpen(open);
+    if (open && pendingActionRef.current === 'check') {
+      request.current?.abort();
+      request.current = null;
+      pendingActionRef.current = null;
+      setPending(null);
+    }
   }, []);
   useLayoutEffect(() => {
     if (list && expandedStep === 'model' && pendingFocusModelRef.current) {
@@ -337,18 +351,13 @@ export function DesktopModelSetup({
     );
   }, [error, expandedStep]);
   useLayoutEffect(() => {
-    if (signInFocusTick > handledSignInFocusTickRef.current && subscriptionReady && expandedStep === 'connect') {
-      handledSignInFocusTickRef.current = signInFocusTick;
-      focusControl('desktop-provider-check');
-    }
-  }, [signInFocusTick, subscriptionReady, expandedStep]);
-  useLayoutEffect(() => {
     if (saved) focusControl('desktop-provider-saved');
   }, [saved]);
 
   function resetResults() {
     request.current?.abort();
     request.current = null;
+    pendingActionRef.current = null;
     setPending(null);
     setList(undefined);
     setModel('');
@@ -366,6 +375,7 @@ export function DesktopModelSetup({
 
   function changeEndpoint(next: Provider | '', nextUrl: string) {
     resetResults();
+    setAutoDiscoverProvider(null);
     setSignIn(null);
     setSignInPromptOpen(false);
     setProvider(next);
@@ -425,6 +435,7 @@ export function DesktopModelSetup({
     }
     const controller = new AbortController();
     request.current = controller;
+    pendingActionRef.current = action;
     setPending(action);
     setError(undefined);
     const connection = {
@@ -492,10 +503,23 @@ export function DesktopModelSetup({
     } finally {
       if (request.current === controller) {
         request.current = null;
+        pendingActionRef.current = null;
         setPending(null);
       }
     }
   }
+
+  // Keeps the latest submit so the auto-discover effect reads current subscriptionReady and provider.
+  const submitRef = useRef(submit);
+  useEffect(() => {
+    submitRef.current = submit;
+  });
+  useEffect(() => {
+    if (!autoDiscoverProvider || autoDiscoverProvider !== provider || !subscriptionReady) return;
+    setAutoDiscoverProvider(null);
+    focusControl('desktop-provider-check');
+    void submitRef.current('check');
+  }, [autoDiscoverProvider, provider, subscriptionReady]);
 
   function field(target: Target, description?: string) {
     const invalid = error?.target === target;
@@ -551,7 +575,6 @@ export function DesktopModelSetup({
     <section
       id="desktop-connect-model"
       data-setup-context={context}
-      aria-busy={!!pending}
       aria-labelledby={isOnboarding ? 'desktop-onboarding-title' : 'desktop-provider-settings-title'}
     >
       {!isOnboarding && <h3 id="desktop-provider-settings-title" className="desktop-setup-settings-heading">Connect or change a provider</h3>}
@@ -591,16 +614,20 @@ export function DesktopModelSetup({
       </li>
       <li id="desktop-setup-step-connect" data-step-state={connectState}>
         {trigger({ step: 'connect', state: connectState, title: connectTitle, summary: connectSummary, action: !connectExpanded && provider ? list ? 'Edit' : 'Open' : '', canOpen: Boolean(provider) })}
-      {provider && <div id="desktop-setup-step-connect-body" className="desktop-setup-step-body" hidden={!connectExpanded}>
+      {provider && <div id="desktop-setup-step-connect-body" className="desktop-setup-step-body" hidden={!connectExpanded} aria-busy={pending === 'check' || undefined}>
       {subscription && (
         <DesktopProviderSignIn
           provider={provider as DesktopSignInProvider}
-          onConnected={() => { setExpandedStep('connect'); setSignInFocusTick((tick) => tick + 1); }}
+          onConnected={() => {
+            setExpandedStep('connect');
+            setAutoDiscoverProvider(provider as Provider);
+          }}
           onReadinessChange={handleSignInReadiness}
           onDisconnected={onDisconnected}
-          onAuthPromptChange={setSignInPromptOpen}
+          onAuthPromptChange={handleAuthPromptChange}
         />
       )}
+      {subscription && <p id="desktop-provider-note">{privacyNote(provider, address)}</p>}
       {(!subscription || subscriptionReady) && (
         <form
           id="desktop-provider-connection"
@@ -661,7 +688,7 @@ export function DesktopModelSetup({
               {feedback('key')}
             </div>
           )}
-          <p id="desktop-provider-note">{privacyNote(provider, address)}</p>
+          {!subscription && <p id="desktop-provider-note">{privacyNote(provider, address)}</p>}
           <button
             id="desktop-provider-check"
             type="submit"
@@ -699,7 +726,7 @@ export function DesktopModelSetup({
         {trigger({ step: 'model', state: modelState, title: 'Choose a model', summary: modelSummary, action: !modelExpanded && list ? 'Resume' : '', canOpen: Boolean(provider && list) })}
         <div id="desktop-provider-status" role="status">{saved ? '' : status}</div>
         {saved && <p tabIndex={-1} id="desktop-provider-saved">{saved}</p>}
-        <div id="desktop-setup-step-model-body" className="desktop-setup-step-body" hidden={!modelExpanded}>
+        <div id="desktop-setup-step-model-body" className="desktop-setup-step-body" hidden={!modelExpanded} aria-busy={saving || undefined}>
       {list && (
         <div id="desktop-model-selection">
           <div className="form-group">

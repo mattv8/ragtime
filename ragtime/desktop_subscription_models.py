@@ -16,6 +16,7 @@ from ragtime.core.openai_codex_auth import (
     OPENAI_CODEX_DEFAULT_BASE_URL,
     OPENAI_CODEX_MODELS_CLIENT_VERSION,
     OPENAI_CODEX_MODELS_ENDPOINT,
+    is_valid_openai_codex_account_id,
     resolve_openai_codex_account_id,
 )
 from ragtime.core.profiles import desktop_launch
@@ -61,7 +62,7 @@ def _connection(provider: str, settings: Mapping[str, Any]) -> tuple[str, str, s
     account = ""
     if provider == "openai_codex":
         raw_account = resolve_openai_codex_account_id(settings.get("openai_codex_account_id"), token)
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,256}", raw_account):
+        if not is_valid_openai_codex_account_id(raw_account):
             raise ValueError("Codex account is unavailable")
         account = raw_account
     return endpoint, token, account, expiry

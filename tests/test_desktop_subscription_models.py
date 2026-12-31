@@ -33,11 +33,11 @@ async def test_codex_discovery_recovers_account_from_snapshot(monkeypatch):
     assert requests[0].headers["chatgpt-account-id"] == "recovered"
 
 
-@pytest.mark.parametrize("stored,claim", [("bad\r\nid", "valid"), ("   ", "valid"), ("", "bad\nid")])
+@pytest.mark.parametrize("stored,claim", [("bad\r\nid", "valid"), ("   ", "valid"), ("", "bad\nid"), ("", "Valid_Id\r\n")])
 def test_codex_discovery_rejects_invalid_accounts(stored, claim):
     snapshot = settings("openai_codex") | {"openai_codex_access_token": codex_jwt(claim), "openai_codex_account_id": stored}
     with pytest.raises(ValueError):
-        discovery.identity_for_snapshot("openai_codex", snapshot)
+        discovery._connection("openai_codex", snapshot)
 
 
 @pytest.mark.anyio

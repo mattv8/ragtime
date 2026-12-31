@@ -2272,6 +2272,8 @@ class IndexerRepository:
         # These may need explicit clearing to NULL.
         if "github_copilot_token_expires_at" in updates:
             update_data["githubCopilotTokenExpiresAt"] = updates["github_copilot_token_expires_at"]
+        if "openai_codex_token_expires_at" in updates:
+            update_data["openaiCodexTokenExpiresAt"] = updates["openai_codex_token_expires_at"]
 
         if "github_copilot_enterprise_url" in updates:
             enterprise_value = updates["github_copilot_enterprise_url"]

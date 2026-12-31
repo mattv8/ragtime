@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import weakref
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,7 @@ OPENAI_CODEX_DEFAULT_BASE_URL = "https://chatgpt.com/backend-api/codex"
 OPENAI_CODEX_RESPONSES_ENDPOINT = f"{OPENAI_CODEX_DEFAULT_BASE_URL}/responses"
 OPENAI_CODEX_MODELS_ENDPOINT = f"{OPENAI_CODEX_DEFAULT_BASE_URL}/models"
 OPENAI_CODEX_MODELS_CLIENT_VERSION = "1.0.0"
+OPENAI_CODEX_ACCOUNT_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,256}")
 _refresh_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 _refresh_tasks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[int, asyncio.Task[str]]] = weakref.WeakKeyDictionary()
 
@@ -40,32 +42,76 @@ def _decode_jwt_payload(token: str) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+_OPENAI_AUTH_CLAIM_KEY = "https://api.openai.com/auth"
+_OPENAI_AUTH_ACCOUNT_FLAT_KEY = "https://api.openai.com/auth.chatgpt_account_id"
+
+
+def _non_empty_str(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def is_valid_openai_codex_account_id(value: Any) -> bool:
+    return isinstance(value, str) and bool(OPENAI_CODEX_ACCOUNT_ID_PATTERN.fullmatch(value))
+
+
+def _valid_account_id(value: Any) -> str:
+    return value if is_valid_openai_codex_account_id(value) else ""
+
+
+def _account_id_from_mapping(mapping: dict[str, Any]) -> str:
+    auth_claim = mapping.get(_OPENAI_AUTH_CLAIM_KEY)
+    nested = auth_claim.get("chatgpt_account_id") if isinstance(auth_claim, dict) else None
+    return (
+        _valid_account_id(mapping.get("chatgpt_account_id"))
+        or _valid_account_id(nested)
+        or _valid_account_id(mapping.get(_OPENAI_AUTH_ACCOUNT_FLAT_KEY))
+    )
+
+
+def _organization_id_from_list(organizations: Any) -> str:
+    if not isinstance(organizations, list):
+        return ""
+    first = ""
+    for entry in organizations:
+        if isinstance(entry, dict):
+            account = _valid_account_id(entry.get("id"))
+            if account and entry.get("is_default") is True:
+                return account
+            first = first or account
+    return first
+
+
+def _organization_id_from_claims(claims: dict[str, Any]) -> str:
+    auth_claim = claims.get(_OPENAI_AUTH_CLAIM_KEY)
+    nested = auth_claim.get("organizations") if isinstance(auth_claim, dict) else None
+    return _organization_id_from_list(nested) or _organization_id_from_list(claims.get("organizations"))
+
+
 def extract_openai_codex_account_id(tokens: dict[str, Any]) -> str:
     """Extract the ChatGPT account identifier from OpenAI OAuth token claims."""
-    candidates: list[Any] = [
-        tokens.get("chatgpt_account_id"),
-        tokens.get("https://api.openai.com/auth.chatgpt_account_id"),
-    ]
+    account = _account_id_from_mapping(tokens)
+    if account:
+        return account
+    claims = [_decode_jwt_payload(token) for key in ("id_token", "access_token") if (token := _non_empty_str(tokens.get(key)))]
+    for payload in claims:
+        account = _account_id_from_mapping(payload)
+        if account:
+            return account
+    for payload in claims:
+        account = _organization_id_from_claims(payload)
+        if account:
+            return account
+    return ""
 
-    id_token = str(tokens.get("id_token") or "").strip()
-    if id_token:
-        claims = _decode_jwt_payload(id_token)
-        candidates.extend(
-            [
-                claims.get("chatgpt_account_id"),
-                claims.get("https://api.openai.com/auth.chatgpt_account_id"),
-            ]
-        )
-        organizations = claims.get("organizations")
-        if isinstance(organizations, list) and organizations:
-            first = organizations[0]
-            if isinstance(first, dict):
-                candidates.append(first.get("id"))
 
-    for candidate in candidates:
-        value = str(candidate or "").strip()
-        if value:
-            return value
+def resolve_openai_codex_account_id(account_id: Any, access_token: Any) -> str:
+    """Resolve an account using only a credential snapshot."""
+    if isinstance(account_id, str) and account_id:
+        return account_id
+    if account_id not in (None, ""):
+        return ""
+    if isinstance(access_token, str) and access_token.strip():
+        return extract_openai_codex_account_id({"access_token": access_token.strip()})
     return ""
 
 

@@ -397,8 +397,9 @@ function DeviceSignIn({
   // Resolves a request the UI is ending. A completed sign-in always wins over a cancel:
   // `too_late` means the server saved it, so it is reported as connected, not cancelled.
   const settle = async (requestId: string, ended: (outcome: EndedOutcome) => void) => {
+    const settledGeneration = attemptRef.current.generation;
     const reply = await confirmCancel(base, requestId);
-    if (!isAlive()) return;
+    if (!isAlive() || !isCurrent(settledGeneration)) return;
     if (reply?.outcome === 'too_late' || reply?.status === 'connected') {
       setConnected(true);
       report(true);
@@ -412,7 +413,7 @@ function DeviceSignIn({
     );
     // Resync the stored state now that the server has confirmed the end.
     const stored = await readStatus();
-    if (!isAlive() || stored === null) return;
+    if (!isAlive() || !isCurrent(settledGeneration) || stored === null) return;
     setConnected(stored);
     report(stored);
   };
@@ -811,6 +812,7 @@ function ClaudeCodeSignIn({
     const state = attemptRef.current;
     const requestId = state.requestId;
     state.generation += 1;
+    const settledGeneration = state.generation;
     clearAttemptTimers(state);
     state.requestId = null;
     setSubmitting(false);
@@ -822,10 +824,10 @@ function ClaudeCodeSignIn({
     }
     setView({ kind: 'settling', message: `Cancelling ${label} sign-in…` });
     const reply = await confirmCancel(CLAUDE_BASE, requestId);
-    if (!isAlive()) return;
+    if (!isAlive() || !isCurrent(settledGeneration)) return;
     if (reply?.status === 'connected') {
       const next = await readStatus();
-      if (!isAlive()) return;
+      if (!isAlive() || !isCurrent(settledGeneration)) return;
       if (next === null) {
         setView({ kind: 'ready' });
         setNotice(`${label} is connected, but its status could not be refreshed. Reload Settings.`);
@@ -844,7 +846,7 @@ function ClaudeCodeSignIn({
         : 'Could not confirm cancellation. Checking sign-in status.',
     );
     const next = await readStatus();
-    if (!isAlive() || next === null) return;
+    if (!isAlive() || !isCurrent(settledGeneration) || next === null) return;
     setStatus(next);
     reportStatus(next);
   };
@@ -931,6 +933,7 @@ function ClaudeCodeSignIn({
     const trimmed = value.trim();
     if (requestId === null || trimmed === '') return;
     const generation = attempt.generation;
+    let activeGeneration = generation;
     setSubmitting(true);
     setNotice(null);
     try {
@@ -946,6 +949,7 @@ function ClaudeCodeSignIn({
       }
       attempt.requestId = null;
       endAttempt();
+      activeGeneration = attemptRef.current.generation;
       if (result.status !== 'connected') {
         setView({
           kind: 'failed',
@@ -953,20 +957,22 @@ function ClaudeCodeSignIn({
         });
         return;
       }
+      setView({ kind: 'settling', message: `Checking ${label} sign-in…` });
       const next = await requestJson<ClaudeStatus>(`${CLAUDE_BASE}/status`);
+      if (!isAlive() || !isCurrent(activeGeneration)) return;
       setStatus(next);
       setView({ kind: 'ready' });
       reportStatus(next);
       onConnectedRef.current?.();
     } catch (error) {
-      if (!isCurrent(generation)) return;
+      if (!isAlive() || !isCurrent(activeGeneration)) return;
       endAttempt();
       setView({
         kind: 'failed',
         message: messageFrom(error, `${label} sign-in failed. Start again.`),
       });
     } finally {
-      setSubmitting(false);
+      if (isAlive() && isCurrent(activeGeneration)) setSubmitting(false);
     }
   };
 

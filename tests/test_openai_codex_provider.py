@@ -34,6 +34,42 @@ def _jwt_with_payload(payload: dict) -> str:
     return f"header.{encoded}.signature"
 
 
+def test_codex_account_claim_precedence_and_organizations():
+    nested = "https://api.openai.com/auth"
+    assert extract_openai_codex_account_id({"id_token": _jwt_with_payload({nested: {"chatgpt_account_id": "nested"}})}) == "nested"
+    orgs = {nested: {"organizations": [{"id": "first"}, {"id": "default", "is_default": True}]}}
+    assert extract_openai_codex_account_id({"id_token": _jwt_with_payload(orgs)}) == "default"
+    orgs[nested]["organizations"][1]["is_default"] = False
+    assert extract_openai_codex_account_id({"id_token": _jwt_with_payload(orgs)}) == "first"
+    access = _jwt_with_payload({"chatgpt_account_id": "access"})
+    assert extract_openai_codex_account_id({"access_token": access}) == "access"
+    assert extract_openai_codex_account_id({"id_token": _jwt_with_payload(orgs), "access_token": access}) == "access"
+    assert extract_openai_codex_account_id({"chatgpt_account_id": {}, "id_token": _jwt_with_payload({"chatgpt_account_id": 123}), "access_token": access}) == "access"
+
+
+def test_codex_skips_malformed_account_and_organization_claims():
+    nested = "https://api.openai.com/auth"
+    access = _jwt_with_payload({"chatgpt_account_id": "acct_valid_123"})
+    for invalid in ("bad\nid", "Valid_Id\r\n"):
+        token = _jwt_with_payload({nested: {"chatgpt_account_id": invalid}})
+        assert extract_openai_codex_account_id({"id_token": token, "access_token": access}) == "acct_valid_123"
+        assert extract_openai_codex_account_id({"id_token": token}) == ""
+    orgs = {"organizations": [{"id": "org\nbad", "is_default": True}, {"id": "org_valid"}]}
+    assert extract_openai_codex_account_id({"id_token": _jwt_with_payload(orgs)}) == "org_valid"
+
+
+def test_codex_snapshot_account_resolution():
+    from ragtime.core.openai_codex_auth import resolve_openai_codex_account_id
+
+    token = _jwt_with_payload({"chatgpt_account_id": "recovered"})
+    for stored in ("bad\r\nid", "bad\nid", "Valid_Id\r\n", "   ", "valid"):
+        assert resolve_openai_codex_account_id(stored, token) == stored
+    for stored in (1, [], {}):
+        assert resolve_openai_codex_account_id(stored, token) == ""
+    for stored in ("", None):
+        assert resolve_openai_codex_account_id(stored, token) == "recovered"
+
+
 class _FakeJsonResponse:
     def __init__(self, payload: dict) -> None:
         self._payload = payload

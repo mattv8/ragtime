@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiFetch } from '@/api/client';
 import { invoke } from '@tauri-apps/api/core';
 import { DesktopProviderSignIn, type DesktopSignInProvider } from './DesktopProviderSignIn';
+import { DesktopModelSetup } from '../DesktopModelSetup';
 
 vi.mock('@/api/client', () => ({ apiFetch: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
@@ -99,6 +100,86 @@ function renderSignIn(provider: DesktopSignInProvider, onConnected = vi.fn()) {
   const view = render(<DesktopProviderSignIn provider={provider} onConnected={onConnected} />);
   return { ...view, onConnected };
 }
+
+describe('DesktopModelSetup with real sign-in', () => {
+  const discovery = () => json({ models: [{ id: 'one', name: 'Model One', context_limit: 8192 }] });
+
+  it('ignores Claude completion status after switching away and back', async () => {
+    let resolveStatus!: (response: Response) => void;
+    const status = new Promise<Response>((resolve) => { resolveStatus = resolve; });
+    let count = 0;
+    mockBackend({
+      'GET /desktop/provider-auth/claude_code/status': () => {
+        count += 1;
+        if (count === 2) return status;
+        return json({ connected: count > 2, installed: true });
+      },
+      'POST /desktop/provider-auth/claude_code/start': () => json(CLAUDE_START),
+      'POST /desktop/provider-auth/claude_code/complete': () => json({ status: 'connected' }),
+      'POST /desktop/provider/test': discovery,
+    });
+    render(<DesktopModelSetup initial={{ provider: 'claude_code', base_url: null }} onConnected={vi.fn()} />);
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
+    await flush();
+    fireEvent.change(screen.getByLabelText('Authorization code'), { target: { value: 'code' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit code' }));
+    await flush();
+    fireEvent.click(document.getElementById('desktop-setup-step-provider-trigger')!);
+    fireEvent.change(document.getElementById('desktop-provider-select')!, { target: { value: 'ollama' } });
+    fireEvent.click(document.getElementById('desktop-setup-step-provider-trigger')!);
+    fireEvent.change(document.getElementById('desktop-provider-select')!, { target: { value: 'claude_code' } });
+    await flush();
+    await act(async () => { resolveStatus(json({ connected: true, installed: true })); });
+    await flush();
+    expect(calls('POST /desktop/provider/test')).toHaveLength(0);
+  });
+
+  it('does not let an old cancel resync clear a successful retry', async () => {
+    let resolveStatus!: (response: Response) => void;
+    const status = new Promise<Response>((resolve) => { resolveStatus = resolve; });
+    let count = 0;
+    mockBackend({
+      'GET /desktop/provider-auth/github_copilot/status': () => ++count === 1 ? json({ connected: false }) : status,
+      'POST /desktop/provider-auth/github_copilot/start': () => json(DEVICE_START),
+      'POST /desktop/provider-auth/github_copilot/cancel': () => json({ status: 'cancelled', outcome: 'won' }),
+      'POST /desktop/provider-auth/github_copilot/poll': () => json({ status: 'connected' }),
+      'POST /desktop/provider/test': discovery,
+    });
+    render(<DesktopModelSetup initial={{ provider: 'github_copilot', base_url: null }} onConnected={vi.fn()} />);
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
+    await flush();
+    await advance(5000);
+    expect(screen.getByLabelText('Model')).toBeTruthy();
+    const signal = request.mock.calls.find(([url]) => url === '/desktop/provider/test')?.[1]?.signal as AbortSignal;
+    await act(async () => { resolveStatus(json({ connected: false })); });
+    await flush();
+    expect(signal.aborted).toBe(false);
+    expect(screen.getByText('Model One')).toBeTruthy();
+  });
+
+  it('discovers exactly once when cancellation is too late', async () => {
+    mockBackend({
+      'GET /desktop/provider-auth/github_copilot/status': () => json({ connected: false }),
+      'POST /desktop/provider-auth/github_copilot/start': () => json(DEVICE_START),
+      'POST /desktop/provider-auth/github_copilot/cancel': () => json({ status: 'connected', outcome: 'too_late' }),
+      'POST /desktop/provider/test': discovery,
+    });
+    render(<DesktopModelSetup initial={{ provider: 'github_copilot', base_url: null }} onConnected={vi.fn()} />);
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await flush();
+    expect(calls('POST /desktop/provider/test')).toHaveLength(1);
+    expect(screen.getByLabelText('Model')).toBeTruthy();
+  });
+});
 
 describe('DesktopProviderSignIn: device providers', () => {
   it('shows the stored connection state on mount without signalling connected', async () => {
@@ -477,6 +558,49 @@ describe('DesktopProviderSignIn: Claude Code', () => {
       { request_id: 'claude-1', code: 'paste-code' },
     ]);
     expect(onConnected).toHaveBeenCalledTimes(1);
+    expect(calls('POST /desktop/provider-auth/claude_code/cancel')).toEqual([]);
+  });
+
+  it('hides the paste step and shows a checking message while the post-connect status is pending', async () => {
+    let resolveStatus!: (response: Response) => void;
+    let statusCount = 0;
+    mockBackend({
+      'GET /desktop/provider-auth/claude_code/status': () => {
+        statusCount += 1;
+        if (statusCount === 1) {
+          return json({ connected: false, installed: true, command: '/opt/claude' });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveStatus = resolve;
+        });
+      },
+      'POST /desktop/provider-auth/claude_code/start': () => json(CLAUDE_START),
+      'POST /desktop/provider-auth/claude_code/complete': () =>
+        json({ success: true, status: 'connected', message: 'Connected' }),
+    });
+
+    const { onConnected } = renderSignIn('claude_code');
+    await flush();
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize' }));
+    await flush();
+    fireEvent.change(screen.getByLabelText('Authorization code'), { target: { value: 'code' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit code' }));
+    await flush();
+
+    expect(document.getElementById('desktop-claude-code-auth-panel')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+    expect(screen.getByText('Checking Claude Code sign-in…')).toBeTruthy();
+    expect(onConnected).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveStatus(json({ connected: true, installed: true, command: '/usr/local/bin/claude' }));
+    });
+    await flush();
+
+    expect(screen.queryByText('Checking Claude Code sign-in…')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Reauthorize' })).toBeTruthy();
+    expect(onConnected).toHaveBeenCalledTimes(1);
+    expect(calls('GET /desktop/provider-auth/claude_code/status')).toHaveLength(2);
     expect(calls('POST /desktop/provider-auth/claude_code/cancel')).toEqual([]);
   });
 
