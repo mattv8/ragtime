@@ -20,16 +20,11 @@ from psycopg.rows import DictRow, dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from ragtime.core.encryption import CONNECTION_CONFIG_PASSWORD_FIELDS
 from ragtime.core.profiles import desktop_database_url, desktop_launch
-from ragtime.core.tool_access import DESKTOP_ALLOWED_TOOL_TYPES, validate_desktop_tool_config
 from ragtime.desktop_backup import export_backup, import_backup
 from ragtime.desktop_connection_schema import Connection, read_connection_store
 from ragtime.desktop_history import _canonical, export_history, history_import, import_history
 from ragtime.desktop_recovery import Publication, TransferRecoveryError, publication
-from ragtime.indexer.models import CreateToolGroupRequest, ToolConfig
-from ragtime.skills.models import CreateInstructionSkill
-from ragtime.skills.repository import validate_instruction_skills
 
 _LEGACY_SETTINGS = (
     "llm_provider",
@@ -191,6 +186,8 @@ def rewrap_encrypted_tree(node: Any, source_key: str, dest_key: str) -> Any:
 
 
 def _validate_tool_credentials(tool_type: str, config: dict[str, Any]) -> None:
+    from ragtime.core.encryption import CONNECTION_CONFIG_PASSWORD_FIELDS  # inline-import: keep
+
     def check(value: Any) -> None:
         if value is not None and not isinstance(value, str):
             raise ValueError("Invalid tool credential type")
@@ -249,6 +246,12 @@ def _load_tools(path: Path, source_key: str, dest_key: str) -> dict[str, Any] | 
 
 
 def _validate_tools(body: dict[str, Any], source_key: str, dest_key: str) -> dict[str, Any]:
+    # These load settings and the database client, which must not happen before a profile is selected.
+    from ragtime.core.tool_access import DESKTOP_ALLOWED_TOOL_TYPES, validate_desktop_tool_config  # inline-import: keep
+    from ragtime.indexer.models import CreateToolGroupRequest, ToolConfig  # inline-import: keep
+    from ragtime.skills.models import CreateInstructionSkill  # inline-import: keep
+    from ragtime.skills.repository import validate_instruction_skills  # inline-import: keep
+
     for group in body["groups"]:
         CreateToolGroupRequest.model_validate({key: group[key] for key in ("name", "description", "sort_order")}, strict=True)
         if not group["name"].strip():

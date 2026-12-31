@@ -127,6 +127,16 @@ assert "ragtime.userspace.service" not in sys.modules
             self.assertFalse((root / "export").exists())
             self.assertFalse((root / "profile" / ".encryption_key").exists())
 
+    def test_backup_module_does_not_load_settings_or_database_before_a_profile_is_selected(self) -> None:
+        code = """
+import sys
+import ragtime.desktop_data
+for module in ("ragtime.config.settings", "ragtime.core.database", "prisma"):
+    assert module not in sys.modules, module
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_missing_launch_stops_before_settings_import(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

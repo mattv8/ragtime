@@ -1131,7 +1131,7 @@ class DesktopRecoveryTests(unittest.IsolatedAsyncioTestCase):
                         row = db.execute("SELECT openai_api_key,anthropic_api_key,openai_compatible_api_key FROM app_settings").fetchone()
                         assert row
                         self.assertNotIn(KEY, str(row))
-                        self.assertEqual([value.startswith("enc::") for value in row], [phase == "openai", phase == "anthropic", False])
+                        self.assertEqual([value.startswith("enc::") for value in row], [True, phase == "anthropic", False])
                         self.assertEqual(getattr(await repository.get_settings(), phase + "_api_key"), KEY)
                     if phase == "openai":
                         owner = app.state.desktop_owner.id
@@ -1149,6 +1149,7 @@ class DesktopRecoveryTests(unittest.IsolatedAsyncioTestCase):
                             "openai_compatible_base_url": "https://API.OpenAI.com.:443/v1",
                             "default_chat_model": scoped,
                             "allowed_chat_models": [scoped],
+                            "openai_api_key": "",
                             "anthropic_api_key": "",
                         }
                     )
@@ -1395,7 +1396,7 @@ class DesktopRecoveryTests(unittest.IsolatedAsyncioTestCase):
         import psycopg
 
         from ragtime.desktop_backup import export_backup, import_backup
-        from ragtime.desktop_data import BackupService, wrap
+        from ragtime.desktop_data import _LEGACY_SETTINGS, BackupService, wrap
         from ragtime.desktop_storage import open_desktop_storage
 
         with tempfile.TemporaryDirectory() as directory:
@@ -1428,9 +1429,8 @@ class DesktopRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 import_backup(archive, decoded, password)
                 self.assertFalse(list(decoded.rglob("retained-transfer-*")))
                 settings_path = decoded / "data/provider.json"
-                settings = json.loads(settings_path.read_bytes())
-                for field in ("openai_api_key", "anthropic_api_key", "openai_compatible_model_limits"):
-                    settings.pop(field, None)
+                saved = json.loads(settings_path.read_bytes())
+                settings = {field: saved[field] for field in _LEGACY_SETTINGS}
                 settings.update(llm_provider="openai_compatible", llm_model="fixture", openai_compatible_base_url="https://api.openai.com/v1")
                 settings_path.write_text(json.dumps(settings))
                 archive = root / "legacy.ragtime"
