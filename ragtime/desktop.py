@@ -307,6 +307,10 @@ def main() -> int:
         # The parent may keep its write handle open after a startup error.
         # Never leave a daemon holding the interpreter's buffered stdin lock.
         control = os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0)
+        # The parent watcher always has a read pending, and Windows then blocks any other use of that pipe.
+        # Native libraries such as numpy check stdin while loading, so they must find an empty one instead.
+        with open(os.devnull, "rb") as empty:
+            os.dup2(empty.fileno(), sys.stdin.fileno())
         context = read_launch_context(control)
     except (OSError, ValueError, RuntimeError):
         _emit("error", code="launch_context")

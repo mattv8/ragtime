@@ -587,6 +587,22 @@ class StartupRecordTests(unittest.TestCase):
         emit.assert_called_with("error", code="service")
         self.assertEqual(json.loads(self.record.read_bytes())["error"], "OSError")
 
+    def test_only_the_parent_watcher_can_reach_the_control_pipe(self) -> None:
+        code = """
+import os
+from unittest.mock import MagicMock, patch
+from ragtime import desktop
+
+async def run(context, control, startup):
+    assert (os.read(0, 9), control.readline()) == (b"", b"shutdown\\n")
+
+with patch.object(desktop, "read_launch_context", return_value=MagicMock()), patch.object(desktop, "_run", run):
+    raise SystemExit(desktop.main())
+"""
+        root = Path(__file__).resolve().parents[1]
+        result = subprocess.run([sys.executable, "-B", "-c", code], cwd=root, input=b"shutdown\n", capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+
     def launch(self, payload: Path | None = None) -> tuple[int, Mock]:
         root = self.base / "stable"
         context = LaunchContext(1, root, payload or self.base, "", "", "x" * 32, root, root)
