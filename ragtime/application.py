@@ -25,7 +25,7 @@ from ragtime.core.security import get_current_user, get_current_user_optional, r
 from ragtime.desktop_agent_settings import router as agent_settings_router
 from ragtime.desktop_claude_auth import DesktopClaudeAuth
 from ragtime.desktop_claude_auth import router as claude_auth_router
-from ragtime.desktop_company import router as company_router
+from ragtime.desktop_company import paired_servers_router
 from ragtime.desktop_connections import Connections
 from ragtime.desktop_connections import router as connections_router
 from ragtime.desktop_data import recover_openai_profile
@@ -50,7 +50,7 @@ from ragtime.indexer.repository import repository
 from ragtime.indexer.routes import router as indexer_router
 from ragtime.rag import rag
 from ragtime.skills.routes import router as instruction_skills_router
-from ragtime.tools.ragtime_connection import CompanyConnection
+from ragtime.tools.ragtime_connection import PairedServersManager
 
 if TYPE_CHECKING:
     from ragtime.desktop import ActivationFence
@@ -285,7 +285,17 @@ async def _desktop_lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.desktop_tools.mcp = mcp
         await stack.enter_async_context(desktop_device_auth_lifetime(app))
         outbound = await stack.enter_async_context(httpx.AsyncClient(timeout=20, trust_env=False, follow_redirects=False))
-        app.state.desktop_tools.company = CompanyConnection(outbound, context.profile_root)
+        tools = app.state.desktop_tools
+        paired_servers = PairedServersManager(
+            outbound,
+            context.profile_root,
+            on_server_changed=tools.on_paired_server_changed,
+            on_catalog_reconciled=tools.reconcile_server_choices,
+            on_server_writes_revoked=tools.revoke_server_writes,
+        )
+        tools.paired_servers = paired_servers
+        stack.push_async_callback(paired_servers.close)
+        await paired_servers.start_background_sync()
         rag.desktop_tools = app.state.desktop_tools
         if sys.platform == "win32":
             from ragtime.solidworks.desktop import DesktopSolidworksService
@@ -499,7 +509,7 @@ def create_desktop_app(
     app.include_router(git_router)
     app.include_router(git_draft_router)
     app.include_router(connections_router)
-    app.include_router(company_router)
+    app.include_router(paired_servers_router)
     app.include_router(mcp_router)
     app.include_router(data_router)
     app.include_router(tools_router)

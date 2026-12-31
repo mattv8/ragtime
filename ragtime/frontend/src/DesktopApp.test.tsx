@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -803,10 +803,106 @@ function fixture(
           }
         : path === '/desktop/provider'
           ? provider
-          : { configured: false },
+          : path === '/desktop/paired-servers'
+            ? { servers: [] }
+            : { configured: false },
     ),
   );
 }
+
+const pairedServer = {
+  id: 'a1b2c3d4e5f60718',
+  origin: 'https://ragtime.example.com',
+  host: 'ragtime.example.com',
+  state: 'online',
+  account_label: 'alex@example.com',
+  last_checked_at: '2026-12-31T16:55:00Z',
+  available_count: 0,
+  total_count: 0,
+  groups: [],
+  items: [],
+};
+
+it('summarizes a paired server in the status popover and shows its tools panel', async () => {
+  fixture(null, ['chat'], ['chat', 'tools', 'settings']);
+  const previous = vi.mocked(apiFetch).getMockImplementation()!;
+  vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
+    path === '/desktop/paired-servers'
+      ? Response.json({ servers: [pairedServer] })
+      : previous(path, ...args),
+  );
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  await waitFor(() =>
+    expect(document.getElementById('desktop-status-server')?.textContent).toBe(
+      'Server tools: Online',
+    ),
+  );
+  expect(document.getElementById('desktop-status-chip')?.textContent).toBe('No model');
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  expect(
+    document.querySelector('#workbench-tools-route [data-tools-panel="paired-server"]'),
+  ).toBeTruthy();
+});
+
+it('lays a paired server hosted tool out as a list item in the tools grid', async () => {
+  fixture(null, ['chat'], ['chat', 'tools', 'settings']);
+  const previous = vi.mocked(apiFetch).getMockImplementation()!;
+  const hostedTool = {
+    kind: 'tool_config',
+    item_id: 't1',
+    slug: 'sales',
+    name: 'Sales Warehouse',
+    tool_type: 'postgres',
+    description: '',
+    group_id: null,
+    group_name: null,
+    effective_allow_write: false,
+    available: true,
+    unavailable_code: null,
+    skill_count: 0,
+  };
+  vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
+    path === '/desktop/paired-servers'
+      ? Response.json({
+          servers: [{ ...pairedServer, available_count: 1, total_count: 1, items: [hostedTool] }],
+        })
+      : previous(path, ...args),
+  );
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  await waitFor(() =>
+    expect(document.getElementById('desktop-status-server')?.textContent).toBe(
+      'Server tools: Online',
+    ),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  expect(
+    document.querySelector(
+      '#workbench-tools-route [data-tools-panel="paired-server"] .tools-grid [role="listitem"] #desktop-hosted-tool-a1b2c3d4e5f60718-t1',
+    ),
+  ).toBeTruthy();
+});
+
+it('omits the paired server status and opens pairing from the MCP help when none is paired', async () => {
+  fixture(null, ['chat', 'mcp'], ['chat', 'tools', 'settings']);
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  expect(document.getElementById('desktop-status-server')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  expect(
+    document.querySelector('#workbench-tools-route [data-tools-panel="paired-server"]'),
+  ).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'pair it in Settings' }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole('button', { name: /Ragtime servers/ }).getAttribute('aria-expanded'),
+    ).toBe('true'),
+  );
+});
 
 it('shows desktop tools and opens MCP settings from its companion panel', async () => {
   fixture(null, ['chat', 'mcp'], ['chat', 'tools', 'settings']);
@@ -866,6 +962,44 @@ it('announces tool changes from the tools panel to the chat composer', async () 
   window.removeEventListener('ragtime-desktop-tools-changed', onChanged);
   expect(onChanged).toHaveBeenCalledTimes(1);
 });
+
+/** Runs queued animation frames, including frames that a frame queues, until none remain. */
+async function flushFrames(frames: FrameRequestCallback[]) {
+  for (let pass = 0; pass < 4 && frames.length > 0; pass += 1) {
+    const pending = frames.splice(0);
+    await act(async () => {
+      pending.forEach((frame) => frame(0));
+    });
+  }
+}
+
+it.each([
+  { action: 'Manage', state: 'online', target: 'desktop-paired-server-refresh' },
+  { action: 'Sign in again', state: 'auth_expired', target: 'desktop-paired-server-reauth' },
+])(
+  'focuses the server control, not the Settings header, after $action from Tools',
+  async ({ action, state, target }) => {
+    fixture(null, ['chat'], ['chat', 'tools', 'settings']);
+    const previous = vi.mocked(apiFetch).getMockImplementation()!;
+    vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
+      path === '/desktop/paired-servers'
+        ? Response.json({ servers: [{ ...pairedServer, state }] })
+        : previous(path, ...args),
+    );
+    native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => frames.push(fn));
+    render(<DesktopApp />);
+    await screen.findByLabelText('Draft');
+    fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+    fireEvent.click(await screen.findByRole('button', { name: action }));
+    await waitFor(() => expect(document.getElementById(target)).not.toBeNull());
+
+    await flushFrames(frames);
+
+    expect(document.activeElement).toBe(document.getElementById(target));
+  },
+);
 
 it('nests the version inside the brand so the topnav keeps its layout', async () => {
   fixture();
@@ -1838,7 +1972,11 @@ it('shows the selected display name after connecting rather than a raw model ide
   fireEvent.change(await screen.findByLabelText('API key'), { target: { value: 'synthetic' } });
   fireEvent.click(screen.getByRole('button', { name: 'Show models' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Connect' }));
-  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Chat Model'));
+  await waitFor(() =>
+    expect(
+      screen.getAllByRole('status').some((element) => element.textContent?.includes('Chat Model')),
+    ).toBe(true),
+  );
   fireEvent.click(screen.getByRole('button', { name: 'Ready' }));
   expect(document.getElementById('desktop-status-popover')?.textContent).toContain('Chat Model');
   expect(document.getElementById('desktop-status-popover')?.textContent).not.toContain('Address:');
@@ -1914,9 +2052,14 @@ it('opens a replacement in Settings with only its newly bootstrapped endpoint', 
   });
   fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
   fireEvent.click(await screen.findByRole('button', { name: 'Edit connection' }));
-  expect((screen.getByLabelText('Server address') as HTMLInputElement).value).toBe(
-    'https://replacement.invalid/v1',
-  );
+  // Scoped to AI models: the paired-server form in Settings has its own "Server address" field.
+  expect(
+    (
+      within(document.getElementById('desktop-provider-settings') as HTMLElement).getByLabelText(
+        'Server address',
+      ) as HTMLInputElement
+    ).value,
+  ).toBe('https://replacement.invalid/v1');
   expect((screen.getByLabelText(/^API key/) as HTMLInputElement).value).toBe('');
   await act(async () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show models' }));

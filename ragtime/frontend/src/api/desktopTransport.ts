@@ -62,14 +62,31 @@ type ProfileCommand =
   | 'desktop_pick_folder'
   | 'desktop_pick_folder_draft'
   | 'desktop_connect_company'
+  | 'desktop_cancel_company_connect'
   | 'desktop_switch_profile';
+
+/** The native shell rejects a command bound to a retired launch with these plain strings. */
+function isRetiredLaunchRejection(reason: unknown): boolean {
+  return (
+    typeof reason === 'string' &&
+    (reason === 'DESKTOP_LAUNCH_RETIRED' || reason.includes('Desktop session'))
+  );
+}
 
 export async function invokeDesktop<T>(command: ProfileCommand, args?: Record<string, unknown>) {
   const scope = launch;
   if (!scope || scope.phase !== 'ready' || activation) {
     throw new DOMException('Desktop session unavailable', 'AbortError');
   }
-  const result = await invoke<T>(command, { ...args, launchId: scope.id });
+  let result: T;
+  try {
+    result = await invoke<T>(command, { ...args, launchId: scope.id });
+  } catch (reason) {
+    if (scope.controller.signal.aborted || isRetiredLaunchRejection(reason)) {
+      throw retiredLaunch();
+    }
+    throw reason;
+  }
   scope.controller.signal.throwIfAborted();
   return result;
 }

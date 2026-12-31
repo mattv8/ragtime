@@ -21,7 +21,7 @@ import psutil
 from ragtime.desktop_migrations import DesktopMigrationError
 
 _JOURNAL = "upgrade.json"
-_SETTINGS = ("connections.json", "folder-grants.json", "settings.json", "chat-scopes.json", "company.json")
+_SETTINGS = ("connections.json", "folder-grants.json", "settings.json", "chat-scopes.json", "company.json", "paired_servers.json")
 _INVALID = "Unrecognized desktop storage generation"
 _MOUNTED_DATA = "Another disk is mounted at Ragtime's data folder. Disconnect it, then select Try again."
 

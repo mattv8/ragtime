@@ -19,6 +19,7 @@ export interface UserSpaceToolSelection {
   mode: ToolSelectionMode;
   toolIds: string[];
   toolGroupIds: string[];
+  explicitlyDeselectedToolId?: string;
 }
 
 export type UserSpaceToolGroupCheckState = 'all' | 'some' | 'none';
@@ -225,9 +226,10 @@ export function normalizeUserSpaceToolSelection(
   if (selection.mode === 'default_all') {
     return { mode: 'default_all', toolIds: [], toolGroupIds: [] };
   }
+  const knownToolIds = new Set(availableTools.map((tool) => tool.id));
   return {
     mode: 'custom',
-    toolIds: uniqueToolIds(selection.toolIds, availableTools),
+    toolIds: [...new Set(selection.toolIds.filter((id) => knownToolIds.has(id)))],
     toolGroupIds: uniqueGroupIds(selection.toolGroupIds),
   };
 }
@@ -238,7 +240,8 @@ export function toggleUserSpaceToolSelection(
   toolId: string,
 ): UserSpaceToolSelection {
   const targetTool = availableTools.find((tool) => tool.id === toolId);
-  if (!targetTool || !isUserSpaceToolAvailable(targetTool)) return selection;
+  if (!targetTool || (!isUserSpaceToolAvailable(targetTool) && !selection.toolIds.includes(toolId)))
+    return selection;
 
   const effectiveIds = getEffectiveUserSpaceToolIdSet(selection, availableTools);
   const nextIds = new Set(effectiveIds);
@@ -254,7 +257,7 @@ export function toggleUserSpaceToolSelection(
     nextIds.add(toolId);
   }
 
-  return normalizeUserSpaceToolSelection(
+  const nextSelection = normalizeUserSpaceToolSelection(
     {
       mode: 'custom',
       toolIds: Array.from(nextIds),
@@ -262,6 +265,9 @@ export function toggleUserSpaceToolSelection(
     },
     availableTools,
   );
+  return !isUserSpaceToolAvailable(targetTool)
+    ? { ...nextSelection, explicitlyDeselectedToolId: toolId }
+    : nextSelection;
 }
 
 export function toggleUserSpaceToolGroupSelection(
@@ -306,7 +312,17 @@ export function setUserSpaceToolSelectionForTools(
   if (selectableScope.size === 0) return selection;
 
   const allSelectableIds = getSelectableUserSpaceToolIds(availableTools);
-  if (selected && selectableScope.size === allSelectableIds.length) {
+  const toolsById = new Map(
+    availableTools.map((tool): [string, UserSpaceAvailableTool] => [tool.id, tool]),
+  );
+  if (
+    selected &&
+    selectableScope.size === allSelectableIds.length &&
+    !selection.toolIds.some((id) => {
+      const tool = toolsById.get(id);
+      return tool !== undefined && !isUserSpaceToolAvailable(tool);
+    })
+  ) {
     return { mode: 'default_all', toolIds: [], toolGroupIds: [] };
   }
 

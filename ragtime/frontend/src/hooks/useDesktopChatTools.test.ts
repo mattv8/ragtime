@@ -39,6 +39,62 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('useDesktopChatTools', () => {
+  it('keeps an offline hosted selection when a local selection changes', async () => {
+    const offline = {
+      id: 'hosted:server:tool:a',
+      name: 'Remote',
+      tool_type: 'test',
+      available: false,
+    };
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(response({ catalog: [...tools, offline], selected: [offline.id] }))
+      .mockResolvedValueOnce(
+        response({ catalog: [...tools, offline], selected: [offline.id, 'toolconfig:a'] }),
+      );
+    const { result } = renderHook(() => useDesktopChatTools('chat'));
+    await waitFor(() => expect(result.current.availableTools).toHaveLength(3));
+    act(() => result.current.handleSelectionChange(selection([offline.id, 'toolconfig:a'])));
+    const body = JSON.parse(String(vi.mocked(apiFetch).mock.calls[1][1]?.body));
+    expect(body.ids).toEqual(expect.arrayContaining([offline.id, 'toolconfig:a']));
+  });
+
+  it('allows explicit deselection of an offline hosted tool', async () => {
+    const offline = {
+      id: 'hosted:server:tool:a',
+      name: 'Remote',
+      tool_type: 'test',
+      available: false,
+    };
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(response({ catalog: [offline], selected: [offline.id] }))
+      .mockResolvedValueOnce(response({ catalog: [offline], selected: [] }));
+    const { result } = renderHook(() => useDesktopChatTools('chat'));
+    await waitFor(() => expect(result.current.availableTools).toHaveLength(1));
+    act(() =>
+      result.current.handleSelectionChange({
+        ...selection([]),
+        explicitlyDeselectedToolId: offline.id,
+      }),
+    );
+    const body = JSON.parse(String(vi.mocked(apiFetch).mock.calls[1][1]?.body));
+    expect(body.ids).toEqual([]);
+  });
+
+  it('tracks background refresh without entering saving state', async () => {
+    const pending = deferred<Response>();
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(response(grants(['toolconfig:a'])))
+      .mockReturnValueOnce(pending.promise);
+    const { result } = renderHook(() => useDesktopChatTools('chat'));
+    await waitFor(() => expect(result.current.availableTools).toHaveLength(2));
+    act(() => window.dispatchEvent(new Event('focus')));
+    expect(result.current.refreshing).toBe(true);
+    expect(result.current.saving).toBe(false);
+    expect(
+      result.current.getToolStatusBadge(tools[0], { available: true, selected: true }).disabled,
+    ).toBe(false);
+    await act(async () => pending.resolve(response(grants(['toolconfig:a']))));
+  });
   it('builds rapid selections on the latest pending update', async () => {
     const pending = deferred<Response>();
     vi.mocked(apiFetch).mockResolvedValueOnce(response(grants())).mockReturnValue(pending.promise);
@@ -85,6 +141,17 @@ describe('useDesktopChatTools', () => {
     expect(result.current.error).toBe('Could not confirm access. Please try again.');
   });
 
+  it('does not show an error banner when a PUT is retired by an abort', async () => {
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(response(grants()))
+      .mockRejectedValueOnce(new DOMException('The desktop session changed.', 'AbortError'));
+    const { result } = renderHook(() => useDesktopChatTools('chat'));
+    await waitFor(() => expect(result.current.availableTools).toHaveLength(2));
+    act(() => result.current.handleSelectionChange(selection(['toolconfig:a'])));
+    await waitFor(() => expect(result.current.saving).toBe(false));
+    expect(result.current.error).toBe('');
+  });
+
   it('aborts in-flight GETs on conversation switch and unmount', () => {
     vi.mocked(apiFetch).mockImplementation(() => new Promise(() => {}));
     const { rerender, unmount } = renderHook(({ id }) => useDesktopChatTools(id), {
@@ -96,6 +163,36 @@ describe('useDesktopChatTools', () => {
     const second = vi.mocked(apiFetch).mock.calls[1][1]?.signal as AbortSignal;
     unmount();
     expect(second.aborted).toBe(true);
+  });
+
+  it('discards an aborted PUT selection and reloads grants when the launch changes', async () => {
+    vi.mocked(apiFetch)
+      .mockResolvedValueOnce(response(grants()))
+      .mockImplementationOnce(
+        (_path, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () =>
+              reject(new DOMException('The desktop session changed.', 'AbortError')),
+            );
+          }),
+      )
+      .mockResolvedValueOnce(response(grants(['toolconfig:b'])))
+      .mockResolvedValueOnce(response(grants(['toolconfig:b'])));
+    const { result, rerender } = renderHook(({ launch }) => useDesktopChatTools('chat', launch), {
+      initialProps: { launch: 'first' },
+    });
+    await waitFor(() => expect(result.current.availableTools).toHaveLength(2));
+    act(() => result.current.handleSelectionChange(selection(['toolconfig:a'])));
+    expect(result.current.selectedToolIds.has('toolconfig:a')).toBe(true);
+
+    rerender({ launch: 'second' });
+    await waitFor(() => expect(apiFetch).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(result.current.selectedToolIds.has('toolconfig:b')).toBe(true));
+    expect(result.current.selectedToolIds.has('toolconfig:a')).toBe(false);
+
+    act(() => result.current.handleSelectionChange(selection([])));
+    const body = JSON.parse(String(vi.mocked(apiFetch).mock.calls[3][1]?.body));
+    expect(body.ids).toEqual([]);
   });
 
   it('prunes write access when a tool is deselected', async () => {

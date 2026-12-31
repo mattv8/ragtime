@@ -57,6 +57,7 @@ from ragtime.api.auth import router as auth_router
 from ragtime.config import settings
 from ragtime.content_protection.routes import router as content_protection_router
 from ragtime.content_protection.service import ContentProtectionError
+from ragtime.desktop_pairing.routes import router as desktop_pairing_router
 from ragtime.core.app_settings import get_app_settings, invalidate_settings_cache
 from ragtime.core.auth import (
     AuthenticationInvalidatedError,
@@ -639,6 +640,7 @@ logger.info("Indexer API enabled at /indexes, UI served at root (/)")
 # Include MCP routes (enabled/disabled controlled via database setting)
 app.include_router(mcp_router)  # Debug endpoints at /mcp-debug/*
 app.include_router(mcp_default_filter_router)  # Default route filters at /mcp-routes/default-filters/*
+app.include_router(desktop_pairing_router)
 app.include_router(mcp_config_router)  # MCP route configuration at /mcp-routes/*
 # Add all MCP routes (default /mcp and custom /mcp/{route_path})
 for route in get_mcp_routes():

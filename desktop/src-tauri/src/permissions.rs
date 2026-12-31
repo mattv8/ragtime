@@ -169,6 +169,14 @@ pub fn admitted(method: &str, path: &str) -> bool {
         ("GET" | "POST", ["", "desktop", "connections"]) => true,
         ("GET" | "DELETE", ["", "desktop", "company"]) => true,
         ("POST", ["", "desktop", "company", "refresh"]) => true,
+        ("GET", ["", "desktop", "paired-servers"] | ["", "desktop", "paired-servers", "events"]) => {
+            true
+        }
+        // begin, finish and cancel are native-only: they carry the loopback OAuth flow.
+        ("POST", ["", "desktop", "paired-servers", id, "refresh"]) => {
+            *id != "begin" && *id != "finish" && *id != "cancel" && identifier(id)
+        }
+        ("DELETE", ["", "desktop", "paired-servers", id]) => identifier(id),
         ("POST", ["", "desktop", "connections", "test"]) => true,
         ("GET" | "PUT", ["", "desktop", "tools", id]) => identifier(id),
         ("POST", ["", "desktop", "connections", id, "read"])
@@ -215,6 +223,41 @@ pub fn admitted(method: &str, path: &str) -> bool {
         ("POST", ["", "desktop", "mcp", "servers", id, "refresh"]) => mcp_server_id(id),
         ("GET" | "PUT", ["", "desktop", "agent-settings"]) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod paired_server_tests {
+    use super::admitted;
+
+    #[test]
+    fn paired_server_management_routes_are_admitted_for_the_webview() {
+        for (method, path) in [
+            ("GET", "/desktop/paired-servers"),
+            ("GET", "/desktop/paired-servers/events"),
+            ("POST", "/desktop/paired-servers/a1b2c3d4e5f60718/refresh"),
+            ("DELETE", "/desktop/paired-servers/a1b2c3d4e5f60718"),
+        ] {
+            assert!(admitted(method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn native_only_pairing_steps_are_blocked_for_the_webview() {
+        for (method, path) in [
+            ("POST", "/desktop/paired-servers/begin"),
+            ("POST", "/desktop/paired-servers/finish"),
+            ("POST", "/desktop/paired-servers/cancel"),
+            ("POST", "/desktop/paired-servers/begin/refresh"),
+            ("POST", "/desktop/paired-servers/finish/refresh"),
+            ("POST", "/desktop/paired-servers/cancel/refresh"),
+            ("POST", "/desktop/paired-servers/bad%20id/refresh"),
+            ("GET", "/desktop/paired-servers/begin"),
+            ("DELETE", "/desktop/paired-servers/a/b"),
+            ("DELETE", "/desktop/paired-servers/begin/refresh"),
+        ] {
+            assert!(!admitted(method, path), "{method} {path}");
+        }
     }
 }
 

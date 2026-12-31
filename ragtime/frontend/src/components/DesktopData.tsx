@@ -95,8 +95,9 @@ export function DesktopData({ disabled = false, onBusyChange }: DesktopDataProps
           backup.
         </p>
         <p>
-          Backups and chat exports skip company and vault chats, pending tasks, access grants and
-          folder indexes. Reconnect tools and add folders again after restoring.
+          Backups and chat exports skip PDM vault chats, pending tasks, paired server sign-ins,
+          access grants and folder indexes. Pair servers, reconnect tools and add folders again
+          after restoring.
         </p>
         <p>
           The encrypted archive also holds a database dump of the local owner and settings for
@@ -138,8 +139,8 @@ export function DesktopData({ disabled = false, onBusyChange }: DesktopDataProps
         <h2 id="desktop-chat-transfer-title">Chat files</h2>
         <p>
           Import or export chats as readable, versioned JSON. These data-only files include branches
-          and attachments, but exclude company and vault chats, saved secrets, tasks and live access
-          grants. Anyone with the file can read the conversations.
+          and attachments, but exclude PDM vault chats, paired server sign-ins, saved secrets, tasks
+          and live access grants. Anyone with the file can read the conversations.
         </p>
         <div id="desktop-chat-actions" role="group" aria-label="Chat file actions">
           <button

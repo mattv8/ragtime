@@ -38,6 +38,7 @@ import { DeleteConfirmButton } from './DeleteConfirmButton';
 import { IndexingPill } from './IndexingPill';
 import { Popover } from './Popover';
 import { MiniLoadingSpinner } from './shared/MiniLoadingSpinner';
+import { ToolCardShell } from './ToolCardShell';
 
 // Inline field being edited
 type EditingField = 'name' | 'description' | null;
@@ -440,97 +441,102 @@ export function ToolCard({
   };
 
   return (
-    <div
-      ref={cardRef}
+    <ToolCardShell
+      cardRef={cardRef}
       id={targetId}
+      dataToolSource="local"
       tabIndex={-1}
-      data-tool-type={tool.tool_type}
-      className={`tool-card ${!tool.enabled ? 'disabled' : ''}`}
-    >
-      <div className="tool-card-header">
-        <div className="tool-card-icon">
-          <Icon name={getToolIconType(typeInfo?.icon)} size={22} />
-        </div>
-        <div className="tool-card-header-content">
-          <div className="tool-card-header-main">
-            {editingField === 'name' ? (
-              <div className="tool-card-title inline-edit-field">
-                <input
-                  ref={nameInputRef}
-                  type="text"
-                  value={editName}
-                  onChange={(e) => setEditName(e.target.value)}
-                  onKeyDown={handleKeyDown}
-                  onBlur={handleSaveEdit}
-                  disabled={saving}
-                  className="inline-edit-input"
-                />
+      toolType={tool.tool_type}
+      className={!tool.enabled ? 'disabled' : ''}
+      header={
+        <>
+          <div className="tool-card-header">
+            <div className="tool-card-icon">
+              <Icon name={getToolIconType(typeInfo?.icon)} size={22} />
+            </div>
+            <div className="tool-card-header-content">
+              <div className="tool-card-header-main">
+                {editingField === 'name' ? (
+                  <div className="tool-card-title inline-edit-field">
+                    <input
+                      ref={nameInputRef}
+                      type="text"
+                      value={editName}
+                      onChange={(e) => setEditName(e.target.value)}
+                      onKeyDown={handleKeyDown}
+                      onBlur={handleSaveEdit}
+                      disabled={saving}
+                      className="inline-edit-input"
+                    />
+                  </div>
+                ) : (
+                  <div
+                    className="tool-card-title editable-field-wrapper name-wrapper"
+                    onClick={() => handleStartEdit('name')}
+                  >
+                    <Popover
+                      className="tool-title-popover"
+                      content={tool.name}
+                      position="top"
+                      trigger="hover"
+                      disabled={!isTitleTruncated}
+                    >
+                      <h3 ref={titleRef} title={isTitleTruncated ? tool.name : undefined}>
+                        {tool.name}
+                      </h3>
+                    </Popover>
+                    <button
+                      type="button"
+                      className="inline-edit-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleStartEdit('name');
+                      }}
+                      title="Edit name"
+                    >
+                      <Icon name="pencil" size={14} />
+                    </button>
+                  </div>
+                )}
+                <div className="tool-card-heartbeat">
+                  <Popover
+                    content={heartbeatDisplay.label}
+                    position="top"
+                    style={{ display: 'inline-flex' }}
+                  >
+                    <span className={`heartbeat-indicator ${heartbeatDisplay.status}`}>
+                      {heartbeatDisplay.node}
+                    </span>
+                  </Popover>
+                </div>
+                {onOpenActions && (
+                  <button
+                    type="button"
+                    className="tool-card-menu-button"
+                    data-tool-actions-button
+                    aria-label={`Tool actions for ${tool.name}`}
+                    aria-haspopup="menu"
+                    aria-expanded={actionsMenuOpen ?? false}
+                    onClick={(event) => onOpenActions(tool, event.currentTarget)}
+                  >
+                    <MoreHorizontal size={18} />
+                  </button>
+                )}
               </div>
-            ) : (
-              <div
-                className="tool-card-title editable-field-wrapper name-wrapper"
-                onClick={() => handleStartEdit('name')}
-              >
-                <Popover
-                  className="tool-title-popover"
-                  content={tool.name}
-                  position="top"
-                  trigger="hover"
-                  disabled={!isTitleTruncated}
-                >
-                  <h3 ref={titleRef} title={isTitleTruncated ? tool.name : undefined}>
-                    {tool.name}
-                  </h3>
-                </Popover>
-                <button
-                  type="button"
-                  className="inline-edit-btn"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleStartEdit('name');
-                  }}
-                  title="Edit name"
-                >
-                  <Icon name="pencil" size={14} />
-                </button>
-              </div>
-            )}
-            <div className="tool-card-heartbeat">
               <Popover
-                content={heartbeatDisplay.label}
-                position="top"
-                style={{ display: 'inline-flex' }}
+                className="tool-card-summary-popover"
+                content={summary}
+                disabled={!isSummaryTruncated}
               >
-                <span className={`heartbeat-indicator ${heartbeatDisplay.status}`}>
-                  {heartbeatDisplay.node}
-                </span>
+                <code ref={summaryRef} className="tool-card-connection-sub" data-tool-summary>
+                  {summary}
+                </code>
               </Popover>
             </div>
-            {onOpenActions && (
-              <button
-                type="button"
-                className="tool-card-menu-button"
-                data-tool-actions-button
-                aria-label={`Tool actions for ${tool.name}`}
-                aria-haspopup="menu"
-                aria-expanded={actionsMenuOpen ?? false}
-                onClick={(event) => onOpenActions(tool, event.currentTarget)}
-              >
-                <MoreHorizontal size={18} />
-              </button>
-            )}
           </div>
-          <Popover
-            className="tool-card-summary-popover"
-            content={summary}
-            disabled={!isSummaryTruncated}
-          >
-            <code ref={summaryRef} className="tool-card-connection-sub" data-tool-summary>
-              {summary}
-            </code>
-          </Popover>
-        </div>
-      </div>
+        </>
+      }
+    >
       <BadgeRow>
         {!tool.enabled && (
           <span className="tool-badge" data-tool-badge="disabled">
@@ -977,6 +983,6 @@ export function ToolCard({
           </div>
         </div>
       )}
-    </div>
+    </ToolCardShell>
   );
 }

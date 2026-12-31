@@ -61,6 +61,7 @@ struct Desktop {
     update: Mutex<Option<updates::Pending>>,
     runtime: Mutex<Runtime>,
     requests: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    pub(crate) pairing_cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
     starting: AtomicBool,
     closing: AtomicBool,
     prompting: AtomicBool,
@@ -142,6 +143,17 @@ async fn stop_then(
         let mut service = runtime.service.take();
         drop(runtime);
         owner.requests.lock().await.clear();
+        // Pairing flows belong to this launch; stopping must close their loopback listeners.
+        let pending: Vec<_> = owner
+            .pairing_cancels
+            .lock()
+            .await
+            .drain()
+            .map(|(_, cancel)| cancel)
+            .collect();
+        for cancel in pending {
+            let _ = cancel.send(());
+        }
         let result = match service.as_mut() {
             Some(service) => service.shutdown().await,
             None => Ok(()),
@@ -1839,6 +1851,7 @@ fn main() {
             updates::desktop_check_update,
             updates::desktop_install_update,
             company::desktop_connect_company,
+            company::desktop_cancel_company_connect,
             desktop_save_artifact,
             desktop_request,
             desktop_cancel

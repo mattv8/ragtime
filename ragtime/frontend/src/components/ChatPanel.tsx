@@ -10570,6 +10570,10 @@ interface ChatPanelProps {
   desktopRecipient?: string;
   onOpenDesktopTools?: () => void;
   onOpenDesktopIndexer?: () => void;
+  onOpenDesktopPairedServers?: (serverId: string) => void;
+  desktopRefreshingServerIds?: ReadonlySet<string>;
+  desktopServerRefreshErrors?: Readonly<Record<string, string>>;
+  onRefreshDesktopPairedServer?: (serverId: string) => void;
   desktopRouteActive?: boolean;
   focusComposerRequest?: number;
   onHasPersistedChatsChange?: (hasChats: boolean) => void;
@@ -10647,6 +10651,10 @@ export function ChatPanel({
   desktopRecipient,
   onOpenDesktopTools,
   onOpenDesktopIndexer,
+  onOpenDesktopPairedServers,
+  desktopRefreshingServerIds,
+  desktopServerRefreshErrors,
+  onRefreshDesktopPairedServer,
   desktopRouteActive = true,
   focusComposerRequest = 0,
   onHasPersistedChatsChange,
@@ -11169,7 +11177,10 @@ export function ChatPanel({
   // Tool configuration is metadata-only. Do not fetch an entire transcript just
   // to make the selected conversation's controls usable.
   const conversationForTools = activeConversation ?? activeConversationMetadata;
-  const desktopChatTools = useDesktopChatTools(desktop ? (conversationForTools?.id ?? null) : null);
+  const desktopChatTools = useDesktopChatTools(
+    desktop ? (conversationForTools?.id ?? null) : null,
+    desktop ? desktopLaunchId : null,
+  );
   const persistedUserMessageEntries = useMemo<ChatMessageNavigationEntry[]>(() => {
     if (!activeConversationMetadata) return [];
     const hasPendingTailUserMessage =
@@ -22504,6 +22515,67 @@ export function ChatPanel({
                                   </button>
                                 </div>
                               )}
+                              {desktopChatTools.pairedServers.length > 0 && (
+                                <span>
+                                  Server tools also send inputs to{' '}
+                                  <strong className="paired-server-host">
+                                    {desktopChatTools.pairedServers.map((s) => s.host).join(', ')}
+                                  </strong>
+                                  .
+                                </span>
+                              )}
+                              {desktopChatTools.pairedServers
+                                .filter(
+                                  (srv) => srv.state === 'auth_expired' || srv.state === 'offline',
+                                )
+                                .map((srv) => {
+                                  const refreshing =
+                                    desktopRefreshingServerIds?.has(srv.id) ?? false;
+                                  const refreshError = desktopServerRefreshErrors?.[srv.id];
+                                  return (
+                                    <div
+                                      key={srv.id}
+                                      className="userspace-tool-dropdown-recovery"
+                                      data-paired-server-recovery={srv.id}
+                                    >
+                                      {srv.state === 'auth_expired' ? (
+                                        <>
+                                          <span>
+                                            <strong className="paired-server-host">
+                                              {srv.host}
+                                            </strong>
+                                            : Sign-in expired.
+                                          </span>
+                                          <button
+                                            type="button"
+                                            className="btn btn-primary btn-sm"
+                                            onClick={() => onOpenDesktopPairedServers?.(srv.id)}
+                                          >
+                                            Sign in again
+                                          </button>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <span>
+                                            <strong className="paired-server-host">
+                                              {srv.host}
+                                            </strong>
+                                            : Offline.
+                                          </span>
+                                          <button
+                                            type="button"
+                                            className="btn btn-secondary btn-sm"
+                                            disabled={refreshing}
+                                            onClick={() => onRefreshDesktopPairedServer?.(srv.id)}
+                                          >
+                                            {refreshing ? 'Checking…' : 'Retry'}
+                                          </button>
+                                        </>
+                                      )}
+                                      {refreshError && <span role="alert">{refreshError}</span>}
+                                    </div>
+                                  );
+                                })}
                             </>
                           }
                           footer={

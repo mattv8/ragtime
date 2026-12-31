@@ -4,6 +4,8 @@ import { useMemo, useState } from 'react';
 import type { ComponentProps } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('@/api', () => ({ api: {} }));
+
 import {
   ToolSelectorDropdown,
   type ToolSelectorFocusRequest,
@@ -46,6 +48,34 @@ const builtInTool: ToolSelectorTool = {
 
 const disabledWriteAccessDescription =
   'Ask an admin to enable Allow Write Operations for this tool.';
+
+it('retains and permits unchecking a selected offline tool', async () => {
+  const user = userEvent.setup();
+  const offline: ToolSelectorTool = {
+    id: 'hosted:server:tool:a',
+    name: 'Remote',
+    tool_type: 'postgres',
+    available: false,
+    source_label: 'example.com',
+    disabled_reason: 'Offline',
+  };
+  render(
+    <ControlledDropdown
+      availableTools={[offline, ungroupedTool]}
+      builtInTools={[]}
+      initialSelection={{ mode: 'custom', toolIds: [offline.id], toolGroupIds: [] }}
+    />,
+  );
+  await user.click(screen.getByRole('button', { name: /1 unavailable/ }));
+  const checkbox = screen.getByRole('checkbox', {
+    name: 'Remote, from example.com',
+  }) as HTMLInputElement;
+  expect(checkbox.checked).toBe(true);
+  expect(checkbox.disabled).toBe(false);
+  await user.click(checkbox);
+  expect(checkbox.checked).toBe(false);
+  expect(checkbox.disabled).toBe(true);
+});
 
 function expectCheckbox(name: string | RegExp, checked: boolean) {
   expect((screen.getByRole('checkbox', { name }) as HTMLInputElement).checked).toBe(checked);
@@ -302,7 +332,8 @@ describe('ToolSelectorDropdown bulk selection', () => {
       name: /Ungrouped Tool/,
     }) as HTMLInputElement;
     expect(disabledCheckbox.disabled).toBe(true);
-    expect(screen.getByText('postgres - Disabled in Workspace')).toBeDefined();
+    expect(screen.getByText('postgres')).toBeDefined();
+    expect(screen.getByText('Disabled in Workspace')).toBeDefined();
 
     await user.hover(screen.getByText('Ungrouped Tool'));
 
@@ -575,7 +606,7 @@ describe('ToolSelectorDropdown bulk selection', () => {
       />,
     );
 
-    await user.click(screen.getByTitle('Conversation Tools (0/0 selected)'));
+    await user.click(screen.getByTitle('Conversation Tools (1/1 selected, 1 unavailable)'));
 
     const titleRow = screen.getByText('Ungrouped Tool').closest('.userspace-tool-item-title-row');
     expect(titleRow?.querySelector('.userspace-tool-status-badge')).toBeNull();
@@ -967,5 +998,96 @@ describe('ToolSelectorDropdown trigger and surface options', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Conversation Tools (0/1 selected)' }));
 
     expect(document.querySelector('[data-tool-selector-empty]')).toBeNull();
+  });
+});
+
+describe('ToolSelectorDropdown group and row accessibility', () => {
+  function renderStandalone(props: Partial<ComponentProps<typeof ToolSelectorDropdown>> = {}) {
+    return render(
+      <ToolSelectorDropdown
+        availableTools={[]}
+        selectedToolIds={new Set()}
+        onSelectionChange={vi.fn()}
+        title="Conversation Tools"
+        {...props}
+      />,
+    );
+  }
+
+  it('names the group toggle by its visible text and the checkbox with its source', async () => {
+    const user = userEvent.setup();
+    renderStandalone({
+      availableTools: [{ ...groupedTool, source_label: 'example.com' }],
+      builtInTools: [],
+    });
+
+    await user.click(screen.getByRole('button', { name: /Conversation Tools/ }));
+
+    const toggle = screen.getByRole('button', { name: /Alpha Group.*example\.com/ });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    const checkbox = screen.getByRole('checkbox', {
+      name: 'Select all tools in Alpha Group from example.com',
+    });
+    expect(checkbox.closest('label')?.classList.contains('tool-group-checkbox-hit')).toBe(true);
+    expect(checkbox.closest('.tool-group-header-toggle')).toBeNull();
+    expect(toggle.closest('.tool-group-section')?.getAttribute('data-tool-group-id')).toBe(
+      'group-1',
+    );
+  });
+
+  it('describes an unavailable tool checkbox with its visible reason', async () => {
+    const user = userEvent.setup();
+    render(
+      <ControlledDropdown
+        availableTools={[
+          groupedTool,
+          { ...ungroupedTool, available: false, disabled_reason: 'Offline' },
+        ]}
+        builtInTools={[]}
+        initialBuiltInToolIds={[]}
+      />,
+    );
+
+    await user.click(screen.getByTitle('Conversation Tools (1/1 selected)'));
+
+    const checkbox = screen.getByRole('checkbox', { name: /Ungrouped Tool/ });
+    const describedBy = checkbox.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy!)?.textContent).toBe('Offline');
+  });
+
+  it('toggles a mixed-availability group without selecting its unavailable member', async () => {
+    const user = userEvent.setup();
+    const offlineGroupTool: ToolSelectorTool = {
+      id: 'tool-grouped-offline',
+      name: 'Offline Grouped Tool',
+      tool_type: 'ssh_shell',
+      group_id: 'group-1',
+      group_name: 'Alpha Group',
+      available: false,
+      disabled_reason: 'Offline',
+    };
+    render(
+      <ControlledDropdown
+        availableTools={[groupedTool, offlineGroupTool]}
+        builtInTools={[]}
+        initialBuiltInToolIds={[]}
+      />,
+    );
+
+    await user.click(screen.getByTitle('Conversation Tools (1/1 selected)'));
+    expectCheckbox('Select all tools in Alpha Group', true);
+
+    await user.click(screen.getByRole('checkbox', { name: 'Select all tools in Alpha Group' }));
+    expectCheckbox('Select all tools in Alpha Group', false);
+    expect(screen.getByTestId('selection-state').textContent).toBe(
+      JSON.stringify({ mode: 'custom', toolIds: [], toolGroupIds: [] }),
+    );
+
+    await user.click(screen.getByRole('checkbox', { name: 'Select all tools in Alpha Group' }));
+    expectCheckbox('Select all tools in Alpha Group', true);
+    expect(screen.getByTestId('selection-state').textContent).toBe(
+      JSON.stringify({ mode: 'custom', toolIds: [], toolGroupIds: ['group-1'] }),
+    );
   });
 });

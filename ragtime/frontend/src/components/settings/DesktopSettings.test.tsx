@@ -70,12 +70,13 @@ function isItemVisible(id: DesktopSettingsSectionId): boolean {
 }
 
 describe('DesktopSettings', () => {
-  it('renders the seven sections closed by default with their status', () => {
+  it('renders the eight sections closed by default with their status', () => {
     render(<DesktopSettings sections={makeSections()} />);
 
-    expect(DESKTOP_SETTINGS_SECTION_IDS).toHaveLength(7);
+    expect(DESKTOP_SETTINGS_SECTION_IDS).toHaveLength(8);
     for (const title of [
       'AI Models',
+      'Ragtime servers',
       'MCP servers',
       'Appearance',
       'Startup & background',
@@ -131,6 +132,7 @@ describe('DesktopSettings', () => {
     ['iterations', 'agent-behavior'],
     ['password', 'data'],
     ['executable', 'llm-providers'],
+    ['paired', 'ragtime-server'],
   ] as const)('finds the control noun %s in the %s section', async (query, id) => {
     const user = userEvent.setup();
     render(<DesktopSettings sections={makeSections()} />);
