@@ -52,6 +52,11 @@ app = [
     "xlrd>=2.0.1,<3.0.0",
     "chonkie[code]==1.3.1",
     "tree-sitter-language-pack==1.6.2",
+    "tokenizers==0.22.2",
+    # Keep Linux images below the 1.29 telemetry client. Magika 0.6 caps Windows; 1.28 dropped Python 3.10.
+    "onnxruntime==1.28.0; sys_platform != 'win32' and python_version >= '3.11'",
+    "onnxruntime==1.23.2; sys_platform != 'win32' and python_version < '3.11'",
+    "onnxruntime==1.20.1; sys_platform == 'win32'",
     "beautifulsoup4>=4.12.0,<5.0.0",
     "lxml>=5.0.0,<6.0.0",
     "extract-msg>=0.48.0,<1.0.0",
@@ -73,6 +78,11 @@ runtime = [
     "firecrawl-anydoc==0.2.4",
 ]
 test = [
+    "psycopg[binary,pool]>=3.3,<3.4",
+    "python-tds==1.17.1",
+    "pypdf>=6.1,<8",
+    "lxml-stubs>=0.5.1,<1",
+    "pyopenssl>=26,<27",
     "mypy>=1.15.0,<2.0.0",
     "pyright>=1.1.390,<2.0.0",
     "pytest>=8.3.0,<9.0.0",
@@ -137,7 +147,7 @@ max-line-length = 160
 ignored-modules = ["pydantic", "langchain", "langchain_core", "langchain_openai", "langchain_anthropic", "langchain_community"]
 
 [tool.pyright]
-include = ["docker/scripts", "ragtime", "runtime", "tests"]
+include = ["docker/scripts", "ragtime", "runtime", "tests", "scripts/benchmark_native_search.py", "desktop/packaging/inputs.py"]
 exclude = ["**/node_modules", "**/__pycache__", ".git", "data", ".data", ".mypy_cache", ".venv", "venv", "ragtime/frontend"]
 extraPaths = ["."]
 venvPath = "."

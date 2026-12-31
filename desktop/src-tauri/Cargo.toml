@@ -1,0 +1,55 @@
+[package]
+name = "ragtime-desktop"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tauri = { version = "2", features = ["wry"] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+tokio = { version = "1", features = ["macros", "process", "io-util", "rt-multi-thread", "sync", "time", "net"] }
+dirs = "7"
+dunce = "1"
+base64 = "0.22"
+rcgen = "0.13"
+fs2 = "0.4"
+sha2 = "0.10"
+rand = "0.8"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+rfd = "0.15"
+open = "5"
+tauri-plugin-updater = "2"
+tauri-plugin-autostart = "2"
+tempfile = "3"
+minisign-verify = "0.3.2"
+
+# No tray on Linux: its libraries are GPL. The Tauri CLI ignores the platform of a
+# normal entry and would still bundle them, but it skips workspace-inherited ones.
+[workspace.dependencies]
+tauri = "2"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tauri = { workspace = true, features = ["tray-icon"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+rustls-pemfile = "2"
+tauri = { version = "2", features = ["test"] }
+tokio-rustls = "0.26"

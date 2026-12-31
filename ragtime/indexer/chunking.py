@@ -14,6 +14,8 @@ Text extraction from documents (PDF, DOCX, images, etc.) is handled by
 document_parser.py BEFORE this module is called. This module only chunks text.
 """
 
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import hashlib
@@ -28,12 +30,8 @@ from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, get_args
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, get_args
 
-from chonkie.chunker.code import CodeChunker
-from chonkie.chunker.recursive import RecursiveChunker
-from chonkie.refinery.overlap import OverlapRefinery
-from chonkie.types import RecursiveLevel, RecursiveRules
 from langchain_core.documents import Document
 
 from ragtime.core.app_setting_defaults import (
@@ -46,12 +44,19 @@ from ragtime.core.file_constants import (
     LANG_MAPPING,
 )
 from ragtime.core.logging import get_logger
+from ragtime.core.profiles import desktop_launch
 from ragtime.core.tokenization import count_tokens
 from ragtime.indexer.embedding_errors import iter_exception_chain
 from ragtime.indexer.grammars import use_bundled_grammars
 from ragtime.indexer.indexing_spool import SpoolTaskOutput
 from ragtime.indexer.resource_governor import ResourceRequest, resource_governor
 from ragtime.indexer.resource_workers import ResourceTaskError, run_resource_task
+
+if TYPE_CHECKING or desktop_launch() is None:
+    from chonkie.chunker.code import CodeChunker
+    from chonkie.chunker.recursive import RecursiveChunker
+    from chonkie.refinery.overlap import OverlapRefinery
+    from chonkie.types import RecursiveLevel, RecursiveRules
 
 # Suppress Chonkie warnings we intentionally trigger:
 # - tokenizers library: we use tiktoken intentionally

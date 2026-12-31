@@ -1,8 +1,36 @@
 from __future__ import annotations
 
-from typing import Any, Literal, Sequence, cast
+from typing import Any, Literal, Mapping, Sequence, cast
 
 from ragtime.core.database import get_db as _get_db
+from ragtime.core.profiles import desktop_launch
+
+DESKTOP_ALLOWED_TOOL_TYPES: frozenset[str] = frozenset({"postgres", "mysql", "mssql", "http_api", "ssh_shell", "windows_shell", "odoo_shell"})
+_REDIRECT_OAUTH_FLOWS = frozenset({"authorization_code", "authorization_code_pkce"})
+_SERVER_ONLY_FIELDS = ("container", "docker_network", "docker_ssh_enabled", "pairing_id", "schema_index_enabled", "allow_userspace_mount")
+
+
+def validate_desktop_tool_config(tool_type: str | Any, connection_config: Mapping[str, Any] | None) -> None:
+    normalized_type = str(getattr(tool_type, "value", tool_type) or "").strip()
+    if normalized_type not in DESKTOP_ALLOWED_TOOL_TYPES:
+        raise ValueError("Tool type is unavailable on Desktop")
+    if connection_config is not None and not isinstance(connection_config, Mapping):
+        raise ValueError("Invalid connection configuration")
+    cfg = dict(connection_config or {})
+    if any(cfg.get(field) for field in _SERVER_ONLY_FIELDS):
+        raise ValueError("Server-only configuration is unavailable on Desktop")
+    if normalized_type == "odoo_shell" and cfg.get("mode") != "ssh":
+        raise ValueError("Only SSH mode is available for Odoo on Desktop")
+    auth_mode = cfg.get("auth_mode")
+    if auth_mode is not None and not isinstance(auth_mode, str):
+        raise ValueError("Invalid auth mode")
+    if normalized_type == "http_api" and auth_mode == "oauth2":
+        oauth_flow = cfg.get("oauth_flow")
+        if oauth_flow is not None and not isinstance(oauth_flow, str):
+            raise ValueError("Invalid OAuth flow")
+        if oauth_flow in _REDIRECT_OAUTH_FLOWS:
+            raise ValueError("Browser redirect OAuth flow is unavailable on Desktop")
+
 
 ToolSurface = Literal["chat", "workspace"]
 ToolAccessLevel = Literal["deny", "read", "read_write"]
@@ -64,7 +92,7 @@ async def resolve_tool_access(
     unique_tool_ids = _unique_tool_ids(tool_config_ids)
     if not unique_tool_ids:
         return {}
-    if is_admin:
+    if is_admin or desktop_launch() is not None:
         return {tool_id: "read_write" for tool_id in unique_tool_ids}
 
     db = await get_db()

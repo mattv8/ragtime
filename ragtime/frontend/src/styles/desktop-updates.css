@@ -1,0 +1,32 @@
+#desktop-updates {
+  display: grid;
+  gap: var(--space-sm);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+#desktop-updates h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+#desktop-updates p,
+#desktop-updates [role='status']:not(:empty) {
+  margin: var(--space-sm) 0;
+}
+
+#desktop-update-choice {
+  display: grid;
+  gap: var(--space-sm);
+  justify-items: start;
+}
+
+#desktop-updates [role='alert'] {
+  color: var(--color-error);
+}
+
+#desktop-updates :focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}

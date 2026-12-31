@@ -60,7 +60,31 @@
 
   .index-job-warning-badge,
   .index-job-result .link-btn,
-  .index-job-details .modal-close {
+  .index-job-details .modal-close,
+  #workspace-code-indexes-modal :is(button, select, .chat-toggle-control),
+  #desktop-git-sources
+    :is(
+      button,
+      select,
+      input:not([type='checkbox']):not([type='radio']),
+      .checkbox-label,
+      .toggle-container,
+      summary
+    ),
+  #desktop-local-folders
+    :is(
+      button,
+      select,
+      input:not([type='checkbox']):not([type='radio']),
+      .checkbox-label,
+      .toggle-container,
+      summary
+    ),
+  #desktop-source-search-dialog
+    :is(button, select, input:not([type='checkbox']):not([type='radio']), summary),
+  #settings-local-embedding-status button,
+  [data-search-mode] :is(select, button),
+  [data-search-rebuild] button {
     min-width: 44px;
     min-height: 44px;
   }
@@ -1090,7 +1114,7 @@
   }
 
   .model-selector-trigger:not(.model-selector-trigger-full) {
-    max-width: 120px;
+    max-width: min(120px, 100%);
     font-size: 0.65rem;
   }
 
@@ -1359,6 +1383,7 @@
 
   .chat-messages {
     padding: var(--space-sm);
+    padding-inline-end: var(--chat-message-navigator-gutter, var(--space-sm));
   }
 
   .chat-input-area {

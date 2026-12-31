@@ -31,6 +31,48 @@ describe('auth-aware transport', () => {
     vi.clearAllMocks();
   });
 
+  it('separates read-only embedding status from an explicit local retry', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ state: 'unavailable' }));
+    fetchMock.mockResolvedValueOnce(jsonResponse({ state: 'loading' }));
+    await expect(api.getEmbeddingStatus()).resolves.toMatchObject({ state: 'unavailable' });
+    await expect(api.retryEmbeddingStatus()).resolves.toMatchObject({ state: 'loading' });
+    expect(fetchMock.mock.calls[0][0]).toBe('/indexes/settings/embedding-status');
+    expect(fetchMock.mock.calls[0][1]?.method ?? 'GET').toBe('GET');
+    expect(fetchMock.mock.calls[1][0]).toBe('/indexes/settings/embedding-status/retry');
+    expect(fetchMock.mock.calls[1][1]?.method).toBe('POST');
+  });
+
+  it('only adopts a search mode when a full rebuild explicitly requests one', async () => {
+    fetchMock.mockImplementation(async () => jsonResponse({}));
+    await api.reindexFromGit('repo');
+    await api.reindexUserSpaceCodeIndex('workspace');
+    expect(fetchMock.mock.calls[0][1]?.body).toBe('{}');
+    expect(fetchMock.mock.calls[1][1]?.body).toBeUndefined();
+
+    const adoption = { search_mode: 'text', adopt_search_settings: true };
+    await api.reindexFromGit('repo', undefined, 'text');
+    await api.reindexUserSpaceCodeIndex('workspace', 'text');
+    for (const [, options] of fetchMock.mock.calls.slice(2)) {
+      expect(JSON.parse(String(options?.body))).toEqual(adoption);
+    }
+    for (const trigger of [
+      api.triggerFilesystemIndex,
+      api.triggerSchemaIndex,
+      api.triggerPdmIndex,
+    ]) {
+      await expect(trigger('tool', false, 'text')).rejects.toThrow(/full reindex/);
+      await trigger('tool', true);
+      expect(JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body))).toEqual({
+        full_reindex: true,
+      });
+      await trigger('tool', true, 'text');
+      expect(JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body))).toEqual({
+        full_reindex: true,
+        ...adoption,
+      });
+    }
+  });
+
   it('keeps anonymous public and challenge 401s local, but expires a current session once', async () => {
     const events: string[] = [];
     const unsubscribe = sessionLifecycle.subscribe((event) => events.push(event.type));

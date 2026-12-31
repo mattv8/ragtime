@@ -70,7 +70,7 @@ class PdmAutomationServiceTests(unittest.IsolatedAsyncioTestCase):
         await PdmAutomationService(repo=repo, tools=tools, indexer=indexer).dispatch_once()
         repo.mark_schedule_pending.assert_not_awaited()
 
-    async def test_preflight_failure_consumes_observed_generation_without_hot_loop(self):
+    async def test_admission_failure_consumes_observed_generation_without_hot_loop(self):
         repo = SimpleNamespace(
             clear_schedule_pending=mock.AsyncMock(),
             ready_generation=mock.AsyncMock(return_value=4),
@@ -87,15 +87,9 @@ class PdmAutomationServiceTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
         )
-        indexer = SimpleNamespace(trigger_index=mock.AsyncMock())
-        with (
-            mock.patch("ragtime.pdm_automation.service.ensure_pgvector_extension", mock.AsyncMock(return_value=False)),
-            mock.patch("ragtime.pdm_automation.service.validate_embedding_provider", mock.AsyncMock()) as validate,
-        ):
-            await PdmAutomationService(repo=repo, tools=tools, indexer=indexer)._dispatch_tool("pdm-1")
-        repo.consume_preflight_failure.assert_awaited_once_with("pdm-1", 4, "pgvector extension is not available.")
-        indexer.trigger_index.assert_not_awaited()
-        validate.assert_not_awaited()
+        indexer = SimpleNamespace(trigger_index=mock.AsyncMock(side_effect=RuntimeError("private diagnostic")))
+        await PdmAutomationService(repo=repo, tools=tools, indexer=indexer)._dispatch_tool("pdm-1")
+        repo.consume_preflight_failure.assert_awaited_once_with("pdm-1", 4, "Automatic PDM indexing could not start.")
 
     async def test_schedule_uses_durable_preflight_attempt_to_avoid_hot_loop(self):
         from ragtime.core.datetimes import utc_now

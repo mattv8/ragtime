@@ -3,8 +3,6 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any, Final, cast
 
-from prisma import Prisma
-
 from ragtime.core.database import get_db
 from ragtime.core.encryption import (
     CONNECTION_CONFIG_PASSWORD_FIELDS,
@@ -12,6 +10,7 @@ from ragtime.core.encryption import (
     attempt_decrypt,
     reset_key_mismatch_state,
 )
+from ragtime.desktop_db_types import Prisma
 from ragtime.http_api.secrets import iter_http_api_encrypted_secret_values
 
 _APP_SETTINGS_SECRET_FIELDS: Final[tuple[str, ...]] = (

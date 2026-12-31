@@ -1095,6 +1095,8 @@ def _register_handlers(
                         workspace_read=workspace_read,
                         workspace_write=workspace_write,
                     )
+            elif route_filter is not None and name.startswith("search_"):
+                result = await tool_adapter.execute_tool(name, arguments, route_filter=route_filter)
             else:
                 result = await tool_adapter.execute_tool(name, arguments)
             await authorize_external_content(
@@ -1155,6 +1157,20 @@ def _register_handlers(
         return [ReadResourceContents(content=result, mime_type=SKILL_MARKDOWN_MIME_TYPE)]
 
 
+def _saved_route_filter(record: Any, settings: dict[str, Any]) -> McpRouteFilter:
+    """Only the combined document toggle represents an all-index grant."""
+    documents = list(record.selectedDocumentIndexes or [])
+    combined = settings.get("aggregate_search", True) and record.includeKnowledgeSearch
+    return McpRouteFilter(
+        tool_config_ids=[selection.toolConfigId for selection in record.toolSelections or []],
+        include_knowledge_search=record.includeKnowledgeSearch,
+        include_git_history=record.includeGitHistory,
+        selected_document_indexes=None if combined and not documents else documents,
+        selected_filesystem_indexes=list(record.selectedFilesystemIndexes or []),
+        selected_schema_indexes=list(record.selectedSchemaIndexes or []),
+    )
+
+
 async def get_custom_route_server(
     route_path: str,
 ) -> tuple[Server, MCPToolAdapter, bool, str | None, str | None, str | None, str | None] | None:
@@ -1174,7 +1190,7 @@ async def get_custom_route_server(
         # Need to fetch require_auth, authPassword, authMethod, allowedLdapGroup from db
         db = await get_db()
         route = await db.mcprouteconfig.find_unique(where={"routePath": route_path})
-        if route:
+        if route and route.enabled:
             return (
                 _custom_route_servers[route_path],
                 adapter,
@@ -1197,24 +1213,11 @@ async def get_custom_route_server(
     if not route or not route.enabled:
         return None
 
-    # Get tool config IDs
-    tool_ids = [sel.toolConfigId for sel in route.toolSelections] if route.toolSelections else []
-
-    # Create route filter with index selections
-    route_filter = McpRouteFilter(
-        tool_config_ids=tool_ids,
-        include_knowledge_search=route.includeKnowledgeSearch,
-        include_git_history=route.includeGitHistory,
-        selected_document_indexes=route.selectedDocumentIndexes or None,
-        selected_filesystem_indexes=route.selectedFilesystemIndexes or None,
-        selected_schema_indexes=route.selectedSchemaIndexes or None,
-    )
-
-    # Create new adapter and server for this route
-    adapter = MCPToolAdapter()
+    app_settings = await get_app_settings()
+    route_filter = _saved_route_filter(route, app_settings)
+    adapter = MCPToolAdapter(route_filter=route_filter)
     _custom_route_adapters[route_path] = adapter
 
-    app_settings = await get_app_settings()
     server_name = app_settings.get("server_name", "Ragtime")
     route_server_name = f"{server_name}-{route_path}"
 
@@ -1273,24 +1276,11 @@ async def get_default_route_filtered_server(
     if not f or not f.enabled:
         return None
 
-    # Get tool config IDs
-    tool_ids = [sel.toolConfigId for sel in f.toolSelections] if f.toolSelections else []
-
-    # Create route filter with index selections
-    route_filter = McpRouteFilter(
-        tool_config_ids=tool_ids,
-        include_knowledge_search=f.includeKnowledgeSearch,
-        include_git_history=f.includeGitHistory,
-        selected_document_indexes=f.selectedDocumentIndexes or None,
-        selected_filesystem_indexes=f.selectedFilesystemIndexes or None,
-        selected_schema_indexes=f.selectedSchemaIndexes or None,
-    )
-
-    # Create new adapter and server for this filter
-    adapter = MCPToolAdapter()
+    app_settings = await get_app_settings()
+    route_filter = _saved_route_filter(f, app_settings)
+    adapter = MCPToolAdapter(route_filter=route_filter)
     _default_filter_adapters[filter_id] = adapter
 
-    app_settings = await get_app_settings()
     server_name = app_settings.get("server_name", "Ragtime")
     filter_server_name = f"{server_name}-filter-{filter_id[:8]}"
 

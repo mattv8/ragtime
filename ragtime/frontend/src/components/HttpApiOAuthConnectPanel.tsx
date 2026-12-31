@@ -20,6 +20,7 @@ export interface HttpApiOAuthConnectPanelProps {
   configuredSecretFields: string[];
   onChange: (next: HttpApiConnectionConfig) => void;
   onConnected: (sessionId: string) => void;
+  allowOAuthRedirect?: boolean;
 }
 
 const OAUTH_PROVIDER_CONFIG_KEYS: Array<keyof HttpApiConnectionConfig> = [
@@ -57,6 +58,8 @@ type PanelStatus =
 const GENERIC_ERROR = 'OAuth connection failed. Check the configuration and try again.';
 const INCOMPLETE_RESPONSE_ERROR = 'OAuth provider returned an incomplete response. Try again.';
 const BLOCKED_POPUP_ERROR = 'Your browser blocked the OAuth popup. Allow popups and try again.';
+const DEVICE_FLOW_REQUIRED_ERROR =
+  'This provider does not offer device authorization. Desktop HTTP API OAuth requires the Device Code flow.';
 
 function safeResponseMessage(message: string | null | undefined, fallback: string): string {
   return typeof message === 'string' && message.trim() ? message.trim() : fallback;
@@ -90,7 +93,10 @@ export function HttpApiOAuthConnectPanel({
   configuredSecretFields,
   onChange,
   onConnected,
+  allowOAuthRedirect = true,
 }: HttpApiOAuthConnectPanelProps) {
+  // Without redirect support, only the Device Code flow is usable.
+  const flow: HttpApiOAuthFlow | undefined = allowOAuthRedirect ? value.oauth_flow : 'device_code';
   const [status, setStatus] = useState<PanelStatus>('idle');
   const [message, setMessage] = useState('');
   const [discovery, setDiscovery] = useState<HttpApiOAuthDiscoveryResponse | null>(null);
@@ -130,6 +136,12 @@ export function HttpApiOAuthConnectPanel({
     lastConfigRef.current = value;
   }, [clearTimer, status, value]);
 
+  // Without redirect support, a stored PKCE grant is rewritten to the only usable flow.
+  useEffect(() => {
+    if (allowOAuthRedirect || !value.oauth_flow || value.oauth_flow === 'device_code') return;
+    onChange({ ...value, oauth_flow: 'device_code' });
+  }, [allowOAuthRedirect, onChange, value]);
+
   const update = useCallback(
     <K extends keyof HttpApiConnectionConfig>(key: K, next: HttpApiConnectionConfig[K]) => {
       onChange({ ...value, [key]: next });
@@ -137,7 +149,8 @@ export function HttpApiOAuthConnectPanel({
     [onChange, value],
   );
 
-  const applyDiscovery = (result: HttpApiOAuthDiscoveryResponse) => {
+  // Returns a blocking problem message when discovery cannot support the allowed flow.
+  const applyDiscovery = (result: HttpApiOAuthDiscoveryResponse): string | null => {
     setDiscovery(result);
     const next: HttpApiConnectionConfig = {
       ...value,
@@ -148,11 +161,16 @@ export function HttpApiOAuthConnectPanel({
       oauth_token_url: result.token_endpoint ?? value.oauth_token_url ?? '',
       oauth_scopes: result.scopes_supported.length ? result.scopes_supported : value.oauth_scopes,
     };
+    const deviceSupported = result.grant_types_supported.some(
+      (grant) => supportedFlow(grant) === 'device_code',
+    );
+    if (!allowOAuthRedirect) {
+      next.oauth_flow = 'device_code';
+      onChange(next);
+      return deviceSupported ? null : DEVICE_FLOW_REQUIRED_ERROR;
+    }
     const currentFlow = value.oauth_flow ?? 'device_code';
-    if (
-      currentFlow === 'device_code' &&
-      !result.grant_types_supported.some((grant) => supportedFlow(grant) === 'device_code')
-    ) {
+    if (currentFlow === 'device_code' && !deviceSupported) {
       next.oauth_flow = 'authorization_code_pkce';
     }
     if (
@@ -164,13 +182,21 @@ export function HttpApiOAuthConnectPanel({
       next.oauth_flow = 'device_code';
     }
     onChange(next);
+    return null;
   };
 
   const discover = async () => {
     setStatus('discovering');
     setMessage('');
     try {
-      applyDiscovery(await api.discoverHttpApiOAuth({ issuer_url: value.oauth_issuer_url ?? '' }));
+      const problem = applyDiscovery(
+        await api.discoverHttpApiOAuth({ issuer_url: value.oauth_issuer_url ?? '' }),
+      );
+      if (problem) {
+        setStatus('error');
+        setMessage(problem);
+        return;
+      }
       setStatus('idle');
     } catch {
       setStatus('error');
@@ -218,9 +244,9 @@ export function HttpApiOAuthConnectPanel({
     }
     if (
       (options?.requireStartPayload === true &&
-        value.oauth_flow === 'authorization_code_pkce' &&
+        flow === 'authorization_code_pkce' &&
         !hasText(response.authorization_url)) ||
-      (value.oauth_flow === 'device_code' &&
+      (flow === 'device_code' &&
         !hasText(response.verification_uri) &&
         !hasText(response.verification_uri_complete) &&
         !hasText(response.user_code))
@@ -261,7 +287,7 @@ export function HttpApiOAuthConnectPanel({
   const connect = async () => {
     clearTimer();
     const generation = ++generationRef.current;
-    const popup = value.oauth_flow === 'authorization_code_pkce' ? window.open('', '_blank') : null;
+    const popup = flow === 'authorization_code_pkce' ? window.open('', '_blank') : null;
     if (popup) {
       popup.opener = null;
     }
@@ -271,7 +297,7 @@ export function HttpApiOAuthConnectPanel({
     setDeviceUrl(null);
     try {
       const response = await api.startHttpApiOAuth({
-        connection_config: value,
+        connection_config: flow === value.oauth_flow ? value : { ...value, oauth_flow: flow },
         ...(toolId ? { tool_id: toolId } : {}),
       });
       if (response.authorization_url) {
@@ -314,6 +340,8 @@ export function HttpApiOAuthConnectPanel({
   const hasSavedCredential =
     configuredSecretFields.includes('oauth_access_token') ||
     configuredSecretFields.includes('oauth_refresh_token');
+  // Discovery showed the issuer has no device flow, and redirect fallback is not allowed.
+  const connectBlocked = !allowOAuthRedirect && discovery !== null && !deviceAvailable;
 
   return (
     <section className="http-api-oauth-panel" aria-label="OAuth 2.0 connection">
@@ -340,20 +368,31 @@ export function HttpApiOAuthConnectPanel({
 
       <div className="http-api-oauth-grid">
         <div className="form-group">
-          <label htmlFor="oauth-flow">Grant</label>
-          <select
-            id="oauth-flow"
-            className="form-input"
-            value={value.oauth_flow ?? 'device_code'}
-            onChange={(event) => update('oauth_flow', event.target.value as HttpApiOAuthFlow)}
-          >
-            <option value="device_code" disabled={!deviceAvailable}>
-              Device authorization
-            </option>
-            <option value="authorization_code_pkce" disabled={!pkceAvailable}>
-              Authorization code + PKCE
-            </option>
-          </select>
+          {allowOAuthRedirect ? (
+            <>
+              <label htmlFor="oauth-flow">Grant</label>
+              <select
+                id="oauth-flow"
+                className="form-input"
+                value={flow ?? 'device_code'}
+                onChange={(event) => update('oauth_flow', event.target.value as HttpApiOAuthFlow)}
+              >
+                <option value="device_code" disabled={!deviceAvailable}>
+                  Device authorization
+                </option>
+                <option value="authorization_code_pkce" disabled={!pkceAvailable}>
+                  Authorization code + PKCE
+                </option>
+              </select>
+            </>
+          ) : (
+            <>
+              <label id="oauth-flow-label">Grant</label>
+              <output aria-labelledby="oauth-flow-label" className="form-input">
+                Device authorization
+              </output>
+            </>
+          )}
         </div>
         <div className="form-group">
           <label htmlFor="oauth-client-id">Client ID</label>
@@ -455,7 +494,7 @@ export function HttpApiOAuthConnectPanel({
         </div>
       </details>
 
-      {status === 'pending' && value.oauth_flow === 'device_code' && deviceCode && (
+      {status === 'pending' && flow === 'device_code' && deviceCode && (
         <div className="http-api-oauth-device" aria-label="Device authorization">
           <strong>Code: {deviceCode}</strong>
           <InlineCopyButton
@@ -482,7 +521,7 @@ export function HttpApiOAuthConnectPanel({
           type="button"
           className="btn btn-primary"
           onClick={() => void connect()}
-          disabled={status === 'connecting' || status === 'pending'}
+          disabled={status === 'connecting' || status === 'pending' || connectBlocked}
         >
           {status === 'connected' || hasSavedCredential ? 'Reconnect' : 'Connect'}
         </button>

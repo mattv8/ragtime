@@ -14,6 +14,7 @@
         try {
           var allowedThemePacks = ['default', 'modern', 'serif'];
           var pack = localStorage.getItem('ragtime-theme-pack');
+          if (!pack && window.__TAURI_INTERNALS__) pack = 'modern';
           if (pack === 'vscode') {
             pack = 'modern';
             localStorage.setItem('ragtime-theme-pack', pack);
@@ -33,12 +34,9 @@
       })();
     </script>
     <!-- DataTables.js for interactive tables -->
-    <link
-      rel="stylesheet"
-      href="https://cdn.datatables.net/1.13.8/css/jquery.dataTables.min.css"
-    />
-    <script defer src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
-    <script defer src="https://cdn.datatables.net/1.13.8/js/dataTables.min.js"></script>
+    <link rel="stylesheet" href="/assets/vendor/jquery.dataTables.min.css" />
+    <script defer src="/assets/vendor/jquery.min.js"></script>
+    <script defer src="/assets/vendor/jquery.dataTables.min.js"></script>
   </head>
   <body>
     <div id="root"></div>

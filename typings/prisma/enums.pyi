@@ -21,11 +21,33 @@ class FilesystemIndexStatus(str, Enum):
     failed = "failed"
     cancelled = "cancelled"
 
+class IndexJobPhase(str, Enum):
+    preparing = "preparing"
+    cloning = "cloning"
+    scanning = "scanning"
+    loading = "loading"
+    chunking = "chunking"
+    embedding = "embedding"
+    finalizing = "finalizing"
+    completed = "completed"
+    failed = "failed"
+    cancelled = "cancelled"
+
 class IndexStatus(str, Enum):
     pending = "pending"
     processing = "processing"
     completed = "completed"
     failed = "failed"
+
+class McpAuthMethod(str, Enum):
+    password = "password"
+    oauth2 = "oauth2"
+    client_credentials = "client_credentials"
+
+class ToolAccessLevel(str, Enum):
+    deny = "deny"
+    read = "read"
+    read_write = "read_write"
 
 class ToolType(str, Enum):
     postgres = "postgres"
@@ -36,6 +58,11 @@ class ToolType(str, Enum):
     ssh_shell = "ssh_shell"
     filesystem_indexer = "filesystem_indexer"
     solidworks_pdm = "solidworks_pdm"
+
+class TotpPolicy(str, Enum):
+    optional = "optional"
+    required_all = "required_all"
+    required_admins_groups = "required_admins_groups"
 
 class UsageAttemptStatus(str, Enum):
     started = "started"

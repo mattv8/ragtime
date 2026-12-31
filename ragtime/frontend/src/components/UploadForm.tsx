@@ -4,6 +4,7 @@ import type { IndexJob, IndexAnalysisResult, OcrMode, OcrProvider, VectorStoreTy
 import { DescriptionField } from './DescriptionField';
 import { AnalysisStats } from './AnalysisStats';
 import { IndexConfigFields } from './IndexConfigFields';
+import { SearchModeField, useNewIndexSearch } from './SearchModeField';
 import {
   isOcrTargetComplete,
   OcrVectorStoreFields,
@@ -51,6 +52,10 @@ export function UploadForm({
   initialName,
 }: UploadFormProps) {
   const [file, setFile] = useState<File | null>(null);
+  const { mode, provider, setChoice, setDefaults, failDefaults, defaults, ready } =
+    useNewIndexSearch();
+  const [adoptSearch, setAdoptSearch] = useState(false);
+  const keepSearch = Boolean(initialName) && !adoptSearch;
   const [indexName, setIndexName] = useState(initialName ?? '');
   const [description, setDescription] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -88,6 +93,8 @@ export function UploadForm({
 
   const resetState = useCallback(() => {
     setFile(null);
+    setChoice(undefined);
+    setAdoptSearch(false);
     setIndexName(initialName ?? '');
     setDescription('');
     setIsLoading(false);
@@ -107,14 +114,16 @@ export function UploadForm({
     setVectorStoreType(existingVectorStoreType ?? 'faiss');
     setExclusionsApplied(false);
     setPatternsExpanded(false);
-  }, [existingVectorStoreType, initialName]);
+  }, [existingVectorStoreType, initialName, setChoice]);
 
-  // Fetch global OCR default settings to show in helptext
   useEffect(() => {
+    let cancelled = false;
     api
       .getSettings()
       .then((response) => {
+        if (cancelled) return;
         const settings = response.settings;
+        setDefaults(settings);
         if (settings.default_ocr_provider) {
           setDefaultOcrProvider(settings.default_ocr_provider);
           setDefaultOcrProviderLabel(
@@ -126,9 +135,12 @@ export function UploadForm({
         }
       })
       .catch(() => {
-        // Silently fail - helptext will fall back to generic message
+        if (!cancelled) failDefaults();
       });
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [defaults.requestKey, failDefaults, setDefaults]);
 
   const handleFileSelected = useCallback(
     (selectedFile: File) => {
@@ -209,6 +221,7 @@ export function UploadForm({
   };
 
   const handleStartIndexing = async () => {
+    if (!keepSearch && (!ready || !mode)) return;
     if (!file) {
       setStatus({ type: 'error', message: 'No file selected' });
       return;
@@ -238,6 +251,8 @@ export function UploadForm({
       formData.append('chunk_overlap', String(chunkOverlap));
       formData.append('ocr_mode', ocrMode);
       formData.append('vector_store_type', vectorStoreType);
+      if (!keepSearch && mode) formData.append('search_mode', mode);
+      if (initialName && adoptSearch) formData.append('adopt_search_settings', 'true');
       if (ocrMode === 'vision' && ocrProvider) {
         formData.append('ocr_provider', ocrProvider);
       }
@@ -277,7 +292,39 @@ export function UploadForm({
 
   const renderIndexConfigurationFields = () => (
     <>
+      {initialName && (
+        <label
+          className="toggle-container"
+          style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-sm)' }}
+        >
+          <input
+            type="checkbox"
+            style={{ width: 'auto', margin: 0 }}
+            checked={adoptSearch}
+            disabled={isLoading}
+            onChange={(event) => {
+              setAdoptSearch(event.target.checked);
+              setChoice('text');
+            }}
+          />
+          Change search settings
+        </label>
+      )}
+      <SearchModeField
+        id="upload-search-mode"
+        defaults={keepSearch ? undefined : defaults}
+        mode={keepSearch ? undefined : mode}
+        provider={provider}
+        onChange={keepSearch ? undefined : setChoice}
+        consequence={
+          adoptSearch
+            ? 'Creating the index replaces the existing index with this archive and search mode.'
+            : undefined
+        }
+        disabled={isLoading}
+      />
       <OcrVectorStoreFields
+        showVectorStore={!keepSearch && mode === 'hybrid'}
         isLoading={isLoading}
         ocrMode={ocrMode}
         setOcrMode={setOcrMode}
@@ -447,7 +494,7 @@ export function UploadForm({
             type="button"
             className="btn"
             onClick={handleStartIndexing}
-            disabled={isLoading || !indexName.trim()}
+            disabled={isLoading || !indexName.trim() || (!keepSearch && !ready)}
           >
             {isLoading ? 'Starting...' : 'Create Index'}
           </button>

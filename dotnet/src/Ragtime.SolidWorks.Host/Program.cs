@@ -35,6 +35,8 @@ namespace Ragtime.SolidWorks.Host
         {
             switch (command.Name)
             {
+                case CommandNames.Desktop:
+                    return DesktopCommand.Run();
                 case CommandNames.PdmAccess:
                     return PdmAccessCommand.Run();
                 case CommandNames.ScriptWorker:

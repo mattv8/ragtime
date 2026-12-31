@@ -1,0 +1,251 @@
+/*
+ * Desktop chat layout for the Serif and Default packs: one framed panel that
+ * fills the window. Modern has its own floating panes in workbench-chat.css.
+ */
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-status-chip[data-ready='true'] {
+  border-color: transparent;
+  color: var(--color-text-secondary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header {
+  background: var(--color-surface);
+  border-bottom: 1px solid var(--color-border);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-composer {
+  background: var(--color-surface);
+  border-top: 0;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-composer .chat-composer-card {
+  border-color: var(--color-border-strong);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-branch-wrapper-assistant {
+  width: 100%;
+  max-width: 100%;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-branch-wrapper-assistant .chat-message-assistant,
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-branch-wrapper-assistant .chat-message-content {
+  width: 100%;
+  max-width: 100%;
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-branch-wrapper-assistant .chat-message-actions {
+  padding-inline: 0;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .markdown-content td {
+  color: var(--color-text-primary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle {
+  background: transparent;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle::after {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  background: var(--color-border);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle.resize-handle-horizontal::after {
+  inset-block: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle.resize-handle-vertical::after {
+  inset-inline: 0;
+  top: 50%;
+  height: 1px;
+  transform: translateY(-50%);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle:is(:hover, :active, :focus-visible)::after {
+  background: var(--color-sash-hover);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle.resize-handle-horizontal:is(:hover, :active, :focus-visible)::after {
+  width: 3px;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle.resize-handle-vertical:is(:hover, :active, :focus-visible)::after {
+  height: 3px;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle:focus-visible {
+  outline: none;
+  z-index: 801;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle:focus-visible::after {
+  background: var(--color-focus);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle .resize-handle-grip {
+  color: var(--color-text-secondary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle[data-collapsed-side='before']:not(:hover, :active, :focus-visible)::after {
+  background: transparent;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-composer :is(.chat-composer-expand-btn, #chat-composer-tools-trigger),
+:root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header .chat-header-actions > .btn-icon,
+:root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header #chat-mobile-sidebar-toggle {
+  border-color: transparent;
+  color: var(--color-text-secondary);
+  background: transparent;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-composer :is(.chat-composer-expand-btn, #chat-composer-tools-trigger):hover,
+:root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header .chat-header-actions > .btn-icon:hover,
+:root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header #chat-mobile-sidebar-toggle:hover {
+  background: var(--color-surface-hover);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header .chat-new-chat-btn {
+  border: 1px solid var(--color-border-strong);
+}
+
+@media (min-width: 769px) {
+  :root:not([data-theme-pack='modern']) #desktop-workbench #desktop-content:has(> #workbench-chat-route:not([hidden])),
+  :root:not([data-theme-pack='modern']) #desktop-workbench .chat-page-container,
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-panel {
+    overflow: visible;
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-panel {
+    gap: 0;
+    box-shadow: var(--shadow-sm);
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench .chat-page-container.chat-page-fullscreen {
+    inset: var(--desktop-titlebar-height) 8px 8px;
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-sidebar {
+    border-right: 0;
+    border-start-start-radius: calc(var(--radius-lg) - 1px);
+    border-end-start-radius: calc(var(--radius-lg) - 1px);
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-sidebar :is(.chat-sidebar-footer, .chat-show-older-btn) {
+    border-end-start-radius: calc(var(--radius-lg) - 1px);
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-main {
+    border-start-end-radius: calc(var(--radius-lg) - 1px);
+    border-end-end-radius: calc(var(--radius-lg) - 1px);
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle[data-collapsed-side='before'] + #chat-main {
+    border-radius: calc(var(--radius-lg) - 1px);
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header {
+    min-height: 40px;
+    box-sizing: border-box;
+    padding: 0 16px;
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header h2 {
+    font-size: var(--text-base);
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-sidebar .chat-conversation-search {
+    flex: 0 0 40px;
+    box-sizing: border-box;
+    padding: 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-sidebar .chat-conversation-search-input {
+    height: 100%;
+    border: 0;
+    border-radius: 0;
+    border-start-start-radius: calc(var(--radius-lg) - 1px);
+    background: transparent;
+    box-shadow: none;
+    font-size: var(--text-sm);
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-sidebar .chat-conversation-search-input:focus-visible {
+    outline: none;
+    box-shadow: inset 0 0 0 2px var(--color-focus);
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-main .chat-messages {
+    padding-inline-start: max(24px, (100% - 60rem) / 2);
+    padding-inline-end: max(24px, (100% - 60rem) / 2, var(--chat-message-navigator-gutter, 0px));
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-composer {
+    padding: 8px 16px max(12px, env(safe-area-inset-bottom, 0px));
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-composer > :not(.rc-visually-hidden) {
+    width: 100%;
+    max-width: 60rem;
+    margin-inline: auto;
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench .chat-panel > .chat-resize-handle[data-collapsed-side='before'] {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: -8px;
+    width: 8px;
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header .chat-new-chat-btn {
+    min-height: 28px;
+    height: 28px;
+  }
+}
+
+@media (min-width: 769px) and (pointer: coarse) {
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header {
+    min-height: 44px;
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header .chat-new-chat-btn {
+    min-height: 44px;
+    height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  @media (min-width: 769px) {
+    :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-sidebar .chat-conversation-search-input:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle {
+    forced-color-adjust: auto;
+    color: ButtonText;
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle::after {
+    background: CanvasText;
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench .chat-resize-handle:focus-visible {
+    outline: 1px solid Highlight;
+  }
+}

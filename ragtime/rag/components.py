@@ -4,6 +4,7 @@ RAG Components - FAISS Vector Store and LangChain Agent setup.
 
 import asyncio
 import base64
+import copy
 import fnmatch
 import hashlib
 import io
@@ -12,12 +13,13 @@ import math
 import os
 import posixpath
 import re
-import resource
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import uuid
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -29,6 +31,7 @@ from urllib.parse import quote
 import anyio
 import httpx
 import openai
+import psutil
 from fastapi import HTTPException
 from langchain.agents import AgentExecutor, create_tool_calling_agent
 from langchain.agents.format_scratchpad.tools import format_to_tool_messages
@@ -53,9 +56,9 @@ from langchain_openai.chat_models.base import (
     _get_last_messages,
 )
 from PIL import Image, ImageOps, UnidentifiedImageError
-from prisma import Json
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, create_model, field_validator
 
+from ragtime import desktop_models
 from ragtime.chat_runtime import chat_runtime_service
 from ragtime.chat_runtime.payloads import (
     build_chat_diagnostic_command_payload,
@@ -105,8 +108,8 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_SEARCH_RESULTS_K,
     DEFAULT_TOOL_SKILLS_ENABLED,
 )
-from ragtime.core.app_settings import get_app_settings, get_enabled_tool_configs, get_tool_configs
-from ragtime.core.claude_code import CLAUDE_CODE_COMMAND, get_claude_code_status
+from ragtime.core.app_settings import get_app_settings, get_enabled_tool_configs, get_tool_configs, invalidate_settings_cache
+from ragtime.core.claude_code import CLAUDE_CODE_COMMAND, get_claude_code_status, resolve_claude_code_command
 from ragtime.core.claude_code_chat import ClaudeCodeChatModel
 from ragtime.core.copilot_api import COPILOT_DEFAULT_BASE_URL, build_copilot_headers
 from ragtime.core.copilot_auth import ensure_copilot_token_fresh
@@ -154,10 +157,14 @@ from ragtime.core.ollama import (
     get_model_context_length,
     get_model_details,
     has_capability,
-    warmup_embedding_model,
     warmup_model,
 )
-from ragtime.core.openai_codex_auth import OPENAI_CODEX_DEFAULT_BASE_URL, ensure_openai_codex_token_fresh
+from ragtime.core.openai_codex_auth import (
+    OPENAI_CODEX_DEFAULT_BASE_URL,
+    ensure_openai_codex_token_fresh,
+    is_valid_openai_codex_account_id,
+    resolve_openai_codex_account_id,
+)
 from ragtime.core.openai_codex_transport import (
     OpenAICodexAsyncTransport as _OpenAICodexAsyncTransport,
 )
@@ -172,8 +179,9 @@ from ragtime.core.openai_codex_transport import (
 )
 from ragtime.core.openai_compatible import CompatibleProviderError
 from ragtime.core.openai_compatible import get_model as get_compatible_model
-from ragtime.core.openai_compatible_client import CompatibleChatOpenAI, compatible_chat_options
+from ragtime.core.openai_compatible_client import CompatibleChatOpenAI, _request_hook, compatible_chat_options
 from ragtime.core.openrouter_credits import note_openrouter_payment_required
+from ragtime.core.profiles import desktop_launch
 from ragtime.core.provider_errors import classify_provider_error, provider_error_message
 from ragtime.core.security import (
     _SSH_ENV_VAR_RE,
@@ -184,6 +192,7 @@ from ragtime.core.security import (
     validate_sql_query,
     validate_ssh_command,
 )
+from ragtime.core.server_services import userspace_runtime_service, userspace_service, workspace_code_index_service
 from ragtime.core.sql_utils import (
     DB_TYPE_MYSQL,
     TABLE_METADATA_END,
@@ -214,6 +223,7 @@ from ragtime.core.userspace_limits import (
     resolve_userspace_exec_timeout_bounds,
 )
 from ragtime.core.visualization_tools import HTML_COMPONENT_TOOL_NAME, VISUALIZATION_TOOL_NAMES
+from ragtime.desktop_db_types import Json
 from ragtime.http_api.guidance import build_http_api_headers_description, build_http_api_request_guidance
 from ragtime.http_api.models import (
     HttpApiConnectionConfig,
@@ -241,15 +251,17 @@ from ragtime.indexer.export_service import (
     live_table_source,
     table_source,
 )
+from ragtime.indexer.faiss_refresh import embedding_config_hash
 from ragtime.indexer.faiss_serialization import safe_load_faiss
 from ragtime.indexer.memory_utils import estimate_index_memory
-from ragtime.indexer.pdm_service import pdm_indexer, search_pdm_index
+from ragtime.indexer.pdm_service import pdm_indexer as pdm_indexer
+from ragtime.indexer.pdm_service import search_pdm_index
 from ragtime.indexer.repository import repository
-from ragtime.indexer.schema_service import schema_indexer, search_schema_index
+from ragtime.indexer.schema_service import search_schema_index
 from ragtime.indexer.tool_presentation import normalize_tool_presentation
 from ragtime.indexer.tool_selection import resolve_effective_tool_ids
 from ragtime.indexer.vector_backends import FaissBackend, get_faiss_backend
-from ragtime.indexer.vector_utils import get_embeddings_model
+from ragtime.indexer.vector_utils import get_embeddings_model, public_index_name
 from ragtime.rag.prompts import (
     BASE_CHAT_SYSTEM_PROMPT,
     BASE_USERSPACE_SYSTEM_PROMPT,
@@ -287,6 +299,7 @@ from ragtime.rag.tool_skills import (
     resolve_tool_skill_bindings,
 )
 from ragtime.rag.userspace_window_validator import find_cross_origin_window_access
+from ragtime.search.contracts import SearchScope
 from ragtime.skills.chat_tool import build_propose_skill_tool, build_read_skill_tool
 from ragtime.skills.contract import PROPOSE_SKILL_TOOL_NAME, READ_SKILL_TOOL_NAME, SKILL_OWNER_TOOL, build_skill_uri
 from ragtime.skills.proposals import ProposalCatalog, SkillProposer
@@ -335,8 +348,6 @@ from ragtime.userspace.models import (
     UserSpaceLiveDataCheck,
     UserSpaceLiveDataConnection,
 )
-from ragtime.userspace.runtime_service import userspace_runtime_service
-from ragtime.userspace.service import userspace_service
 from ragtime.userspace.subagent_service import (
     SUBAGENT_HANDOFF_TOOL_NAME,
     SUBAGENT_MAX_DEPTH,
@@ -344,7 +355,6 @@ from ragtime.userspace.subagent_service import (
     SUBAGENT_TOOL_NAME,
     subagent_service,
 )
-from ragtime.userspace.workspace_code_index_service import workspace_code_index_service
 
 logger = get_logger(__name__)
 
@@ -359,6 +369,26 @@ class _RecoveryRequestScope:
 
 
 _recovery_request_scope: ContextVar[_RecoveryRequestScope | None] = ContextVar("content_protection_recovery_request_scope", default=None)
+_search_grant: ContextVar[Callable[[str], Awaitable[bool]] | None] = ContextVar("search_grant", default=None)
+
+
+def tool_search_access(config: dict, source: str, permits: Callable[[str, str], bool] | None = None) -> Callable[[SearchScope], Awaitable[bool]]:
+    tool_id = str(config.get("id") or "")
+
+    async def authorized(scope: SearchScope) -> bool:
+        if not tool_id or scope.source != source or scope.index_id != tool_id:
+            return False
+        if permits and not permits(source, tool_id):
+            return False
+        live = await repository.get_tool_config(tool_id)
+        if not live or not live.enabled or live.tool_type != config.get("tool_type") or live.name != config.get("name"):
+            return False
+        if source == "schema" and not live.connection_config.get("schema_index_enabled"):
+            return False
+        grant = _search_grant.get()
+        return await grant(tool_id) if grant else True
+
+    return authorized
 
 
 class _GenerationPolicyGateCallback(AsyncCallbackHandler):
@@ -732,6 +762,7 @@ def build_knowledge_search_payload(
     message: str,
     indexes_attempted: list[dict[str, Any]] | None = None,
     duration_ms: float | None = None,
+    warnings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble the structured JSON envelope emitted by knowledge search tools.
 
@@ -785,6 +816,8 @@ def build_knowledge_search_payload(
     }
     if duration_ms is not None:
         payload["duration_ms"] = float(duration_ms)
+    if warnings:
+        payload["warnings"] = warnings
     return payload
 
 
@@ -1308,6 +1341,11 @@ def wrap_tool_with_truncation(
 
 def get_process_memory_bytes() -> int:
     """Get current process RSS memory in bytes."""
+    if sys.platform == "win32":
+        try:
+            return psutil.Process().memory_info().rss
+        except psutil.Error:
+            return 0
     try:
         # Try reading from /proc for more accurate Linux stats
         with open("/proc/self/status", "r") as f:
@@ -1320,9 +1358,11 @@ def get_process_memory_bytes() -> int:
 
     # Fallback to resource module (less accurate on some systems)
     try:
+        import resource
+
         rusage = resource.getrusage(resource.RUSAGE_SELF)
         # ru_maxrss is in KB on Linux, bytes on macOS
-        if os.uname().sysname == "Darwin":
+        if sys.platform == "darwin":
             return rusage.ru_maxrss
         return rusage.ru_maxrss * 1024
     except Exception:
@@ -2103,6 +2143,8 @@ class _CopilotChatOpenAI(ChatOpenAI):
         result = super()._convert_chunk_to_generation_chunk(chunk, default_chunk_class, base_generation_info)
         if result is None or result.message is None:
             return result
+        if desktop_launch() is not None:
+            desktop_models.refuse_other_choices(chunk, result)
 
         choices = chunk.get("choices") or []
         if choices:
@@ -2402,6 +2444,8 @@ class _CopilotChatOpenAI(ChatOpenAI):
 
     async def _refresh_expired_copilot_token(self) -> bool:
         """Refresh the Copilot token and update this LLM instance in place."""
+        if desktop_launch() is not None:
+            return False
         old_secret = getattr(self, "openai_api_key", None)
         old_token = (old_secret.get_secret_value() if old_secret else "").strip()
         fresh_token = await ensure_copilot_token_fresh(mode="blocking")
@@ -2633,6 +2677,16 @@ class _CopilotChatOpenAI(ChatOpenAI):
             raise
 
     async def _astream_attempt(self, *args, **kwargs):
+        if desktop_launch() is not None:
+            with desktop_models.provider_call():
+                stream = (
+                    desktop_models.stream_responses(self, *args, **kwargs)
+                    if self._request_targets_responses_api(**kwargs)
+                    else desktop_models.guarded_stream(super()._astream(*args, **kwargs))
+                )
+                async for chunk in stream:
+                    yield chunk
+            return
         async for chunk in super()._astream(*args, **kwargs):
             yield chunk
 
@@ -2684,6 +2738,29 @@ class _CopilotChatOpenAI(ChatOpenAI):
                 raise
 
 
+class _DesktopCopilotChatOpenAI(_CopilotChatOpenAI):
+    """Use only the credential captured with this Desktop client."""
+
+    token_expires_at: datetime = Field(exclude=True)
+
+    async def _astream_attempt(self, *args, **kwargs):
+        if datetime.now(timezone.utc) >= self.token_expires_at:
+            raise desktop_models.ProviderFailure("authentication", "CopilotTokenExpired")
+        async for chunk in super()._astream_attempt(*args, **kwargs):
+            yield chunk
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        from langchain_core.language_models.chat_models import agenerate_from_stream  # inline-import: keep
+
+        return await agenerate_from_stream(self._astream(messages, stop=stop, run_manager=run_manager, **kwargs))
+
+    def _stream(self, *args, **kwargs):
+        raise desktop_models.ProviderFailure("provider_error", "CopilotSyncUnsupported")
+
+    def _generate(self, *args, **kwargs):
+        raise desktop_models.ProviderFailure("provider_error", "CopilotSyncUnsupported")
+
+
 class _OpenAICodexChatOpenAI(_CopilotChatOpenAI):
     """ChatOpenAI variant that refreshes OpenAI Codex OAuth credentials."""
 
@@ -2713,6 +2790,8 @@ class _OpenAICodexChatOpenAI(_CopilotChatOpenAI):
             yield generation_chunk
 
     async def _refresh_expired_copilot_token(self) -> bool:
+        if desktop_launch() is not None:
+            return False
         old_secret = getattr(self, "openai_api_key", None)
         old_token = (old_secret.get_secret_value() if old_secret else "").strip()
         fresh_token = await ensure_openai_codex_token_fresh()
@@ -2736,6 +2815,216 @@ class _OpenAICodexChatOpenAI(_CopilotChatOpenAI):
         return True
 
 
+def _check_desktop_codex_request(request: httpx.Request) -> None:
+    if request.method != "POST" or str(request.url) != f"{OPENAI_CODEX_DEFAULT_BASE_URL}/responses":
+        raise desktop_models.ProviderFailure("provider_error", "CodexUnexpectedEndpoint")
+
+
+def _desktop_claude_runtime_ready() -> bool:
+    from ragtime.core.claude_code import is_usable_desktop_claude_login, read_stored_claude_code_login  # inline-import: keep
+    from ragtime.desktop_claude_executable import active_profile_binding_matches  # inline-import: keep
+
+    launch = desktop_launch()
+    root = getattr(launch, "profile_root", None)
+    if root is None or not active_profile_binding_matches(root):
+        return False
+    # Together with _desktop_claude_bound, this checks profile-dir binding,
+    # profile-file credentials and approved executable identity. Python does not
+    # sandbox the third-party CLI's OS-native Keychain behavior.
+    return is_usable_desktop_claude_login(read_stored_claude_code_login())
+
+
+def _desktop_claude_approved():
+    from ragtime.desktop_claude_executable import resolve  # inline-import: keep
+
+    launch = desktop_launch()
+    root = getattr(launch, "profile_root", None)
+    return resolve(root) if root is not None else None
+
+
+def _desktop_claude_bound():
+    if not _desktop_claude_runtime_ready():
+        return None
+    approved = _desktop_claude_approved()
+    if approved is None or approved.command is None or approved.identity is None:
+        return None
+    bound = resolve_claude_code_command(approved.command)
+    return approved if bound.command == approved.command and bound.identity == approved.identity else None
+
+
+class _DesktopClaudeCodeChatModel(ClaudeCodeChatModel):
+    approved_identity: tuple[int, ...] = Field(exclude=True)
+    verified_identity: str = Field(exclude=True)
+
+    def _allow_in_flight_token_refresh(self) -> bool:
+        return False
+
+    def _verify_before_spawn(self) -> None:
+        import hmac  # inline-import: keep
+
+        from ragtime import desktop_subscription_models  # inline-import: keep
+
+        approved = _desktop_claude_bound()
+        try:
+            valid = (
+                approved is not None
+                and approved.command == self.command
+                and approved.identity == self.approved_identity
+                and hmac.compare_digest(desktop_subscription_models.identity_for_snapshot("claude_code", {}), self.verified_identity)
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise desktop_models.ProviderFailure("authentication", "ClaudeCredentialChanged")
+
+    def _prepare_child_environment(self, working_directory: str) -> dict[str, str]:
+        import hmac  # inline-import: keep
+
+        from ragtime import desktop_subscription_models  # inline-import: keep
+        from ragtime.core.claude_code import (  # inline-import: keep
+            CLAUDE_CODE_CONFIG_DIR_ENV,
+            CLAUDE_CODE_SECURE_STORAGE_DIR_ENV,
+            is_usable_desktop_claude_login,
+            read_profile_credentials_snapshot,
+        )
+
+        approved = _desktop_claude_bound()
+        if approved is None or approved.command != self.command or approved.identity != self.approved_identity:
+            raise desktop_models.ProviderFailure("authentication", "ClaudeCredentialChanged")
+        snapshot = read_profile_credentials_snapshot()
+        if snapshot is None:
+            raise desktop_models.ProviderFailure("authentication", "ClaudeCredentialChanged")
+        raw_bytes, login = snapshot
+        try:
+            valid = is_usable_desktop_claude_login(login) and hmac.compare_digest(
+                desktop_subscription_models._claude_identity(login.access_token, approved),
+                self.verified_identity,
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise desktop_models.ProviderFailure("authentication", "ClaudeCredentialChanged")
+        # Give the child its own copy of the checked login. The shared profile file can
+        # rotate after this point; the child only ever reads these bytes.
+        isolated_dir = os.path.join(working_directory, "claude-config")
+        os.mkdir(isolated_dir, 0o700)
+        if os.name != "nt":
+            os.chmod(isolated_dir, 0o700)
+        credentials_path = os.path.join(isolated_dir, ".credentials.json")
+        descriptor = os.open(credentials_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as credentials_file:
+            credentials_file.write(raw_bytes)
+        if os.name != "nt":
+            os.chmod(credentials_path, 0o600)
+        return {**self._child_environment(), CLAUDE_CODE_CONFIG_DIR_ENV: isolated_dir, CLAUDE_CODE_SECURE_STORAGE_DIR_ENV: isolated_dir}
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        approved = _desktop_claude_bound()
+        if approved is None or approved.command != self.command or approved.identity != self.approved_identity:
+            raise desktop_models.ProviderFailure("authentication", "ClaudeProfileUnavailable")
+        result = await super()._agenerate(messages, stop=stop, run_manager=run_manager, **kwargs)
+        message = result.generations[0].message
+        if (
+            not isinstance(message, AIMessage)
+            or message.response_metadata.get("stop_reason") in {"max_tokens", "refusal"}
+            or not desktop_models._sendable([message.content, message.additional_kwargs, message.tool_calls])
+            or not all(desktop_models.sendable_call(call["name"], call["args"]) for call in message.tool_calls)
+        ):
+            raise desktop_models.ProviderFailure("provider_error", "ClaudeIncompleteResponse")
+        message.additional_kwargs["desktop_complete"] = True
+        return result
+
+
+class _DesktopCodexTransport(_OpenAICodexTransport):
+    def __init__(self) -> None:
+        self._delegate = httpx.HTTPTransport(trust_env=False)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        _check_desktop_codex_request(request)
+        return super().handle_request(request)
+
+
+class _DesktopCodexAsyncTransport(_OpenAICodexAsyncTransport):
+    def __init__(self) -> None:
+        self._delegate = httpx.AsyncHTTPTransport(trust_env=False)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        _check_desktop_codex_request(request)
+        return await super().handle_async_request(request)
+
+
+class _DesktopCodexEventStream:
+    """Reject a completed event unless its response itself confirms completion."""
+
+    def __init__(self, context: Any) -> None:
+        self.context = context
+        self.stream: Any = None
+
+    async def __aenter__(self):
+        self.stream = await self.context.__aenter__()
+        return self
+
+    async def __aexit__(self, *args):
+        return await self.context.__aexit__(*args)
+
+    async def __aiter__(self):
+        from types import SimpleNamespace  # inline-import: keep
+
+        async for event in self.stream:
+            if event.type == "response.completed" and getattr(event.response, "status", None) != "completed":
+                yield SimpleNamespace(type="response.incomplete", response=SimpleNamespace(incomplete_details=None, usage=None))
+                return
+            yield event
+
+
+class _DesktopCodexResponses:
+    def __init__(self, responses: Any) -> None:
+        self.responses = responses
+
+    async def create(self, **payload):
+        return _DesktopCodexEventStream(await self.responses.create(**payload))
+
+
+class _DesktopCodexStreamModel:
+    def __init__(self, model: Any) -> None:
+        from types import SimpleNamespace  # inline-import: keep
+
+        self.model = model
+        self.root_async_client = SimpleNamespace(responses=_DesktopCodexResponses(model.root_async_client.responses))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.model, name)
+
+
+class _DesktopCodexChatOpenAI(_OpenAICodexChatOpenAI):
+    token_expires_at: datetime = Field(exclude=True)
+
+    async def _astream_responses(self, messages, stop=None, run_manager=None, **kwargs):
+        if datetime.now(timezone.utc) >= self.token_expires_at:
+            raise desktop_models.ProviderFailure("authentication", "CodexTokenExpired")
+        with desktop_models.provider_call():
+            async for chunk in desktop_models.stream_responses(_DesktopCodexStreamModel(self), messages, stop=stop, run_manager=run_manager, **kwargs):
+                yield chunk
+
+    async def _astream_attempt(self, messages, stop=None, run_manager=None, **kwargs):
+        async for chunk in self._astream_responses(messages, stop=stop, run_manager=run_manager, **kwargs):
+            yield chunk
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        from langchain_core.language_models.chat_models import agenerate_from_stream  # inline-import: keep
+
+        return await agenerate_from_stream(self._astream(messages, stop=stop, run_manager=run_manager, **kwargs))
+
+    def _stream_responses(self, *args, **kwargs):
+        raise desktop_models.ProviderFailure("provider_error", "CodexSyncUnsupported")
+
+    def _stream(self, *args, **kwargs):
+        raise desktop_models.ProviderFailure("provider_error", "CodexSyncUnsupported")
+
+    def _generate(self, *args, **kwargs):
+        raise desktop_models.ProviderFailure("provider_error", "CodexSyncUnsupported")
+
+
 class RAGComponents:
     """Container for RAG components initialized at startup.
 
@@ -2756,6 +3045,8 @@ class RAGComponents:
         self.agent_executor_ui: Optional[AgentExecutor] = None  # UI-only agent with chart tool
         self._runtime_tools: list[Any] = []
         self._runtime_tools_ui: list[Any] = []
+        self.desktop_tools: Any = None
+        self.desktop_context: tuple[str, int | None] | None = None
         self.llm: Optional[Any] = None  # ChatOpenAI, ChatAnthropic, or ChatOllama
         self._core_ready: bool = False  # LLM/settings ready
         self._indexes_ready: bool = False  # All FAISS indexes loaded
@@ -3241,12 +3532,11 @@ class RAGComponents:
         self._ollama_warmup_task = asyncio.create_task(self._warmup_ollama_models())
 
     async def _warmup_ollama_models(self) -> None:
-        """Warm LLM/embedding Ollama models with bounded timeout and no raises."""
+        """Warm the Ollama LLM without probing search providers."""
         if not self._app_settings:
             return
 
         llm_provider = self._app_settings.get("llm_provider", "openai").lower()
-        embedding_provider = self._app_settings.get("embedding_provider", "ollama").lower()
 
         tasks: list[Any] = []
 
@@ -3260,17 +3550,6 @@ class RAGComponents:
                 warmup_model(
                     llm_model,
                     llm_base_url,
-                    timeout_seconds=DEFAULT_WARMUP_TIMEOUT_SECONDS,
-                )
-            )
-
-        if embedding_provider == "ollama":
-            embedding_model = self._app_settings.get("embedding_model", "nomic-embed-text")
-            embedding_base_url = self._app_settings.get("ollama_base_url", "http://localhost:11434")
-            tasks.append(
-                warmup_embedding_model(
-                    embedding_model,
-                    embedding_base_url,
                     timeout_seconds=DEFAULT_WARMUP_TIMEOUT_SECONDS,
                 )
             )
@@ -3314,7 +3593,7 @@ class RAGComponents:
             "sequential_loading": (self._app_settings.get("sequential_index_loading", False) if self._app_settings else False),
         }
 
-    def unload_index(self, name: str) -> bool:
+    def unload_index(self, name: str, *, remove_metadata: bool = True) -> bool:
         """Remove an index from memory.
 
         Args:
@@ -3324,6 +3603,9 @@ class RAGComponents:
             True if the index was unloaded, False if not found
         """
         unloaded = False
+        if remove_metadata and self._index_metadata:
+            unloaded = any(row["name"] == name for row in self._index_metadata)
+            self._index_metadata = [row for row in self._index_metadata if row["name"] != name]
         if name in self.retrievers:
             del self.retrievers[name]
             logger.info(f"Unloaded index '{name}' from retrievers")
@@ -3349,11 +3631,15 @@ class RAGComponents:
         Returns:
             True if the index was renamed, False if not found
         """
-        if old_name not in self.retrievers:
+        metadata = next((row for row in self._index_metadata or [] if row["name"] == old_name), None)
+        if metadata:
+            metadata["name"] = new_name
+        if old_name not in self.retrievers and metadata is None:
             return False
 
         # Move retriever to new key
-        self.retrievers[new_name] = self.retrievers.pop(old_name)
+        if old_name in self.retrievers:
+            self.retrievers[new_name] = self.retrievers.pop(old_name)
         logger.info(f"Renamed index '{old_name}' to '{new_name}' in retrievers")
 
         # Also move faiss_dbs
@@ -3473,14 +3759,6 @@ class RAGComponents:
             self._index_metadata = await self._load_index_metadata()
             self._refresh_system_prompts()
 
-            if self._embedding_model is None:
-                self._embedding_model = await self._get_embedding_model()
-
-            if self._embedding_model is None:
-                logger.warning(f"Cannot hot-load FAISS index '{index_name}': no embedding model available")
-                await self._create_agent()
-                return False
-
             metadata = next(
                 (idx for idx in self._index_metadata or [] if idx.get("name") == index_name),
                 None,
@@ -3493,7 +3771,18 @@ class RAGComponents:
 
             if not metadata.get("enabled", True) or metadata.get("chunk_count", 0) <= 0:
                 logger.info(f"Skipping hot-load for FAISS index '{index_name}': disabled or empty")
-                self.unload_index(index_name)
+                self.unload_index(index_name, remove_metadata=not metadata.get("enabled", True))
+                await self._create_agent()
+                return False
+
+            if metadata not in self._faiss_metadata():
+                self.unload_index(index_name, remove_metadata=False)
+                await self._create_agent()
+                return False
+            if self._embedding_model is None:
+                self._embedding_model = await self._get_embedding_model()
+            if self._embedding_model is None:
+                logger.warning(f"Cannot hot-load FAISS index '{index_name}': no embedding model available")
                 await self._create_agent()
                 return False
 
@@ -3519,16 +3808,7 @@ class RAGComponents:
                 "error": None,
             }
 
-            current_embedding_dim = None
-            try:
-                test_embedding = await self._embedding_model.aembed_query("test")
-                current_embedding_dim = len(test_embedding)
-            except EmbeddingOperationError as e:
-                current_embedding_dim = self._app_settings.get("embedding_dimension")
-                logger.warning(f"Could not probe embedding dimension before hot-loading '{index_name}': {e}. Using tracked dimension: {current_embedding_dim}")
-            except Exception as e:
-                current_embedding_dim = self._app_settings.get("embedding_dimension")
-                logger.warning(f"Could not probe embedding dimension before hot-loading '{index_name}': {e}. Using tracked dimension: {current_embedding_dim}")
+            current_embedding_dim = self._legacy_embedding_dimension(metadata)
 
             try:
                 start = time.time()
@@ -3555,7 +3835,7 @@ class RAGComponents:
                     self._index_details[index_name]["error"] = mismatch_msg
                     self._index_details[index_name]["embedding_dimension"] = embedding_dim
                     error_details = self._index_details[index_name].copy()
-                    self.unload_index(index_name)
+                    self.unload_index(index_name, remove_metadata=False)
                     self._index_details[index_name] = error_details
                     await self._create_agent()
                     return False
@@ -3605,12 +3885,25 @@ class RAGComponents:
                 logger.debug("Skipping RAG tool refresh because core is not initialized yet")
                 return
 
-            self._app_settings = await get_app_settings()
+            if desktop_launch() is None:
+                self._app_settings = await get_app_settings()
             self._tool_configs = await get_tool_configs()
             self._request_prompt_cache.clear()
             self._refresh_system_prompts()
             await self._create_agent()
             logger.info("Refreshed RAG runtime tools without reloading FAISS indexes")
+
+    async def refresh_desktop_tool_configs(self) -> None:
+        from ragtime import desktop_models
+
+        tools = self.desktop_tools
+        with tools.mutation_fence() if tools is not None and hasattr(tools, "mutation_fence") else nullcontext():
+            async with desktop_models.selection_lock:
+                invalidate_settings_cache()
+                self._tool_configs = await get_tool_configs()
+                await self._create_agent()
+                if tools is not None and not hasattr(tools, "mutation_fence") and hasattr(tools, "bump_tool_configs"):
+                    tools.bump_tool_configs()
 
     async def initialize(self):
         """Initialize all RAG components.
@@ -3620,7 +3913,7 @@ class RAGComponents:
         starting a duplicate initialization.
         """
         # Fast path: if init is already in progress, just wait for it
-        if self._init_in_progress:
+        if self._init_in_progress and desktop_launch() is None:
             logger.debug("RAG initialization already in progress, waiting...")
             async with self._init_lock:
                 # Lock acquired means the other init finished
@@ -3652,17 +3945,53 @@ class RAGComponents:
         logger.info("Initializing RAG components (core)...")
 
         # Load settings from database
-        self._app_settings = await get_app_settings()
+        desktop = desktop_launch() is not None
+        if desktop:
+            from ragtime import desktop_providers  # inline-import: keep
+
+            async with desktop_models.selection_lock:
+                previous_settings = self._app_settings
+                base_settings = await get_app_settings()
+                db = await get_db()
+                async with db.tx() as tx:
+                    await tx.query_raw("SELECT id FROM app_settings WHERE id='default' FOR SHARE")
+                    locked = await desktop_providers._SettingsTransaction(tx).get_settings()
+                    try:
+                        if hasattr(desktop_providers, "read_verified_state"):
+                            state = await desktop_providers.read_verified_state(tx, locked)
+                            verified, identities = state if state is not None else (None, {})
+                        else:
+                            verified = await desktop_providers.read_verified_models(tx, locked)
+                            identities = {}
+                    except ValueError:
+                        logger.warning("Desktop verified model catalog is invalid; provider reconnection is required")
+                        verified = {}
+                        identities = {}
+                    settings = {**base_settings, **locked.model_dump()}
+                    settings.pop("_desktop_verified_models", None)
+                    settings.pop("_desktop_verified_identities", None)
+                    if verified is not None:
+                        settings["_desktop_verified_models"] = verified
+                        settings["_desktop_verified_identities"] = identities
+            staged = copy.copy(self)
+            staged._app_settings = settings
+            staged.desktop_context = None
+            await staged._init_llm()
+            async with desktop_models.selection_lock:
+                if self._app_settings is previous_settings:
+                    self._app_settings, self.llm, self.desktop_context = staged._app_settings, staged.llm, staged.desktop_context
+        else:
+            self._app_settings = await get_app_settings()
         self._tool_configs = await get_tool_configs()
-        self._index_metadata = await self._load_index_metadata()
+        self._index_metadata = [] if desktop else await self._load_index_metadata()
         self._request_prompt_cache.clear()
         self._refresh_system_prompts()
 
         # Initialize LLM based on provider from database settings
-        await self._init_llm()
+        if not desktop:
+            await self._init_llm()
 
-        # Load embedding model (needed for FAISS loading)
-        self._embedding_model = await self._get_embedding_model()
+        self._embedding_model = None
 
         # Create the agent with tools (without FAISS retrievers for now)
         # This allows non-indexed queries to work immediately
@@ -3670,6 +3999,9 @@ class RAGComponents:
 
         # Mark core as ready - API can now serve requests
         self._core_ready = True
+        if desktop:
+            self._indexes_ready = True
+            return
         core_time = time.time() - start_time
         logger.info(f"RAG core initialized in {core_time:.1f}s - API ready (indexes loading in background)")
 
@@ -3695,8 +4027,14 @@ class RAGComponents:
         the API. Supports both parallel loading (faster, higher peak RAM) and
         sequential loading (slower, lower peak RAM - loads smallest first).
         """
+        if not self._faiss_metadata():
+            folders = self._faiss_folders()
+            if not folders or folders.isdisjoint(await asyncio.to_thread(FaissBackend.list_disk_indexes)):
+                self._indexes_ready = True
+                return
         if not self._embedding_model:
-            logger.warning("No embedding model available for FAISS loading")
+            self._embedding_model = await self._get_embedding_model()
+        if not self._embedding_model:
             self._indexes_ready = True
             return
 
@@ -3767,8 +4105,8 @@ class RAGComponents:
             if self._index_metadata:
                 document_index_names = {idx.get("name") for idx in self._index_metadata if idx.get("name")}
 
-            # Filesystem indexes are those not in document index metadata
-            disk_indexes = [name for name in all_disk_indexes if name not in document_index_names]
+            folders = self._faiss_folders()
+            disk_indexes = [name for name in all_disk_indexes if name in folders and name not in document_index_names]
 
             if not disk_indexes:
                 logger.debug("No FAISS filesystem indexes to load")
@@ -3827,6 +4165,10 @@ class RAGComponents:
         assert self._app_settings is not None  # Set by initialize()
         provider = normalize_provider_name(self._app_settings.get("llm_provider", "openai"))
         model = self._app_settings.get("llm_model", "gpt-4-turbo")
+        if desktop_launch() is not None:
+            self.llm = None
+            if self._app_settings.get("default_chat_model") != f"{provider}::{model}" or not self._desktop_model_admitted(provider, model):
+                return
         try:
             max_tokens = await self._resolve_llm_max_tokens(provider, model)
             self.llm = await self._build_llm(provider, model, max_tokens)
@@ -3834,6 +4176,8 @@ class RAGComponents:
             self.llm = None
             logger.warning("OpenAI-compatible LLM initialization deferred (%s)", type(exc).__name__)
 
+        if desktop_launch() is not None:
+            return
         if self.llm is None:
             logger.warning("No usable LLM configured - chat features will be disabled until provider credentials and model settings are valid")
             return
@@ -3859,6 +4203,8 @@ class RAGComponents:
         normalized_provider = normalize_provider_name(provider)
         base_url = self._resolve_provider_base_url(normalized_provider, "llm")
         if normalized_provider == "ollama":
+            if desktop_launch() is not None:
+                return await desktop_models.ollama_context(base_url, model)
             return await get_model_context_length(model, base_url)
         if normalized_provider == "llama_cpp":
             return await llama_cpp.get_model_context_length(model, base_url)
@@ -3875,10 +4221,36 @@ class RAGComponents:
         max_tokens = self._app_settings.get("llm_max_tokens", DEFAULT_LLM_MAX_TOKENS)
 
         normalized_provider = normalize_provider_name(provider)
+        if desktop_launch() is not None and normalized_provider in {
+            "llama_cpp",
+            "lmstudio",
+            "omlx",
+            "openrouter",
+            "github_copilot",
+            "openai_codex",
+            "claude_code",
+        }:
+            if not self._desktop_model_admitted(normalized_provider, model):
+                raise ChatContextWindowExceededError("Model is not verified")
+            limit = self._app_settings["_desktop_verified_models"][f"{normalized_provider}::{model}"]
+            return max(1, min(int(max_tokens), limit))
+        if desktop_launch() is not None and normalized_provider in desktop_models.HOSTED:
+            limits = await desktop_models.hosted_limits(self._app_settings, normalized_provider, model)
+            self.desktop_context = (f"{normalized_provider}::{model}", limits.context_limit)
+            max_tokens = desktop_models.HOSTED_OUTPUT_TOKENS
+            return min(max_tokens, limits.max_output_tokens or max_tokens, limits.context_limit or max_tokens)
         if normalized_provider == "openai_compatible":
-            metadata = await get_compatible_model(self._app_settings, model)
+            if desktop_launch() is not None and desktop_models.openai_address(self._app_settings.get("openai_compatible_base_url", "")):
+                raise CompatibleProviderError("authentication", "Enter your OpenAI key in Settings > AI Models.")
+            metadata = (
+                await desktop_models.compatible_model(self._app_settings, model)
+                if desktop_launch() is not None
+                else await get_compatible_model(self._app_settings, model)
+            )
             # llm_max_tokens is our request policy, not a claimed upstream
             # maximum.  Only cap it when this endpoint supplied a limit.
+            if desktop_launch() is not None:
+                self.desktop_context = (f"openai_compatible::{model}", metadata.context_limit)
             if metadata.max_output_tokens:
                 max_tokens = min(max_tokens, metadata.max_output_tokens)
             if metadata.context_limit:
@@ -3905,6 +4277,20 @@ class RAGComponents:
         logger.warning(f"Could not detect output limit for {model}, using default {DEFAULT_LLM_MAX_TOKENS}")
         return DEFAULT_LLM_MAX_TOKENS
 
+    def _desktop_model_admitted(self, provider: str, model: str) -> bool:
+        settings = self._app_settings or {}
+        if provider not in LLM_PROVIDER_NAMES or normalize_provider_name(provider) != provider or not model or model != model.strip():
+            return False
+        scoped = f"{provider}::{model}"
+        if "_desktop_verified_models" not in settings:
+            return provider in {"ollama", "openai_compatible", *desktop_models.HOSTED} and settings.get("default_chat_model") == scoped
+        verified = settings["_desktop_verified_models"]
+        allowed = settings.get("allowed_chat_models")
+        if not isinstance(verified, dict) or not isinstance(allowed, list) or scoped not in allowed:
+            return False
+        limit = verified.get(scoped)
+        return type(limit) is int and limit > 0
+
     async def _build_llm(
         self,
         provider: str,
@@ -3915,6 +4301,145 @@ class RAGComponents:
         assert self._app_settings is not None
         raw_provider = str(provider or "").lower().strip()
         provider_normalized = "github_models" if raw_provider == "github_models" else normalize_provider_name(provider)
+        if desktop_launch() is not None:
+            if provider_normalized not in {
+                "ollama",
+                "openai_compatible",
+                "llama_cpp",
+                "lmstudio",
+                "omlx",
+                "openrouter",
+                "github_copilot",
+                "openai_codex",
+                "claude_code",
+                *desktop_models.HOSTED,
+            }:
+                return None
+            if not self._desktop_model_admitted(provider_normalized, model):
+                return None
+            if provider_normalized == "claude_code":
+                import hmac  # inline-import: keep
+
+                from ragtime import desktop_subscription_models  # inline-import: keep
+
+                verified_identity = (self._app_settings.get("_desktop_verified_identities") or {}).get("claude_code")
+                if not isinstance(verified_identity, str) or not verified_identity:
+                    return None
+                try:
+                    if not hmac.compare_digest(desktop_subscription_models.identity_for_snapshot("claude_code", {}), verified_identity):
+                        return None
+                except ValueError:
+                    return None
+                approved = _desktop_claude_bound()
+                if approved is None or not approved.command or approved.identity is None:
+                    return None
+                return _DesktopClaudeCodeChatModel(
+                    model=model,
+                    command=approved.command,
+                    approved_identity=approved.identity,
+                    verified_identity=verified_identity,
+                    timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    max_tokens=max_tokens,
+                )
+            if provider_normalized == "openai_codex":
+                token = self._app_settings.get("openai_codex_access_token")
+                if not isinstance(token, str) or not token.strip():
+                    return None
+                account = resolve_openai_codex_account_id(self._app_settings.get("openai_codex_account_id"), token)
+                expires = self._app_settings.get("openai_codex_token_expires_at")
+                if isinstance(expires, str):
+                    try:
+                        expires = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+                    except ValueError:
+                        return None
+                if (
+                    not is_valid_openai_codex_account_id(account)
+                    or not isinstance(expires, datetime)
+                    or expires.utcoffset() is None
+                    or expires <= datetime.now(timezone.utc)
+                    or self._app_settings.get("openai_codex_base_url") not in (None, "", OPENAI_CODEX_DEFAULT_BASE_URL)
+                ):
+                    return None
+                return cast(Any, _DesktopCodexChatOpenAI)(
+                    model=model,
+                    temperature=0,
+                    streaming=True,
+                    base_url=OPENAI_CODEX_DEFAULT_BASE_URL,
+                    max_tokens=max_tokens,
+                    request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    max_retries=0,
+                    token_expires_at=expires,
+                    use_responses_api=True,
+                    output_version="responses/v1",
+                    reasoning={"summary": "auto", "effort": "high"},
+                    api_key=token.strip(),
+                    organization="",
+                    openai_proxy=None,
+                    default_headers=codex_response_headers(account),
+                    http_client=httpx.Client(
+                        transport=_DesktopCodexTransport(),
+                        trust_env=False,
+                        follow_redirects=False,
+                        timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                        event_hooks={"request": [_request_hook(keyless=False)]},
+                    ),
+                    http_async_client=httpx.AsyncClient(
+                        transport=_DesktopCodexAsyncTransport(),
+                        trust_env=False,
+                        follow_redirects=False,
+                        timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                        event_hooks={"request": [_request_hook(keyless=False, asynchronous=True)]},
+                    ),
+                )
+            if provider_normalized == "github_copilot":
+                token = self._app_settings.get("github_copilot_access_token")
+                expires = self._app_settings.get("github_copilot_token_expires_at")
+                if isinstance(expires, str):
+                    try:
+                        expires = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+                    except ValueError:
+                        return None
+                if (
+                    not isinstance(token, str)
+                    or not token.strip()
+                    or not isinstance(expires, datetime)
+                    or expires.utcoffset() is None
+                    or expires <= datetime.now(timezone.utc)
+                    or self._app_settings.get("github_copilot_enterprise_url")
+                    or self._app_settings.get("github_copilot_base_url") not in (None, "", COPILOT_DEFAULT_BASE_URL)
+                ):
+                    return None
+                options = desktop_models.chat_options(COPILOT_DEFAULT_BASE_URL, token.strip())
+                options["default_headers"] = build_copilot_headers(intent="conversation-panel")
+                return cast(Any, _DesktopCopilotChatOpenAI)(
+                    model=model,
+                    temperature=0,
+                    streaming=True,
+                    base_url=COPILOT_DEFAULT_BASE_URL,
+                    max_tokens=max_tokens,
+                    request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    max_retries=0,
+                    token_expires_at=expires,
+                    **options,
+                )
+            if provider_normalized in desktop_models.HOSTED:
+                key = self._app_settings.get(f"{provider_normalized}_api_key")
+                if not key:
+                    return None
+                if provider_normalized == "anthropic":
+                    limits = await desktop_models.hosted_limits(self._app_settings, provider_normalized, model)
+                    return cast(Any, desktop_models.DesktopChatAnthropic)(
+                        model=model,
+                        api_key=key,
+                        base_url=desktop_models.ANTHROPIC_API_ROOT,
+                        max_tokens=min(max_tokens, limits.max_output_tokens or max_tokens, desktop_models.HOSTED_OUTPUT_TOKENS),
+                        default_request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    )
+                options = await desktop_models.openai_options(self._app_settings, model, max_tokens)
+                options.update(desktop_models.chat_options(desktop_models.OPENAI_API_ROOT, key))
+                return _CopilotChatOpenAI(model=model, streaming=True, timeout=LLM_REQUEST_TIMEOUT_SECONDS, **options)
+            if provider_normalized == "openai_compatible" and desktop_models.openai_address(self._app_settings.get("openai_compatible_base_url", "")):
+                return None
 
         async def _hydrate_openai_compatible_capabilities(
             *,
@@ -4015,13 +4540,17 @@ class RAGComponents:
                 # tokens to the UI instead of silently dropping them.
                 reasoning = None
                 try:
-                    details = await get_model_details(model, base_url)
+                    details = await desktop_models.ollama_details(base_url, model) if desktop_launch() is not None else await get_model_details(model, base_url)
+                    if desktop_launch() is not None:
+                        self.desktop_context = (f"ollama::{model}", await desktop_models.ollama_context(base_url, model))
                     if has_capability(details, "thinking"):
                         reasoning = True
-                        logger.info(f"Ollama model '{model}' supports thinking; enabling reasoning mode")
+                        if desktop_launch() is None:
+                            logger.info(f"Ollama model '{model}' supports thinking; enabling reasoning mode")
                 except Exception:
                     pass  # Non-critical; default (None) lets model decide
-                return ChatOllama(
+                ollama_type = desktop_models.DesktopOllama if desktop_launch() is not None else ChatOllama
+                return ollama_type(
                     model=model,
                     base_url=base_url,
                     temperature=0,
@@ -4036,6 +4565,18 @@ class RAGComponents:
 
         if provider_normalized in {"llama_cpp", "lmstudio", "omlx"}:
             base_url = self._resolve_provider_base_url(provider_normalized, "llm").rstrip("/")
+            if desktop_launch() is not None:
+                key = str(self._app_settings.get(f"{provider_normalized}_api_key") or "")
+                root = f"{base_url}/v1"
+                return cast(Any, _CopilotChatOpenAI)(
+                    model=model,
+                    temperature=0,
+                    streaming=True,
+                    base_url=root,
+                    max_tokens=max_tokens,
+                    request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    **desktop_models.chat_options(root, key),
+                )
             if provider_normalized == "llama_cpp":
                 metadata_urls = [f"{base_url}/v1/models", f"{base_url}/models"]
             elif provider_normalized == "lmstudio":
@@ -4138,6 +4679,17 @@ class RAGComponents:
             if not api_key:
                 logger.warning("OpenRouter selected but no API key configured")
                 return None
+
+            if desktop_launch() is not None:
+                return cast(Any, _CopilotChatOpenAI)(
+                    model=model,
+                    temperature=0,
+                    streaming=True,
+                    base_url=openrouter.DEFAULT_BASE_URL,
+                    max_tokens=max_tokens,
+                    request_timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+                    **desktop_models.chat_options(openrouter.DEFAULT_BASE_URL, api_key),
+                )
 
             await _hydrate_openai_compatible_capabilities(
                 metadata_urls=[openrouter.OPENROUTER_MODELS_URL],
@@ -4288,7 +4840,11 @@ class RAGComponents:
             )
 
         if provider_normalized == "openai_compatible":
-            metadata = await get_compatible_model(self._app_settings, model)
+            metadata = (
+                await desktop_models.compatible_model(self._app_settings, model)
+                if desktop_launch() is not None
+                else await get_compatible_model(self._app_settings, model)
+            )
             base_url = str(self._app_settings.get("openai_compatible_base_url", "") or "").strip()
             if not base_url:
                 logger.warning("OpenAI-compatible provider selected but no base URL configured")
@@ -4303,6 +4859,9 @@ class RAGComponents:
                 "timeout": LLM_REQUEST_TIMEOUT_SECONDS,
                 "use_responses_api": False,
             }
+            if desktop_launch() is not None:
+                compatible_kwargs.update(desktop_models.chat_options(base_url, api_key))
+                return desktop_models.DesktopCompatible(**compatible_kwargs)
             compatible_kwargs.update(compatible_chat_options(api_key))
             return CompatibleChatOpenAI(**compatible_kwargs)
 
@@ -4361,6 +4920,8 @@ class RAGComponents:
     async def _get_embedding_model(self) -> Optional[Any]:
         """Get embedding model based on database settings."""
         assert self._app_settings is not None  # Set by initialize()
+        if self._app_settings.get("search_mode") == "text":
+            return None
         return await get_embeddings_model(self._app_settings, return_none_on_error=True)
 
     def _build_embedding_configuration_error(self) -> EmbeddingOperationError:
@@ -4522,6 +5083,47 @@ class RAGComponents:
 
         return results, errors
 
+    def _legacy_embedding_dimension(self, metadata: dict[str, Any]) -> int | None:
+        """Native vectors use their active generation, never the global legacy tracking row."""
+        settings = self._app_settings or {}
+        if metadata.get("search_mode") or settings.get("embedding_provider") == "builtin":
+            return None
+        if configured := settings.get("embedding_dimensions"):
+            return int(configured)
+        if settings.get("embedding_config_hash") and settings["embedding_config_hash"] == embedding_config_hash(settings):
+            return settings.get("embedding_dimension")
+        return None
+
+    def _faiss_folders(self) -> set[str]:
+        if (self._app_settings or {}).get("search_mode") == "text":
+            return set()
+        return {
+            folder["index_name"]
+            for config in self._tool_configs or []
+            if config.get("tool_type") == "filesystem_indexer"
+            and config.get("enabled", True)
+            and (folder := config.get("connection_config"))
+            and folder.get("vector_store_type") == "faiss"
+            and folder.get("search_mode") != "text"
+            and folder.get("semantic_available", True)
+            and public_index_name(folder.get("index_name", ""))
+        }
+
+    def _faiss_metadata(self) -> list[dict]:
+        if (self._app_settings or {}).get("search_mode") == "text":
+            return []
+        return [
+            idx
+            for idx in self._index_metadata or []
+            if idx.get("enabled", True)
+            and idx.get("chunk_count", 0) > 0
+            and idx.get("source_type") != "unknown"
+            and idx.get("vector_store_type", "faiss") == "faiss"
+            and idx.get("search_mode") != "text"
+            and idx.get("semantic_available", True)
+            and public_index_name(idx["name"])
+        ]
+
     async def _load_faiss_indexes_parallel(self, embedding_model):
         """Load FAISS indexes in parallel using asyncio.to_thread.
 
@@ -4533,7 +5135,7 @@ class RAGComponents:
             logger.info("No index metadata available for parallel loading")
             return
 
-        enabled_indexes = [idx for idx in self._index_metadata if idx.get("enabled", True) and idx.get("chunk_count", 0) > 0]
+        enabled_indexes = self._faiss_metadata()
 
         if not enabled_indexes:
             logger.info("No enabled indexes to load")
@@ -4541,21 +5143,6 @@ class RAGComponents:
 
         self._indexes_total = len(enabled_indexes)
         self._indexes_loaded = 0
-
-        # Get current embedding dimension by probing the embedding model
-        # This is more reliable than tracked app_settings when provider changes
-        current_embedding_dim = None
-        try:
-            test_embedding = await embedding_model.aembed_query("test")
-            current_embedding_dim = len(test_embedding)
-            logger.info(f"Detected embedding dimension: {current_embedding_dim} (will check indexes for mismatch)")
-        except EmbeddingOperationError as e:
-            current_embedding_dim = (self._app_settings or {}).get("embedding_dimension")
-            logger.warning(f"Could not probe embedding dimension: {e}. Using tracked dimension: {current_embedding_dim}")
-        except Exception as e:
-            # Fall back to tracked dimension if probe fails
-            current_embedding_dim = (self._app_settings or {}).get("embedding_dimension")
-            logger.warning(f"Could not probe embedding dimension: {e}. Using tracked dimension: {current_embedding_dim}")
 
         # Initialize index details for all indexes
         for idx in enabled_indexes:
@@ -4617,6 +5204,7 @@ class RAGComponents:
                 embedding_dim = db.index.d if hasattr(db, "index") else None
 
                 # Check for dimension mismatch before creating retriever
+                current_embedding_dim = self._legacy_embedding_dimension(idx)
                 if current_embedding_dim and embedding_dim and embedding_dim != current_embedding_dim:
                     mismatch_msg = (
                         f"Embedding dimension mismatch: index has {embedding_dim} dims, "
@@ -4695,7 +5283,7 @@ class RAGComponents:
             logger.info("No index metadata available for sequential loading")
             return
 
-        enabled_indexes = [idx for idx in self._index_metadata if idx.get("enabled", True) and idx.get("chunk_count", 0) > 0]
+        enabled_indexes = self._faiss_metadata()
 
         if not enabled_indexes:
             logger.info("No enabled indexes to load")
@@ -4708,21 +5296,6 @@ class RAGComponents:
         self._indexes_loaded = 0
         app_settings = self._app_settings or {}
         search_k = app_settings.get("search_results_k", DEFAULT_SEARCH_RESULTS_K)
-
-        # Get current embedding dimension by probing the embedding model
-        # This is more reliable than tracked app_settings when provider changes
-        current_embedding_dim = None
-        try:
-            test_embedding = await embedding_model.aembed_query("test")
-            current_embedding_dim = len(test_embedding)
-            logger.info(f"Detected embedding dimension: {current_embedding_dim} (will check indexes for mismatch)")
-        except EmbeddingOperationError as e:
-            current_embedding_dim = app_settings.get("embedding_dimension")
-            logger.warning(f"Could not probe embedding dimension: {e}. Using tracked dimension: {current_embedding_dim}")
-        except Exception as e:
-            # Fall back to tracked dimension if probe fails
-            current_embedding_dim = app_settings.get("embedding_dimension")
-            logger.warning(f"Could not probe embedding dimension: {e}. Using tracked dimension: {current_embedding_dim}")
 
         # Initialize index details for all indexes
         for idx in enabled_indexes:
@@ -4784,6 +5357,7 @@ class RAGComponents:
                 embedding_dim = db.index.d if hasattr(db, "index") else None
 
                 # Check for dimension mismatch before creating retriever
+                current_embedding_dim = self._legacy_embedding_dimension(idx)
                 if current_embedding_dim and embedding_dim and embedding_dim != current_embedding_dim:
                     mismatch_msg = (
                         f"Embedding dimension mismatch: index has {embedding_dim} dims, "
@@ -4846,6 +5420,11 @@ class RAGComponents:
             metadata_list = await repository.list_index_metadata()
             return [
                 {
+                    "id": m.id,
+                    "vector_store_type": m.vectorStoreType,
+                    "search_mode": snapshot.get("search_mode"),
+                    "semantic_available": snapshot.get("semantic_available", True),
+                    "config_snapshot": {"git_history_depth": snapshot.get("git_history_depth", 0)},
                     "name": m.name,
                     "path": m.path,
                     "description": getattr(m, "description", ""),
@@ -4860,6 +5439,7 @@ class RAGComponents:
                     "peak_memory_bytes": getattr(m, "peakMemoryBytes", None),
                 }
                 for m in metadata_list
+                for snapshot in [getattr(m, "configSnapshot", None) or {}]
             ]
         except Exception as e:
             logger.warning(f"Failed to load index metadata: {e}")
@@ -4876,13 +5456,12 @@ class RAGComponents:
         self._request_prompt_cache.clear()
         tools = []
 
-        # Add knowledge search tool(s) if we have FAISS retrievers
-        if self.retrievers:
+        if self.document_indexes():
             aggregate_search = self._app_settings.get("aggregate_search", True)
             if aggregate_search:
                 # Single aggregated search_knowledge tool
                 tools.append(self._create_knowledge_search_tool())
-                logger.info(f"Added search_knowledge tool for {len(self.retrievers)} index(es)")
+                logger.info("Added search_knowledge tool")
             else:
                 # Separate search_<index_name> tools for each index
                 knowledge_tools = self._create_per_index_search_tools()
@@ -4896,7 +5475,7 @@ class RAGComponents:
                 logger.info(f"Added {len(file_access_tools)} file access tools")
 
         # Add git history search tool(s) if we have git repos
-        git_history_tools = await self._create_git_history_tools()
+        git_history_tools = [] if desktop_launch() is not None else await self._create_git_history_tools()
         if git_history_tools:
             tools.extend(git_history_tools)
 
@@ -4944,7 +5523,11 @@ class RAGComponents:
             logger.info(f"Wrapped {len(tools)} tools with output truncation (max {max_tool_output_chars:,} chars)")
 
         self._runtime_tools = list(tools)
-        self._runtime_tools_ui = [*self._runtime_tools, create_chart_tool, create_datatable_tool, create_html_component_tool]
+        self._runtime_tools_ui = (
+            list(self._runtime_tools)
+            if desktop_launch() is not None
+            else [*self._runtime_tools, create_chart_tool, create_datatable_tool, create_html_component_tool]
+        )
 
         # Skip agent creation if LLM is not configured
         if self.llm is None:
@@ -5179,8 +5762,7 @@ class RAGComponents:
         """
         tools = []
 
-        # Add knowledge search tool if we have FAISS retrievers (unless skipped)
-        if self.retrievers and not skip_knowledge_tool:
+        if not skip_knowledge_tool and self.document_indexes():
             tools.append(self._create_knowledge_search_tool())
             # Also add file access tools
             tools.extend(self._create_file_access_tools())
@@ -5225,13 +5807,6 @@ class RAGComponents:
         if not schema_index_enabled:
             return None
 
-        # Check if there are any schema embeddings for this tool
-        embedding_count = await schema_indexer.get_embedding_count(tool_id, tool_name)
-        if embedding_count == 0:
-            logger.debug(f"Schema indexing enabled but no embeddings found for {tool_name}")
-            # Still create the tool - it will just return "no results" until indexed
-            # This is better than no tool at all
-
         # Use tool_name (safe name) for index lookup - matches how trigger_index creates it
         index_name = f"schema_{tool_name}"
         description = config.get("description", "")
@@ -5246,6 +5821,8 @@ class RAGComponents:
             result = await search_schema_index(
                 query=query,
                 index_name=index_name,
+                tool_config_id=tool_id,
+                reauthorize=tool_search_access(config, "schema"),
                 max_results=5,
             )
             return result
@@ -5423,6 +6000,103 @@ class RAGComponents:
             args_schema=HttpApiCatalogSearchInput,
         )
 
+    def document_indexes(self, selected: list[str] | None = None) -> dict[str, dict]:
+        """Snapshot advertised identities, including text indexes with no FAISS handle."""
+        return {
+            name: dict(row)
+            for row in self._index_metadata or []
+            if (name := row.get("name"))
+            and public_index_name(name)
+            and row.get("enabled", False)
+            and (selected is None or name in selected)
+            and (row.get("source_type") in {"upload", "git", "unknown"} or ("source_type" not in row and name in self.faiss_dbs))
+        }
+
+    async def search_document_indexes(
+        self,
+        query: str,
+        *,
+        advertised: dict[str, dict],
+        index_name: str,
+        tool_name: str,
+        k: int,
+        max_chars_per_result: int,
+        mode: str,
+        selected: Callable[[], list[str] | None] = lambda: None,
+    ) -> str | None:
+        """Return None only for legacy in-memory stores without persisted source metadata."""
+        targets = {name: row for name, row in advertised.items() if not index_name or index_name == name}
+        dbs = {name: self.faiss_dbs[name] for name in targets if name in self.faiss_dbs}
+
+        def current(name: str) -> bool:
+            row = targets.get(name)
+            live = self.document_indexes(selected()).get(name)
+            return bool(
+                row
+                and live
+                and all(row.get(key) == live.get(key) for key in ("id", "source_type", "vector_store_type", "search_mode", "semantic_available"))
+                and self.faiss_dbs.get(name) is dbs.get(name)
+            )
+
+        async def reauthorize(scope: SearchScope) -> bool:
+            return current(scope.index_id) and targets[scope.index_id].get("source_type") == scope.source
+
+        rows = [row for name, row in targets.items() if current(name)]
+        if not advertised or (rows and len(rows) == len(targets) and all("source_type" not in row for row in rows) and mode != "text"):
+            return None
+
+        started_at = time.monotonic()
+        metadata = [row for row in rows if "source_type" in row]
+        entries: list[dict] = []
+        errors: list[dict] = []
+        if metadata:
+            from ragtime.search.retrieval.server import search_documents
+
+            entries, errors = await search_documents(
+                query,
+                metadata=metadata,
+                dbs={
+                    row["name"]: dbs[row["name"]]
+                    for row in metadata
+                    if row["name"] in dbs
+                    and row.get("source_type") != "unknown"
+                    and row.get("vector_store_type", "faiss") == "faiss"
+                    and row.get("search_mode") != "text"
+                    and row.get("semantic_available", True)
+                },
+                reauthorize=reauthorize,
+                limit=k,
+                max_chars_per_result=max_chars_per_result,
+                mode=mode,
+            )
+            entries = [entry for entry in entries if current(entry["index_name"])]
+            errors = [error for error in errors if current(error["index_name"])]
+
+        warnings = [item for item in errors if item.get("warning")]
+        errors = [item for item in errors if not item.get("warning")]
+        status = "completed" if entries else "error" if errors else "no_results" if metadata else "no_indexes"
+        return serialize_knowledge_search_payload(
+            build_knowledge_search_payload(
+                tool_name=tool_name,
+                status=status,
+                ok=status in {"completed", "no_results"},
+                query=query,
+                index_name=index_name or None,
+                k=k,
+                max_chars_per_result=max_chars_per_result,
+                entries=entries,
+                errors=errors,
+                warnings=warnings,
+                message={
+                    "completed": f"Found {len(entries)} relevant documents.",
+                    "error": "Knowledge search failed.",
+                    "no_results": "No relevant documents found.",
+                    "no_indexes": "No knowledge indexes available.",
+                }[status],
+                duration_ms=(time.monotonic() - started_at) * 1000,
+            )
+        )
+
     def _create_knowledge_search_tool(self) -> StructuredTool:
         """Create a tool for on-demand FAISS knowledge search.
 
@@ -5434,7 +6108,8 @@ class RAGComponents:
         - max_chars_per_result: How much content to show per result (default 500, 0=unlimited)
         """
         # Build index_name description with available indexes
-        index_names = list(self.retrievers.keys())
+        advertised = self.document_indexes()
+        index_names = list(advertised)
         index_name_desc = "Optional: specific index to search (leave empty to search all indexes)"
         if index_names:
             index_name_desc += f". Available indexes: {', '.join(index_names)}"
@@ -5445,6 +6120,7 @@ class RAGComponents:
         mmr_lambda = self._app_settings.get("search_mmr_lambda", 0.5) if self._app_settings else 0.5
 
         class KnowledgeSearchInput(BaseModel):
+            mode: Literal["text", "hybrid", "semantic"] = Field(default="hybrid", description="Text, hybrid or semantic-only search.")
             query: str = Field(
                 description="Search query describing what you want to find in the indexed content (code, documentation, business records, paperwork, manuals, or any other ingested material)."
             )
@@ -5470,6 +6146,7 @@ class RAGComponents:
             index_name: str = "",
             k: int = default_k,
             max_chars_per_result: int = 500,
+            mode: str = "hybrid",
         ) -> str:
             """Search indexed knowledge sources (code, documentation, business records, paperwork, or any other ingested content) for relevant information."""
             k, max_chars_per_result = clamp_search_parameters(k, max_chars_per_result)
@@ -5478,11 +6155,18 @@ class RAGComponents:
             logger.debug(f"search_knowledge called with query='{query[:50]}...', index_name='{index_name}', k={k}, max_chars={max_chars_per_result}")
             logger.debug(f"Available FAISS dbs: {list(self.faiss_dbs.keys())}")
 
-            # Determine which indexes to search
-            if index_name and index_name in self.faiss_dbs:
-                dbs_to_search = {index_name: self.faiss_dbs[index_name]}
-            else:
-                dbs_to_search = self.faiss_dbs
+            native = await self.search_document_indexes(
+                query,
+                advertised=advertised,
+                index_name=index_name,
+                tool_name=KNOWLEDGE_SEARCH_TOOL_ID,
+                k=k,
+                max_chars_per_result=max_chars_per_result,
+                mode=mode,
+            )
+            if native is not None:
+                return native
+            dbs_to_search = {name: db for name, db in self.faiss_dbs.items() if name in advertised and (not index_name or name == index_name)}
 
             if not dbs_to_search:
                 # Check if indexes are still loading
@@ -5584,7 +6268,6 @@ class RAGComponents:
             return serialize_knowledge_search_payload(payload)
 
         # Build description with available indexes
-        index_names = list(self.retrievers.keys())
         description = (
             "Search indexed knowledge sources for relevant information. "
             "Indexes may contain source code, technical documentation, business records, paperwork, "
@@ -5601,16 +6284,18 @@ class RAGComponents:
             index_name: str = "",
             k: int = default_k,
             max_chars_per_result: int = 500,
+            mode: str = "hybrid",
         ) -> str:
-            return await search_knowledge(query, index_name, k, max_chars_per_result)
+            return await search_knowledge(query, index_name, k, max_chars_per_result, mode)
 
         def _search_knowledge_sync(
             query: str,
             index_name: str = "",
             k: int = default_k,
             max_chars_per_result: int = 500,
+            mode: str = "hybrid",
         ) -> str:
-            return run_async_tool_sync(lambda: search_knowledge(query, index_name, k, max_chars_per_result))
+            return run_async_tool_sync(lambda: search_knowledge(query, index_name, k, max_chars_per_result, mode))
 
         return StructuredTool(
             func=_search_knowledge_sync,
@@ -5630,7 +6315,7 @@ class RAGComponents:
         These complement the search tools by allowing direct file access
         when the AI knows which file it needs.
         """
-        index_names = list(self.retrievers.keys())
+        index_names = [name for name in self.document_indexes() if name in self.retrievers]
         if not index_names:
             return []
 
@@ -5651,6 +6336,8 @@ class RAGComponents:
             target_indexes = [index_name] if index_name else index_names
 
             for idx_name in target_indexes:
+                if idx_name not in index_names or idx_name not in self.document_indexes():
+                    continue
                 faiss_db = self.faiss_dbs.get(idx_name)
 
                 if not faiss_db:
@@ -5738,6 +6425,8 @@ class RAGComponents:
             target_indexes = [index_name] if index_name else index_names
 
             for idx_name in target_indexes:
+                if idx_name not in index_names or idx_name not in self.document_indexes():
+                    continue
                 faiss_db = self.faiss_dbs.get(idx_name)
                 if not faiss_db:
                     continue
@@ -5806,6 +6495,20 @@ class RAGComponents:
 
         return tools
 
+    def git_search_access(
+        self, advertised: dict[str, dict], selected: Callable[[], list[str] | None] = lambda: None
+    ) -> Callable[[SearchScope], Awaitable[bool]]:
+        async def authorized(scope: SearchScope) -> bool:
+            name = scope.index_id
+            row = advertised.get(name)
+            if scope.source != "git" or not row or row.get("source_type") != "git":
+                return False
+            live = await repository.get_index_metadata(name)
+            current = self.document_indexes(selected()).get(name)
+            return bool(live and live.enabled and live.sourceType == "git" and current and current.get("id") == live.id == row.get("id"))
+
+        return authorized
+
     async def _create_git_history_tools(self) -> List[Any]:
         """Create git history search tool(s) for git-based indexes.
 
@@ -5831,9 +6534,13 @@ class RAGComponents:
                         repos.append((index_dir.name, git_repo))
             return repos
 
+        advertised = self.document_indexes()
+        authorized = self.git_search_access(advertised)
         disk_repos = await asyncio.to_thread(_discover_git_repos)
 
         for repo_name, git_repo in disk_repos:
+            if advertised.get(repo_name, {}).get("source_type") != "git":
+                continue
             # Get metadata including config_snapshot to check git_history_depth
             description = ""
             git_history_depth = 0  # Default to full history
@@ -5870,12 +6577,12 @@ class RAGComponents:
         if aggregate_search:
             # Single tool for all git repos - include available repos in description
             repo_names = [name for name, _, _ in git_repos]
-            tools.append(create_aggregate_git_history_tool(repo_names))
+            tools.append(create_aggregate_git_history_tool(repo_names, reauthorize=authorized))
             logger.info(f"Added search_git_history tool for {len(git_repos)} repo(s): {repo_names}")
         else:
             # Separate tool per repo
             for name, repo_path, description in git_repos:
-                tool = create_per_index_git_history_tool(name, repo_path, description)
+                tool = create_per_index_git_history_tool(name, repo_path, description, reauthorize=authorized)
                 tools.append(tool)
             logger.info(f"Added {len(tools)} per-index git history search tools")
 
@@ -5905,7 +6612,8 @@ class RAGComponents:
                 index_weights[name] = idx.get("search_weight", 1.0)
                 index_descriptions[name] = idx.get("description", "")
 
-        for index_name, db in self.faiss_dbs.items():
+        advertised = self.document_indexes()
+        for index_name in advertised:
             # Create a closure to capture the current index_name and db
             def make_search_func(
                 idx_name: str,
@@ -5918,6 +6626,7 @@ class RAGComponents:
                     query: str,
                     k: int = default_k_,
                     max_chars_per_result: int = 500,
+                    mode: str = "hybrid",
                 ) -> str:
                     """Search this specific index for relevant information."""
                     k, max_chars_per_result = clamp_search_parameters(
@@ -5927,6 +6636,17 @@ class RAGComponents:
 
                     logger.debug(f"search_{idx_name} called with query='{query[:50]}...', k={k}, max_chars={max_chars_per_result}")
 
+                    native = await self.search_document_indexes(
+                        query,
+                        advertised=advertised,
+                        index_name=idx_name,
+                        tool_name=f"search_{idx_name}",
+                        k=k,
+                        max_chars_per_result=max_chars_per_result,
+                        mode=mode,
+                    )
+                    if native is not None:
+                        return native
                     started_at = time.monotonic()
                     results, errors = await self._search_faiss_databases(
                         query=query,
@@ -5992,6 +6712,7 @@ class RAGComponents:
 
             # Create input schema for this tool with k and max_chars_per_result
             class IndexSearchInput(BaseModel):
+                mode: Literal["text", "hybrid", "semantic"] = Field(default="hybrid", description="Text, hybrid or semantic-only search.")
                 query: str = Field(
                     description="Search query describing what to find in this index (which may contain code, documentation, business records, paperwork, or any other ingested content)."
                 )
@@ -6027,23 +6748,25 @@ class RAGComponents:
             safe_name = index_name.replace("-", "_").replace(" ", "_").lower()
             tool_name = f"search_{safe_name}"
 
-            _sync_func = make_search_func(index_name, db, use_mmr, mmr_lambda, default_k)
+            _sync_func = make_search_func(index_name, self.faiss_dbs.get(index_name), use_mmr, mmr_lambda, default_k)
 
             async def _async_search_index(
                 query: str,
                 k: int = default_k,
                 max_chars_per_result: int = 500,
+                mode: str = "hybrid",
                 _fn=_sync_func,
             ) -> str:
-                return await _fn(query, k, max_chars_per_result)
+                return await _fn(query, k, max_chars_per_result, mode)
 
             def _sync_search_index(
                 query: str,
                 k: int = default_k,
                 max_chars_per_result: int = 500,
+                mode: str = "hybrid",
                 _fn=_sync_func,
             ) -> str:
-                return run_async_tool_sync(lambda: _fn(query, k, max_chars_per_result))
+                return run_async_tool_sync(lambda: _fn(query, k, max_chars_per_result, mode))
 
             tool = StructuredTool(
                 func=_sync_search_index,
@@ -6116,6 +6839,52 @@ class RAGComponents:
             password = conn_config.get("password", "")
             database = conn_config.get("database", "")
             container = conn_config.get("container", "")
+
+            if not container and (desktop_launch() is not None or shutil.which("psql") is None):
+                from ragtime.core.postgres_probe import execute_postgres_query_psycopg
+
+                tunnel = None
+                try:
+                    connect_host, connect_port = host, port
+                    if ssh_tunnel_config:
+                        tunnel_cfg = ssh_tunnel_config_from_dict(ssh_tunnel_config, default_remote_port=5432)
+                        if not tunnel_cfg:
+                            return "Error: Invalid SSH tunnel configuration"
+                        tunnel = SSHTunnel(tunnel_cfg)
+                        start_task = asyncio.create_task(asyncio.to_thread(tunnel.start))
+                        try:
+                            connect_port = await asyncio.shield(start_task)
+                        except asyncio.CancelledError:
+                            try:
+                                await start_task
+                            except Exception:
+                                logger.warning("Failed to start PostgreSQL SSH tunnel", exc_info=True)
+                            raise
+                        connect_host = "127.0.0.1"
+                    if not connect_host:
+                        return "Error: No connection configured"
+                    output = await execute_postgres_query_psycopg(
+                        connect_host,
+                        int(connect_port),
+                        user,
+                        password,
+                        database,
+                        query,
+                        allow_write=allow_write,
+                        max_results=int(config.get("max_results", 100)),
+                        timeout_seconds=effective_timeout,
+                    )
+                    return sanitize_output(output)
+                except asyncio.TimeoutError:
+                    return f"Error: Query timed out after {effective_timeout}s"
+                except Exception as exc:
+                    return f"Error: {exc}"
+                finally:
+                    if tunnel:
+                        try:
+                            await asyncio.to_thread(tunnel.stop)
+                        except Exception:
+                            logger.warning("Failed to stop PostgreSQL SSH tunnel", exc_info=True)
 
             # SSH tunnel mode uses psycopg2
             if ssh_tunnel_config:
@@ -6953,16 +7722,17 @@ class RAGComponents:
             args_schema=ssh_args_schema,
         )
 
-    async def _create_filesystem_tool(self, config: dict, tool_name: str, tool_id: str):
+    async def _create_filesystem_tool(self, config: dict, tool_name: str, tool_id: str, permits: Callable[[str, str], bool] | None = None):
         """Create a filesystem search tool from config."""
         conn_config = config.get("connection_config", {})
         description = config.get("description", "")
         index_name = conn_config.get("index_name", "")
 
-        # Store tool_id for potential future use in logging/tracking
-        _tool_id = tool_id  # noqa: F841
+        if not tool_id or not public_index_name(index_name):
+            return None
 
         class FilesystemSearchInput(BaseModel):
+            mode: Literal["text", "hybrid", "semantic"] = Field(default="hybrid", description="Text, hybrid or semantic-only search.")
             query: str = Field(description="Natural language search query to find relevant documents/files")
             max_results: int = Field(
                 default=10,
@@ -6981,6 +7751,7 @@ class RAGComponents:
             query: str,
             max_results: int = 10,
             max_chars_per_result: int = 500,
+            mode: str = "hybrid",
             **_: Any,
         ) -> str:
             """Search the filesystem index."""
@@ -6988,6 +7759,9 @@ class RAGComponents:
             return await search_filesystem_index(
                 query=query,
                 index_name=index_name,
+                tool_config_id=tool_id,
+                reauthorize=tool_search_access(config, "filesystem", permits),
+                mode=mode,
                 max_results=max_results,
                 max_chars_per_result=max_chars_per_result,
             )
@@ -7005,22 +7779,13 @@ class RAGComponents:
             args_schema=FilesystemSearchInput,
         )
 
-    async def _create_pdm_search_tool(self, config: dict, tool_name: str, tool_id: str):
+    async def _create_pdm_search_tool(self, config: dict, tool_name: str, tool_id: str, permits: Callable[[str, str], bool] | None = None):
         """Create a SolidWorks PDM search tool from config."""
         description = config.get("description", "")
         max_results = max(1, min(50, int(config.get("max_results") or 10)))
 
         # Use tool_name for index lookup - matches how trigger_index creates it
         index_name = f"pdm_{tool_name}"
-
-        # Store tool_id for potential future use in logging/tracking
-        _tool_id = tool_id  # noqa: F841
-
-        # Check if there are any PDM embeddings for this tool
-        embedding_count = await pdm_indexer.get_embedding_count(tool_id, tool_name)
-        if embedding_count == 0:
-            logger.debug(f"PDM tool configured but no embeddings found for {tool_name}")
-            # Still create the tool - it will just return "no results" until indexed
 
         class PdmSearchInput(BaseModel):
             query: str = Field(
@@ -7041,6 +7806,8 @@ class RAGComponents:
             return await search_pdm_index(
                 query=query,
                 index_name=index_name,
+                tool_config_id=tool_id,
+                reauthorize=tool_search_access(config, "pdm", permits),
                 document_type=document_type,
                 max_results=max_results,
             )
@@ -7068,8 +7835,6 @@ class RAGComponents:
         max_results = max(1, min(50, int(config.get("max_results") or 10)))
         index_name = f"pdm_{tool_name}"
 
-        _tool_id = tool_id  # noqa: F841
-
         class PdmLookupInput(BaseModel):
             document_id: Optional[int] = Field(default=None, description="Exact PDM DocumentID")
             filename: Optional[str] = Field(default=None, description="Filename or substring, case-insensitive")
@@ -7095,6 +7860,9 @@ class RAGComponents:
 
             from ragtime.indexer.pdm_service import lookup_pdm_documents
 
+            access: dict[str, Any] = {}
+            if config.get("connection_config") or _search_grant.get():
+                access = {"tool_config_id": tool_id, "reauthorize": tool_search_access(config, "pdm")}
             return await lookup_pdm_documents(
                 index_name=index_name,
                 document_id=document_id,
@@ -7102,6 +7870,7 @@ class RAGComponents:
                 part_number=part_number,
                 configuration=configuration,
                 max_results=max_results,
+                **access,
             )
 
         tool_description = (
@@ -8005,14 +8774,15 @@ class RAGComponents:
             # Generic endpoint capability metadata is endpoint-scoped; never
             # consult the legacy bare-model capability cache.
             return await self._ocr_images_in_content(content)
-        if await supports_image_input(model_id):
+        if await self._request_supports_reference_images(model_id, provider):
             return content
 
-        logger.info(
-            "Model '%s' does not support image input; OCR-ing images before sending (%s)",
-            model_id,
-            context,
-        )
+        if desktop_launch() is None:
+            logger.info(
+                "Model '%s' does not support image input; OCR-ing images before sending (%s)",
+                model_id,
+                context,
+            )
         return await self._ocr_images_in_content(content)
 
     async def _request_supports_reference_images(self, model_id: Optional[str], provider: Optional[str]) -> bool:
@@ -8020,6 +8790,8 @@ class RAGComponents:
             return True
         if normalize_provider_name(provider or "") == "openai_compatible":
             return False
+        if desktop_launch() is not None:
+            return provider == "openai" and await desktop_models.supports_images(model_id)
         return await supports_image_input(model_id)
 
     async def _ocr_images_after_no_image_support_error(
@@ -8030,11 +8802,12 @@ class RAGComponents:
         if not self._has_image_content(content):
             return None
 
-        logger.warning(
-            "Provider rejected image input for model '%s'; OCR-ing images and retrying (%s)",
-            model_id or "unknown",
-            context,
-        )
+        if desktop_launch() is None:
+            logger.warning(
+                "Provider rejected image input for model '%s'; OCR-ing images and retrying (%s)",
+                model_id or "unknown",
+                context,
+            )
         return await self._ocr_images_in_content(content)
 
     def _build_local_image_data_url(self, file_path: str, *, content_type: str | None = None, validate_png: bool = False) -> str | None:
@@ -11317,9 +12090,18 @@ class RAGComponents:
             **_: Any,
         ) -> str:
             del reason
-            target_ws, _target_uid = await _resolve_target_workspace(workspace_id, "read")
+            target_ws, target_uid = await _resolve_target_workspace(workspace_id, "read")
+
+            async def reauthorize(scope: SearchScope) -> bool:
+                if scope != SearchScope("userspace", target_ws):
+                    return False
+                if await _resolve_target_workspace(workspace_id, "read") != (target_ws, target_uid):
+                    return False
+                return bool(await userspace_service.get_workspace(target_ws, target_uid))
+
             payload = await workspace_code_index_service.search_workspace_code(
                 workspace_id=target_ws,
+                reauthorize=reauthorize,
                 query=query,
                 mode=mode,
                 max_results=max_results,
@@ -14375,6 +15157,20 @@ class RAGComponents:
             kwargs.pop("handle_validation_error", None)
             return StructuredTool(**kwargs)
 
+    def _wrap_desktop_tool_with_revocation(self, tool: Any, *, conversation_id: str, stamp: object) -> StructuredTool:
+        async def invoke(*args: Any, **kwargs: Any) -> Any:
+            if not self.desktop_tools or not self.desktop_tools.can_dispatch(conversation_id, stamp):
+                return "Access was revoked."
+            if tool.coroutine:
+                result = await tool.coroutine(*args, **kwargs)
+            else:
+                result = await asyncio.to_thread(tool.func, *args, **kwargs)
+            if not self.desktop_tools or not self.desktop_tools.can_dispatch(conversation_id, stamp):
+                return "Access was revoked."
+            return result
+
+        return tool.model_copy(update={"func": None, "coroutine": invoke})
+
     def get_blocked_config_tool_names(self, allowed_tool_config_ids: list[str]) -> set[str]:
         """Return generated tool names that should be blocked for current request context."""
         if not self._tool_configs:
@@ -15669,6 +16465,8 @@ class RAGComponents:
         request_tool_state_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build request-scoped runtime tools, mode, and prompt additions once."""
+        if desktop_launch() is not None and workspace_context is not None:
+            raise ValueError("Workspace tools are unavailable on desktop")
         t0 = time.monotonic()
         if runtime_tool_source_override is not None:
             runtime_tools = list(runtime_tool_source_override)
@@ -15785,6 +16583,44 @@ class RAGComponents:
                     value_str = "read"
                 accessible_workspace_modes[key_str] = value_str
         has_workspace_context = bool(workspace_id and request_user_id)
+
+        async def search_grant(tool_id: str) -> bool:
+            if allowed_tool_config_ids is not None and tool_id not in allowed_tool_config_ids:
+                return False
+            if not request_user_id:
+                return not workspace_id
+            if workspace_id:
+                current = await userspace_service.get_workspace(workspace_id, request_user_id)
+                ids = await resolve_effective_tool_ids(
+                    tool_selection_mode=current.tool_selection_mode,
+                    selected_tool_ids=current.selected_tool_ids,
+                    selected_tool_group_ids=current.selected_tool_group_ids,
+                    list_healthy_enabled_tool_ids=repository.list_healthy_enabled_tool_ids,
+                    list_enabled_tool_ids=repository.list_enabled_tool_ids,
+                    get_tool_ids_for_groups=repository.get_tool_ids_for_groups,
+                )
+                if tool_id not in ids or tool_id not in await userspace_service.filter_tool_ids_for_workspace_owner(current, [tool_id]):
+                    return False
+            access = await resolve_tool_access(
+                user_id=request_user_id, is_admin=request_is_admin, surface="workspace" if workspace_id else "chat", tool_config_ids=[tool_id]
+            )
+            return access.get(tool_id, "deny") != "deny"
+
+        def bind_search_grant(tool: Any) -> Any:
+            name = getattr(tool, "name", "")
+            if not (name.startswith(("search_", "lookup_")) or name == "filesystem_search") or not getattr(tool, "coroutine", None):
+                return tool
+
+            async def invoke(*args: Any, **kwargs: Any) -> Any:
+                token = _search_grant.set(search_grant)
+                try:
+                    return await tool.coroutine(*args, **kwargs)
+                finally:
+                    _search_grant.reset(token)
+
+            return self._clone_structured_tool(tool, coroutine=invoke)
+
+        runtime_tools = [bind_search_grant(tool) for tool in runtime_tools]
         conversation_export_tool = self._build_conversation_export_tool(
             conversation_id=conversation_id,
             workspace_id=workspace_id or None,
@@ -16015,7 +16851,7 @@ class RAGComponents:
                 )
             allowed_tool_config_ids = self._map_blocked_tool_names_to_allowed_tool_config_ids(blocked_tool_names)
 
-            if CHAT_DIAGNOSTICS_ENABLED:
+            if CHAT_DIAGNOSTICS_ENABLED and desktop_launch() is None:
                 enabled_builtin_tool_ids = set(CHAT_DIAGNOSTIC_BUILTIN_TOOL_IDS)
                 if disabled_builtin_tool_ids:
                     enabled_builtin_tool_ids.difference_update(disabled_builtin_tool_ids)
@@ -16093,6 +16929,43 @@ class RAGComponents:
             hidden_names = {name for config in candidates if str(config.get("id")) in linked_hidden_ids for name in self._derive_config_tool_names(config)}
             runtime_tools = [tool for tool in runtime_tools if getattr(tool, "name", "") not in hidden_names]
 
+        stamp: object = None
+        if desktop_launch() is not None:
+            stamp = (current_user_context or {}).get("desktop_grant")
+            native_tools = await self.desktop_tools.for_chat(request_user_id, conversation_id or "", stamp) if self.desktop_tools and stamp else []
+            selected_cfg_ids, writable_cfg_ids = (
+                await self.desktop_tools.selected_tool_configs_for_chat(request_user_id, conversation_id or "", stamp)
+                if self.desktop_tools and stamp and hasattr(self.desktop_tools, "selected_tool_configs_for_chat")
+                else ([], frozenset())
+            )
+            selected_ids = set(selected_cfg_ids)
+            selected_configs = [cfg for cfg in self._tool_configs or [] if str(cfg.get("id") or "") in selected_ids]
+            selected_names = set().union(*(self._derive_config_tool_names(cfg) for cfg in selected_configs))
+            unselected_names = set().union(
+                *(self._derive_config_tool_names(cfg) for cfg in self._tool_configs or [] if str(cfg.get("id") or "") not in selected_ids)
+            )
+            selected_names -= unselected_names
+            selected_config_tools = [
+                tool
+                for tool in self._runtime_tools
+                if getattr(tool, "name", "") in selected_names and getattr(tool, "name", "") not in (blocked_tool_names or set())
+            ]
+            for cfg in selected_configs:
+                if cfg.get("allow_write") and str(cfg.get("id") or "") not in writable_cfg_ids:
+                    names = self._derive_config_tool_names(cfg)
+                    existing_names = {getattr(tool, "name", "") for tool in selected_config_tools} & names
+                    selected_config_tools = [tool for tool in selected_config_tools if getattr(tool, "name", "") not in names]
+                    try:
+                        rebuilt = await self.build_tools_from_runtime_config({**cfg, "allow_write": False})
+                        selected_config_tools.extend(tool for tool in rebuilt if getattr(tool, "name", "") in existing_names)
+                    except Exception:
+                        logger.warning("Failed to rebuild desktop read-only tools", exc_info=True)
+            selected_config_tools = [
+                self._wrap_desktop_tool_with_revocation(tool, conversation_id=conversation_id or "", stamp=stamp) for tool in selected_config_tools
+            ]
+            runtime_tools = [*selected_config_tools, *native_tools]
+            runtime_tool_source = list(runtime_tools)
+            allowed_tool_config_ids = list(selected_cfg_ids)
         tool_skill_resolution = await self._resolve_request_tool_skill_bindings(
             runtime_tools=runtime_tools,
             mode=mode,
@@ -16126,6 +16999,10 @@ class RAGComponents:
             if any(getattr(tool, "name", "") == READ_SKILL_TOOL_NAME for tool in runtime_tools):
                 logger.warning("Omitting instruction skill loader because a runtime tool already uses read_skill")
             else:
+                if desktop_launch() is not None:
+                    instruction_skill_loader = self._wrap_desktop_tool_with_revocation(
+                        instruction_skill_loader, conversation_id=conversation_id or "", stamp=stamp
+                    )
                 runtime_tools.append(instruction_skill_loader)
         authenticated_proposer = (
             isinstance(current_user_context, dict)
@@ -16133,7 +17010,7 @@ class RAGComponents:
             and isinstance(current_user_context.get("user_id"), str)
             and bool(current_user_context["user_id"].strip())
         )
-        if authenticated_proposer and instruction_skill_configs and PROPOSE_SKILL_TOOL_NAME not in (blocked_tool_names or set()):
+        if desktop_launch() is None and authenticated_proposer and instruction_skill_configs and PROPOSE_SKILL_TOOL_NAME not in (blocked_tool_names or set()):
             if any(getattr(tool, "name", "") == PROPOSE_SKILL_TOOL_NAME for tool in runtime_tools):
                 logger.warning("Omitting instruction skill proposer because a runtime tool already uses propose_skill")
             else:
@@ -16492,8 +17369,12 @@ class RAGComponents:
         parse them and promote to real ``tool_calls`` so the agent executor
         can dispatch them.
         """
+        if desktop_launch() is not None and message.additional_kwargs.get("desktop_incomplete"):
+            return message.model_copy(update={"tool_calls": [], "invalid_tool_calls": []})
         if message.tool_calls:
             return message  # Model already emitted structured calls
+        if desktop_launch() is not None and not desktop_models.confirmed_complete(message):
+            return message
 
         # Gather thinking text from all known locations
         thinking = (
@@ -16518,6 +17399,8 @@ class RAGComponents:
 
         parsed = RAGComponents._parse_tool_calls_from_thinking(thinking)
         if not parsed:
+            return message
+        if desktop_launch() is not None and not all(desktop_models.sendable_call(call["name"], call["args"]) for call in parsed):
             return message
 
         logger.debug(
@@ -16570,7 +17453,8 @@ class RAGComponents:
             configured.append("openai_codex")
         if str(s.get("anthropic_api_key", "") or "").strip():
             configured.append("anthropic")
-        if shutil.which(CLAUDE_CODE_COMMAND):
+        approved = _desktop_claude_approved() if desktop_launch() is not None else None
+        if (approved is not None and approved.command is not None) or (desktop_launch() is None and shutil.which(CLAUDE_CODE_COMMAND)):
             configured.append("claude_code")
         if str(s.get("github_copilot_access_token", "") or "").strip():
             configured.append("github_copilot")
@@ -16710,6 +17594,8 @@ class RAGComponents:
         normalized = normalize_provider_name(provider)
         if normalized == "openai" and not str(settings.get("openai_api_key", "") or "").strip():
             return "OpenAI API key is missing"
+        if desktop_launch() is not None and normalized == "openai_codex":
+            return "Reconnect OpenAI Codex in Settings > AI Models"
         if normalized == "openai_codex" and not (
             str(settings.get("openai_codex_access_token", "") or "").strip() or str(settings.get("openai_codex_refresh_token", "") or "").strip()
         ):
@@ -16718,6 +17604,8 @@ class RAGComponents:
             return "Anthropic API key is missing"
         if normalized == "claude_code":
             return "Claude Code is unavailable or not authenticated"
+        if desktop_launch() is not None and normalized == "github_copilot":
+            return "Reconnect GitHub Copilot in Settings > AI Models"
         if normalized == "github_copilot" and not (
             str(settings.get("github_copilot_access_token", "") or "").strip() or str(settings.get("github_copilot_refresh_token", "") or "").strip()
         ):
@@ -16831,6 +17719,8 @@ class RAGComponents:
                     yield chunk
                 return
             except Exception as exc:
+                if desktop_launch() is not None and desktop_models.chat_failure(exc):
+                    raise
                 if emitted_chunk or attempt >= LLM_TRANSIENT_STREAM_RETRY_ATTEMPTS or not self._is_transient_provider_runtime_error(exc):
                     raise
                 logger.warning(
@@ -16873,6 +17763,16 @@ class RAGComponents:
         resolution: object,
     ) -> str:
         """Shape chat runtime failures without conflating platform and provider errors."""
+        if desktop_launch() is not None:
+            failure = desktop_models.chat_failure(exc)
+            desktop_models.log_failure(exc, failure[0] if failure else "provider_error")
+            if isinstance(exc, ChatContextWindowExceededError):
+                return "Check the context size in Settings > AI Models or shorten the conversation."
+            if failure and failure[0] == "authentication" and getattr(resolution, "provider", None) == "openai_codex":
+                return "Reconnect OpenAI Codex in Settings > AI Models."
+            if failure and failure[0] == "authentication" and getattr(resolution, "provider", None) == "github_copilot":
+                return "Reconnect GitHub Copilot in Settings > AI Models."
+            return desktop_models.safe_failure(exc)[1]
         if _is_userspace_workspace_not_found(exc):
             return (
                 "A workspace this chat tried to access is no longer available "
@@ -16903,6 +17803,19 @@ class RAGComponents:
     ) -> dict[str, str] | None:
         """Return the terminal, safe event consumed by background task execution."""
         provider = resolution.provider if isinstance(resolution, RequestLLMResolution) else None
+        if desktop_launch() is not None:
+            failure = desktop_models.chat_failure(exc)
+            if not failure:
+                return None
+            desktop_models.log_failure(exc, failure[0])
+            content = (
+                "Reconnect OpenAI Codex in Settings > AI Models."
+                if failure[0] == "authentication" and provider == "openai_codex"
+                else "Reconnect GitHub Copilot in Settings > AI Models."
+                if failure[0] == "authentication" and provider == "github_copilot"
+                else failure[1]
+            )
+            return {"type": "error", "code": failure[0], "content": content, "provider": provider or ""}
         code = classify_provider_error(exc, provider)
         generic_error = self._openai_compatible_error(exc, provider)
         if not code and not generic_error:
@@ -16952,8 +17865,12 @@ class RAGComponents:
         resolved = await self._resolve_llm_max_tokens(provider, model)
 
         normalized_provider = normalize_provider_name(provider)
+        if desktop_launch() is not None and normalized_provider in desktop_models.HOSTED:
+            return resolved
+        if desktop_launch() is not None and normalized_provider in {"github_copilot", "openai_codex", "claude_code"}:
+            return resolved
         if normalized_provider == "openai_compatible":
-            metadata = await get_compatible_model(settings, model)
+            metadata = await desktop_models.compatible_model(settings, model) if desktop_launch() is not None else await get_compatible_model(settings, model)
             if metadata.max_output_tokens:
                 return min(resolved, metadata.max_output_tokens)
             if metadata.context_limit:
@@ -16981,7 +17898,7 @@ class RAGComponents:
         time (e.g. proactive refresh or user re-authorization), the LLM is rebuilt
         in-place so subsequent requests use the valid credential.
         """
-        if not self._app_settings or not self.llm:
+        if desktop_launch() is not None or not self._app_settings or not self.llm:
             return
         provider = normalize_provider_name(self._app_settings.get("llm_provider", "openai"))
         if provider != "github_copilot":
@@ -17005,7 +17922,9 @@ class RAGComponents:
 
     async def _get_request_scoped_llm(self, conversation_model: Optional[str]) -> RequestLLMResolution:
         """Resolve a request-scoped LLM for the requested model and host."""
-        if self.llm is None and self._core_ready:
+        if desktop_launch() is not None:
+            self = await desktop_models.snapshot(self)
+        elif self.llm is None and self._core_ready:
             try:
                 fresh_settings = await get_app_settings()
                 if fresh_settings and fresh_settings != self._app_settings:
@@ -17018,7 +17937,7 @@ class RAGComponents:
 
         if not self._app_settings:
             return RequestLLMResolution(
-                llm=self.llm,
+                llm=None if desktop_launch() is not None else self.llm,
                 provider=provider_override,
                 model=model_id or "",
                 max_tokens=self._get_llm_output_token_limit(self.llm),
@@ -17027,9 +17946,31 @@ class RAGComponents:
         configured_model = str(self._app_settings.get("llm_model", "")).strip()
         configured_provider = normalize_provider_name(self._app_settings.get("llm_provider", "openai"))
 
+        if desktop_launch() is not None:
+            requested_provider = provider_override or configured_provider
+            requested_model = model_id or configured_model
+            legacy_mismatch = "_desktop_verified_models" not in self._app_settings and (
+                requested_provider != configured_provider or requested_model != configured_model
+            )
+            if (
+                legacy_mismatch
+                or (not provider_override and model_id and model_id != configured_model)
+                or not self._desktop_model_admitted(requested_provider, requested_model)
+            ):
+                message = (
+                    "Reconnect the AI provider or select a verified model in Settings > AI Models."
+                    if requested_provider == configured_provider and requested_model == configured_model
+                    else "Select a verified model in Settings > AI Models."
+                )
+                return RequestLLMResolution(llm=None, provider=requested_provider, model=requested_model, error_message=message)
+
         if not model_id:
             model_id = configured_model
-            if self.llm is not None and configured_provider != "claude_code":
+            if (
+                self.llm is not None
+                and (provider_override is None or providers_same(provider_override, configured_provider))
+                and configured_provider != "claude_code"
+            ):
                 await self._ensure_copilot_llm_fresh()
                 return RequestLLMResolution(
                     llm=self.llm,
@@ -17063,24 +18004,31 @@ class RAGComponents:
 
         provider = provider_override or configured_provider
 
-        try:
-            candidate_providers = self._ordered_llm_candidate_providers(
-                requested_provider=provider,
-                model_id=model_id,
-                provider_override=provider_override,
-            )
-        except Exception:  # pragma: no cover - defensive: never block chat on resolver
-            logger.exception("LLM candidate provider resolution failed; using configured provider")
+        if desktop_launch() is not None:
             candidate_providers = [provider]
+        else:
+            try:
+                candidate_providers = self._ordered_llm_candidate_providers(
+                    requested_provider=provider,
+                    model_id=model_id,
+                    provider_override=provider_override,
+                )
+            except Exception:  # pragma: no cover - defensive: never block chat on resolver
+                logger.exception("LLM candidate provider resolution failed; using configured provider")
+                candidate_providers = [provider]
 
         attempted: list[str] = []
         unavailable_reasons: list[str] = []
         for candidate_provider in candidate_providers:
+            if desktop_launch() is not None and not self._desktop_model_admitted(candidate_provider, model_id):
+                continue
             attempted.append(candidate_provider)
             try:
                 max_tokens = await self._resolve_chat_request_max_tokens(candidate_provider, model_id)
                 request_llm = await self._build_llm(candidate_provider, model_id, max_tokens)
             except CompatibleProviderError as exc:
+                if desktop_launch() is not None and desktop_models.chat_failure(exc):
+                    raise
                 unavailable_reasons.append(f"{self._provider_label(candidate_provider)}: {exc.code}")
                 continue
             if request_llm is None:
@@ -17205,7 +18153,10 @@ class RAGComponents:
                 detail = getattr(exc, "detail", None)
                 if isinstance(detail, dict) and detail.get("code") in {"chat_generation_disabled", "userspace_generation_disabled"}:
                     raise
-                logger.info("Could not analyze image attachment for compaction; trying OCR fallback: %s", exc)
+                if desktop_launch() is not None:
+                    desktop_models.log_failure(exc, desktop_models.safe_failure(exc)[0])
+                else:
+                    logger.info("Could not analyze image attachment for compaction; trying OCR fallback: %s", exc)
 
         ocr_text = await self._extract_image_text_for_compaction(part)
         if ocr_text:
@@ -17292,6 +18243,8 @@ class RAGComponents:
 
     async def summarize_for_compaction(self, messages: list[Any], conversation_model: Optional[str]) -> str:
         """Summarize older conversation history for transparent context compaction."""
+        if desktop_launch() is not None:
+            self = await desktop_models.snapshot(self)
         await require_generation()
         if not messages:
             raise ValueError("No messages were provided for compaction")
@@ -17445,11 +18398,29 @@ class RAGComponents:
         return total
 
     async def _resolve_chat_context_limit(self, provider: Optional[str], model: str) -> int:
+        if desktop_launch() is not None and not provider:
+            provider = (self._app_settings or {}).get("llm_provider")
         normalized_provider = normalize_provider_name(provider)
+        settings = self._app_settings or {}
+        if desktop_launch() is not None and "_desktop_verified_models" in settings:
+            if not self._desktop_model_admitted(normalized_provider, model):
+                raise ChatContextWindowExceededError("Select a verified model in Settings > AI Models.")
+            return settings["_desktop_verified_models"][f"{normalized_provider}::{model}"]
+        if desktop_launch() is not None and normalized_provider in desktop_models.HOSTED:
+            limits = await desktop_models.hosted_limits(self._app_settings or {}, normalized_provider, model)
+            if not limits.context_limit:
+                raise ChatContextWindowExceededError("Context size unknown. Check the model in Settings > AI Models.")
+            return limits.context_limit
         if normalized_provider == "openai_compatible":
-            metadata = await get_compatible_model(self._app_settings, model)
+            metadata = (
+                await desktop_models.compatible_model(self._app_settings or {}, model)
+                if desktop_launch() is not None
+                else await get_compatible_model(self._app_settings, model)
+            )
             if metadata.context_limit:
                 return metadata.context_limit
+            if desktop_launch() is not None:
+                raise ChatContextWindowExceededError("Enter the model's documented context size in Settings > AI Models.")
             raise ChatContextWindowExceededError(
                 f"OpenAI-compatible model '{model}' has no known context limit. "
                 "Ask an administrator to fetch model metadata or configure its documented context limit before chatting."
@@ -17458,6 +18429,10 @@ class RAGComponents:
             detected = await self._resolve_local_context_limit(normalized_provider, model)
             if detected:
                 return max(1, detected)
+            if desktop_launch() is not None:
+                raise ChatContextWindowExceededError("Context size unknown. Check the local model in Settings > AI Models.")
+        if desktop_launch() is not None:
+            raise ChatContextWindowExceededError("Select a model in Settings > AI Models.")
         try:
             return max(1, int(await get_context_limit(model)))
         except Exception:
@@ -17638,7 +18613,11 @@ class RAGComponents:
             else:
                 requested_max_tokens = await self._resolve_chat_request_max_tokens(llm_resolution.provider, llm_resolution.model)
         if normalize_provider_name(llm_resolution.provider) == "openai_compatible":
-            metadata = await get_compatible_model(self._app_settings, llm_resolution.model)
+            metadata = (
+                await desktop_models.compatible_model(self._app_settings or {}, llm_resolution.model)
+                if desktop_launch() is not None
+                else await get_compatible_model(self._app_settings, llm_resolution.model)
+            )
             if metadata.max_output_tokens:
                 requested_max_tokens = min(requested_max_tokens, metadata.max_output_tokens)
         fit = await self._fit_chat_request_context_window(
@@ -17654,18 +18633,19 @@ class RAGComponents:
         )
         adjusted_resolution = llm_resolution
         if fit.max_tokens < requested_max_tokens:
-            logger.info(
-                "Capping chat output tokens for %s model %s from %d to %d (counted input=%d, context=%d)",
-                self._provider_label(llm_resolution.provider),
-                llm_resolution.model,
-                requested_max_tokens,
-                fit.max_tokens,
-                fit.counted_input_tokens,
-                fit.context_limit,
-            )
+            if desktop_launch() is None:
+                logger.info(
+                    "Capping chat output tokens for %s model %s from %d to %d (counted input=%d, context=%d)",
+                    self._provider_label(llm_resolution.provider),
+                    llm_resolution.model,
+                    requested_max_tokens,
+                    fit.max_tokens,
+                    fit.counted_input_tokens,
+                    fit.context_limit,
+                )
             adjusted_resolution = await self._cap_request_llm_output_tokens(llm_resolution, fit.max_tokens)
 
-        if fit.omitted_history_messages:
+        if fit.omitted_history_messages and desktop_launch() is None:
             logger.info(
                 "Omitted %d oldest chat history message(s) for %s model %s context budget",
                 fit.omitted_history_messages,
@@ -17715,13 +18695,34 @@ class RAGComponents:
         effective_model_id = model_id or ((self._app_settings or {}).get("llm_model", "gpt-4-turbo") if self._app_settings else "gpt-4-turbo")
         try:
             effective_provider = normalize_provider_name(provider or (self._app_settings or {}).get("llm_provider", "openai"))
-            if effective_provider == "openai_compatible":
-                metadata = await get_compatible_model(self._app_settings, effective_model_id)
+            if desktop_launch() is not None and effective_provider in {
+                "llama_cpp",
+                "lmstudio",
+                "omlx",
+                "openrouter",
+                "github_copilot",
+                "openai_codex",
+                "claude_code",
+            }:
+                context_limit = await self._resolve_chat_context_limit(effective_provider, effective_model_id)
+            elif effective_provider == "openai_compatible":
+                metadata = (
+                    await desktop_models.compatible_model(self._app_settings or {}, effective_model_id)
+                    if desktop_launch() is not None
+                    else await get_compatible_model(self._app_settings, effective_model_id)
+                )
                 if not metadata.context_limit:
                     return ""
                 context_limit = metadata.context_limit
-            if effective_provider in LOCAL_LLM_PROVIDER_NAMES:
+            elif desktop_launch() is not None and effective_provider in desktop_models.HOSTED:
+                limits = await desktop_models.hosted_limits(self._app_settings or {}, effective_provider, effective_model_id)
+                if not limits.context_limit:
+                    return ""
+                context_limit = limits.context_limit
+            elif effective_provider in LOCAL_LLM_PROVIDER_NAMES:
                 detected = await self._resolve_local_context_limit(effective_provider, effective_model_id)
+                if desktop_launch() is not None and not detected:
+                    return ""
                 context_limit = max(1, detected or 8192)
             elif effective_provider != "openai_compatible":
                 # OpenAI/Anthropic: use LiteLLM dataset
@@ -17729,6 +18730,8 @@ class RAGComponents:
         except CompatibleProviderError:
             # Generic metadata errors must not masquerade as the legacy 8192
             # context window in the advisory snapshot.
+            if desktop_launch() is not None:
+                return ""
             if normalize_provider_name(provider or (self._app_settings or {}).get("llm_provider", "openai")) == "openai_compatible":
                 return ""
             context_limit = 8192
@@ -17934,6 +18937,8 @@ class RAGComponents:
         Returns:
             The assistant's response.
         """
+        if desktop_launch() is not None:
+            self = await desktop_models.snapshot(self)
         hosted_principals = (user_id, owner_user_id)
         await require_generation(*hosted_principals)
         if chat_history is None:
@@ -18304,7 +19309,8 @@ class RAGComponents:
             detail = getattr(e, "detail", None)
             if isinstance(detail, dict) and detail.get("code") in {"chat_generation_disabled", "userspace_generation_disabled"}:
                 raise
-            logger.exception("Error processing query")
+            if desktop_launch() is None:
+                logger.exception("Error processing query")
             return self._chat_runtime_error_message(
                 e,
                 locals().get("llm_resolution"),
@@ -18426,6 +19432,8 @@ class RAGComponents:
             - Content: str (individual tokens/chunks)
             - Max iterations: {"type": "max_iterations_reached"}
         """
+        if desktop_launch() is not None:
+            self = await desktop_models.snapshot(self)
         hosted_principals = (user_id, owner_user_id)
         await require_generation(*hosted_principals)
         if chat_history is None:
@@ -18470,7 +19478,8 @@ class RAGComponents:
                 ui_theme_context=ui_theme_context,
             )
         except Exception as e:
-            logger.exception("Error preparing streaming query")
+            if desktop_launch() is None:
+                logger.exception("Error preparing streaming query")
             provider_error_event = self._provider_error_stream_event(e, llm_resolution)
             if provider_error_event:
                 yield provider_error_event
@@ -18541,7 +19550,8 @@ class RAGComponents:
                 )
             )
         except Exception as e:
-            logger.exception("Error fitting streaming query to context window")
+            if desktop_launch() is None:
+                logger.exception("Error fitting streaming query to context window")
             provider_error_event = self._provider_error_stream_event(e, llm_resolution)
             if provider_error_event:
                 yield provider_error_event
@@ -18889,7 +19899,9 @@ class RAGComponents:
                                 await _close_agent_stream_iter()
                                 break
                             except Exception as stream_err:
-                                if classify_provider_error(stream_err, llm_resolution.provider) == "payment_required":
+                                if (desktop_launch() is not None and desktop_models.chat_failure(stream_err)) or classify_provider_error(
+                                    stream_err, llm_resolution.provider
+                                ) == "payment_required":
                                     await _close_agent_stream_iter()
                                     raise
                                 if active_tool_runs:
@@ -19722,7 +20734,8 @@ class RAGComponents:
                     )
 
         except Exception as e:
-            logger.exception("Error in streaming query")
+            if desktop_launch() is None:
+                logger.exception("Error in streaming query")
             resolution = locals().get("llm_resolution")
             provider_error_event = self._provider_error_stream_event(e, resolution)
             if provider_error_event:

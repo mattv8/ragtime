@@ -28,6 +28,74 @@ interface GitHistoryDepthAndAdvancedOptionsProps {
   advancedOptionsFooterButton?: React.ReactNode;
 }
 
+export interface GitHistoryDepthFieldProps {
+  gitHistoryDepth: number;
+  onGitHistoryDepthChange: (depth: number) => void;
+  isLoading: boolean;
+  /** Optional commit history for the date estimate beside the depth */
+  commitHistory?: CommitHistoryInfo;
+  /** Id for the slider, linked to its label. Defaults to 'git-history-depth' */
+  id?: string;
+}
+
+/**
+ * Git History Depth range slider with its commit-date estimate.
+ * Shared by the Web Git wizard's create, edit and review steps.
+ */
+export function GitHistoryDepthField({
+  gitHistoryDepth,
+  onGitHistoryDepthChange,
+  isLoading,
+  commitHistory,
+  id = 'git-history-depth',
+}: GitHistoryDepthFieldProps) {
+  return (
+    <div className="form-group" style={{ marginBottom: '16px' }}>
+      <label htmlFor={id}>Git History Depth</label>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+        <input
+          id={id}
+          type="range"
+          min={1}
+          max={1001}
+          value={gitHistoryDepth === 0 ? 1001 : gitHistoryDepth}
+          onChange={(e) => {
+            const sliderVal = parseInt(e.target.value, 10);
+            onGitHistoryDepthChange(sliderVal === 1001 ? 0 : sliderVal);
+          }}
+          disabled={isLoading}
+          style={{ flex: '1 1 300px' }}
+        />
+        <span style={{ minWidth: '80px', textAlign: 'right', fontFamily: 'var(--font-mono)' }}>
+          {gitHistoryDepth === 0
+            ? 'Full'
+            : gitHistoryDepth === 1
+              ? '1 (shallow)'
+              : `${gitHistoryDepth} commits`}
+        </span>
+      </div>
+      <small style={{ color: 'var(--color-text-muted)', fontSize: '0.8rem' }}>
+        {gitHistoryDepth === 0
+          ? commitHistory?.total_commits
+            ? `Full history: Indexes all commits. (${commitHistory.total_commits.toLocaleString()} commits) Large repos may take 30+ min to clone.`
+            : 'Full history: Indexes all commits. Large repos may take 30+ min to clone.'
+          : gitHistoryDepth === 1
+            ? 'Shallow clone: Only latest commit. Fastest, but no git history search.'
+            : (() => {
+                // Only compute depth estimate if commitHistory is provided (review step)
+                if (commitHistory) {
+                  const dateEstimate = getDepthDateEstimate(gitHistoryDepth, commitHistory);
+                  return dateEstimate
+                    ? `Indexes last ${gitHistoryDepth} commits (${dateEstimate}). Clone time scales with depth.`
+                    : `Indexes last ${gitHistoryDepth} commits. Clone time scales with depth.`;
+                }
+                return `Indexes last ${gitHistoryDepth} commits. Clone time scales with depth.`;
+              })()}
+      </small>
+    </div>
+  );
+}
+
 /**
  * Shared component for Git History Depth slider and Advanced Options section.
  * Used in multiple wizard steps to eliminate code duplication.
@@ -56,49 +124,12 @@ export function GitHistoryDepthAndAdvancedOptions({
 }: GitHistoryDepthAndAdvancedOptionsProps) {
   return (
     <>
-      {/* Git History Depth - outside Advanced Options for prominence */}
-      <div className="form-group" style={{ marginBottom: '16px' }}>
-        <label>Git History Depth</label>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          <input
-            type="range"
-            min={1}
-            max={1001}
-            value={gitHistoryDepth === 0 ? 1001 : gitHistoryDepth}
-            onChange={(e) => {
-              const sliderVal = parseInt(e.target.value, 10);
-              onGitHistoryDepthChange(sliderVal === 1001 ? 0 : sliderVal);
-            }}
-            disabled={isLoading}
-            style={{ flex: '1 1 300px' }}
-          />
-          <span style={{ minWidth: '80px', textAlign: 'right', fontFamily: 'var(--font-mono)' }}>
-            {gitHistoryDepth === 0
-              ? 'Full'
-              : gitHistoryDepth === 1
-                ? '1 (shallow)'
-                : `${gitHistoryDepth} commits`}
-          </span>
-        </div>
-        <small style={{ color: 'var(--color-text-muted)', fontSize: '0.8rem' }}>
-          {gitHistoryDepth === 0
-            ? commitHistory?.total_commits
-              ? `Full history: Indexes all commits. (${commitHistory.total_commits.toLocaleString()} commits) Large repos may take 30+ min to clone.`
-              : 'Full history: Indexes all commits. Large repos may take 30+ min to clone.'
-            : gitHistoryDepth === 1
-              ? 'Shallow clone: Only latest commit. Fastest, but no git history search.'
-              : (() => {
-                  // Only compute depth estimate if commitHistory is provided (review step)
-                  if (commitHistory) {
-                    const dateEstimate = getDepthDateEstimate(gitHistoryDepth, commitHistory);
-                    return dateEstimate
-                      ? `Indexes last ${gitHistoryDepth} commits (${dateEstimate}). Clone time scales with depth.`
-                      : `Indexes last ${gitHistoryDepth} commits. Clone time scales with depth.`;
-                  }
-                  return `Indexes last ${gitHistoryDepth} commits. Clone time scales with depth.`;
-                })()}
-        </small>
-      </div>
+      <GitHistoryDepthField
+        gitHistoryDepth={gitHistoryDepth}
+        onGitHistoryDepthChange={onGitHistoryDepthChange}
+        isLoading={isLoading}
+        commitHistory={commitHistory}
+      />
 
       <details
         style={{ marginBottom: '16px' }}

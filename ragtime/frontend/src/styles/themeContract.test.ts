@@ -292,3 +292,127 @@ describe('theme contract', () => {
     expect(defaultDark['--z-toast']).toBe('1200');
   });
 });
+
+const WCAG_AA_TEXT_CONTRAST = 4.5;
+const FAINT_TEXT_TOKENS = ['--color-text-muted', '--color-link', '--color-warning-text'] as const;
+const READING_SURFACE_TOKENS = ['--color-surface', '--color-bg-primary'] as const;
+
+function resolveColorValue(
+  value: string,
+  properties: Record<string, string>,
+  property: string,
+): string {
+  const aliasMatch = /^var\((--[\w-]+)\)$/.exec(value);
+  if (!aliasMatch) {
+    return value;
+  }
+
+  const target = properties[aliasMatch[1]];
+  if (!target) {
+    throw new Error(`${property} aliases undefined token ${aliasMatch[1]}`);
+  }
+  return resolveColorValue(target, properties, aliasMatch[1]);
+}
+
+function resolveColorToken(properties: Record<string, string>, token: string): string {
+  const value = properties[token];
+  if (!value) {
+    throw new Error(`${token} should be defined`);
+  }
+  return resolveColorValue(value, properties, token);
+}
+
+function relativeLuminance(hexColor: string): number {
+  const hex = /^#([0-9a-f]{6})$/i.exec(hexColor)?.[1];
+  if (!hex) {
+    throw new Error(`Expected a #rrggbb color, got ${hexColor}`);
+  }
+
+  const [red, green, blue] = [0, 2, 4].map((offset) => {
+    const channel = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const luminances = [relativeLuminance(foreground), relativeLuminance(background)];
+  const lighter = Math.max(...luminances);
+  const darker = Math.min(...luminances);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+describe('faint text contrast', () => {
+  it('keeps muted, link and warning text at 4.5:1 on surfaces in every Serif and Default mode', () => {
+    const themeCss = readProjectFile('src/styles/theme.css');
+    const serifCss = readProjectFile('src/styles/themes/serif.css');
+
+    const defaultModes = {
+      'Default dark': getMergedRuleProperties(themeCss, ':root'),
+      'Default light': getMergedRuleProperties(themeCss, "[data-theme='light']"),
+      'Default system light': getMergedRuleProperties(
+        getRuleBody(themeCss, '@media (prefers-color-scheme: light)'),
+        ":root:not([data-theme='dark'])",
+      ),
+    };
+    const serifModes = {
+      'Serif dark': {
+        ...defaultModes['Default dark'],
+        ...getMergedRuleProperties(serifCss, "[data-theme-pack='serif']"),
+      },
+      'Serif light': {
+        ...defaultModes['Default light'],
+        ...getMergedRuleProperties(serifCss, "[data-theme-pack='serif'][data-theme='light']"),
+      },
+      'Serif system light': {
+        ...defaultModes['Default system light'],
+        ...getMergedRuleProperties(
+          getRuleBody(serifCss, '@media (prefers-color-scheme: light)'),
+          "[data-theme-pack='serif']:not([data-theme='dark'])",
+        ),
+      },
+    };
+
+    for (const [modeName, properties] of Object.entries({ ...defaultModes, ...serifModes })) {
+      for (const surfaceToken of READING_SURFACE_TOKENS) {
+        const surface = resolveColorToken(properties, surfaceToken);
+        for (const textToken of FAINT_TEXT_TOKENS) {
+          const ratio = contrastRatio(resolveColorToken(properties, textToken), surface);
+          expect(
+            ratio,
+            `${modeName}: ${textToken} on ${surfaceToken} is ${ratio.toFixed(2)}:1`,
+          ).toBeGreaterThanOrEqual(WCAG_AA_TEXT_CONTRAST);
+        }
+      }
+    }
+  });
+});
+
+function normalizeDeclarations(body: string): string {
+  return body.replace(/\s+/g, ' ').trim();
+}
+
+describe('system light code blocks', () => {
+  it('repeats the explicit light code block rules under system light for every pack', () => {
+    const chatCss = readProjectFile('src/styles/chat.css');
+    const systemLightBody = getRuleBody(chatCss, '@media (prefers-color-scheme: light)');
+
+    const explicitLightSelectors = [
+      "[data-theme='light'] .markdown-codeblock",
+      "[data-theme='light'] .markdown-codeblock-header",
+      "[data-theme='light'] .markdown-codeblock-copy:hover",
+    ];
+
+    for (const explicitSelector of explicitLightSelectors) {
+      const systemSelector = explicitSelector.replace(
+        "[data-theme='light']",
+        ":root:not([data-theme='dark'])",
+      );
+      const explicitDeclarations = normalizeDeclarations(getRuleBody(chatCss, explicitSelector));
+      expect(explicitDeclarations).not.toBe('');
+      expect(normalizeDeclarations(getRuleBody(systemLightBody, systemSelector))).toBe(
+        explicitDeclarations,
+      );
+    }
+  });
+});

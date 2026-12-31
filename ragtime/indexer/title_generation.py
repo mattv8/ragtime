@@ -8,6 +8,7 @@ from typing import Optional
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel
 
+from ragtime import desktop_models
 from ragtime.content_protection.hosted import (
     authorize_auxiliary,
 )
@@ -21,6 +22,7 @@ from ragtime.core.event_bus import task_event_bus
 from ragtime.core.generation_policy import GenerationSurface, generation_context, require_generation
 from ragtime.core.logging import get_logger
 from ragtime.core.ollama import KEEP_ALIVE, NUM_GPU
+from ragtime.core.profiles import desktop_launch
 from ragtime.indexer.repository import repository
 from ragtime.rag import rag
 
@@ -105,13 +107,21 @@ def _is_ollama_llm(llm: object) -> bool:
         return False
 
 
-async def _generate_title(question_text: str, *, user_id: str | None = None, surface: GenerationSurface = "chat") -> Optional[str]:
+async def _generate_title(
+    question_text: str, *, user_id: str | None = None, surface: GenerationSurface = "chat", conversation_model: str | None = None
+) -> Optional[str]:
     if not question_text.strip():
         return None
 
     await require_generation(user_id, surface="userspace" if surface == "userspace" else "chat")
-    llm = getattr(rag, "llm", None)
-    if not llm or not getattr(rag, "is_ready", False):
+    desktop = desktop_launch() is not None
+    view = await desktop_models.snapshot(rag) if desktop else rag
+    if desktop and conversation_model:
+        settings = view._app_settings or {}
+        if conversation_model not in (settings.get("default_chat_model"), settings.get("llm_model")):
+            return None
+    llm = getattr(view, "llm", None)
+    if not llm or not getattr(view, "is_ready", False):
         logger.debug("LLM not ready for title generation")
         return None
 
@@ -127,7 +137,8 @@ async def _generate_title(question_text: str, *, user_id: str | None = None, sur
         try:
             from langchain_ollama import ChatOllama
 
-            title_llm = ChatOllama(
+            ollama_type = desktop_models.DesktopOllama if desktop else ChatOllama
+            title_llm = ollama_type(
                 model=llm.model,  # type: ignore[attr-defined]
                 base_url=llm.base_url,  # type: ignore[attr-defined]
                 temperature=0,
@@ -148,7 +159,10 @@ async def _generate_title(question_text: str, *, user_id: str | None = None, sur
             title = _clean_title(str(content))
             return title or None
         except Exception as exc:
-            logger.warning("Ollama title generation failed: %s", exc)
+            if desktop:
+                desktop_models.log_failure(exc, desktop_models.failure_code(exc))
+            else:
+                logger.warning("Ollama title generation failed: %s", exc)
             return None
 
     # Prefer native structured output for OpenAI/Anthropic
@@ -159,12 +173,20 @@ async def _generate_title(question_text: str, *, user_id: str | None = None, sur
             title = _clean_title(result.title)
             return title or None
         except Exception as exc:
-            logger.warning("Structured title generation failed, falling back: %s", exc)
+            if desktop:
+                desktop_models.log_failure(exc, desktop_models.safe_failure(exc)[0])
+                if desktop_models.chat_failure(exc):
+                    return None
+            else:
+                logger.warning("Structured title generation failed, falling back: %s", exc)
 
     try:
         response = await llm.ainvoke(messages)
     except Exception as exc:
-        logger.warning("Failed to generate chat title: %s", exc)
+        if desktop:
+            desktop_models.log_failure(exc, desktop_models.safe_failure(exc)[0])
+        else:
+            logger.warning("Failed to generate chat title: %s", exc)
         return None
 
     content = response.content
@@ -198,6 +220,7 @@ async def update_conversation_title_from_question(
                 question_text,
                 user_id=user_id or conv.user_id,
                 surface=surface,
+                **({"conversation_model": conv.model} if desktop_launch() is not None else {}),
             )
             if title:
                 await authorize_auxiliary(title, context=context, operation="title_generation")
@@ -216,7 +239,10 @@ async def update_conversation_title_from_question(
         await repository.update_conversation_title(conversation_id, title)
         await task_event_bus.publish(f"conversation:{conversation_id}", {"type": "title_update", "title": title})
     except Exception as exc:
-        logger.warning("Could not update conversation title: %s", exc)
+        if desktop_launch() is not None:
+            desktop_models.log_failure(exc, "provider_error")
+        else:
+            logger.warning("Could not update conversation title: %s", exc)
 
 
 # Strong references for fire-and-forget tasks so they are not garbage-collected.
@@ -230,7 +256,10 @@ def schedule_title_generation(conversation_id: str, user_message: str, *, user_i
         try:
             await update_conversation_title_from_question(conversation_id, user_message, user_id=user_id, protection_surface=protection_surface)
         except Exception as exc:  # pragma: no cover - best effort
-            logger.warning("Title generation task failed for %s: %s", conversation_id, exc)
+            if desktop_launch() is not None:
+                desktop_models.log_failure(exc, desktop_models.safe_failure(exc)[0])
+            else:
+                logger.warning("Title generation task failed for %s: %s", conversation_id, exc)
 
     task = asyncio.create_task(_runner())
     _background_tasks.add(task)

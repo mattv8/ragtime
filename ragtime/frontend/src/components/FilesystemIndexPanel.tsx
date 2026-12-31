@@ -6,7 +6,7 @@ import type { ToolConfig, FilesystemIndexJob, FilesystemIndexStats } from '@/typ
 import { ToolWizard } from './ToolWizard';
 import { IndexCard } from './IndexCard';
 import { DeleteConfirmButton } from './DeleteConfirmButton';
-import { AnimatedCreateButton } from './AnimatedCreateButton';
+import { IndexSectionHeader } from './IndexSectionHeader';
 import { IndexingPill } from './IndexingPill';
 import { OCR_PROVIDER_LABELS } from './OcrVectorStoreFields';
 
@@ -533,10 +533,10 @@ export function FilesystemIndexPanel({
         </div>
       )}
 
-      <div className="section-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-          <h2>Filesystem Indexes</h2>
-          {storageEstimate && tools.length > 0 && (
+      <IndexSectionHeader
+        title="Filesystem Indexes"
+        badge={
+          storageEstimate && tools.length > 0 ? (
             <span
               className="memory-badge"
               title={`${storageEstimate.enabledStorage.toFixed(1)} MB active / ${storageEstimate.totalStorage.toFixed(1)} MB total${storageEstimate.hasPgvector && !storageEstimate.hasFaiss ? ' (pgvector disk)' : storageEstimate.hasFaiss && !storageEstimate.hasPgvector ? ' (FAISS RAM)' : ' (mixed)'}`}
@@ -547,14 +547,12 @@ export function FilesystemIndexPanel({
                 <span className="memory-total"> / {storageEstimate.totalStorage.toFixed(0)}</span>
               )}
             </span>
-          )}
-        </div>
-        <AnimatedCreateButton
-          isExpanded={showWizard}
-          onClick={() => (showWizard ? handleWizardClose() : handleAddNew())}
-          label="Add Filesystem Index"
-        />
-      </div>
+          ) : undefined
+        }
+        isExpanded={showWizard}
+        onAction={() => (showWizard ? handleWizardClose() : handleAddNew())}
+        actionLabel="Add Filesystem Index"
+      />
 
       {showWizard ? (
         <ToolWizard

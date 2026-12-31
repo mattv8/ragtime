@@ -98,6 +98,9 @@ const apiMock = vi.hoisted(() => ({
   getAllModels: vi.fn(),
   fetchLLMModels: vi.fn(),
   fetchEmbeddingModels: vi.fn(),
+  testOllamaConnection: vi.fn(),
+  getEmbeddingStatus: vi.fn(),
+  retryEmbeddingStatus: vi.fn(),
   listModelCatalogProviders: vi.fn(),
   listMcpRoutes: vi.fn(),
   listMcpDefaultFilters: vi.fn(),
@@ -447,6 +450,8 @@ function buildSettingsResponse(
 ): { settings: Record<string, unknown> } {
   const settings: Record<string, unknown> = {
     llm_provider: 'openai',
+    search_mode: 'hybrid',
+    embedding_provider: 'builtin',
     default_theme_pack: 'default',
     has_openai_codex_auth: true,
     has_claude_code_auth: true,
@@ -595,6 +600,9 @@ beforeEach(() => {
   });
   apiMock.fetchLLMModels.mockResolvedValue({ success: true, models: [] });
   apiMock.fetchEmbeddingModels.mockReset();
+  apiMock.testOllamaConnection.mockReset();
+  apiMock.getEmbeddingStatus.mockReset().mockResolvedValue({ state: 'idle' });
+  apiMock.retryEmbeddingStatus.mockReset();
   apiMock.fetchEmbeddingModels.mockResolvedValue({ success: true, models: [] });
   apiMock.listModelCatalogProviders.mockResolvedValue([]);
   apiMock.listMcpRoutes.mockResolvedValue({ routes: [] });
@@ -682,7 +690,165 @@ async function renderAuthProvider(provider: 'github_copilot' | 'openai_codex' | 
 }
 
 describe('SettingsPanel', () => {
+  it('saves text mode without probing or rewriting a stored embedding connection', async () => {
+    apiMock.getSettings.mockResolvedValueOnce(
+      buildSettingsResponse({
+        search_mode: 'text',
+        embedding_provider: 'ollama',
+        ollama_host: 'embed.example',
+        embedding_model: 'custom-model',
+      }),
+    );
+    render(<SettingsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: /Search & Embeddings/ }));
+    const mode = screen.getByLabelText('Search mode');
+    expect(screen.queryByLabelText('Embedding provider')).toBeNull();
+    fireEvent.change(mode, { target: { value: 'hybrid' } });
+    const provider = screen.getByLabelText('Embedding provider') as HTMLSelectElement;
+    expect(provider.value).toBe('ollama');
+    fireEvent.change(provider, { target: { value: 'builtin' } });
+    fireEvent.change(provider, { target: { value: 'ollama' } });
+    expect(screen.getByDisplayValue('custom-model')).toBeTruthy();
+    fireEvent.change(mode, { target: { value: 'text' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save search and OCR settings' }));
+    await waitFor(() =>
+      expect(toastSuccessSpy).toHaveBeenCalledWith('Search and OCR settings saved'),
+    );
+    await waitFor(() => expect(apiMock.updateSettings).toHaveBeenCalledTimes(1));
+    const payload = apiMock.updateSettings.mock.calls[0][0];
+    expect(payload.search_mode).toBe('text');
+    expect(payload).not.toHaveProperty('embedding_provider');
+    expect(payload).not.toHaveProperty('embedding_model');
+    expect(payload).not.toHaveProperty('embedding_dimensions');
+    expect(payload).not.toHaveProperty('ollama_host');
+    expect(apiMock.testOllamaConnection).not.toHaveBeenCalled();
+    expect(apiMock.getEmbeddingStatus).not.toHaveBeenCalled();
+    expect(apiMock.fetchEmbeddingModels).not.toHaveBeenCalled();
+  });
+
+  it('identifies a failed search and OCR save without losing the provider error', async () => {
+    apiMock.updateSettings.mockRejectedValueOnce(new Error('Invalid model'));
+    render(<SettingsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: /Search & Embeddings/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save search and OCR settings' }));
+    await waitFor(() =>
+      expect(toastErrorSpy).toHaveBeenCalledWith(
+        'Failed to save search and OCR settings: Invalid model',
+      ),
+    );
+  });
+
+  it('reads local status only when open and retries an unavailable runtime explicitly', async () => {
+    apiMock.getEmbeddingStatus.mockResolvedValueOnce({
+      state: 'unavailable',
+      message: 'The local model pack is missing.',
+    });
+    apiMock.retryEmbeddingStatus.mockResolvedValueOnce({ state: 'ready', device: 'CUDA' });
+    render(<SettingsPanel />);
+    const toggle = await screen.findByRole('button', { name: /Search & Embeddings/ });
+    expect(apiMock.getEmbeddingStatus).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.getByText(/model pack is missing/)).toBeTruthy();
+    expect(apiMock.retryEmbeddingStatus).not.toHaveBeenCalled();
+    retry.focus();
+    fireEvent.click(retry);
+    expect(await screen.findByText(/Ready.*CUDA/)).toBe(document.activeElement);
+    expect(apiMock.retryEmbeddingStatus).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Save search and OCR settings' }));
+    await waitFor(() => expect(apiMock.updateSettings).toHaveBeenCalledTimes(1));
+    const payload = apiMock.updateSettings.mock.calls[0][0];
+    expect(payload).toMatchObject({ search_mode: 'hybrid', embedding_provider: 'builtin' });
+    expect(payload).not.toHaveProperty('embedding_dimensions');
+    expect(payload).not.toHaveProperty('embedding_model');
+  });
+
+  it.each([
+    {
+      message:
+        'Using CPU because CUDA is unavailable. Check the NVIDIA driver, CUDA 13 runtime and cuDNN 9.',
+      fallback: true,
+    },
+    { message: null, fallback: false },
+    { message: 'CUDAExecutionProvider failed at /private/model.onnx', fallback: false },
+  ])(
+    'shows CPU readiness with only safe fallback guidance ($message)',
+    async ({ message, fallback }) => {
+      apiMock.getEmbeddingStatus.mockResolvedValueOnce({ state: 'ready', device: 'cpu', message });
+      render(<SettingsPanel />);
+      fireEvent.click(await screen.findByRole('button', { name: /Search & Embeddings/ }));
+      const ready = await screen.findByText(/Ready on CPU/);
+      expect(ready.textContent?.match(/CPU/g)).toHaveLength(1);
+      expect(ready.textContent?.includes('CUDA 13 runtime and cuDNN 9')).toBe(fallback);
+      expect(ready.textContent).not.toMatch(/ExecutionProvider|private\/model/);
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    },
+  );
+
+  it.each([true, false])(
+    'restores retry focus only if the user stayed on status (moved: %s)',
+    async (moved) => {
+      apiMock.getEmbeddingStatus.mockResolvedValueOnce({ state: 'unavailable' });
+      let finish!: (result: { state: string }) => void;
+      apiMock.retryEmbeddingStatus.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      render(<SettingsPanel />);
+      fireEvent.click(await screen.findByRole('button', { name: /Search & Embeddings/ }));
+      const retry = await screen.findByRole('button', { name: 'Retry' });
+      retry.focus();
+      fireEvent.click(retry);
+      expect(document.activeElement?.getAttribute('role')).toBe('status');
+      const mode = screen.getByLabelText('Search mode');
+      if (moved) mode.focus();
+      await act(async () => finish({ state: 'unavailable' }));
+      const nextRetry = screen.getByRole('button', { name: 'Retry' });
+      expect(document.activeElement).toBe(moved ? mode : nextRetry);
+    },
+  );
+
+  it('does not warm up the runtime when retrying a failed status read', async () => {
+    apiMock.getEmbeddingStatus
+      .mockRejectedValueOnce(new Error('private filesystem path'))
+      .mockResolvedValueOnce({ state: 'ready', device: 'coreml' });
+    render(<SettingsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: /Search & Embeddings/ }));
+    const retry = await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.queryByText(/private filesystem path/)).toBeNull();
+    fireEvent.click(retry);
+    expect(await screen.findByText(/Ready.*Core ML/)).toBeTruthy();
+    expect(apiMock.retryEmbeddingStatus).not.toHaveBeenCalled();
+  });
+
+  it('offers provider copying only for matching active external providers', async () => {
+    apiMock.getSettings.mockResolvedValueOnce(
+      buildSettingsResponse({
+        llm_provider: 'openai_compatible',
+        embedding_provider: 'openai_compatible',
+        openai_compatible_base_url: 'https://gateway.example/v1',
+      }),
+    );
+    render(<SettingsPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: /LLM Providers/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Search & Embeddings/ }));
+    const copy = () => screen.queryByRole('button', { name: 'Use Embedding Provider' });
+    expect(copy()).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Search mode'), { target: { value: 'text' } });
+    expect(copy()).toBeNull();
+    fireEvent.change(screen.getByLabelText('Search mode'), { target: { value: 'hybrid' } });
+    expect(copy()).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('Embedding provider'), { target: { value: 'builtin' } });
+    expect(copy()).toBeNull();
+    expect(apiMock.getEmbeddingStatus).not.toHaveBeenCalled();
+  });
+
   it('keeps a shared OpenRouter key for later LLM and embedding saves without discarding other drafts', async () => {
+    apiMock.getSettings.mockResolvedValueOnce(
+      buildSettingsResponse({ embedding_provider: 'openrouter' }),
+    );
     render(<SettingsPanel currentUser={adminUser} />);
 
     await screen.findByRole('button', { name: 'Open chat models' });
@@ -696,10 +862,8 @@ describe('SettingsPanel', () => {
       openrouter_api_key: 'sk-or-shared-key',
     });
 
-    fireEvent.click(screen.getByRole('button', { name: /Embedding Configuration/ }));
-    fireEvent.click(
-      await screen.findByRole('button', { name: 'Save Embedding and OCR Configuration' }),
-    );
+    fireEvent.click(screen.getByRole('button', { name: /Search & Embeddings/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Save search and OCR settings' }));
     await waitFor(() => expect(apiMock.updateSettings).toHaveBeenCalledTimes(2));
     expect(apiMock.updateSettings.mock.calls[1]?.[0]).toMatchObject({
       openrouter_api_key: 'sk-or-shared-key',
@@ -1850,7 +2014,7 @@ describe('SettingsPanel', () => {
     openSpy.mockRestore();
   }, 10000);
 
-  it('reports a blocked OpenAI Codex popup without advancing the wizard', async () => {
+  it('keeps the OpenAI Codex device code panel visible when the popup is blocked', async () => {
     apiMock.startOpenAICodexDeviceFlow.mockResolvedValueOnce({
       request_id: 'codex-request-3',
       user_code: 'CODEX-CODE',
@@ -1868,18 +2032,17 @@ describe('SettingsPanel', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /Authorize|Reauthorize/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'Copy device code' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open OpenAI Authorization' }));
 
     expect((await screen.findByRole('alert')).textContent || '').toMatch(/popup/i);
     expect(toastErrorSpy).toHaveBeenCalled();
-    expect(screen.getByText('Step 2: Open the authorization page')).toBeTruthy();
-    expect(screen.queryByText('Step 3: Complete authorization in OpenAI')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Open OpenAI Authorization' })).toBeTruthy();
+    expect(screen.getByText('Waiting for authorization')).toBeTruthy();
 
     openSpy.mockRestore();
   });
 
-  it('advances the OpenAI Codex wizard when the authorization popup opens successfully', async () => {
+  it('shows the OpenAI Codex waiting state when the authorization popup opens successfully', async () => {
     const popup = { opener: window, location: { href: '' } } as unknown as Window;
     const openSpy = vi.spyOn(window, 'open').mockImplementation((url) => {
       if (url === '') {
@@ -1897,11 +2060,10 @@ describe('SettingsPanel', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /Authorize|Reauthorize/ }));
     fireEvent.click(await screen.findByRole('button', { name: 'Copy device code' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open OpenAI Authorization' }));
 
     await waitFor(() => {
-      expect(screen.getByText('Step 3: Complete authorization in OpenAI')).toBeTruthy();
+      expect(screen.getByText('Waiting for authorization')).toBeTruthy();
     });
     expect(screen.queryByRole('alert')).toBeNull();
     expect(toastErrorSpy).not.toHaveBeenCalled();
@@ -1927,7 +2089,7 @@ describe('SettingsPanel', () => {
 
   it('clears the vision OCR provider on blank choice and blocks vision save without a provider', async () => {
     render(<SettingsPanel />);
-    fireEvent.click(await screen.findByRole('button', { name: /Embedding Configuration/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /Search & Embeddings/ }));
     fireEvent.change(await screen.findByLabelText('Default OCR Mode'), {
       target: { value: 'vision' },
     });
@@ -1937,7 +2099,7 @@ describe('SettingsPanel', () => {
     fireEvent.change(screen.getByLabelText('Vision OCR Provider'), { target: { value: '' } });
 
     expect((screen.getByLabelText('Vision OCR Provider') as HTMLSelectElement).value).toBe('');
-    fireEvent.click(screen.getByRole('button', { name: 'Save Embedding and OCR Configuration' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save search and OCR settings' }));
 
     expect(toastErrorSpy).toHaveBeenCalledWith(
       'Choose a vision OCR provider and model before saving vision OCR.',
@@ -1947,14 +2109,14 @@ describe('SettingsPanel', () => {
 
   it('blocks vision OCR save when the provider has no vision model', async () => {
     render(<SettingsPanel />);
-    fireEvent.click(await screen.findByRole('button', { name: /Embedding Configuration/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /Search & Embeddings/ }));
     fireEvent.change(await screen.findByLabelText('Default OCR Mode'), {
       target: { value: 'vision' },
     });
     fireEvent.change(screen.getByLabelText('Vision OCR Provider'), {
       target: { value: 'openai' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Embedding and OCR Configuration' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save search and OCR settings' }));
 
     expect(toastErrorSpy).toHaveBeenCalledWith(
       'Choose a vision OCR provider and model before saving vision OCR.',
@@ -1964,7 +2126,7 @@ describe('SettingsPanel', () => {
 
   it('renders a failed Claude Code check in the vision OCR provider help', async () => {
     render(<SettingsPanel />);
-    fireEvent.click(await screen.findByRole('button', { name: /Embedding Configuration/ }));
+    fireEvent.click(await screen.findByRole('button', { name: /Search & Embeddings/ }));
     fireEvent.change(await screen.findByLabelText('Default OCR Mode'), {
       target: { value: 'vision' },
     });
@@ -2038,7 +2200,7 @@ describe('SettingsPanel', () => {
     },
   );
 
-  it('reports a blocked GitHub Copilot popup without advancing the wizard', async () => {
+  it('keeps the GitHub Copilot device code panel visible when the popup is blocked', async () => {
     const openSpy = vi.spyOn(window, 'open').mockReturnValueOnce(null);
     const clipboard = { writeText: vi.fn().mockResolvedValue(undefined) };
     Object.defineProperty(navigator, 'clipboard', {
@@ -2050,20 +2212,19 @@ describe('SettingsPanel', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Authorize' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Copy device code' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open GitHub Authorization' }));
 
     expect((await screen.findByRole('alert')).textContent || '').toMatch(/popup/i);
     expect(toastErrorSpy).toHaveBeenCalledWith(
       'GitHub Copilot authorization popup was blocked. Allow popups and try again.',
     );
-    expect(screen.getByText('Step 2: Open the authorization page')).toBeTruthy();
-    expect(screen.queryByText('Step 3: Complete authorization in GitHub')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Open GitHub Authorization' })).toBeTruthy();
+    expect(screen.getByText('Waiting for authorization')).toBeTruthy();
 
     openSpy.mockRestore();
   });
 
-  it('advances the GitHub Copilot wizard when the authorization popup opens successfully', async () => {
+  it('shows the GitHub Copilot waiting state when the authorization popup opens successfully', async () => {
     const popup = { opener: window, location: { href: '' } } as unknown as Window;
     const openSpy = vi.spyOn(window, 'open').mockImplementation((url) => {
       if (url === '') {
@@ -2081,11 +2242,10 @@ describe('SettingsPanel', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Authorize' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Copy device code' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Open GitHub Authorization' }));
 
     await waitFor(() => {
-      expect(screen.getByText('Step 3: Complete authorization in GitHub')).toBeTruthy();
+      expect(screen.getByText('Waiting for authorization')).toBeTruthy();
     });
     expect(screen.queryByRole('alert')).toBeNull();
     expect(toastErrorSpy).not.toHaveBeenCalled();
@@ -2276,7 +2436,7 @@ describe('SettingsPanel', () => {
       }),
     );
     const { container } = render(<SettingsPanel />);
-    fireEvent.click(await screen.findByRole('button', { name: /Embedding Configuration/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Search & Embeddings/i }));
     const section = within(
       container.querySelector('#embedding-provider-config-openai-compatible')! as HTMLElement,
     );
@@ -2305,7 +2465,7 @@ describe('SettingsPanel', () => {
         model: 'manual-embed',
       }),
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Save Embedding and OCR Configuration' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save search and OCR settings' }));
     await waitFor(() =>
       expect(apiMock.updateSettings).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -2352,9 +2512,14 @@ describe('SettingsPanel', () => {
       screen.getByRole('button', { name: /CaseSensitive\/Model \(New Gateway\)/i }),
     ).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /CaseSensitive\/Model \(New Gateway\)/i }));
-    expect(screen.getByRole('button', { name: /^New Gateway/ })).toBeTruthy();
+    const dropdownList = document.querySelector('.model-selector-dropdown-inner') as HTMLElement;
+    expect(within(dropdownList).getByRole('button', { name: 'CaseSensitive/Model' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /^Old Gateway/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /^Other/ })).toBeNull();
+    fireEvent.change(screen.getByLabelText('Filter models'), { target: { value: 'New Gateway' } });
+    expect(
+      within(dropdownList).getByRole('button', { name: /CaseSensitive\/Model \(New Gateway\)/i }),
+    ).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Provider Name'), { target: { value: '' } });
     expect(
       screen.getByRole('button', { name: /CaseSensitive\/Model \(OpenAI-compatible\)/i }),

@@ -99,7 +99,7 @@ class ResolveSelectedToolIdsForRequestTests(unittest.IsolatedAsyncioTestCase):
         user = cast(User, SimpleNamespace(id="user-1", role="editor"))
 
         with (
-            mock.patch("ragtime.indexer.routes.Prisma", return_value=fake_db),
+            mock.patch("ragtime.indexer.routes.get_db", mock.AsyncMock(return_value=fake_db)),
             mock.patch(
                 "ragtime.indexer.routes.userspace_service.enforce_workspace_role",
                 mock.AsyncMock(return_value=workspace),

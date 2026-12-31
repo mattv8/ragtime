@@ -1,5 +1,8 @@
 using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 using Xunit;
 
 namespace Ragtime.SolidWorks.Core.Tests
@@ -39,16 +42,48 @@ namespace Ragtime.SolidWorks.Core.Tests
         [Fact]
         public void AbandonedLeaseIsRefusedBeforeASeparateRetry()
         {
-            var folder = Folder + "1";
+            var folder = @"C:\Work\copies\" + Guid.NewGuid().ToString("N");
             CopyFolderLease? abandoned = null;
-            var owner = new Thread(() => abandoned = CopyFolderLease.TryAcquire(folder));
+            SafeWaitHandle? nativeOwner = null;
+            var owner = new Thread(() =>
+            {
+                if (OperatingSystem.IsWindows())
+                    nativeOwner = OpenThread(Synchronize, false, GetCurrentThreadId());
+                abandoned = CopyFolderLease.TryAcquire(folder);
+            }) { IsBackground = true };
+            const int exitLimitMs = 10_000;
+            var elapsed = Stopwatch.StartNew();
             owner.Start();
-            owner.Join();
+            Assert.True(owner.Join(exitLimitMs), "Lease owner did not finish.");
+            // CoreCLR can complete Join before Windows abandons the mutex. Wait on the
+            // thread itself: a preliminary wait on the mutex would consume abandonment.
+            using (nativeOwner)
+            {
+                if (OperatingSystem.IsWindows())
+                {
+                    Assert.NotNull(nativeOwner);
+                    Assert.False(nativeOwner.IsInvalid);
+                    var remaining = (uint)Math.Max(0, exitLimitMs - elapsed.ElapsedMilliseconds);
+                    Assert.Equal(WaitObject0, WaitForSingleObject(nativeOwner, remaining));
+                }
+            }
             Assert.NotNull(abandoned);
             Assert.Null(CopyFolderLease.TryAcquire(folder));
             using (var retry = CopyFolderLease.TryAcquire(folder))
                 Assert.NotNull(retry);
             GC.KeepAlive(abandoned);
         }
+
+        private const uint Synchronize = 0x00100000;
+        private const uint WaitObject0 = 0;
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("kernel32.dll")]
+        private static extern SafeWaitHandle OpenThread(uint access, bool inherit, uint threadId);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint WaitForSingleObject(SafeWaitHandle handle, uint milliseconds);
     }
 }

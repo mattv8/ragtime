@@ -11,19 +11,23 @@ for each git-based index.
 
 import asyncio
 import re
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Dict, List, Literal, Optional
 
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
 from ragtime.config.settings import settings
+from ragtime.core import database
 from ragtime.core.faiss_concurrency import FaissSearchBusyError, faiss_search_coordinator
 from ragtime.core.logging import get_logger
-from ragtime.indexer.embedding_errors import EmbeddingOperationError
-from ragtime.indexer.faiss_refresh import embed_folder_query
+from ragtime.indexer.vector_utils import public_index_name
+from ragtime.search.contracts import SearchHit, SearchScope
+from ragtime.search.retrieval import format_hit
+from ragtime.search.storage import SearchStore
 
 logger = get_logger(__name__)
 
@@ -33,8 +37,6 @@ MAX_FILES_DISPLAY_LIMIT = 50
 MAX_DIFF_LINES = 200
 # Number of git-log candidates to score when falling back to fuzzy local search
 FUZZY_COMMIT_CANDIDATE_LIMIT = 500
-
-_SEMANTIC_DISABLED = object()
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
@@ -100,6 +102,7 @@ def _create_git_history_input_schema(available_repos: Optional[List[str]] = None
     class DynamicGitHistorySearchInput(BaseModel):
         """Input schema for git history search tool."""
 
+        mode: Literal["text", "hybrid", "semantic"] = Field(default="hybrid", description="Text, hybrid or semantic-only commit search.")
         action: str = Field(
             description=(
                 "The git action to perform. One of: "
@@ -203,7 +206,7 @@ async def _is_shallow_repository(repo_path: Path) -> bool:
     return True
 
 
-async def _find_git_repos(index_name: Optional[str] = None) -> List[tuple[str, Path]]:
+async def _find_git_repos(index_name: Optional[str] = None, available_repos: list[str] | None = None) -> List[tuple[str, Path]]:
     """Find all git repos in the index base path.
 
     Returns list of (index_name, repo_path) tuples.
@@ -220,6 +223,8 @@ async def _find_git_repos(index_name: Optional[str] = None) -> List[tuple[str, P
         """Blocking directory scan offloaded to a thread."""
         found: List[tuple[str, Path]] = []
         for d in index_base.iterdir():
+            if not public_index_name(d.name) or (available_repos is not None and d.name not in available_repos):
+                continue
             if not d.is_dir():
                 continue
             gr = d / ".git_repo"
@@ -261,7 +266,7 @@ def _semantic_result_to_match(result: Dict[str, Any]) -> Optional[Dict[str, Any]
         "commit_hash": commit_hash,
         "author": str(metadata.get("author") or "?"),
         "date": str(metadata.get("date") or "")[:10],
-        "subject": _parse_commit_subject(content),
+        "subject": metadata.get("subject") or _parse_commit_subject(content),
         "semantic_similarity": float(result.get("similarity") or 0.0),
         "fuzzy_score": 0.0,
         "matched_terms": [],
@@ -276,101 +281,34 @@ async def _search_commits_semantic(
     query_embedding: Optional[List[float] | object] = None,
     query_model: str | None = None,
 ) -> List[Dict[str, Any]]:
-    """Search embedded git commit-history documents when the index has them."""
-    if not index_name:
-        return []
-    if query_embedding is _SEMANTIC_DISABLED:
+    """Compatibility for callers supplying a precomputed document vector, never a provider factory."""
+    if not index_name or not public_index_name(index_name) or not isinstance(query_embedding, list) or not query_embedding:
         return []
 
+    from ragtime.rag.components import rag  # inline-import: keep; components imports this tool.
+
+    handle = rag.faiss_dbs.get(index_name)
+    if handle is None:
+        return []
     try:
-        from ragtime.core.app_settings import get_app_settings
-        from ragtime.indexer.vector_backends import get_faiss_backend
-        from ragtime.indexer.vector_utils import (
-            FILESYSTEM_COLUMNS,
-            get_embeddings_model,
-            search_pgvector_embeddings,
+        docs_with_scores = await faiss_search_coordinator.run(
+            index_name,
+            handle.similarity_search_with_score_by_vector,
+            query_embedding,
+            k=k,
+            filter={"type": "git_commit"},
+            fetch_k=getattr(getattr(handle, "index", None), "ntotal", k),
         )
-        from ragtime.rag.components import rag
-
-        if query_embedding is None:
-            app_settings = await get_app_settings()
-            embeddings = await get_embeddings_model(
-                app_settings,
-                return_none_on_error=True,
-                logger_override=logger,
-            )
-            if embeddings is None:
-                return []
-            query_embedding, query_model = await embed_folder_query(query, app_settings, embeddings)
-        if not isinstance(query_embedding, list):
+        if rag.faiss_dbs.get(index_name) is not handle:
             return []
-        semantic_query_embedding = cast(List[float], query_embedding)
-
-        search_limit = max(k * 10, 100)
-        raw_results: List[Dict[str, Any]] = []
-
-        try:
-            raw_results.extend(
-                await search_pgvector_embeddings(
-                    table_name="filesystem_embeddings",
-                    query_embedding=semantic_query_embedding,
-                    index_name=index_name,
-                    max_results=search_limit,
-                    columns=FILESYSTEM_COLUMNS,
-                    extra_where="metadata->>'type' = 'git_commit'",
-                    logger_override=logger,
-                )
-            )
-        except Exception as e:
-            logger.debug(f"pgvector git commit semantic search skipped: {e}")
-
-        try:
-            if index_name in rag.faiss_dbs:
-                docs_with_scores = await faiss_search_coordinator.run(
-                    index_name,
-                    rag.faiss_dbs[index_name].similarity_search_with_score_by_vector,
-                    semantic_query_embedding,
-                    k=search_limit,
-                )
-                for doc, score in docs_with_scores:
-                    raw_results.append(
-                        {
-                            "content": doc.page_content,
-                            "metadata": doc.metadata,
-                            "similarity": 1 - (float(score) / 2),
-                        }
-                    )
-            else:
-                faiss_backend = get_faiss_backend()
-                if index_name in faiss_backend.get_loaded_indexes():
-                    faiss_results = await faiss_backend.search(
-                        query_embedding=semantic_query_embedding,
-                        index_name=index_name,
-                        max_results=search_limit,
-                        query_model=query_model,
-                    )
-                    raw_results.extend(faiss_results)
-        except FaissSearchBusyError:
-            logger.debug("FAISS git commit semantic search busy for index '%s'", index_name)
-        except Exception as e:
-            logger.debug(f"FAISS git commit semantic search skipped: {e}")
-
         matches: List[Dict[str, Any]] = []
-        seen_hashes: set[str] = set()
-        for result in raw_results:
-            match = _semantic_result_to_match(result)
-            if not match:
-                continue
-            dedupe_key = str(match["commit_hash"])[:12]
-            if dedupe_key in seen_hashes:
-                continue
-            seen_hashes.add(dedupe_key)
-            matches.append(match)
-
-        matches.sort(key=lambda item: item.get("semantic_similarity", 0.0), reverse=True)
-        return matches[:k]
-    except EmbeddingOperationError as e:
-        logger.warning("Git commit semantic search unavailable: %s", e, exc_info=True)
+        for doc, score in docs_with_scores:
+            match = _semantic_result_to_match({"content": doc.page_content, "metadata": doc.metadata, "similarity": 1 - float(score) / 2})
+            if match:
+                matches.append(match)
+        return _merge_commit_matches(matches, [], k)
+    except FaissSearchBusyError:
+        logger.debug("FAISS git commit semantic search busy for index '%s'", index_name)
         return []
     except Exception as e:
         logger.debug(f"Git commit semantic search unavailable: {e}")
@@ -538,12 +476,15 @@ def _format_commit_matches(
     query: str,
     matches: List[Dict[str, Any]],
     semantic_available: bool,
+    *,
+    include_fuzzy: bool = True,
 ) -> str:
     if not matches:
         return f"No commits found matching '{query}'"
 
     search_modes = ["semantic"] if semantic_available else []
-    search_modes.append("fuzzy")
+    if include_fuzzy:
+        search_modes.append("fuzzy")
     lines = [f"Found {len(matches)} commit(s) matching '{query}' ({' + '.join(search_modes)} search):"]
 
     for match in matches:
@@ -578,6 +519,10 @@ async def _search_commits(
 ) -> str:
     """Search commits using embedded history when available, with fuzzy git-log fallback."""
     semantic_matches = await _search_commits_semantic(index_name, query, k, query_embedding=query_embedding, query_model=query_model)
+    return await _with_fuzzy_commits(repo_path, query, k, semantic_matches)
+
+
+async def _with_fuzzy_commits(repo_path: Path, query: str, k: int, semantic_matches: list[dict[str, Any]]) -> str:
     fuzzy_error, fuzzy_matches = await _search_commits_fuzzy(repo_path, query, k)
     if fuzzy_error and not semantic_matches:
         return fuzzy_error
@@ -830,6 +775,65 @@ async def _find_files(repo_path: Path, pattern: str, k: int = 20) -> str:
     return f"Found {len(files)} file(s) matching '{pattern}':\n" + "\n".join(f"  {f}" for f in files)
 
 
+async def _legacy_commits(repo_path: Path, query: str, k: int, hits: list[SearchHit], mode: str) -> str:
+    matches = []
+    if mode != "text":
+        for hit in hits:
+            if hit.channel != "semantic":
+                continue
+            match = _semantic_result_to_match({"metadata": hit.record.metadata, "content": hit.record.content, "similarity": hit.score})
+            if match:
+                matches.append(match)
+    if mode == "semantic":
+        return _format_commit_matches(query, _merge_commit_matches(matches, [], k), True, include_fuzzy=False)
+    return await _with_fuzzy_commits(repo_path, query, k, matches)
+
+
+async def _search_authorized_commits(
+    repos: list[tuple[str, Path]],
+    query: str,
+    k: int,
+    mode: str,
+    allowed: Callable[[SearchScope], Awaitable[bool]],
+) -> str:
+    from ragtime.search.retrieval.legacy import LEGACY_RECOVERY  # inline-import: keep; server-only query metadata.
+    from ragtime.search.retrieval.server import search_server  # inline-import: keep; Desktop discovery must not import server adapters.
+
+    paths = {SearchScope("git", name): path for name, path in repos}
+    store = SearchStore(await database.get_db()) if len(paths) > 1 else None
+    generations = {scope: await store.active(scope) for scope in paths} if store else {}
+    result = await search_server(query, scopes=list(paths), reauthorize=allowed, limit=k * len(paths), mode=mode, query_cache={}, record_type="git_commit")
+    pending = {}
+    for scope, path in paths.items():
+        if not await allowed(scope):
+            continue
+        legacy = scope in result.missing_scopes
+        if legacy:
+            store = store or SearchStore(await database.get_db())
+            if generations.get(scope) is not None or await store.active(scope) is not None:
+                continue
+        hits = [hit for hit in result.hits if hit.scope == scope and hit.record.metadata.get("type") == "git_commit"]
+        notice = result.semantic_notice(scope)
+        if legacy and scope in result.unavailable_scopes:
+            notice = f"Semantic search unavailable. {LEGACY_RECOVERY}"
+        if mode == "semantic" and scope in result.unavailable_scopes:
+            pending[scope] = f"Error: {notice}"
+            continue
+        if legacy:
+            text = await _legacy_commits(path, query, k, hits, mode)
+        else:
+            text = "\n\n".join(format_hit(hit) for hit in hits[:k]) or "No matching commits found."
+        pending[scope] = f"{text}\n\n{notice}" if notice else text
+
+    # Another repo's fuzzy log read can yield across adoption, replacement or revocation.
+    visible = []
+    for scope, text in pending.items():
+        if not await allowed(scope) or (store and await store.active(scope) != generations.get(scope)):
+            continue
+        visible.append(f"=== {scope.index_id} ===\n{text}" if len(paths) > 1 else text)
+    return "\n\n".join(visible)
+
+
 async def search_git_history(
     action: str,
     query: Optional[str] = None,
@@ -837,14 +841,40 @@ async def search_git_history(
     file_path: Optional[str] = None,
     index_name: Optional[str] = None,
     k: int = 10,
+    *,
+    available_repos: list[str] | None = None,
+    reauthorize: Callable[[SearchScope], Awaitable[bool]] | None = None,
+    mode: str = "hybrid",
 ) -> str:
     """
     Search git repository history for commits, files, and blame information.
 
     This function queries the .git_repo directories maintained for git-based indexes.
     """
-    # Find git repos
-    repos = await _find_git_repos(index_name)
+    if reauthorize is None or available_repos is None:
+        from ragtime.rag.components import rag  # inline-import: keep; components imports this tool.
+
+        advertised = rag.document_indexes(available_repos)
+        available_repos = [name for name, row in advertised.items() if row.get("source_type") == "git"]
+        if reauthorize is None:
+            reauthorize = rag.git_search_access(advertised)
+
+    grants = [
+        name for name in available_repos if public_index_name(name) and (not index_name or name == index_name) and await reauthorize(SearchScope("git", name))
+    ]
+
+    async def allowed(scope: SearchScope) -> bool:
+        return (
+            scope.source == "git"
+            and public_index_name(scope.index_id)
+            and (not index_name or scope.index_id == index_name)
+            and scope.index_id in grants
+            and scope.index_id in available_repos
+            and await reauthorize(scope)
+        )
+
+    discovered = await _find_git_repos(index_name, grants) if grants else []
+    repos = [(name, path) for name, path in discovered if await allowed(SearchScope("git", name))]
 
     if not repos:
         if index_name:
@@ -852,9 +882,11 @@ async def search_git_history(
         return "No git repositories found. Index a git repository first."
 
     # Validate action and required parameters
+    k = max(1, min(k, 50))
     if action == "search_commits":
-        if not query:
+        if not query or not query.strip():
             return "Error: 'query' parameter is required for search_commits action"
+        return await _search_authorized_commits(repos, query, k, mode, allowed)
     elif action in ("get_commit", "show_changes", "get_diff"):
         if not commit_hash:
             return f"Error: 'commit_hash' parameter is required for {action} action"
@@ -865,35 +897,13 @@ async def search_git_history(
         return f"Unknown action: '{action}'. Valid actions: search_commits, get_commit, show_changes, file_history, blame, find_files"
 
     # Execute action on each repo
-    all_results = []
-    query_embedding: Optional[List[float] | object] = None
-    query_model = None
-
-    if action == "search_commits":
-        assert query is not None
-        try:
-            from ragtime.core.app_settings import get_app_settings
-            from ragtime.indexer.vector_utils import get_embeddings_model
-
-            app_settings = await get_app_settings()
-            embeddings = await get_embeddings_model(
-                app_settings,
-                return_none_on_error=True,
-                logger_override=logger,
-            )
-            if embeddings is not None:
-                query_embedding, query_model = await embed_folder_query(query, app_settings, embeddings)
-        except EmbeddingOperationError as exc:
-            logger.warning("Git commit semantic search unavailable: %s", exc, exc_info=True)
-            query_embedding = _SEMANTIC_DISABLED
-
+    all_results: dict[str, str] = {}
     for repo_name, repo_path in repos:
+        if not await allowed(SearchScope("git", repo_name)):
+            continue
         try:
             result: str
-            if action == "search_commits":
-                assert query is not None  # Validated above
-                result = await _search_commits(repo_path, query, k, index_name=repo_name, query_embedding=query_embedding, query_model=query_model)
-            elif action == "get_commit":
+            if action == "get_commit":
                 assert commit_hash is not None  # Validated above
                 result = await _get_commit_details(repo_path, commit_hash)
             elif action in ("show_changes", "get_diff"):
@@ -911,21 +921,25 @@ async def search_git_history(
             else:
                 continue
 
-            # Add repo context if searching multiple repos
-            if len(repos) > 1:
-                all_results.append(f"=== {repo_name} ===\n{result}")
-            else:
-                all_results.append(result)
+            all_results[repo_name] = result
 
         except Exception as e:
             logger.error(f"Error querying git repo {repo_name}: {e}", exc_info=True)
-            all_results.append(f"=== {repo_name} ===\nError: {e}")
+            all_results[repo_name] = "Error: Git history unavailable."
 
-    return "\n\n".join(all_results)
+    visible = []
+    for name, result in all_results.items():
+        scope = SearchScope("git", name)
+        if not await allowed(scope):
+            continue
+        visible.append(f"=== {name} ===\n{result}" if len(repos) > 1 else result)
+    return "\n\n".join(visible)
 
 
 def create_aggregate_git_history_tool(
     available_repos: Optional[List[str]] = None,
+    *,
+    reauthorize: Callable[[SearchScope], Awaitable[bool]] | None = None,
 ) -> StructuredTool:
     """Create aggregate git history tool with available repos in description.
 
@@ -949,8 +963,11 @@ def create_aggregate_git_history_tool(
     # Create schema with available repos in field description
     input_schema = _create_git_history_input_schema(available_repos)
 
+    async def search_repos(**kwargs: Any) -> str:
+        return await search_git_history(**kwargs, available_repos=available_repos, reauthorize=reauthorize)
+
     return StructuredTool.from_function(
-        coroutine=search_git_history,
+        coroutine=search_repos,
         name="search_git_history",
         description=description,
         args_schema=input_schema,
@@ -961,7 +978,9 @@ def create_aggregate_git_history_tool(
 git_history_tool = create_aggregate_git_history_tool()
 
 
-def create_per_index_git_history_tool(index_name: str, repo_path: Path, description: str = "") -> StructuredTool:
+def create_per_index_git_history_tool(
+    index_name: str, repo_path: Path, description: str = "", *, reauthorize: Callable[[SearchScope], Awaitable[bool]] | None = None
+) -> StructuredTool:
     """Create a git history search tool for a specific index.
 
     This is used when aggregate_search is disabled.
@@ -970,6 +989,7 @@ def create_per_index_git_history_tool(index_name: str, repo_path: Path, descript
     class PerIndexGitHistoryInput(BaseModel):
         """Input schema for per-index git history search."""
 
+        mode: Literal["text", "hybrid", "semantic"] = Field(default="hybrid", description="Text, hybrid or semantic-only commit search.")
         action: str = Field(
             description=(
                 "The git action to perform. One of: "
@@ -1006,6 +1026,7 @@ def create_per_index_git_history_tool(index_name: str, repo_path: Path, descript
         commit_hash: Optional[str] = None,
         file_path: Optional[str] = None,
         k: int = 10,
+        mode: str = "hybrid",
         **_,
     ) -> str:
         """Search git history for this specific index."""
@@ -1013,29 +1034,7 @@ def create_per_index_git_history_tool(index_name: str, repo_path: Path, descript
         if not repo_path.exists() or not (repo_path / ".git").exists():
             return f"Git repository for '{index_name}' not found. Re-index may be required."
 
-        # Validate action and parameters
-        if action == "search_commits":
-            if not query:
-                return "Error: 'query' parameter is required for search_commits"
-            return await _search_commits(repo_path, query, k, index_name=index_name)
-        elif action == "get_commit":
-            if not commit_hash:
-                return "Error: 'commit_hash' parameter is required for get_commit"
-            return await _get_commit_details(repo_path, commit_hash)
-        elif action in ("show_changes", "get_diff"):
-            if not commit_hash:
-                return f"Error: 'commit_hash' parameter is required for {action}"
-            return await _get_commit_diff(repo_path, commit_hash, file_path)
-        elif action == "file_history":
-            if not file_path:
-                return "Error: 'file_path' parameter is required for file_history"
-            return await _get_file_history(repo_path, file_path, k)
-        elif action == "blame":
-            if not file_path:
-                return "Error: 'file_path' parameter is required for blame"
-            return await _git_blame(repo_path, file_path)
-        else:
-            return f"Unknown action: '{action}'. Valid actions: search_commits, get_commit, show_changes, file_history, blame"
+        return await search_git_history(action, query, commit_hash, file_path, index_name, k, available_repos=[index_name], reauthorize=reauthorize, mode=mode)
 
     # Sanitize index name for tool name
     safe_name = index_name.replace("-", "_").replace(" ", "_").lower()

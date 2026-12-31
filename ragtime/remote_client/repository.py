@@ -6,10 +6,9 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from prisma.enums import ToolAccessLevel
-
 from ragtime.core.database import get_db
 from ragtime.core.encryption import CONNECTION_CONFIG_PASSWORD_FIELDS, decrypt_secret, encrypt_json_passwords, encrypt_secret
+from ragtime.desktop_db_types import ToolAccessLevel
 from ragtime.indexer.models import ToolConfig, ToolType
 from ragtime.indexer.repository import repository as tool_repository
 

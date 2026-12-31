@@ -535,11 +535,11 @@ legend {
   width: 100%;
   max-width: var(--container-max-width);
   margin: 0 auto var(--space-md);
-  background: rgba(251, 191, 36, 0.1);
-  border: 1px solid rgba(251, 191, 36, 0.3);
+  background: var(--color-warning-light);
+  border: 1px solid var(--color-warning);
   border-radius: var(--radius-md);
   padding: var(--space-sm) var(--space-md);
-  color: #fbbf24;
+  color: var(--color-text-primary);
 }
 
 .warnings-banner-content {
@@ -549,14 +549,14 @@ legend {
 }
 
 .warnings-banner-title {
-  color: #fbbf24;
+  color: var(--color-text-primary);
   flex-shrink: 0;
 }
 
 .warnings-banner-summary {
   flex: 1;
   min-width: 0;
-  color: #fcd34d;
+  color: var(--color-text-primary);
   font-size: var(--text-sm);
   line-height: 1.35;
 }
@@ -565,7 +565,7 @@ legend {
   margin-left: auto;
   background: transparent;
   border: none;
-  color: #fbbf24;
+  color: var(--color-warning);
   cursor: pointer;
   font-size: 0.9rem;
   padding: 0;
@@ -578,7 +578,7 @@ legend {
 }
 
 .warnings-banner-item {
-  color: #fcd34d;
+  color: var(--color-text-primary);
   font-size: 0.9rem;
 }
 
@@ -1156,6 +1156,10 @@ legend {
   color: var(--color-warning);
   border-color: var(--color-warning-border);
 }
+/* Serif and Default use the darker warning text tone for 4.5:1 on light surfaces. */
+:root:not([data-theme-pack='modern']) .tool-badge.badge-warning {
+  color: var(--color-warning-text);
+}
 
 /* Two consumers: MCPRoutesPanel uses it as a plain wrapper around h3 + span;
    ToolsPanel merges it onto the editable name wrapper (see
@@ -1609,6 +1613,27 @@ legend {
   color: var(--color-text-primary);
 }
 
+.close-btn:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.empty-state .muted {
+  color: var(--color-text-secondary);
+}
+
+.meta-pill.warning {
+  border-color: var(--color-warning);
+  background: var(--color-warning-light);
+  color: var(--color-text-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .meta-pill.indexing {
+    animation: none;
+  }
+}
+
 .wizard-progress {
   display: flex;
   gap: var(--space-sm);
@@ -1830,6 +1855,7 @@ legend {
 /* Wizard Actions (Cancel / Submit button row) */
 .wizard-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-md);
   justify-content: flex-end;
   margin-top: var(--space-lg);
@@ -2020,6 +2046,30 @@ legend {
 
 .tool-type-group.expanded {
   border-color: var(--color-primary-border);
+}
+
+button.tool-type-group-header {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+}
+
+/* The group clips with overflow: hidden, so the focus ring is drawn inside the box. */
+button.tool-type-group-header:focus-visible {
+  outline: 2px solid var(--color-input-focus, var(--color-focus, var(--color-primary)));
+  outline-offset: -2px;
+}
+
+.tool-wizard-indexer-callout {
+  margin-top: var(--space-md);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  flex-wrap: wrap;
 }
 
 .tool-type-group-header {
@@ -2545,7 +2595,9 @@ legend {
   background:
     radial-gradient(circle at center, rgba(20, 20, 19, 0.1) 1px, transparent 1.3px),
     linear-gradient(145deg, #fffdf7 0%, #f4efe3 100%);
-  background-size: 8px 8px, auto;
+  background-size:
+    8px 8px,
+    auto;
   box-shadow:
     var(--shadow-sm),
     inset 0 0 0 6px rgba(255, 255, 255, 0.55);

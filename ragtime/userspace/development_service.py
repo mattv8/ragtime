@@ -15,7 +15,8 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
-from typing import Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -31,13 +32,18 @@ from ragtime.indexer.models import SCHEMA_INDEXER_CAPABLE_TOOL_TYPES, ToolType
 from ragtime.indexer.pdm_service import search_pdm_index
 from ragtime.indexer.repository import repository
 from ragtime.indexer.schema_service import search_schema_index
+from ragtime.indexer.vector_utils import public_index_name
 from ragtime.rag.components import RAGComponents, rag
+from ragtime.search import ownership
+from ragtime.search.contracts import SearchScope
+from ragtime.search.retrieval.server import search_documents
 from ragtime.tools.filesystem_indexer import search_filesystem_index
 from ragtime.userspace.agent_read_service import agent_read_service
 from ragtime.userspace.development_access import DevelopmentPrincipal
 from ragtime.userspace.development_changesets import INLINE_LIMITS, MAX_STAGED_BYTES, STAGED_LIMITS, Changeset, apply_changeset, count_matches
 from ragtime.userspace.development_management import MANAGEMENT_OPERATIONS, execute_management_operation, management_operation_visible
 from ragtime.userspace.development_transfer import TransferError, TransferRejected, get_transfer_service
+from ragtime.userspace.development_transfer_identity import DevelopmentTransferIdentityError, development_transfer_binding_reference, resolve_transfer_principal
 from ragtime.userspace.instruction_bundle import build_instruction_bundle
 from ragtime.userspace.instruction_facts import build_env_var_turn_hint, build_runtime_observation_turn_hint, normalize_facts
 from ragtime.userspace.models import ExecuteComponentRequest, UpsertWorkspaceFileRequest
@@ -53,6 +59,9 @@ from ragtime.userspace.service import (
 )
 from ragtime.userspace.templates.ragtime_mirror import is_excluded as mirror_excludes_path
 from ragtime.userspace.templates.ragtime_mirror import is_portable_path, validate_paths
+
+if TYPE_CHECKING:
+    from prisma.types import WorkspaceIndexGrantWhereUniqueInput
 
 
 def _schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -383,6 +392,13 @@ _OPERATIONS: tuple[tuple[str, str, str, dict[str, Any]], ...] = (
         ),
     ),
 ) + MANAGEMENT_OPERATIONS
+
+
+@dataclass(frozen=True)
+class _BoundIndex:
+    owner: ownership.IndexOwner
+    aliases: tuple[str, ...]
+    descriptor: dict[str, Any] = field(compare=False)
 
 
 class DevelopmentService:
@@ -949,7 +965,7 @@ class DevelopmentService:
         }
 
     async def _resources(self, principal: DevelopmentPrincipal, workspace_id: str) -> dict[str, Any]:
-        workspace = await self._workspace(principal, workspace_id, "read")
+        workspace = await self._workspace(principal, workspace_id, "read", sync_runtime_bootstrap=False)
         proxy_safe_timeout_seconds = int(await get_http_proxy_safe_timeout_seconds())
         caller_role = userspace_service._workspace_role_for_user(workspace, principal.user_id, is_admin=principal.is_admin)
         caller_has_editor_role = userspace_service._workspace_role_allows(caller_role, "editor")
@@ -996,23 +1012,24 @@ class DevelopmentService:
         indexes = [{"name": "workspace_code", "source_type": "workspace_code"}]
         # Resolve only named grants; never enumerate global metadata for a
         # workspace caller. Stale grants are omitted until an owner repairs it.
-        granted_descriptors = []
+        granted_descriptors: dict[tuple[str, str], dict[str, Any]] = {}
         for grant in grants:
             descriptor = await self._resolve_general_index_descriptor(grant.indexName)
             if descriptor is not None:
-                granted_descriptors.append(descriptor)
-        backing_tool_ids = [descriptor["backing_tool_id"] for descriptor in granted_descriptors if descriptor.get("backing_tool_id")]
+                granted_descriptors[grant.id, grant.indexName] = descriptor
+        backing_tool_ids = [descriptor["backing_tool_id"] for descriptor in granted_descriptors.values() if descriptor.get("backing_tool_id")]
         index_levels = await resolve_tool_access(
             user_id=principal.user_id,
             is_admin=principal.is_admin,
             surface="workspace",
             tool_config_ids=backing_tool_ids,
         )
-        indexes.extend(
-            descriptor
-            for descriptor in granted_descriptors
-            if not descriptor.get("backing_tool_id") or index_levels.get(descriptor["backing_tool_id"], "deny") in {"read", "read_write"}
-        )
+        if granted_descriptors:
+            live_grants = await db.workspaceindexgrant.find_many(where={"workspaceId": workspace_id}, order={"indexName": "asc"})
+            for grant in live_grants:
+                descriptor = granted_descriptors.get((grant.id, grant.indexName))
+                if descriptor and (not descriptor.get("backing_tool_id") or index_levels.get(descriptor["backing_tool_id"]) in {"read", "read_write"}):
+                    indexes.append(descriptor)
         return {
             "tools": tools,
             "indexes": indexes,
@@ -1020,45 +1037,144 @@ class DevelopmentService:
         }
 
     async def _resolve_general_index_descriptor(self, index_name: str) -> dict[str, Any] | None:
-        """Resolve exactly one index through its authoritative source model.
+        target = await self._bound_index(await get_db(), index_name)
+        return target.descriptor if target else None
 
-        Document indexes live in IndexMetadata. Schema and PDM indexes are
-        discovered from their durable index jobs, whose ``indexName`` is the
-        canonical backend identity. This lookup never returns a global catalog
-        to callers.
-        """
-        if not index_name or index_name.startswith("userspace_"):
+    @staticmethod
+    async def _bound_index(db: Any, index_name: str) -> _BoundIndex | None:
+        """Resolve the current physical owner; never treat a display alias or an old job as a grant."""
+        if not public_index_name(index_name):
             return None
-        metadata = await repository.get_index_metadata(index_name)
-        if metadata is not None:
-            if not bool(getattr(metadata, "enabled", False)) or str(getattr(metadata, "sourceType", "")) == "userspace_code":
+        try:
+            owner = await ownership.index_owner(db, index_name)
+        except ownership.IndexOwnershipError:
+            return None
+        if not owner:
+            return None
+        descriptor: dict[str, Any] = {"name": index_name, "source_type": owner.source, "enabled": True}
+        if owner.source in {"upload", "git"}:
+            metadata = await db.indexmetadata.find_unique(where={"name": index_name})
+            if not metadata or not metadata.enabled or metadata.id != owner.owner_id or metadata.sourceType != owner.source:
                 return None
-            return {
-                "name": index_name,
-                "source_type": getattr(metadata, "sourceType", "upload"),
-                "description": getattr(metadata, "description", "") or "",
-                "document_count": getattr(metadata, "documentCount", 0),
-                "chunk_count": getattr(metadata, "chunkCount", 0),
-                "enabled": True,
-            }
+            descriptor.update(
+                description=getattr(metadata, "description", "") or "",
+                document_count=getattr(metadata, "documentCount", 0),
+                chunk_count=getattr(metadata, "chunkCount", 0),
+            )
+            alias = getattr(metadata, "displayName", None)
+            return _BoundIndex(owner, (index_name, alias) if alias else (index_name,), descriptor)
+
+        tool = await db.toolconfig.find_unique(where={"id": owner.owner_id})
+        if not tool or not tool.enabled or tool.id != owner.owner_id:
+            return None
+        connection = tool.connectionConfig or {}
+        if owner.source == "filesystem" and tool.toolType == ToolType.FILESYSTEM_INDEXER and connection.get("index_name") == index_name:
+            jobs = db.filesystemindexjob
+        elif owner.source == "schema" and tool.toolType in SCHEMA_INDEXER_CAPABLE_TOOL_TYPES and connection.get("schema_index_enabled"):
+            jobs = db.schemaindexjob
+        elif owner.source == "pdm" and tool.toolType == ToolType.SOLIDWORKS_PDM:
+            jobs = db.pdmindexjob
+        else:
+            return None
+        job = await jobs.find_first(where={"indexName": index_name}, order={"createdAt": "desc"})
+        if not job or job.toolConfigId != owner.owner_id:
+            return None
+        descriptor.update(description=tool.description or "", backing_tool_id=owner.owner_id)
+        return _BoundIndex(owner, (index_name, tool.name), descriptor)
+
+    async def _issue_index_grant(self, principal: DevelopmentPrincipal, workspace_id: str, name: str) -> None:
         db = await get_db()
-        for source_type, job_model, valid_tool_types in (
-            ("schema", db.schemaindexjob, SCHEMA_INDEXER_CAPABLE_TOOL_TYPES),
-            ("pdm", db.pdmindexjob, {ToolType.SOLIDWORKS_PDM}),
-        ):
-            job = await job_model.find_first(where={"indexName": index_name}, order={"createdAt": "desc"})
-            if job is None:
-                continue
-            tool = await repository.get_tool_config(str(job.toolConfigId))
-            if tool is not None and bool(getattr(tool, "enabled", False)) and getattr(tool, "tool_type", None) in valid_tool_types:
-                return {
-                    "name": index_name,
-                    "source_type": source_type,
-                    "description": str(getattr(tool, "description", "") or ""),
-                    "enabled": True,
-                    "backing_tool_id": str(job.toolConfigId),
-                }
-        return None
+        expected = await self._bound_index(db, name)
+        if expected is None:
+            raise HTTPException(status_code=404, detail="Eligible index not found")
+        try:
+            async with db.tx() as tx:
+                await ownership.lock_index_names(tx, *expected.aliases)
+                if await self._bound_index(tx, name) != expected:
+                    raise HTTPException(status_code=409, detail="Index ownership changed. Refresh the available indexes.")
+                await self._check_search_reader(principal, workspace_id, scope="write")
+                await userspace_service.enforce_workspace_role(
+                    workspace_id, principal.user_id, "owner", is_admin=principal.is_admin, sync_runtime_bootstrap=False
+                )
+                if tool_id := expected.descriptor.get("backing_tool_id"):
+                    levels = await resolve_tool_access(user_id=principal.user_id, is_admin=principal.is_admin, surface="workspace", tool_config_ids=[tool_id])
+                    if levels.get(tool_id) not in {"read", "read_write"}:
+                        raise HTTPException(status_code=403, detail="Index access is unavailable")
+                await tx.workspaceindexgrant.upsert(
+                    where={"workspaceId_indexName": {"workspaceId": workspace_id, "indexName": name}},
+                    data={"create": {"workspaceId": workspace_id, "indexName": name, "createdById": principal.user_id}, "update": {}},
+                )
+        except ownership.IndexOwnershipError:
+            raise HTTPException(status_code=409, detail="Index ownership changed. Refresh the available indexes.") from None
+
+    async def _check_search_reader(self, principal: DevelopmentPrincipal, workspace_id: str, *, scope: str = "read") -> None:
+        if principal.credential_id or principal.oauth_grant_id:
+            try:
+                current = await resolve_transfer_principal(*development_transfer_binding_reference(principal))
+            except DevelopmentTransferIdentityError:
+                raise HTTPException(status_code=403, detail="Workspace access is unavailable") from None
+            if current.user_id != principal.user_id or current.credential_id != principal.credential_id or current.is_admin != principal.is_admin:
+                raise HTTPException(status_code=403, detail="Workspace access has changed")
+            principal = current
+        await self._workspace(principal, workspace_id, scope, sync_runtime_bootstrap=False)
+
+    async def _search_granted_index(self, principal: DevelopmentPrincipal, workspace_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        name = args["index_name"]
+        resources = await self._resources(principal, workspace_id)
+        granted = next((item for item in resources["indexes"] if item["name"] == name), None)
+        denied = HTTPException(status_code=403, detail="Index is not granted to this workspace")
+        if not granted or not public_index_name(name):
+            raise denied
+        source = granted["source_type"]
+        tool_id = granted.get("backing_tool_id")
+        if source not in {"upload", "git", "filesystem", "schema", "pdm"} or bool(tool_id) != (source in {"filesystem", "schema", "pdm"}):
+            raise denied
+        scope = SearchScope(source, tool_id or name)
+        db = await get_db()
+        where: WorkspaceIndexGrantWhereUniqueInput = {"workspaceId_indexName": {"workspaceId": workspace_id, "indexName": name}}
+        grant = await db.workspaceindexgrant.find_unique(where=where)
+        if grant is None:
+            raise denied
+        target = await self._bound_index(db, name)
+        if not target or target.owner.source != source or target.descriptor.get("backing_tool_id") != tool_id:
+            raise denied
+
+        async def reauthorize(candidate: SearchScope) -> bool:
+            if candidate != scope:
+                return False
+            await self._check_search_reader(principal, workspace_id)
+            if await self._bound_index(db, name) != target:
+                return False
+            if tool_id:
+                levels = await resolve_tool_access(user_id=principal.user_id, is_admin=principal.is_admin, surface="workspace", tool_config_ids=[tool_id])
+                if levels.get(tool_id) not in {"read", "read_write"}:
+                    return False
+            live = await db.workspaceindexgrant.find_unique(where=where)
+            return live is not None and live.id == grant.id
+
+        if not await reauthorize(scope):
+            raise denied
+        query = args["query"]
+        if source in {"upload", "git"}:
+            metadata = {**granted, "id": target.owner.owner_id}
+            entries, issues = await search_documents(query, metadata=[metadata], dbs=rag.faiss_dbs, reauthorize=reauthorize, limit=8, max_chars_per_result=1200)
+            result = "\n\n".join(f"{item['source']}\n{item['content']}" for item in entries)
+            if not result:
+                result = "Search unavailable." if any(not item.get("warning") for item in issues) else "No relevant documents found."
+            for item in issues:
+                if item.get("warning"):
+                    result += f"\n\n{item['message']}"
+        elif source == "filesystem":
+            result = await search_filesystem_index(
+                query=query, index_name=name, tool_config_id=tool_id, reauthorize=reauthorize, max_results=8, max_chars_per_result=1200
+            )
+        elif source == "schema":
+            result = await search_schema_index(query=query, index_name=name, tool_config_id=tool_id, reauthorize=reauthorize, max_results=8)
+        else:
+            result = await search_pdm_index(query=query, index_name=name, tool_config_id=tool_id, reauthorize=reauthorize, max_results=8)
+        if not await reauthorize(scope):
+            raise denied
+        return {"index_name": name, "source_type": source, "result": result}
 
     async def _exec(self, principal: DevelopmentPrincipal, workspace_id: str, action: str, args: dict[str, Any]) -> Any:
         from ragtime.userspace.runtime_service import userspace_runtime_service
@@ -1268,7 +1384,7 @@ class DevelopmentService:
             raise HTTPException(status_code=404, detail="Unknown development operation")
         args = self._validate_arguments(op[3], args)
         scope = op[2]
-        if operation in {"files_manifest", "files_export", "transfer_stage_create", "files_apply"}:
+        if operation in {"files_manifest", "files_export", "transfer_stage_create", "files_apply", "code_search", "index_search"}:
             workspace = await self._workspace(principal, workspace_id, scope, sync_runtime_bootstrap=False)
         else:
             workspace = await self._workspace(principal, workspace_id, scope)
@@ -1496,23 +1612,7 @@ class DevelopmentService:
             return component_result.model_dump()
         if operation == "index_search":
             if args["index_name"] != "workspace_code":
-                resources = await self._resources(principal, workspace_id)
-                granted = next((item for item in resources["indexes"] if item["name"] == args["index_name"]), None)
-                if granted is None:
-                    raise HTTPException(status_code=403, detail="Index is not granted to this workspace")
-                source_type = str(granted.get("source_type") or "upload")
-                if source_type == "schema":
-                    index_result = await search_schema_index(query=args["query"], index_name=args["index_name"], max_results=8)
-                elif source_type == "pdm":
-                    index_result = await search_pdm_index(query=args["query"], index_name=args["index_name"], max_results=8)
-                else:
-                    index_result = await search_filesystem_index(
-                        query=args["query"],
-                        index_name=args["index_name"],
-                        max_results=8,
-                        max_chars_per_result=1200,
-                    )
-                return {"index_name": args["index_name"], "source_type": source_type, "result": index_result}
+                return await self._search_granted_index(principal, workspace_id, args)
             return await agent_read_service.search_code(
                 workspace_id, principal.user_id, is_admin=principal.is_admin, query=str(args["query"]), mode="hybrid", max_results=8, max_chars_per_result=1200
             )
@@ -1523,12 +1623,7 @@ class DevelopmentService:
                 resources = await self._resources(principal, workspace_id)
                 return {"grants": [item["name"] for item in resources["indexes"] if item["name"] != "workspace_code"]}
             if operation == "index_grant_create":
-                if await self._resolve_general_index_descriptor(args["index_name"]) is None:
-                    raise HTTPException(status_code=404, detail="Eligible index not found")
-                await db.workspaceindexgrant.upsert(
-                    where={"workspaceId_indexName": {"workspaceId": workspace_id, "indexName": str(args["index_name"])}},
-                    data={"create": {"workspaceId": workspace_id, "indexName": str(args["index_name"]), "createdById": principal.user_id}, "update": {}},
-                )
+                await self._issue_index_grant(principal, workspace_id, args["index_name"])
                 return {"index_name": args["index_name"], "granted": True}
             await db.workspaceindexgrant.delete_many(where={"workspaceId": workspace_id, "indexName": str(args["index_name"])})
             return {"index_name": args["index_name"], "granted": False}

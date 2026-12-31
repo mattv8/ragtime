@@ -1,0 +1,140 @@
+#desktop-settings {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  width: 100%;
+  min-width: 0;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+#desktop-workbench #desktop-content > #workbench-settings-route {
+  padding-top: 0;
+}
+
+#desktop-settings-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  min-width: 0;
+  padding-top: var(--space-sm);
+  padding-bottom: var(--space-xs);
+  background: var(--color-workbench, var(--color-bg-primary));
+}
+
+#desktop-settings .desktop-settings-search {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+#desktop-settings-results {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
+}
+
+#desktop-settings-results:empty {
+  display: none;
+}
+
+#desktop-settings-sections {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  min-width: 0;
+}
+
+#desktop-settings-sections > [hidden] {
+  display: none;
+}
+
+#desktop-settings .settings-accordion-item {
+  min-width: 0;
+}
+
+#desktop-settings-toolbar .settings-filter-search {
+  margin-bottom: 0;
+}
+
+#desktop-settings .settings-accordion-chevron {
+  color: var(--color-text-secondary);
+}
+
+#desktop-settings .field-help,
+#desktop-settings .muted {
+  color: var(--color-text-secondary);
+}
+
+#desktop-workbench #desktop-settings .settings-accordion-header:focus-visible {
+  outline-offset: -2px;
+}
+
+#desktop-settings #desktop-data section:first-child,
+#desktop-settings #desktop-support {
+  border-top: 0;
+  padding-top: 0;
+}
+
+#desktop-settings #desktop-data h2,
+#desktop-settings #desktop-support h2 {
+  font-size: var(--text-base);
+}
+
+@media (max-width: 480px) {
+  #desktop-settings-toolbar {
+    position: static;
+  }
+}
+
+/* workbench-admin.css paints .btn-danger primary blue in Modern; keep destructive actions red here. */
+[data-theme-pack='modern'] #desktop-settings .btn-danger {
+  color: var(--color-text-inverse);
+  background: var(--color-danger, var(--color-error));
+  border-color: var(--color-danger, var(--color-error));
+}
+
+[data-theme-pack='modern'] #desktop-settings .btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-danger, var(--color-error)) 88%, black);
+  border-color: color-mix(in srgb, var(--color-danger, var(--color-error)) 88%, black);
+}
+#desktop-settings .desktop-ai-models-status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-settings .settings-accordion-header {
+  min-height: 44px;
+  padding: 0 16px;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-settings .settings-accordion-body > * {
+  max-width: 960px;
+}
+
+:root:not([data-theme-pack]) #desktop-workbench #desktop-settings-sections {
+  gap: 8px;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-settings .btn-danger:not([aria-describedby]) {
+  color: var(--color-error);
+  background: transparent;
+  border-color: var(--color-error-border);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-settings .btn-danger:not([aria-describedby]):hover:not(:disabled) {
+  background: var(--color-error-light);
+}
+
+:root:not([data-theme-pack]) #desktop-workbench #desktop-settings .btn-danger:not([aria-describedby]) {
+  color: color-mix(in srgb, var(--color-error) 65%, var(--color-text-primary));
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-settings input[type='range'] {
+  accent-color: var(--color-primary);
+}

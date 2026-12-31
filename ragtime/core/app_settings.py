@@ -8,8 +8,6 @@ replacing environment-based configuration for tool settings.
 import os
 from typing import List, Optional
 
-from prisma.enums import McpAuthMethod
-
 from ragtime.core.app_setting_defaults import (
     DEFAULT_AGGREGATE_SEARCH,
     DEFAULT_AUTHENTICATED_WEBGL_BACKGROUND_ENABLED,
@@ -49,6 +47,7 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_QUERY_TIMEOUT_SECONDS,
     DEFAULT_SCRATCHPAD_WINDOW_SIZE,
     DEFAULT_SEARCH_MMR_LAMBDA,
+    DEFAULT_SEARCH_MODE,
     DEFAULT_SEARCH_RESULTS_K,
     DEFAULT_SEARCH_USE_MMR,
     DEFAULT_SEQUENTIAL_INDEX_LOADING,
@@ -88,6 +87,7 @@ from ragtime.core.model_providers import (
     ProviderConnection,
 )
 from ragtime.core.openai_codex_auth import OPENAI_CODEX_DEFAULT_BASE_URL
+from ragtime.core.profiles import desktop_launch
 from ragtime.core.theme import canonicalize_theme_pack_id
 from ragtime.core.userspace_limits import (
     ARCHIVE_MAX_FILE_COUNT_DEFAULT,
@@ -100,6 +100,7 @@ from ragtime.core.userspace_preview_sandbox import (
     USERSPACE_PREVIEW_SANDBOX_DEFAULT_FLAGS,
     normalize_userspace_preview_sandbox_flags,
 )
+from ragtime.desktop_db_types import McpAuthMethod
 from ragtime.http_api.secrets import decrypt_http_api_nested_secrets
 
 logger = get_logger(__name__)
@@ -568,9 +569,12 @@ class SettingsCache:
                     DEFAULT_CHAT_AUTO_COMPACTION_THRESHOLD_PERCENT,
                 ),
                 # Embedding settings
-                "embedding_provider": prisma_settings.embeddingProvider,
-                "embedding_model": prisma_settings.embeddingModel,
-                "embedding_dimensions": prisma_settings.embeddingDimensions,
+                "search_mode": getattr(prisma_settings, "searchMode", DEFAULT_SEARCH_MODE),
+                "embedding_provider": getattr(prisma_settings, "embeddingProvider", DEFAULT_EMBEDDING_PROVIDER),
+                "embedding_model": getattr(prisma_settings, "embeddingModel", DEFAULT_EMBEDDING_MODEL),
+                "embedding_dimensions": getattr(prisma_settings, "embeddingDimensions", None),
+                "embedding_dimension": getattr(prisma_settings, "embeddingDimension", None),
+                "embedding_config_hash": getattr(prisma_settings, "embeddingConfigHash", None),
                 **_provider_connection_settings(prisma_settings),
                 # MCP settings
                 "mcp_enabled": getattr(prisma_settings, "mcpEnabled", DEFAULT_MCP_ENABLED),
@@ -768,9 +772,12 @@ class SettingsCache:
                 "chat_compaction_threshold_percent": DEFAULT_CHAT_COMPACTION_THRESHOLD_PERCENT,
                 "chat_auto_compaction_threshold_percent": DEFAULT_CHAT_AUTO_COMPACTION_THRESHOLD_PERCENT,
                 # Embedding settings
+                "search_mode": DEFAULT_SEARCH_MODE,
                 "embedding_provider": DEFAULT_EMBEDDING_PROVIDER,
                 "embedding_model": DEFAULT_EMBEDDING_MODEL,
                 "embedding_dimensions": None,
+                "embedding_dimension": None,
+                "embedding_config_hash": None,
                 **_provider_connection_defaults(),
                 # MCP settings
                 "mcp_enabled": DEFAULT_MCP_ENABLED,
@@ -839,9 +846,12 @@ class SettingsCache:
 
         try:
             enabled_tool_configs = await self.get_enabled_tool_configs()
-            from ragtime.indexer.tool_health import tool_health_monitor
+            if desktop_launch() is not None:
+                self._tool_configs = list(enabled_tool_configs)
+            else:
+                from ragtime.indexer.tool_health import tool_health_monitor
 
-            self._tool_configs = tool_health_monitor.filter_healthy_tool_config_dicts(enabled_tool_configs)
+                self._tool_configs = tool_health_monitor.filter_healthy_tool_config_dicts(enabled_tool_configs)
             unavailable_count = len(enabled_tool_configs) - len(self._tool_configs)
             if unavailable_count > 0:
                 logger.info(

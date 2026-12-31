@@ -2,7 +2,7 @@ import asyncio
 import json
 from functools import wraps
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
 
@@ -151,7 +151,7 @@ async def test_index_search_passes_document_type_and_returns_no_paging(monkeypat
     monkeypatch.setattr(pdm_service, "get_pdm_index_summary", AsyncMock(return_value={"last_indexed_at": None, "document_count": 1}))
     link = PdmLink("id", "tool", "index", "vault")
     result = await execute_index_operation({}, link, "pdm.search", {"query": " bolt ", "document_type": "sldprt"})
-    search.assert_awaited_once_with("bolt", "index", "SLDPRT", 10)
+    search.assert_awaited_once_with("bolt", "index", "SLDPRT", 10, tool_config_id="id", reauthorize=ANY)
     assert result["items"] == [{"filename": "A"}]
     assert result["index"] == {"tool": "tool", "vault": "vault", "last_indexed_at": None, "document_count": 1}
     assert result["note"] == "Indexed snapshot of checked-in vault data; it can lag the vault. Use pdm.file.info for live state."
@@ -167,7 +167,9 @@ async def test_index_lookup_passes_paging_filters_and_configuration(monkeypatch)
     result = await execute_index_operation(
         {}, link, "pdm.lookup", {"filename": "A", "configuration": "default", "document_type": "sldasm", "offset": 25, "detail": "full", "limit": 5}
     )
-    page.assert_awaited_once_with("index", None, "A", None, limit=5, offset=25, document_type="SLDASM", configuration="default", detail="full")
+    page.assert_awaited_once_with(
+        "index", None, "A", None, limit=5, offset=25, document_type="SLDASM", configuration="default", detail="full", tool_config_id="id", reauthorize=ANY
+    )
     assert result["items"] == [{"matched_on": "filename"}]
     assert result["next_offset"] == 26
 
@@ -226,6 +228,7 @@ BAD_ROW = {"document_id": 0, "state_json": "{not json", "extracted_at": None}
 
 @run_async
 async def test_lookup_paging_past_unparseable_rows_neither_repeats_nor_stalls(monkeypatch):
+    monkeypatch.setattr(pdm_service, "_access", AsyncMock(return_value=SimpleNamespace(name="index", scope=None, allowed=AsyncMock(return_value=True))))
     monkeypatch.setattr(pdm_service, "get_pdm_index_summary", AsyncMock(return_value={"last_indexed_at": None, "document_count": 4}))
     link = PdmLink("id", "tool", "index", "vault")
     monkeypatch.setattr(
@@ -243,6 +246,7 @@ async def test_lookup_paging_past_unparseable_rows_neither_repeats_nor_stalls(mo
 
 @run_async
 async def test_full_item_over_budget_returns_guidance_and_advances(monkeypatch):
+    monkeypatch.setattr(pdm_service, "_access", AsyncMock(return_value=SimpleNamespace(name="index", scope=None, allowed=AsyncMock(return_value=True))))
     monkeypatch.setattr(pdm_service, "get_pdm_index_summary", AsyncMock(return_value={"last_indexed_at": None, "document_count": 1}))
     monkeypatch.setattr(
         pdm_service, "get_db", AsyncMock(return_value=SimpleNamespace(query_raw=AsyncMock(return_value=[_good_row(1, warnings=["w" * 40000])])))
@@ -305,7 +309,7 @@ async def test_resolve_multiple_links_and_index_existence(monkeypatch):
     query.assert_not_awaited()
     links = await resolve_pdm_links(config, resolve_indexes=True)
     assert links == [PdmLink("one", "First", "pdm_first", "VaultA", True, ("\\A",)), PdmLink("two", "Second", "pdm_two", "VaultB")]
-    assert all(call.args[0] == "SELECT 1 FROM pdm_embeddings WHERE index_name = $1 LIMIT 1" for call in query.await_args_list)
+    assert [call.args[1:] for call in query.await_args_list] == [("pdm_first", "one"), ("pdm_second", "two")]
     assert select_pdm_link(links, " vaulta ") == links[0]
     for vault in (None, "First", ""):
         with pytest.raises(PdmArgumentError) as error:
@@ -363,7 +367,7 @@ async def test_index_resolution_failure_is_isolated_per_vault(monkeypatch):
 async def test_multi_vault_search_round_robin_and_failure(monkeypatch):
     links = [PdmLink("1", "One", "i1", "A"), PdmLink("2", "Two", "i2", "B"), PdmLink("3", "Three", "i3", "C")]
 
-    async def search(query, index, document_type, limit):
+    async def search(query, index, document_type, limit, *, tool_config_id, reauthorize):
         if index == "i3":
             raise RuntimeError("private details")
         return pdm_service.SearchResult([{"id": index + str(i)} for i in range(3)], index == "i2")

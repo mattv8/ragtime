@@ -22,6 +22,78 @@ function read(filePath: string): string {
 }
 
 describe('Chat workbench surface contract', () => {
+  it('stretches the editable composer and marks read-only surfaces', () => {
+    const css = read(join(cwd(), 'src/styles/chat-composer.css'));
+    const field = getRuleBody(css, '.chat-composer-card > .chat-input-field');
+    for (const declaration of [
+      'display: flex;',
+      'flex-direction: column;',
+      'flex: 1 1 auto;',
+      'cursor: text;',
+    ]) {
+      expect(field).toContain(declaration);
+    }
+    const editor = getRuleBody(css, '.chat-composer-card > .chat-input-field > .chat-rich-input');
+    for (const declaration of ['flex: 1 0 auto;', 'min-width: 0;', 'cursor: text;']) {
+      expect(editor).toContain(declaration);
+    }
+    expect(editor).not.toContain('min-height: 100%');
+    expect(css).toContain(
+      ".chat-composer-card > .chat-input-field:has(> .chat-rich-input[contenteditable='false']),",
+    );
+    expect(
+      getRuleBody(
+        css,
+        ".chat-composer-card > .chat-input-field > .chat-rich-input[contenteditable='false']",
+      ),
+    ).toContain('cursor: not-allowed;');
+  });
+
+  it('preserves the navigator gutter and full-opacity tick colors in Modern', () => {
+    const css = read(cssPath);
+    const messages = getRuleBody(css, "[data-theme-pack='modern'] .chat-messages");
+    expect(messages).toContain(
+      'padding-inline-end: var(--chat-message-navigator-gutter, calc(var(--workbench-padding) + var(--space-xs)));',
+    );
+    const mobile = getRuleBody(css, '@media (max-width: 768px)');
+    expect(getRuleBody(mobile, "[data-theme-pack='modern'] .chat-messages")).toContain(
+      'padding-inline-end: var(--chat-message-navigator-gutter, var(--space-sm));',
+    );
+    const tick = getRuleBody(css, "[data-theme-pack='modern'] .chat-message-navigator-tick");
+    expect(tick).toContain('background: var(--color-text-muted);');
+    expect(tick).toContain('opacity: 1;');
+    expect(css).toMatch(
+      /\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick:hover,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick:focus-visible,[^{]*\{\s*background: var\(--color-text-primary\);/,
+    );
+    const forcedColors = getRuleBody(css, '@media (forced-colors: active)');
+    expect(
+      getRuleBody(
+        forcedColors,
+        "[data-theme-pack='modern'] .chat-message-navigator .chat-message-navigator-tick:focus-visible",
+      ),
+    ).toContain('background: CanvasText;');
+    expect(forcedColors).toMatch(
+      /\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active:hover,\s*\[data-theme-pack='modern'\] \.chat-message-navigator \.chat-message-navigator-tick\.is-active:focus-visible\s*\{\s*background: Highlight;/,
+    );
+    const responsive = read(responsiveCssPath);
+    const landscape = getRuleBody(
+      responsive,
+      '@media (max-height: 500px) and (orientation: landscape)',
+    );
+    expect(getRuleBody(landscape, '.chat-messages')).toContain(
+      'padding-inline-end: var(--chat-message-navigator-gutter, var(--space-sm));',
+    );
+  });
+
+  it('gives footer controls independent focus outlines and uses the current editor selector', () => {
+    const composer = read(join(cwd(), 'src/styles/chat-composer.css'));
+    for (const selector of ['chat-send-btn-inline', 'chat-queue-btn-inline', 'btn-attach-menu']) {
+      expect(composer).toMatch(
+        new RegExp(`\\.${selector}:focus-visible[\\s\\S]*?\\{\\s*outline:\\s*2px solid`),
+      );
+    }
+    expect(read(cssPath)).not.toContain('.rich-chat-input-editor');
+  });
   it('defines token-driven chat workbench surfaces and responsive states', () => {
     const css = read(cssPath);
     const chatCss = read(chatCssPath);
@@ -255,9 +327,37 @@ describe('Chat workbench surface contract', () => {
     expect(css).toMatch(
       /\[data-theme-pack='modern'\]\s+\.chat-panel-embedded\s+\.chat-header-actions\s+:is\([\s\S]*?\.model-selector-trigger\)\s*\{[\s\S]*?background:\s*var\(--chat-embedded-control-surface\);/,
     );
-    expect(css).toMatch(
-      /\[data-theme-pack='modern'\]\s+\.chat-panel-embedded\s+\.chat-input-wrapper:focus-within\s*\{[\s\S]*border-color:\s*var\(--color-focus\);/,
+    const editorFocus = '.chat-input-wrapper:has(.chat-rich-input:focus)';
+    expect(getRuleBody(read(chatCssPath), editorFocus)).toMatch(
+      /border-color:\s*var\(--color-primary\)/,
     );
+    expect(
+      getRuleBody(css, `[data-theme-pack='modern'] .chat-panel-embedded ${editorFocus}`),
+    ).toMatch(/border-color:\s*var\(--color-focus\)/);
+    expect(css).not.toMatch(/\.chat-panel-embedded\s+\.chat-input-wrapper:focus-within/);
+    expect(read(chatCssPath)).toMatch(
+      /@media \(forced-colors: active\)\s*\{\s*\.chat-input-wrapper:has\(\.chat-rich-input:focus\)\s*\{\s*outline:\s*2px solid Highlight;/,
+    );
+  });
+
+  it('keeps the active Modern chat row readable on the solid primary fill', () => {
+    const css = read(cssPath);
+    const activeRow = getRuleBody(css, `[data-theme-pack='modern'] .chat-conversation-item.active`);
+    expect(activeRow).toContain('background: var(--color-primary);');
+    expect(activeRow).toContain('color: var(--color-primary-text);');
+    expect(activeRow).toContain('--item-bg: var(--color-primary);');
+    expect(css).toMatch(
+      /\.chat-conversation-item\.active \.chat-conversation-title,[^{}]*\.chat-conversation-item\.active \.chat-conversation-meta,[^{}]*\.chat-action-btn[^{}]*\{\s*color: var\(--color-primary-text\);\s*\}/,
+    );
+    expect(css).not.toMatch(
+      /\.chat-conversation-item\.active \.chat-conversation-meta\s*\{\s*opacity/,
+    );
+    expect(
+      getRuleBody(
+        css,
+        `[data-theme-pack='modern'] .chat-conversation-item.active .chat-search-highlight`,
+      ),
+    ).toContain('color: var(--color-text-inverse);');
   });
 
   it('wires chat sidebar resizing through the drag-end commit callback', () => {

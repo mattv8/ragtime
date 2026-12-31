@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from collections import defaultdict
-from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import Future
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -34,6 +38,7 @@ Reason = Literal[
     "metrics_unavailable",
 ]
 MiB = 1024 * 1024
+_NATIVE_THREAD_LIMIT = 2
 
 
 class ResourceLimitError(RuntimeError):
@@ -58,6 +63,11 @@ class ResourceRequest:
     diagnostic_source: str | None = None
 
 
+# At most one queued native microbatch may reserve a CPU turn. The worker
+# charges the actual memory and any additional CPU only once it owns the device.
+_NATIVE_TURN = ResourceRequest("native-inference", "embedding", 0, cpu_slots=1, provider_key="native-inference", kind="shared")
+
+
 @dataclass
 class _Metrics:
     sampled_monotonic: float
@@ -77,7 +87,7 @@ class _Metrics:
 @dataclass
 class _Waiter:
     request: ResourceRequest
-    future: asyncio.Future["ResourceLease"]
+    future: asyncio.Future["ResourceLease"] | Future["ResourceLease"]
     queued_at: float
     sequence: int
 
@@ -103,6 +113,10 @@ class ResourceLease:
     def report_peak_bytes(self, value: int) -> None:
         self.peak_bytes = max(self.peak_bytes, max(0, int(value)))
 
+    async def release_cpu(self) -> None:
+        """Keep resident memory charged after an admitted read stops using CPU."""
+        await self._governor._release_cpu(self)
+
     async def __aenter__(self) -> "ResourceLease":
         return self
 
@@ -112,17 +126,26 @@ class ResourceLease:
             await self._governor._release(self)
 
 
+_embedding_lease: ContextVar[ResourceLease | None] = ContextVar("embedding_lease", default=None)
+_native_turn: ContextVar[ResourceLease | None] = ContextVar("native_turn", default=None)
+
+
 class _AcquireContext(AbstractAsyncContextManager[ResourceLease]):
     def __init__(self, governor: "IndexingResourceGovernor", request: ResourceRequest) -> None:
         self._governor = governor
         self._request = request
         self._lease: ResourceLease | None = None
+        self._token: Token[ResourceLease | None] | None = None
 
     async def __aenter__(self) -> ResourceLease:
         self._lease = await self._governor._admit(self._request)
+        if self._request.stage == "embedding":
+            self._token = _embedding_lease.set(self._lease)
         return self._lease
 
     async def __aexit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        if self._token is not None:
+            _embedding_lease.reset(self._token)
         if self._lease is not None:
             await self._lease.__aexit__(exc_type, exc, traceback)
 
@@ -307,6 +330,11 @@ class IndexingResourceGovernor:
         self._condition = asyncio.Condition()
         self._waiters: list[_Waiter] = []
         self._leases: set[ResourceLease] = set()
+        self._admission_lock = threading.Lock()
+        self._native_bytes = 0
+        self._native_cpu = 0
+        self._trial_bytes = 0
+        self._trial_cpu = 0
         self._workers: dict[int, _Worker] = {}
         self._sample_task: asyncio.Task[None] | None = None
         self._running = False
@@ -435,7 +463,8 @@ class IndexingResourceGovernor:
         if request.estimated_peak_bytes < 0 or request.cpu_slots < 0:
             raise ValueError("resource estimates and CPU slots must be non-negative")
         loop = asyncio.get_running_loop()
-        waiter = _Waiter(request, loop.create_future(), self._clock(), self._sequence)
+        future: asyncio.Future[ResourceLease] = loop.create_future()
+        waiter = _Waiter(request, future, self._clock(), self._sequence)
         self._sequence += 1
         async with self._condition:
             if self._stopping:
@@ -444,7 +473,7 @@ class IndexingResourceGovernor:
             self._waiters.append(waiter)
             self._grant_waiters()
         try:
-            return await waiter.future
+            return await future
         except BaseException:
             async with self._condition:
                 if waiter in self._waiters:
@@ -458,11 +487,18 @@ class IndexingResourceGovernor:
                 self._grant_waiters()
             raise
 
+    async def _release_cpu(self, lease: ResourceLease) -> None:
+        async with self._condition:
+            with self._admission_lock:
+                if lease not in self._leases or not lease.request.cpu_slots:
+                    return
+                lease.request = replace(lease.request, cpu_slots=0)
+                self._grant_available()
+            self._condition.notify_all()
+
     async def _release(self, lease: ResourceLease) -> None:
         async with self._condition:
-            self._leases.discard(lease)
-            if lease.request.provider_key:
-                self._provider_active[lease.request.provider_key] = max(0, self._provider_active[lease.request.provider_key] - 1)
+            self._reclaim_granted_lease(lease)
             self._grant_waiters()
             self._condition.notify_all()
 
@@ -480,15 +516,15 @@ class IndexingResourceGovernor:
         # separately retained for idle workers; active workers are measured in
         # process/cgroup usage and are not deducted twice from headroom.
         active = sum(lease.request.estimated_peak_bytes for lease in self._leases)
-        idle = sum(worker.resident_bytes for worker in self._workers.values() if not worker.active)
-        return active + idle
+        idle = sum(worker.resident_bytes for worker in self._workers.copy().values() if not worker.active)
+        return active + idle + self._native_bytes + self._trial_bytes
 
     def _unmaterialized_reservations(self) -> int:
         """Reservations not yet reflected by a worker's measured RSS report."""
         active = sum(max(0, lease.request.estimated_peak_bytes - lease.resident_bytes) for lease in self._leases)
         # Idle processes remain in sampled app/cgroup usage. Their tracked RSS
         # is policy accounting only, not a second subtraction from headroom.
-        return active
+        return active + self._native_bytes + self._trial_bytes
 
     def _headroom(self) -> tuple[int, Reason]:
         metrics = self._metrics
@@ -515,11 +551,129 @@ class IndexingResourceGovernor:
                 candidates.append((cgroup_limit - cgroup_usage - reserve - unmaterialized, "memory_headroom"))
         return min(candidates, key=lambda item: item[0])
 
-    def _cpu_limit(self) -> int:
+    def _automatic_cpu_limit(self) -> int:
         metrics = self._metrics
         capacity = metrics.cpu_capacity if metrics else 1.0
-        automatic = min(16, max(1, int(capacity * 0.75)))
-        return self._max_workers or automatic
+        return min(16, max(1, int(capacity * 0.75)))
+
+    def _cpu_limit(self) -> int:
+        return self._max_workers or self._automatic_cpu_limit()
+
+    def _native_constrained(self, reason: Reason) -> bool:
+        return not self._metrics or self._metrics.pressure or self._clock() < self._cooldown_until or reason == "metrics_unavailable"
+
+    def reserve_calibration(self, cpu_peak: int, trial_peak: int) -> bool:
+        """Reserve a separate candidate while leaving room for a foreground CPU call."""
+        with self._admission_lock:
+            headroom, reason = self._headroom()
+            if self._trial_cpu or self._native_cpu or self._native_bytes or self._native_constrained(reason):
+                return False
+            outer = _embedding_lease.get()
+            credit = outer.request.estimated_peak_bytes if outer is not None and outer in self._leases else 0
+            used = sum(lease.request.cpu_slots for lease in self._leases if lease is not outer)
+            if outer is not None and outer in self._leases:
+                used += max(0, outer.request.cpu_slots - _NATIVE_THREAD_LIMIT)
+            available = min(self._cpu_limit(), self._automatic_cpu_limit()) - used
+            if available < 2 * _NATIVE_THREAD_LIMIT or headroom < trial_peak + max(0, cpu_peak - credit):
+                return False
+            self._trial_cpu = _NATIVE_THREAD_LIMIT
+            self._trial_bytes = trial_peak
+            return True
+
+    def calibration_healthy(self) -> bool:
+        with self._admission_lock:
+            headroom, reason = self._headroom()
+            return headroom >= 0 and not self._native_constrained(reason) and min(self._cpu_limit(), self._automatic_cpu_limit()) >= 2 * _NATIVE_THREAD_LIMIT
+
+    def release_calibration(self) -> None:
+        with self._admission_lock:
+            self._trial_bytes = self._trial_cpu = 0
+        self._wake_native_waiters()
+
+    def _wake_native_waiters(self) -> None:
+        sampler = self._sample_task
+        if self._waiters and sampler and not sampler.done():
+            sampler.get_loop().call_soon_threadsafe(self._grant_waiters)
+
+    @asynccontextmanager
+    async def native_cpu_turn(self) -> AsyncIterator[None]:
+        """Join ordinary round-robin admission without holding the device or blocking a worker."""
+        current = asyncio.get_running_loop()
+        owner = self._sample_task.get_loop() if self._sample_task else current
+        grant: Future[ResourceLease] = Future()
+        waiter = _Waiter(_NATIVE_TURN, grant, self._clock(), self._sequence)
+
+        def enqueue() -> None:
+            if self._stopping:
+                grant.cancel()
+                return
+            self._sequence += 1
+            self._waiters.append(waiter)
+            self._grant_waiters()
+
+        def withdraw() -> None:
+            if waiter in self._waiters:
+                self._waiters.remove(waiter)
+            elif grant.done() and not grant.cancelled() and grant.exception() is None:
+                self._reclaim_granted_lease(grant.result())
+            self._grant_waiters()
+
+        # The synchronous LangChain bridge has its own loop. Both mutations
+        # belong on the governor's loop, including cancellation racing a grant.
+        if current is owner:
+            enqueue()
+        else:
+            owner.call_soon_threadsafe(enqueue)
+        try:
+            lease = await asyncio.shield(asyncio.wrap_future(grant))
+            token = _native_turn.set(lease)
+            try:
+                yield
+            finally:
+                _native_turn.reset(token)
+        finally:
+            if current is owner:
+                withdraw()
+            else:
+                owner.call_soon_threadsafe(withdraw)
+
+    @contextmanager
+    def native_embedding(self, peak_bytes: int, *, optional_peak_bytes: int = 0) -> Iterator[tuple[int, bool]]:
+        """Reserve a native batch; return threads (zero means yield) and optional peak admission."""
+        # Desktop has no long-running sampler. Never start a loop-bound task
+        # on a transient bridge loop, or run filesystem probes under the lock.
+        if not self._running and (not self._metrics or self._clock() - self._metrics.sampled_monotonic >= 1):
+            self._metrics = self._sampler()
+        with self._admission_lock:
+            outer = _embedding_lease.get()
+            request = outer.request if outer is not None and outer in self._leases else None
+            credit = request.estimated_peak_bytes if request else 0
+            needed = max(0, peak_bytes - credit)
+            headroom, reason = self._headroom()
+            if needed > headroom:
+                raise ResourceLimitError(stage="embedding", required_bytes=needed, budget_bytes=max(0, headroom), reason=reason)
+            limit = min(self._cpu_limit(), self._automatic_cpu_limit()) - self._trial_cpu
+            constrained = self._native_constrained(reason)
+            if constrained:
+                limit = min(limit, 1)
+            turn = _native_turn.get()
+            used = sum(lease.request.cpu_slots for lease in self._leases if lease is not outer and lease is not turn)
+            threads = min(_NATIVE_THREAD_LIMIT, max(0, limit - used))
+            if self._waiters and turn is None and not (request and request.cpu_slots):
+                threads = 0
+            optional = threads > 0 and not constrained and optional_peak_bytes > peak_bytes and optional_peak_bytes - credit <= headroom
+            if threads:
+                reserved = (request.cpu_slots if request else 0) + int(turn is not None and turn in self._leases)
+                self._native_cpu = max(0, threads - reserved)
+                self._native_bytes = max(0, optional_peak_bytes - credit) if optional else needed
+        try:
+            yield threads, optional
+        finally:
+            with self._admission_lock:
+                self._native_cpu = self._native_bytes = 0
+            # Do not make queued work race the next microbatch at sampler cadence.
+            if threads:
+                self._wake_native_waiters()
 
     def _reject_impossible(self, request: ResourceRequest) -> None:
         budget = self._budget()
@@ -537,10 +691,13 @@ class IndexingResourceGovernor:
         headroom, reason = self._headroom()
         if request.estimated_peak_bytes > headroom:
             return False, reason
-        if reason == "metrics_unavailable" and self._leases:
+        if reason == "metrics_unavailable" and self._leases and request is not _NATIVE_TURN:
             return False, reason
-        cpu_used = sum(lease.request.cpu_slots for lease in self._leases)
-        if request.cpu_slots and cpu_used + request.cpu_slots > min(self._cpu_limit(), self._worker_target):
+        cpu_used = self._native_cpu + self._trial_cpu + sum(lease.request.cpu_slots for lease in self._leases)
+        limit = min(self._cpu_limit(), self._worker_target)
+        if request is _NATIVE_TURN:
+            limit = min(limit, 1 if self._native_constrained(reason) else self._automatic_cpu_limit())
+        if request.cpu_slots and cpu_used + request.cpu_slots > limit:
             return False, "user_limit" if self._max_workers else "cpu_capacity"
         if request.provider_key and self._provider_active[request.provider_key] >= self._provider_limit[request.provider_key]:
             return False, "provider_limit"
@@ -570,6 +727,10 @@ class IndexingResourceGovernor:
         return None
 
     def _grant_waiters(self) -> None:
+        with self._admission_lock:
+            self._grant_available()
+
+    def _grant_available(self) -> None:
         self._waiters[:] = [waiter for waiter in self._waiters if not waiter.future.cancelled()]
         while (waiter := self._select_waiter()) is not None:
             self._waiters.remove(waiter)
@@ -584,7 +745,8 @@ class IndexingResourceGovernor:
                 waiter.future.set_result(lease)
 
     def _reclaim_granted_lease(self, lease: ResourceLease) -> None:
-        self._leases.discard(lease)
+        with self._admission_lock:
+            self._leases.discard(lease)
         if lease.request.provider_key:
             self._provider_active[lease.request.provider_key] = max(0, self._provider_active[lease.request.provider_key] - 1)
 

@@ -1,0 +1,62 @@
+/*
+ * Desktop Indexer and Tools layout for the Serif and Default packs. Modern's
+ * equivalents live in workbench-admin.css.
+ */
+
+/* The web page container caps its width; a desktop window should be filled. */
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-content {
+  max-width: none;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench :is(#workbench-indexer-route, #workbench-tools-route) {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench :is(#workbench-indexer-route > .card, #workbench-tools-route > .card, #tools-connections) {
+  padding: 16px;
+  margin-bottom: 0;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench :is(#workbench-indexer-route > .card, #workbench-tools-route > .card, #tools-connections) > p {
+  max-width: 56rem;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .index-item {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .meta-pill:not(.path, .indexing, .error, .files, .size) {
+  background: transparent;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .meta-pill:is(.path, .indexing, .error, .files, .size) {
+  color: var(--color-text-primary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .meta-pill.indexing {
+  animation: none;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #workbench-indexer-route .memory-badge {
+  background: transparent;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #tools-connections .tool-card-badges .tool-badge:not(.badge-warning, .tool-skills-badge) {
+  background: transparent;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .wizard-step.navigable:not(.active, .completed) .step-number {
+  color: var(--color-text-primary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #tools-toolbar .tools-toolbar-search.settings-filter-search {
+  border-radius: var(--radius-md);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench .wizard-progress {
+  flex-wrap: wrap;
+}

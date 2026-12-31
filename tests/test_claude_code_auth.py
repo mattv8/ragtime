@@ -300,7 +300,7 @@ class ClaudeCodeAuthTests(unittest.IsolatedAsyncioTestCase):
         self.version.stop()
         result = mock.Mock(timed_out=False, error=None, returncode=0, output="2.1.112")
         with (
-            mock.patch.object(auth.shutil, "which", return_value="/bin/claude"),
+            mock.patch("ragtime.core.claude_code.shutil.which", return_value="/bin/claude"),
             mock.patch.object(auth, "_run_claude_command", new=mock.AsyncMock(return_value=result)) as probe,
             mock.patch.object(auth.subprocess, "Popen") as spawn,
         ):

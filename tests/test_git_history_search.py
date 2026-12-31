@@ -1,3 +1,4 @@
+import logging
 import subprocess
 import unittest
 from io import StringIO
@@ -9,6 +10,8 @@ from unittest.mock import AsyncMock, patch
 
 from ragtime.core.faiss_concurrency import FaissSearchBusyError
 from ragtime.indexer.embedding_errors import EmbeddingFailureKind, EmbeddingOperationError
+from ragtime.search.contracts import SearchScope
+from ragtime.search.retrieval import server
 from ragtime.tools.git_history import _search_commits, _search_commits_semantic, search_git_history
 
 
@@ -26,6 +29,67 @@ def _commit_file(repo: Path, relative_path: str, content: str, message: str) -> 
 
 async def _no_semantic_matches(*_args, **_kwargs):
     return []
+
+
+async def _search_bound_repos(
+    repos: dict[str, Path],
+    *,
+    embed: AsyncMock | None = None,
+    configuration_failure: EmbeddingOperationError | None = None,
+    coordinator: AsyncMock | None = None,
+    local_embedders: dict[str, mock.Mock] | None = None,
+) -> str:
+    settings = {"embedding_provider": "ollama", "embedding_model": "local", "embedding_dimension": 2, "search_use_mmr": False}
+    model = SimpleNamespace(provider="ollama", model="local", endpoint="offline", aembed_query=embed)
+    factory = AsyncMock(return_value=model, side_effect=configuration_failure)
+    metadata = {
+        name: SimpleNamespace(
+            id=f"id-{name}",
+            name=name,
+            enabled=True,
+            sourceType="git",
+            vectorStoreType="faiss",
+            embeddingDimension=2,
+            configSnapshot={"embedding_config_hash": "ollama:local:default", "embedding_model": "text-embedding-3-small"},
+        )
+        for name in repos
+    }
+    db = AsyncMock()
+    db.indexmetadata.find_unique.side_effect = lambda where: metadata.get(where["name"])
+    handles = {
+        name: SimpleNamespace(
+            index=SimpleNamespace(d=2, ntotal=251),
+            similarity_search_by_vector=object(),
+            embedding_function=SimpleNamespace(
+                embed_query=local_embedders[name] if local_embedders else mock.Mock(side_effect=AssertionError("should not re-embed"))
+            ),
+        )
+        for name in repos
+    }
+
+    async def reauthorize(scope: SearchScope) -> bool:
+        return scope.source == "git" and scope.index_id in repos and metadata[scope.index_id].enabled
+
+    with (
+        patch("ragtime.tools.git_history._find_git_repos", AsyncMock(return_value=list(repos.items()))),
+        patch("ragtime.core.database.get_db", AsyncMock(return_value=db)),
+        patch("ragtime.search.storage.SearchStore.active", AsyncMock(return_value=None)),
+        patch.object(server, "get_db", AsyncMock(return_value=db)),
+        patch.object(server, "get_app_settings", AsyncMock(return_value=settings)),
+        patch.object(server, "get_embeddings_model", factory),
+        patch("ragtime.rag.rag.faiss_dbs", handles),
+        patch.object(server.faiss_search_coordinator, "run", coordinator or AsyncMock(return_value=[])),
+    ):
+        result = await search_git_history(
+            action="search_commits",
+            query="semantic search",
+            index_name=next(iter(repos)) if len(repos) == 1 else None,
+            available_repos=list(repos),
+            reauthorize=reauthorize,
+            k=5,
+        )
+    factory.assert_awaited()
+    return result
 
 
 class GitHistorySearchTests(unittest.IsolatedAsyncioTestCase):
@@ -97,18 +161,17 @@ class GitHistorySearchTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         coordinator_run = AsyncMock(return_value=[(fake_doc, 0.2)])
-        fake_embeddings = SimpleNamespace(aembed_query=AsyncMock(return_value=[0.1, 0.2]))
+        vector = [0.1, 0.2]
         similarity_search = object()
-        fake_rag = SimpleNamespace(faiss_dbs={"infoscan": SimpleNamespace(similarity_search_with_score_by_vector=similarity_search)})
+        fake_rag = SimpleNamespace(
+            faiss_dbs={"infoscan": SimpleNamespace(index=SimpleNamespace(ntotal=251), similarity_search_with_score_by_vector=similarity_search)}
+        )
 
         with (
-            patch("ragtime.core.app_settings.get_app_settings", AsyncMock(return_value={})),
-            patch("ragtime.indexer.vector_utils.get_embeddings_model", AsyncMock(return_value=fake_embeddings)),
-            patch("ragtime.indexer.vector_utils.search_pgvector_embeddings", AsyncMock(return_value=[])),
             patch("ragtime.rag.components.rag", fake_rag),
             patch("ragtime.tools.git_history.faiss_search_coordinator", SimpleNamespace(run=coordinator_run), create=True),
         ):
-            matches = await _search_commits_semantic("infoscan", "semantic search", 3)
+            matches = await _search_commits_semantic("infoscan", "semantic search", 3, query_embedding=vector)
 
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0]["subject"], "Add semantic search")
@@ -117,7 +180,8 @@ class GitHistorySearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(await_args)
         assert await_args is not None
         self.assertEqual(await_args.args[:2], ("infoscan", similarity_search))
-        self.assertEqual(await_args.kwargs, {"k": 100})
+        self.assertEqual(await_args.args[2], vector)
+        self.assertEqual(await_args.kwargs, {"k": 3, "filter": {"type": "git_commit"}, "fetch_k": 251})
 
     async def test_search_commits_semantic_accepts_precomputed_query_embedding(self) -> None:
         fake_doc = SimpleNamespace(
@@ -195,28 +259,23 @@ class GitHistorySearchTests(unittest.IsolatedAsyncioTestCase):
                 cause=RuntimeError("socket secret detail"),
             )
             log_stream = StringIO()
-            handler = __import__("logging").StreamHandler(log_stream)
-            logger_name = "ragtime.tools.git_history"
-
-            with (
-                patch("ragtime.tools.git_history._find_git_repos", AsyncMock(return_value=[("infoscan", repo)])),
-                patch("ragtime.core.app_settings.get_app_settings", AsyncMock(return_value={})),
-                patch(
-                    "ragtime.indexer.vector_utils.get_embeddings_model", AsyncMock(return_value=SimpleNamespace(aembed_query=AsyncMock(side_effect=failure)))
-                ),
-            ):
-                test_logger = __import__("logging").getLogger(logger_name)
-                test_logger.addHandler(handler)
-                try:
-                    result = await search_git_history(action="search_commits", query="semantic search", index_name="infoscan", k=5)
-                finally:
-                    test_logger.removeHandler(handler)
+            handler = logging.StreamHandler(log_stream)
+            test_logger = logging.getLogger(server.__name__)
+            test_logger.addHandler(handler)
+            embed = AsyncMock(side_effect=failure)
+            try:
+                result = await _search_bound_repos({"infoscan": repo}, embed=embed)
+            finally:
+                test_logger.removeHandler(handler)
+            embed.assert_awaited_once_with("semantic search")
 
         self.assertIn("Add semantic search", result)
         self.assertIn("fuzzy", result)
         self.assertNotIn("private-host", result)
         self.assertNotIn("socket secret detail", result)
         self.assertIn("Could not connect to the Ollama embedding server", log_stream.getvalue())
+        self.assertNotIn("private-host", log_stream.getvalue())
+        self.assertNotIn("socket secret detail", log_stream.getvalue())
 
     async def test_search_git_history_falls_back_to_fuzzy_results_after_embedding_timeout_failure(self) -> None:
         import tempfile
@@ -236,14 +295,9 @@ class GitHistorySearchTests(unittest.IsolatedAsyncioTestCase):
                 cause=RuntimeError("socket secret detail"),
             )
 
-            with (
-                patch("ragtime.tools.git_history._find_git_repos", AsyncMock(return_value=[("infoscan", repo)])),
-                patch("ragtime.core.app_settings.get_app_settings", AsyncMock(return_value={})),
-                patch(
-                    "ragtime.indexer.vector_utils.get_embeddings_model", AsyncMock(return_value=SimpleNamespace(aembed_query=AsyncMock(side_effect=failure)))
-                ),
-            ):
-                result = await search_git_history(action="search_commits", query="semantic search", index_name="infoscan", k=5)
+            embed = AsyncMock(side_effect=failure)
+            result = await _search_bound_repos({"infoscan": repo}, embed=embed)
+            embed.assert_awaited_once_with("semantic search")
 
         self.assertIn("Add semantic search", result)
         self.assertIn("fuzzy", result)
@@ -266,55 +320,37 @@ class GitHistorySearchTests(unittest.IsolatedAsyncioTestCase):
                 _commit_file(repo, "src/search.ts", "semantic search\n", f"Add semantic search {repo.name}")
 
             aembed_query = AsyncMock(return_value=[0.4, 0.5])
-            similarity_a = object()
-            similarity_b = object()
-            similarity_c = object()
-            fake_rag = SimpleNamespace(
-                faiss_dbs={
-                    "repo-a": SimpleNamespace(
-                        similarity_search_with_score_by_vector=similarity_a,
-                        embedding_function=SimpleNamespace(embed_query=mock.Mock(side_effect=AssertionError("should not re-embed"))),
-                    ),
-                    "repo-b": SimpleNamespace(
-                        similarity_search_with_score_by_vector=similarity_b,
-                        embedding_function=SimpleNamespace(embed_query=mock.Mock(side_effect=AssertionError("should not re-embed"))),
-                    ),
-                    "repo-c": SimpleNamespace(
-                        similarity_search_with_score_by_vector=similarity_c,
-                        embedding_function=SimpleNamespace(embed_query=mock.Mock(side_effect=AssertionError("should not re-embed"))),
-                    ),
-                }
-            )
+            repos = {"repo-a": repo_a, "repo-b": repo_b, "repo-c": repo_c}
+            local_embedders = {name: mock.Mock(side_effect=AssertionError("should not re-embed")) for name in repos}
 
-            async def _coordinator_result(index_name, _callable, _vector, *, k):
+            async def _coordinator_result(index_name, _callable, vector, **options):
+                self.assertEqual(vector, [0.4, 0.5])
+                self.assertEqual(options["filter"], {"type": "git_commit"})
+                self.assertEqual(options["fetch_k"], 251)
                 fake_doc = SimpleNamespace(
                     page_content=f"[Commit 1234567890ab] Add semantic search {index_name}",
                     metadata={
                         "type": "git_commit",
-                        "commit_hash": f"1234567890ab{index_name}",
+                        "source": "git:commit:12345678",
+                        "commit_hash": "1234567890abcdef",
                         "author": "Test User",
                         "date": "2026-01-02",
                     },
                 )
-                return [(fake_doc, 0.2)]
+                return [fake_doc]
 
-            with (
-                patch("ragtime.tools.git_history._find_git_repos", AsyncMock(return_value=[("repo-a", repo_a), ("repo-b", repo_b), ("repo-c", repo_c)])),
-                patch("ragtime.core.app_settings.get_app_settings", AsyncMock(return_value={})),
-                patch("ragtime.indexer.vector_utils.get_embeddings_model", AsyncMock(return_value=SimpleNamespace(aembed_query=aembed_query))),
-                patch("ragtime.indexer.vector_utils.search_pgvector_embeddings", AsyncMock(return_value=[])),
-                patch("ragtime.rag.components.rag", fake_rag),
-                patch(
-                    "ragtime.tools.git_history.faiss_search_coordinator", SimpleNamespace(run=AsyncMock(side_effect=_coordinator_result)), create=True
-                ) as coordinator,
-            ):
-                result = await search_git_history(action="search_commits", query="semantic search", k=5)
+            coordinator = AsyncMock(side_effect=_coordinator_result)
+            result = await _search_bound_repos(repos, embed=aembed_query, coordinator=coordinator, local_embedders=local_embedders)
 
         self.assertIn("=== repo-a ===", result)
         self.assertIn("=== repo-b ===", result)
         self.assertIn("=== repo-c ===", result)
         aembed_query.assert_awaited_once_with("semantic search")
-        self.assertEqual(coordinator.run.await_count, 3)
+        self.assertEqual(coordinator.await_count, 3)
+        self.assertCountEqual([call.args[0] for call in coordinator.await_args_list], repos)
+        for name, local_embed in local_embedders.items():
+            local_embed.assert_not_called()
+            self.assertIn(f"Add semantic search {name}", result)
 
     async def test_search_git_history_multi_repo_connection_failure_stays_fuzzy_only_after_first_failure(self) -> None:
         import tempfile
@@ -343,27 +379,14 @@ class GitHistorySearchTests(unittest.IsolatedAsyncioTestCase):
             embed_query_a = mock.Mock(side_effect=AssertionError("repo-a should not re-embed"))
             embed_query_b = mock.Mock(side_effect=AssertionError("repo-b should not re-embed"))
             embed_query_c = mock.Mock(side_effect=AssertionError("repo-c should not re-embed"))
-            fake_rag = SimpleNamespace(
-                faiss_dbs={
-                    "repo-a": SimpleNamespace(similarity_search_with_score_by_vector=object(), embedding_function=SimpleNamespace(embed_query=embed_query_a)),
-                    "repo-b": SimpleNamespace(similarity_search_with_score_by_vector=object(), embedding_function=SimpleNamespace(embed_query=embed_query_b)),
-                    "repo-c": SimpleNamespace(similarity_search_with_score_by_vector=object(), embedding_function=SimpleNamespace(embed_query=embed_query_c)),
-                }
+            coordinator = AsyncMock(side_effect=AssertionError("semantic FAISS should not run after aggregate embed failure"))
+            result = await _search_bound_repos(
+                {"repo-a": repo_a, "repo-b": repo_b, "repo-c": repo_c},
+                embed=aembed_query,
+                coordinator=coordinator,
+                local_embedders={"repo-a": embed_query_a, "repo-b": embed_query_b, "repo-c": embed_query_c},
             )
-
-            with (
-                patch("ragtime.tools.git_history._find_git_repos", AsyncMock(return_value=[("repo-a", repo_a), ("repo-b", repo_b), ("repo-c", repo_c)])),
-                patch("ragtime.core.app_settings.get_app_settings", AsyncMock(return_value={})),
-                patch("ragtime.indexer.vector_utils.get_embeddings_model", AsyncMock(return_value=SimpleNamespace(aembed_query=aembed_query))),
-                patch("ragtime.indexer.vector_utils.search_pgvector_embeddings", AsyncMock(return_value=[])),
-                patch("ragtime.rag.components.rag", fake_rag),
-                patch(
-                    "ragtime.tools.git_history.faiss_search_coordinator",
-                    SimpleNamespace(run=AsyncMock(side_effect=AssertionError("semantic FAISS should not run after aggregate embed failure"))),
-                    create=True,
-                ),
-            ):
-                result = await search_git_history(action="search_commits", query="semantic search", k=5)
+            coordinator.assert_not_awaited()
 
         self.assertIn("=== repo-a ===", result)
         self.assertIn("=== repo-b ===", result)
@@ -387,23 +410,16 @@ class GitHistorySearchTests(unittest.IsolatedAsyncioTestCase):
                 _commit_file(repo, "README.md", "initial\n", "Initial commit")
                 _commit_file(repo, "src/search.ts", "semantic search\n", f"Add semantic search {repo.name}")
 
-            with (
-                patch("ragtime.tools.git_history._find_git_repos", AsyncMock(return_value=[("repo-a", repo_a), ("repo-b", repo_b)])),
-                patch("ragtime.core.app_settings.get_app_settings", AsyncMock(return_value={})),
-                patch(
-                    "ragtime.indexer.vector_utils.get_embeddings_model",
-                    AsyncMock(
-                        side_effect=EmbeddingOperationError(
-                            kind=EmbeddingFailureKind.CONFIGURATION,
-                            provider="openai",
-                            model="text-embedding-3-small",
-                            operation="configure",
-                            endpoint=None,
-                        )
-                    ),
+            result = await _search_bound_repos(
+                {"repo-a": repo_a, "repo-b": repo_b},
+                configuration_failure=EmbeddingOperationError(
+                    kind=EmbeddingFailureKind.CONFIGURATION,
+                    provider="openai",
+                    model="text-embedding-3-small",
+                    operation="configure",
+                    endpoint=None,
                 ),
-            ):
-                result = await search_git_history(action="search_commits", query="semantic search", k=5)
+            )
 
         self.assertIn("=== repo-a ===", result)
         self.assertIn("=== repo-b ===", result)
@@ -417,24 +433,9 @@ class GitHistorySearchTests(unittest.IsolatedAsyncioTestCase):
             _commit_file(repo, "README.md", "initial\n", "Initial commit")
             _commit_file(repo, "src/search.ts", "semantic search\n", "Add semantic search")
 
-            fake_embeddings = SimpleNamespace(aembed_query=AsyncMock(return_value=[0.1, 0.2]))
-            fake_rag = SimpleNamespace(faiss_dbs={"infoscan": SimpleNamespace(similarity_search_with_score=object())})
-
-            with (
-                patch("ragtime.core.app_settings.get_app_settings", AsyncMock(return_value={})),
-                patch("ragtime.indexer.vector_utils.get_embeddings_model", AsyncMock(return_value=fake_embeddings)),
-                patch(
-                    "ragtime.indexer.vector_utils.search_pgvector_embeddings",
-                    AsyncMock(return_value=[]),
-                ),
-                patch("ragtime.rag.components.rag", fake_rag),
-                patch(
-                    "ragtime.tools.git_history.faiss_search_coordinator",
-                    SimpleNamespace(run=AsyncMock(side_effect=FaissSearchBusyError("busy"))),
-                    create=True,
-                ),
-            ):
-                result = await _search_commits(repo, "semantic search", k=5, index_name="infoscan")
+            coordinator = AsyncMock(side_effect=FaissSearchBusyError("busy"))
+            result = await _search_bound_repos({"infoscan": repo}, embed=AsyncMock(return_value=[0.1, 0.2]), coordinator=coordinator)
+            coordinator.assert_awaited_once()
 
         self.assertIn("Add semantic search", result)
         self.assertIn("fuzzy", result)

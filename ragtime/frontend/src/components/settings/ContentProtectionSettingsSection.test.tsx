@@ -148,7 +148,9 @@ async function selectGenericLlmModel(
   providerName: 'OpenAI' | 'OpenRouter' = 'OpenAI',
 ) {
   await user.click(
-    screen.getByRole('button', { name: /^(Select a generic model|OpenAI Generic model A)/ }),
+    screen.getByRole('button', {
+      name: /^Model: (Select a generic model|OpenAI Generic model A)/,
+    }),
   );
   await user.click(screen.getByRole('button', { name: providerName }));
 }

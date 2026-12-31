@@ -1,0 +1,140 @@
+.desktop-index-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+}
+
+.desktop-index-list > .index-item {
+  margin-bottom: 0;
+}
+
+[data-folder-actions] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+[data-folder-confirm],
+[data-git-token] {
+  border-top: 1px solid var(--color-border);
+  margin-top: var(--space-sm);
+  padding-top: var(--space-sm);
+}
+
+.folder-reason {
+  border-left: 3px solid var(--color-warning);
+  padding: var(--space-sm);
+  background: var(--color-warning-light);
+  border-radius: var(--radius-sm);
+}
+
+:is(
+    #desktop-git-sources,
+    #desktop-local-folders,
+    #desktop-source-search-dialog,
+    #desktop-folder-search
+  )
+  [role='alert'] {
+  border-left: 3px solid var(--color-error);
+  padding: var(--space-sm);
+  background: var(--color-error-light);
+  border-radius: var(--radius-sm);
+}
+
+.desktop-source-progress {
+  color: var(--color-text-secondary);
+}
+
+#desktop-folder-action-status:empty {
+  margin: 0;
+}
+
+#desktop-folder-query {
+  display: grid;
+  grid-template-columns: minmax(10rem, 14rem) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+#desktop-folder-query :is(input, select, button) {
+  box-sizing: border-box;
+  height: 36px;
+  min-width: 0;
+}
+
+#desktop-folder-query input[type='search'] {
+  width: 100%;
+  padding: 0 14px;
+  font: inherit;
+  color: var(--color-text-primary);
+  background: var(--color-input-bg);
+  border: 1px solid var(--color-input-border);
+  border-radius: var(--radius-md);
+}
+
+#desktop-folder-query select {
+  padding: 0 40px 0 14px;
+}
+
+#desktop-folder-query :is(input, select):focus {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+  border-color: var(--color-input-focus);
+  box-shadow: none;
+}
+
+#desktop-folder-results {
+  list-style: none;
+  margin: var(--space-sm) 0 0;
+  padding: 0;
+}
+
+#desktop-folder-results > li {
+  background: var(--color-widget);
+  padding: var(--space-sm);
+  border-top: 1px solid var(--color-border);
+}
+
+[data-folder-result] button {
+  cursor: pointer;
+  background: none;
+  border: none;
+  color: inherit;
+  text-decoration: underline;
+  text-align: left;
+  font: inherit;
+  padding: 0;
+  min-height: 28px;
+  overflow-wrap: anywhere;
+}
+
+#desktop-folder-preview {
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  max-height: 40vh;
+  overflow: auto;
+  padding: var(--space-sm);
+  background: var(--color-panel);
+}
+
+@media (pointer: coarse) {
+  #desktop-folder-query :is(input, select, button) {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 560px) {
+  #desktop-folder-query {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+  }
+
+  #desktop-folder-query :is(input, select, button) {
+    width: 100%;
+  }
+}

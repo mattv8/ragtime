@@ -5,9 +5,11 @@ Uses tiktoken for accurate token counting with OpenAI models, with
 a fallback character-based estimation for other models.
 """
 
+import os
 from typing import Callable, Protocol, cast
 
 from ragtime.core.logging import get_logger
+from ragtime.core.profiles import desktop_launch
 
 logger = get_logger(__name__)
 
@@ -30,6 +32,26 @@ def _get_tiktoken_encoder(model: str = "cl100k_base") -> _TokenEncoder | None:
     try:
         import tiktoken
 
+        launch = desktop_launch()
+        if launch is not None:
+            # Loading tiktoken's public registry can fetch vocabulary files. Use
+            # the locally verified BPE data directly, even with an empty cache.
+            from tiktoken.load import load_tiktoken_bpe
+
+            # Otherwise tiktoken keeps an unchecked copy in the temporary folder, which other accounts may share.
+            os.environ["TIKTOKEN_CACHE_DIR"] = ""
+            ranks = load_tiktoken_bpe(str(launch.payload_root / "models" / "cl100k_base.tiktoken"))
+            encoder = cast(
+                _TokenEncoder,
+                tiktoken.Encoding(
+                    name="cl100k_base",
+                    pat_str=r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}++|\p{N}{1,3}+| ?[^\s\p{L}\p{N}]++[\r\n]*+|\s++$|\s*[\r\n]|\s+(?!\S)|\s",
+                    mergeable_ranks=ranks,
+                    special_tokens={},
+                ),
+            )
+            _encoder_cache[model] = encoder
+            return encoder
         # Use cl100k_base as default - works for GPT-4, text-embedding-3-*, etc.
         encoder = cast(_TokenEncoder, tiktoken.get_encoding(model))
         _encoder_cache[model] = encoder

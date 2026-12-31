@@ -7,12 +7,10 @@ from typing import Any
 from ragtime.core.datetimes import utc_now
 from ragtime.core.logging import get_logger
 from ragtime.core.scheduling import is_anchored_schedule_due
-from ragtime.core.validation import validate_embedding_provider
 from ragtime.indexer.models import PdmIndexStatus, SolidworksPdmConnectionConfig, ToolType
 from ragtime.indexer.pdm_service import pdm_indexer
 from ragtime.indexer.repository import repository
 from ragtime.indexer.utils import safe_tool_name
-from ragtime.indexer.vector_utils import ensure_pgvector_extension
 from ragtime.pdm_automation.repository import pdm_automation_repository
 
 logger = get_logger(__name__)
@@ -106,20 +104,13 @@ class PdmAutomationService:
         generation = await self._repo.ready_generation(tool_id)
         if generation is None:
             return
+
+        async def admit(tx, job):
+            return await self._repo.claim_for_admission(tx, tool_id, job.id) is not None
+
         try:
-            # These checks may contact configured providers.  Do not hold the
-            # admission transaction's per-tool advisory lock while waiting.
-            if not await ensure_pgvector_extension(logger_override=logger):
-                await self._repo.consume_preflight_failure(tool_id, generation, "pgvector extension is not available.")
-                return
-            embedding_ready = await validate_embedding_provider()
-            if not embedding_ready.valid:
-                await self._repo.consume_preflight_failure(tool_id, generation, "Embedding provider is not ready.")
-                return
-
-            async def admit(tx, job):
-                return await self._repo.claim_for_admission(tx, tool_id, job.id) is not None
-
+            # Only the indexer can resolve the vault's active policy. Global
+            # provider readiness is not a prerequisite for refreshing a snapshot.
             job = await self._indexer.trigger_index(tool_id, config, full_reindex=False, tool_name=safe_tool_name(tool.name) or None, admission_hook=admit)
             if job is None:
                 return

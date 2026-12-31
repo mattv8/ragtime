@@ -1,6 +1,3 @@
-import type { ChangeEvent } from 'react';
-import type { CommitHistoryInfo } from '@/types';
-
 // Placeholders should match constants in GitIndexWizard.tsx
 const PLACEHOLDER_FILE_PATTERNS = 'e.g. **/*.py, **/*.md (default: all files)';
 const PLACEHOLDER_EXCLUDE_PATTERNS = 'e.g. **/node_modules/**, **/__pycache__/**';
@@ -8,43 +5,32 @@ const PLACEHOLDER_EXCLUDE_PATTERNS = 'e.g. **/node_modules/**, **/__pycache__/**
 /**
  * IndexConfigFields renders ADVANCED indexing options (patterns, chunking, timeouts).
  * OCR Mode and Vector Store are handled by OcrVectorStoreFields for prominent visibility.
+ * Chunking and file-size fields render only when both their value and setter are provided.
  */
-interface IndexConfigFieldsProps {
+export interface IndexConfigFieldsProps {
   isLoading: boolean;
+  /** Prefix for element ids so multiple instances on one page stay unique */
+  idPrefix?: string;
   filePatterns: string;
   setFilePatterns: (val: string) => void;
   excludePatterns: string;
   setExcludePatterns: (val: string) => void;
-  chunkSize: number;
-  setChunkSize: (val: number) => void;
-  chunkOverlap: number;
-  setChunkOverlap: (val: number) => void;
-  maxFileSizeKb: number;
-  setMaxFileSizeKb: (val: number) => void;
+  chunkSize?: number;
+  setChunkSize?: (val: number) => void;
+  chunkOverlap?: number;
+  setChunkOverlap?: (val: number) => void;
+  maxFileSizeKb?: number;
+  setMaxFileSizeKb?: (val: number) => void;
 
   // Git-specific props (optional)
   gitCloneTimeoutMinutes?: number;
   setGitCloneTimeoutMinutes?: (val: number) => void;
   setTimeoutManuallySet?: (val: boolean) => void;
-  gitHistoryDepth?: number;
-  setGitHistoryDepth?: (val: number) => void;
-
-  /**
-   * Optional commit history for displaying date estimates.
-   * If provided, will use getDepthDateEstimate logic (Review Mode).
-   * If undefined/null, will use generic text (Create/Edit Mode).
-   */
-  commitHistory?: CommitHistoryInfo;
-
-  /**
-   * Optional helper function to format the depth date estimate.
-   * If not provided, will default to null/generic text.
-   */
-  getDepthDateEstimate?: (depth: number, history?: CommitHistoryInfo) => string | null;
 }
 
 export function IndexConfigFields({
   isLoading,
+  idPrefix = 'index-config',
   filePatterns,
   setFilePatterns,
   excludePatterns,
@@ -58,53 +44,44 @@ export function IndexConfigFields({
   gitCloneTimeoutMinutes,
   setGitCloneTimeoutMinutes,
   setTimeoutManuallySet,
-  gitHistoryDepth,
-  setGitHistoryDepth,
-  commitHistory,
-  getDepthDateEstimate,
 }: IndexConfigFieldsProps) {
-  const handleHistoryChange = (e: ChangeEvent<HTMLInputElement>) => {
-    if (setGitHistoryDepth) {
-      const sliderVal = parseInt(e.target.value, 10);
-      // 1 = shallow (depth 1), 1000 = one step below full, 1001 = full history (depth 0)
-      setGitHistoryDepth(sliderVal === 1001 ? 0 : sliderVal);
-    }
-  };
-
   return (
-    <>
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: '1fr 1fr',
-          gap: '16px',
-          marginBottom: '16px',
-        }}
-      >
-        <div className="form-group">
-          <label>File Patterns (comma-separated)</label>
-          <input
-            type="text"
-            value={filePatterns}
-            onChange={(e) => setFilePatterns(e.target.value)}
-            placeholder={PLACEHOLDER_FILE_PATTERNS}
-            disabled={isLoading}
-          />
-        </div>
-        <div className="form-group">
-          <label>Exclude Patterns</label>
-          <input
-            type="text"
-            value={excludePatterns}
-            onChange={(e) => setExcludePatterns(e.target.value)}
-            placeholder={PLACEHOLDER_EXCLUDE_PATTERNS}
-            disabled={isLoading}
-          />
-        </div>
+    <div
+      style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))',
+        gap: '16px',
+        marginBottom: '16px',
+      }}
+    >
+      <div className="form-group">
+        <label htmlFor={`${idPrefix}-file-patterns`}>File Patterns (comma-separated)</label>
+        <input
+          id={`${idPrefix}-file-patterns`}
+          type="text"
+          value={filePatterns}
+          onChange={(e) => setFilePatterns(e.target.value)}
+          placeholder={PLACEHOLDER_FILE_PATTERNS}
+          disabled={isLoading}
+        />
+      </div>
+      <div className="form-group">
+        <label htmlFor={`${idPrefix}-exclude-patterns`}>Exclude Patterns</label>
+        <input
+          id={`${idPrefix}-exclude-patterns`}
+          type="text"
+          value={excludePatterns}
+          onChange={(e) => setExcludePatterns(e.target.value)}
+          placeholder={PLACEHOLDER_EXCLUDE_PATTERNS}
+          disabled={isLoading}
+        />
+      </div>
 
+      {chunkSize !== undefined && setChunkSize && (
         <div className="form-group">
-          <label>Chunk Size</label>
+          <label htmlFor={`${idPrefix}-chunk-size`}>Chunk Size</label>
           <input
+            id={`${idPrefix}-chunk-size`}
             type="number"
             value={chunkSize}
             onChange={(e) => setChunkSize(parseInt(e.target.value, 10) || 1000)}
@@ -113,9 +90,12 @@ export function IndexConfigFields({
             disabled={isLoading}
           />
         </div>
+      )}
+      {chunkOverlap !== undefined && setChunkOverlap && (
         <div className="form-group">
-          <label>Chunk Overlap</label>
+          <label htmlFor={`${idPrefix}-chunk-overlap`}>Chunk Overlap</label>
           <input
+            id={`${idPrefix}-chunk-overlap`}
             type="number"
             value={chunkOverlap}
             onChange={(e) => setChunkOverlap(parseInt(e.target.value, 10) || 200)}
@@ -124,10 +104,13 @@ export function IndexConfigFields({
             disabled={isLoading}
           />
         </div>
+      )}
 
+      {maxFileSizeKb !== undefined && setMaxFileSizeKb && (
         <div className="form-group">
-          <label>Max File Size (KB)</label>
+          <label htmlFor={`${idPrefix}-max-file-size`}>Max File Size (KB)</label>
           <input
+            id={`${idPrefix}-max-file-size`}
             type="number"
             value={maxFileSizeKb}
             onChange={(e) => setMaxFileSizeKb(parseInt(e.target.value, 10) || 500)}
@@ -139,65 +122,28 @@ export function IndexConfigFields({
             Files larger than this are skipped
           </small>
         </div>
+      )}
 
-        {gitCloneTimeoutMinutes !== undefined && setGitCloneTimeoutMinutes && (
-          <div className="form-group">
-            <label>Clone Timeout (min)</label>
-            <input
-              type="number"
-              value={gitCloneTimeoutMinutes}
-              onChange={(e) => {
-                setGitCloneTimeoutMinutes(parseInt(e.target.value, 10) || 5);
-                if (setTimeoutManuallySet) setTimeoutManuallySet(true);
-              }}
-              min={1}
-              max={480}
-              disabled={isLoading}
-            />
-            <small style={{ color: 'var(--color-text-muted)', fontSize: '0.8rem' }}>
-              Auto-scales with history depth
-            </small>
-          </div>
-        )}
-      </div>
-
-      {gitHistoryDepth !== undefined && setGitHistoryDepth && (
-        <div className="form-group" style={{ marginBottom: '16px' }}>
-          <label>Git History Depth</label>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-            <input
-              type="range"
-              min={1}
-              max={1001}
-              value={gitHistoryDepth === 0 ? 1001 : gitHistoryDepth}
-              onChange={handleHistoryChange}
-              disabled={isLoading}
-              style={{ flex: 1 }}
-            />
-            <span style={{ minWidth: '80px', textAlign: 'right', fontFamily: 'var(--font-mono)' }}>
-              {gitHistoryDepth === 0
-                ? 'Full'
-                : gitHistoryDepth === 1
-                  ? '1 (shallow)'
-                  : `${gitHistoryDepth} commits`}
-            </span>
-          </div>
+      {gitCloneTimeoutMinutes !== undefined && setGitCloneTimeoutMinutes && (
+        <div className="form-group">
+          <label htmlFor={`${idPrefix}-clone-timeout`}>Clone Timeout (min)</label>
+          <input
+            id={`${idPrefix}-clone-timeout`}
+            type="number"
+            value={gitCloneTimeoutMinutes}
+            onChange={(e) => {
+              setGitCloneTimeoutMinutes(parseInt(e.target.value, 10) || 5);
+              if (setTimeoutManuallySet) setTimeoutManuallySet(true);
+            }}
+            min={1}
+            max={480}
+            disabled={isLoading}
+          />
           <small style={{ color: 'var(--color-text-muted)', fontSize: '0.8rem' }}>
-            {gitHistoryDepth === 0
-              ? `Full history: Indexes all commits.${commitHistory?.total_commits ? ` (${commitHistory.total_commits.toLocaleString()} commits)` : ''} Large repos may take 30+ min to clone.`
-              : gitHistoryDepth === 1
-                ? 'Shallow clone: Only latest commit. Fastest, but no git history search.'
-                : (() => {
-                    const dateEstimate = getDepthDateEstimate
-                      ? getDepthDateEstimate(gitHistoryDepth, commitHistory)
-                      : null;
-                    return dateEstimate
-                      ? `Indexes last ${gitHistoryDepth} commits (${dateEstimate}). Clone time scales with depth.`
-                      : `Indexes last ${gitHistoryDepth} commits. Clone time scales with depth.`;
-                  })()}
+            Auto-scales with history depth
           </small>
         </div>
       )}
-    </>
+    </div>
   );
 }

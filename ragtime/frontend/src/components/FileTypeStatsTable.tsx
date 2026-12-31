@@ -35,10 +35,16 @@ export function FileTypeStatsTable({
   const remainingCount = stats.length - maxRows;
 
   const tableContent = (
-    <div style={{ maxHeight: '200px', overflowY: 'auto' }}>
-      <table style={{ width: '100%', fontSize: '0.85rem' }}>
+    <div
+      data-file-type-stats
+      role="region"
+      aria-label="File types breakdown"
+      tabIndex={0}
+      style={{ maxHeight: '200px', overflowY: 'auto' }}
+    >
+      <table data-file-type-table style={{ width: '100%', fontSize: '0.85rem' }}>
         <thead>
-          <tr style={{ textAlign: 'left', borderBottom: '1px solid #444' }}>
+          <tr style={{ textAlign: 'left', borderBottom: '1px solid var(--color-border)' }}>
             <th style={{ padding: '4px 8px' }}>Extension</th>
             <th style={{ padding: '4px 8px' }}>Files</th>
             <th style={{ padding: '4px 8px' }}>Size</th>
@@ -47,7 +53,11 @@ export function FileTypeStatsTable({
         </thead>
         <tbody>
           {displayedStats.map((stat) => (
-            <tr key={stat.extension} style={{ borderBottom: '1px solid #333' }}>
+            <tr
+              key={stat.extension || '(no ext)'}
+              data-file-type-row={stat.extension || 'no-ext'}
+              style={{ borderBottom: '1px solid var(--color-border)' }}
+            >
               <td style={{ padding: '4px 8px', fontFamily: 'var(--font-mono)' }}>
                 <FileTypeIcon extension={stat.extension} size={14} /> {stat.extension}
               </td>
@@ -68,7 +78,7 @@ export function FileTypeStatsTable({
 
   if (collapsible) {
     return (
-      <details style={{ marginBottom: '16px' }}>
+      <details data-file-type-panel style={{ marginBottom: '16px' }}>
         <summary style={{ cursor: 'pointer', color: 'var(--color-accent)', marginBottom: '8px' }}>
           {summaryLabel || `File Type Breakdown (${stats.length} types)`}
         </summary>

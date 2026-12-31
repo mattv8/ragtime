@@ -8,6 +8,7 @@ using Xunit;
 namespace Ragtime.SolidWorks.Core.Tests
 {
     /// <summary>document.copy through the processor: folder, file list, limits, cleanup and routing (contract §5.5).</summary>
+    [Collection("WindowsDirectoryPins")]
     public class DocumentCopyTests : IDisposable
     {
         private const string AssemblyPath = @"C:\Models\Asm.sldasm";

@@ -1,4 +1,5 @@
 import unittest
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest import mock
@@ -58,9 +59,14 @@ class IndexJobPhasePersistenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_create_job_persists_phase_enum(self) -> None:
         repo = IndexerRepository()
         job = self._job(IndexJobPhase.CHUNKING)
-        fake_db = SimpleNamespace(indexjob=SimpleNamespace(create=mock.AsyncMock()))
+        fake_db = SimpleNamespace(indexjob=SimpleNamespace(create=mock.AsyncMock()), indexmetadata=mock.AsyncMock())
+        fake_db.tx = lambda: nullcontext(fake_db)
 
-        with mock.patch.object(repo, "_get_db", new=mock.AsyncMock(return_value=fake_db)):
+        with (
+            mock.patch.object(repo, "_get_db", new=mock.AsyncMock(return_value=fake_db)),
+            mock.patch("ragtime.search.ownership.lock_index_names"),
+            mock.patch("ragtime.search.ownership.check_index_owner"),
+        ):
             await repo.create_job(job)
 
         create_data = fake_db.indexjob.create.await_args.kwargs["data"]
@@ -69,12 +75,12 @@ class IndexJobPhasePersistenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_update_job_persists_phase_enum(self) -> None:
         repo = IndexerRepository()
         job = self._job(IndexJobPhase.EMBEDDING)
-        fake_db = SimpleNamespace(indexjob=SimpleNamespace(update=mock.AsyncMock()))
+        fake_db = SimpleNamespace(indexjob=SimpleNamespace(update_many=mock.AsyncMock()))
 
         with mock.patch.object(repo, "_get_db", new=mock.AsyncMock(return_value=fake_db)):
             await repo.update_job(job)
 
-        update_data = fake_db.indexjob.update.await_args.kwargs["data"]
+        update_data = fake_db.indexjob.update_many.await_args.kwargs["data"]
         self.assertEqual(update_data["phase"].value, "embedding")
 
     def test_prisma_job_round_trips_every_phase(self) -> None:

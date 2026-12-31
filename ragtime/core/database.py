@@ -1,52 +1,66 @@
-"""
-Database module for Prisma client initialization and lifecycle management.
-"""
+"""Profile-selected database client and application-owned lifecycle."""
 
 from contextlib import asynccontextmanager
-from typing import Any, AsyncGenerator, Optional, cast
-
-from prisma import Prisma
-from prisma._types import PrismaMethod
-from pydantic import BaseModel
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, cast
 
 from ragtime.config import settings
 from ragtime.core.logging import get_logger
 from ragtime.core.performance import track_operation
+from ragtime.core.profiles import desktop_database_url, desktop_launch
+from ragtime.desktop_db_types import Prisma
 
 logger = get_logger(__name__)
 
 
-class InstrumentedPrisma(Prisma):
-    """Generated Prisma client with payload-free operation timings."""
+if TYPE_CHECKING or desktop_launch() is None:
+    from prisma._types import PrismaMethod
+    from pydantic import BaseModel
 
-    async def _execute(
-        self,
-        *,
-        method: PrismaMethod,
-        arguments: dict[str, Any],
-        model: type[BaseModel] | None = None,
-        root_selection: list[str] | None = None,
-    ) -> Any:
-        model_name = model.__name__ if model is not None else "raw"
-        with track_operation(f"db.{model_name}.{method}"):
-            parent = cast(Any, super())
-            return await parent._execute(
-                method=method,
-                arguments=arguments,
-                model=model,
-                root_selection=root_selection,
-            )
+    class InstrumentedPrisma(Prisma):
+        """Generated server client with payload-free operation timings."""
+
+        async def _execute(
+            self,
+            *,
+            method: PrismaMethod,
+            arguments: dict[str, Any],
+            model: type[BaseModel] | None = None,
+            root_selection: list[str] | None = None,
+        ) -> Any:
+            model_name = model.__name__ if model is not None else "raw"
+            with track_operation(f"db.{model_name}.{method}"):
+                parent = cast(Any, super())
+                return await parent._execute(
+                    method=method,
+                    arguments=arguments,
+                    model=model,
+                    root_selection=root_selection,
+                )
+
+    def _new_client() -> Prisma:
+        return InstrumentedPrisma(http={"timeout": settings.prisma_timeout})
+
+else:
+
+    class InstrumentedPrisma(Prisma):
+        """The desktop client records each typed and raw operation itself."""
+
+        def __init__(self) -> None:
+            super().__init__(desktop_database_url())
+
+    def _new_client() -> Prisma:
+        return InstrumentedPrisma()
 
 
 class DatabaseManager:
-    """Manages the Prisma database connection."""
+    """Manages the application database connection."""
 
     def __init__(self) -> None:
         self._db: Optional[Prisma] = None
 
     @property
     def client(self) -> Prisma:
-        """Get the Prisma client instance.
+        """Get the application client instance.
 
         Raises:
             RuntimeError: If the database is not connected.
@@ -60,9 +74,9 @@ class DatabaseManager:
         return self._db is not None and self._db.is_connected()
 
     async def connect(self) -> Prisma:
-        """Connect to the database and return the Prisma client."""
+        """Connect to the database and return the application client."""
         if self._db is None:
-            self._db = InstrumentedPrisma(http={"timeout": settings.prisma_timeout})
+            self._db = _new_client()
 
         if not self._db.is_connected():
             logger.info("Connecting to database...")

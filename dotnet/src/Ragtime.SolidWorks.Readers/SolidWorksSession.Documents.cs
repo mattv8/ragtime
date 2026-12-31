@@ -32,7 +32,11 @@ namespace Ragtime.SolidWorks.Readers
         /// Opens a file read-only and silently. The path must be on local storage (checked before any COM call). A
         /// document already open with that path is returned as it is (not reopened or activated). Never saves.
         /// </summary>
-        public SessionDocumentInfo OpenReadOnlySilent(string path, string? configuration, Deadline deadline) => Run("opening the document", () =>
+        public SessionDocumentInfo OpenReadOnlySilent(string path, string? configuration, Deadline deadline) =>
+            OpenReadOnlySilent(path, configuration, deadline, null);
+
+        private SessionDocumentInfo OpenReadOnlySilent(string path, string? configuration, Deadline deadline,
+            Action<SW.ModelDoc2>? captureNew) => Run("opening the document", () =>
         {
             DocumentPaths.RequireOpenable(path);
             LocalFileCheck.Require(path, "path");
@@ -49,6 +53,8 @@ namespace Ragtime.SolidWorks.Readers
 
             var errors = 0;
             var warnings = 0;
+            if (captureNew != null && (_application.GetDocumentCount() != 0 || _application.GetFirstDocument() != null))
+                throw HostError.Coded("solidworks_busy", "The instance is no longer empty.");
             var document = _application.OpenDoc6(
                 path,
                 DocumentTypeFromPath(path),
@@ -56,11 +62,12 @@ namespace Ragtime.SolidWorks.Readers
                 configuration ?? string.Empty,
                 ref errors,
                 ref warnings);
-            if (document == null)
+            if (document == null || (captureNew != null && errors != 0))
             {
                 throw OpenFailure(errors, warnings);
             }
 
+            captureNew?.Invoke(document);
             return Describe(document, false, path, warnings, MissingReferences(path, deadline));
         });
 

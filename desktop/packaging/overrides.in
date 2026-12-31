@@ -1,0 +1,2 @@
+# tokenizers needs this only to download models; the desktop ships its own. The marker never applies.
+huggingface-hub; python_version < "3"

@@ -269,13 +269,14 @@ class AgentReadServiceTests(unittest.IsolatedAsyncioTestCase):
                 max_results=8,
                 max_chars_per_result=20,
             )
-        enforce.assert_awaited_once_with("ws-1", "user-1", is_admin=False)
+        enforce.assert_awaited_with("ws-1", "user-1", is_admin=False)
         search.assert_awaited_once_with(
             workspace_id="ws-1",
             query="revenue",
             mode="hybrid",
             max_results=8,
             max_chars_per_result=20,
+            reauthorize=mock.ANY,
         )
         self.assertEqual(result["status"], "ready")
         self.assertEqual(result["query"], "revenue")
@@ -302,6 +303,53 @@ class AgentReadServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn("workspace_id", result)
         self.assertNotIn("error", result)
+
+    async def test_code_search_discards_results_after_viewer_access_is_revoked(self) -> None:
+        from ragtime.userspace import agent_read_service as module
+
+        can_read = True
+
+        async def enforce(workspace_id, user_id, role, **kwargs):
+            self.assertEqual((workspace_id, user_id, role), ("ws-1", "reader", "viewer"))
+            if not can_read:
+                raise HTTPException(status_code=403)
+
+        async def search(**kwargs):
+            nonlocal can_read
+            can_read = False
+            return {"results": [{"path": "protected.py", "snippet": "revoked"}]}
+
+        with (
+            mock.patch("ragtime.userspace.service.userspace_service.enforce_workspace_role", side_effect=enforce),
+            mock.patch.object(module.workspace_code_index_service, "search_workspace_code_read_only", side_effect=search),
+            self.assertRaises(HTTPException) as denied,
+        ):
+            await module.agent_read_service.search_code(
+                "ws-1", "reader", is_admin=False, query="private", mode="hybrid", max_results=8, max_chars_per_result=20
+            )
+        self.assertEqual(denied.exception.status_code, 403)
+
+    async def test_code_search_checks_only_bound_workspace_and_never_syncs_bootstrap(self) -> None:
+        from ragtime.search.contracts import SearchScope
+        from ragtime.userspace import agent_read_service as module
+
+        async def read_only(*_args, sync_runtime_bootstrap=True, **_kwargs):
+            self.assertFalse(sync_runtime_bootstrap)
+
+        async def search(*, reauthorize, **_kwargs):
+            self.assertFalse(await reauthorize(SearchScope("userspace", "ws-2")))
+            self.assertFalse(await reauthorize(SearchScope("filesystem", "ws-1")))
+            self.assertTrue(await reauthorize(SearchScope("userspace", "ws-1")))
+            return {"status": "ready", "results": []}
+
+        with (
+            mock.patch("ragtime.userspace.service.userspace_service.enforce_workspace_role", side_effect=read_only),
+            mock.patch.object(module.workspace_code_index_service, "search_workspace_code_read_only", side_effect=search),
+        ):
+            result = await module.agent_read_service.search_code(
+                "ws-1", "reader", is_admin=False, query="abc", mode="hybrid", max_results=8, max_chars_per_result=20
+            )
+        self.assertEqual(result["results"], [])
 
     async def test_code_search_rejects_blank_query_without_calling_index_search(self) -> None:
         from ragtime.userspace import agent_read_service as module

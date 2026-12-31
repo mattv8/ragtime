@@ -1,0 +1,309 @@
+name: Desktop validation
+
+on:
+  pull_request:
+    branches: [beta, main]
+
+# Untrusted PR validation. Each successful platform keeps only its unsigned
+# test installer, SHA-256, manifest and corresponding sources for seven days.
+# The installer and sources expire together. macOS uses an ad-hoc
+# seal only. No publisher signing, notarization, release or promotion.
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CI_BASE_SKIP_REGISTRY: 'true'
+  CI_BASE_PUBLISH: 'false'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_GENERATE_ASPNET_CERTIFICATE: 'false'
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      required: ${{ steps.changes.outputs.required }}
+      mypy_scope: ${{ steps.changes.outputs.mypy_scope }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: changes
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --name-only --no-renames -z "$BASE" HEAD -- |
+            python3 scripts/desktop_ci.py scope >> "$GITHUB_OUTPUT"
+          python3 docker/scripts/changed_lint_files.py --base-ref "$BASE" --head-ref HEAD >> "$GITHUB_OUTPUT"
+      - name: Reject mixed desktop driver and type selections before launch
+        if: steps.changes.outputs.required == 'true'
+        run: python3 scripts/desktop_ci.py profile
+
+  checks:
+    name: Desktop and server contracts
+    needs: scope
+    if: needs.scope.outputs.required == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with: {python-version: '3.12'}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with: {node-version: '22', package-manager-cache: false}
+      - name: Prepare the server test environment
+        run: |
+          python -m venv .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          python docker/scripts/install_deps_from_pyproject.py pyproject.toml app "$RUNNER_TEMP/app.txt"
+          python docker/scripts/install_deps_from_pyproject.py pyproject.toml test "$RUNNER_TEMP/test.txt"
+          .venv/bin/python -m pip install -r "$RUNNER_TEMP/app.txt" -r "$RUNNER_TEMP/test.txt"
+      - name: Generate the server client
+        run: python -m prisma generate
+      - name: Require generated client identity in the server profile
+        run: python -m unittest tests.test_desktop_db.PrivateConnectionTests.test_server_exports_keep_generated_client_objects
+      - name: Require queue-route cancellation and shutdown with generated server models
+        shell: bash
+        env:
+          INDEX_DATA_PATH: ${{ runner.temp }}/server-queue
+        run: |
+          python -m pytest -v tests/test_chat_message_queue_routes.py --junitxml="$RUNNER_TEMP/queue.xml"
+          python - "$RUNNER_TEMP/queue.xml" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+          cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
+          if any(case.find("skipped") is not None for case in cases) or sum(case.get("name", "").startswith("test_desktop_") for case in cases) < 3:
+              raise SystemExit("Missing or skipped server queue cancellation checks")
+          PY
+      - name: Verify the storage TLS certificate and private key load
+        run: python -m unittest tests.test_desktop_ci_startup.DesktopCertificateTests
+      - name: Check Python types using the repository selectors
+        env:
+          MYPY_SCOPE: ${{ needs.scope.outputs.mypy_scope }}
+        run: |
+          python docker/scripts/run_scoped_mypy.py
+          python -m pyright --pythonpath .venv/bin/python
+      - name: Check packaging and CI contracts
+        run: |
+          python -m unittest discover -s desktop/packaging/tests -p 'test_*.py'
+          python -m ruff check scripts/desktop_ci.py tests/test_desktop_ci*.py
+          python -m ruff format --check scripts/desktop_ci.py tests/test_desktop_ci*.py
+      - name: Check desktop boundaries and shared server behavior
+        env:
+          # Match the server test image for fixtures that spawn Python scripts from tests/.
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          python -m pytest --junitxml="$RUNNER_TEMP/desktop.xml" tests/test_desktop*.py tests/test_auth_hardening.py \
+            tests/test_chat_message_queue*.py tests/test_mcp_oauth_validation.py \
+            tests/test_received_conversation_shares.py tests/test_solidworks_protocol.py \
+            tests/test_userspace_shared_preview_runtime.py
+          # Root may skip the storage checks; this job must really run them.
+          if grep -q 'Desktop storage refuses root' "$RUNNER_TEMP/desktop.xml"; then exit 1; fi
+      - name: Check the shared interface
+        working-directory: ragtime/frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run lint -- --max-warnings 0
+          npm test
+
+  native:
+    name: Desktop (${{ matrix.target }})
+    needs: scope
+    if: needs.scope.outputs.required == 'true'
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container || '' }}
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      NO_STRIP: '1'
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-2025, target: windows-x64}
+          - {os: macos-15, target: macos-arm64}
+          - os: ubuntu-24.04
+            target: linux-x64
+            container:
+              options: --init
+              image: python:3.12-bookworm@sha256:1881c05f01b230414fa4b1fc23f0ac4890a34d1ebdfddbf8e06324dc0bf02ff3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: runner.os != 'Linux'
+        with: {python-version: '3.12'}
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with: {node-version: '22', package-manager-cache: false}
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        if: runner.os == 'Windows'
+        with: {dotnet-version: '8.0.x'}
+      - name: Validate public input pins and target
+        run: python scripts/desktop_ci.py inputs ${{ matrix.target }}
+      - name: SolidWorks Host Tests
+        if: runner.os == 'Windows'
+        working-directory: dotnet
+        shell: bash
+        run: |
+          host=src/Ragtime.SolidWorks.Host/Ragtime.SolidWorks.Host.csproj
+          tests=tests/Ragtime.SolidWorks.Core.Tests/Ragtime.SolidWorks.Core.Tests.csproj
+          dotnet restore "$host" --locked-mode
+          dotnet build "$host" -c Release --no-restore -p:RagtimeDesktop=true
+          dotnet restore "$tests" --locked-mode
+          dotnet test "$tests" -c Release --no-restore -p:RagtimeDesktop=true --logger 'trx;LogFileName=net8.trx' --results-directory "$RUNNER_TEMP/host-tests"
+          python ../scripts/desktop_ci.py host-tests net8.0 "$RUNNER_TEMP/host-tests/net8.trx"
+      - name: SolidWorks file guard tests on .NET Framework 4.8
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          tests=desktop/packaging/tests/net48/Ragtime.SolidWorks.Core.Tests.csproj
+          dotnet restore "$tests" --locked-mode
+          dotnet test "$tests" -c Release --no-restore -p:RagtimeDesktop=true --logger 'trx;LogFileName=net48.trx' --results-directory "$RUNNER_TEMP/host-tests"
+          python scripts/desktop_ci.py host-tests net48 "$RUNNER_TEMP/host-tests/net48.trx"
+      - name: Check the interop signature, registry, log and shared cache code on .NET Framework
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/desktop_ci_interop.ps1
+      - name: Let root in the Linux container read this checkout
+        if: runner.os == 'Linux'
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install native tools on Debian 12
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.36'
+          # One dated snapshot, so the shipped libraries match the archived sources.
+          rm -f /etc/apt/sources.list.d/*
+          python3 desktop/packaging/linux_packages.py sources > /etc/apt/sources.list.d/debian.sources
+          python3 desktop/packaging/linux_packages.py settings > /etc/apt/apt.conf.d/80ragtime-snapshot
+          timeout 900 apt-get update
+          timeout 900 env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev \
+            libxdo-dev libdbus-1-dev patchelf xdg-utils file desktop-file-utils squashfs-tools \
+            xvfb xauth xdotool dbus-x11 gnome-keyring libgl1-mesa-dri at-spi2-core python3-pyatspi python3-xlib
+          python3 desktop/packaging/linux_packages.py check
+          curl -fsSL --retry 4 --retry-connrefused --max-time 300 https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-unknown-linux-gnu/rustup-init -o /tmp/rustup-init
+          echo '4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10  /tmp/rustup-init' | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --profile minimal --default-toolchain 1.99.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          useradd --create-home desktop-ci
+      - name: Build bundled frontend
+        working-directory: ragtime/frontend
+        shell: bash
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Keep the runner profile directory out of compiled Windows sources
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          # MSVC has no supported path remapping, so registry crates must live outside the profile.
+          echo "CARGO_HOME=$RUNNER_TEMP/cargo" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/cargo/bin" >> "$GITHUB_PATH"
+      - name: Run native lifecycle tests
+        shell: bash
+        run: |
+          # An unqualified inverse lookup fails when multiple reqwest versions resolve.
+          cargo tree --locked --manifest-path desktop/src-tauri/Cargo.toml --invert reqwest
+          cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Install packaging tools
+        shell: bash
+        run: |
+          python -m pip install uv==0.14.0
+          cargo install tauri-cli --version '=2.13.1' --locked
+      - name: Assemble the unsigned installer (Windows MSVC x64)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > "%RUNNER_TEMP%\vs-root.txt" || exit /b 1
+          set /p "VS_ROOT="<"%RUNNER_TEMP%\vs-root.txt" || exit /b 1
+          call "%VS_ROOT%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          python desktop/packaging/build.py --target windows-x64 --output "%RUNNER_TEMP%\desktop"
+      - name: Assemble the Linux installer or ad-hoc macOS app and DMG
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: python desktop/packaging/build.py --target ${{ matrix.target }} --output "$RUNNER_TEMP/desktop"
+      - name: Bind verification and upload to the same build manifest
+        id: built
+        shell: bash
+        run: |
+          python -I -B -c 'import hashlib, sys; print("manifest=" + hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' \
+            "$RUNNER_TEMP/desktop/manifest.json" >> "$GITHUB_OUTPUT"
+      - name: Prepare locked supervisor probe for the verification identity
+        shell: bash
+        run: python scripts/desktop_ci.py build-probe "$RUNNER_TEMP/desktop/lifecycle.exe"
+      - name: Verify NSIS and extracted services as a disposable standard user
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/desktop_ci_windows.ps1
+      - name: Extract DMG and verify bundled service, lifecycle and manifest
+        if: runner.os == 'macOS'
+        run: python scripts/desktop_ci.py verify macos-arm64 "$RUNNER_TEMP/desktop" "$GITHUB_SHA" --lifecycle "$RUNNER_TEMP/desktop/lifecycle.exe"
+      - name: Open the packaged window on a logged-in Mac runner
+        if: runner.os == 'macOS'
+        run: python -I -B scripts/desktop_ci_window.py macos-arm64 "$RUNNER_TEMP/desktop" "$GITHUB_SHA"
+      - name: Verify AppImage as an ordinary user (PostgreSQL refuses root)
+        if: runner.os == 'Linux'
+        run: |
+          chown -R desktop-ci "$RUNNER_TEMP/desktop"
+          runuser -u desktop-ci -- python scripts/desktop_ci.py verify linux-x64 "$RUNNER_TEMP/desktop" "$GITHUB_SHA" \
+            --lifecycle "$RUNNER_TEMP/desktop/lifecycle.exe"
+      - name: Require a working AppImage window and clean exit under Xvfb
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          runuser -u desktop-ci -- xvfb-run -a -s "-screen 0 1366x960x24 -nolisten tcp" \
+            dbus-run-session -- python -I -B scripts/desktop_ci_window.py linux-x64 "$RUNNER_TEMP/desktop" "$GITHUB_SHA"
+      - name: Recheck the verified installer and prepare its checksum
+        shell: bash
+        run: |
+          python -I -B scripts/desktop_ci.py handoff "${{ matrix.target }}" "$RUNNER_TEMP/desktop" \
+            "$GITHUB_SHA" "${{ steps.built.outputs.manifest }}"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            echo "After checking SHA256SUMS, make the AppImage in the test folder executable with chmod +x." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload unsigned test build for ${{ matrix.target }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ragtime-unsigned-test-${{ matrix.target }}-${{ github.sha }}-${{ github.run_attempt }}
+          # Holds only the installer, its checksum and manifest, and the sources.
+          path: ${{ runner.temp }}/desktop-test
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  gate:
+    name: Desktop CI Gate
+    needs: [scope, checks, native]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every affected desktop check
+        shell: bash
+        env:
+          SCOPE: ${{ needs.scope.result }}
+          REQUIRED: ${{ needs.scope.outputs.required }}
+          CHECKS: ${{ needs.checks.result }}
+          NATIVE: ${{ needs.native.result }}
+        run: |
+          case "$SCOPE:$REQUIRED:$CHECKS:$NATIVE" in
+            success:true:success:success|success:false:skipped:skipped) exit 0 ;;
+            *) exit 1 ;;
+          esac

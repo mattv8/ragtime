@@ -293,6 +293,7 @@ class ReplacementPublicationTests(IsolatedAsyncioTestCase):
             with (
                 patch("ragtime.indexer.vector_backends.FAISS_INDEX_BASE_PATH", base_path),
                 patch("ragtime.indexer.vector_backends.get_db", new=AsyncMock(return_value=storage)),
+                patch("ragtime.indexer.vector_backends.get_embeddings_model", new=AsyncMock(return_value=_Embeddings())),
                 patch("ragtime.indexer.vector_backends.prepare_faiss_artifact", new=build_fixture),
             ):
                 await backend.store_embeddings(

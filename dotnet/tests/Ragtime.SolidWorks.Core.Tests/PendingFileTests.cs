@@ -6,6 +6,7 @@ using Xunit;
 
 namespace Ragtime.SolidWorks.Core.Tests
 {
+    [Collection("WindowsDirectoryPins")]
     public class PendingFileTests : IDisposable
     {
         private readonly string _folder = Path.Combine(Path.GetTempPath(), "ragtime-pending-" + Guid.NewGuid().ToString("N"));

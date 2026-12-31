@@ -170,6 +170,26 @@
         "panel": "shared"
       },
       "detail": "Python: Ruff lint fix + Ruff format. Frontend: Prettier format + ESLint autofix."
+    },
+    {
+      "type": "shell",
+      "label": "Build & Open Desktop App (Dev)",
+      "command": "bash \"${workspaceFolder}/scripts/build-open-desktop-dev.sh\"",
+      "windows": {
+        "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"${workspaceFolder}/scripts/build-open-desktop-dev.ps1\""
+      },
+      "group": "build",
+      "isBackground": false,
+      "problemMatcher": [],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "focus": true
+      },
+      "detail": "Detect host OS, build isolated Ragtime_dev desktop app (com.ragtime.desktop.dev) from the current or selected Git worktree, and launch it."
     }
   ]
 }

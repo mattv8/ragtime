@@ -1,0 +1,89 @@
+#desktop-mcp-servers article,
+#desktop-mcp-draft,
+#desktop-mcp-draft fieldset {
+  display: grid;
+  gap: var(--space-sm);
+  margin-block: var(--space-md);
+}
+
+#desktop-mcp-draft fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+#desktop-mcp-draft label {
+  display: grid;
+  gap: var(--space-xs);
+}
+
+#desktop-mcp-draft label:has(> input[type='checkbox']) {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+#desktop-mcp-servers .btn {
+  justify-self: start;
+}
+
+#desktop-mcp-servers .mcp-server-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+  margin: 0;
+  color: var(--color-text-secondary);
+}
+
+#desktop-mcp-servers .mcp-status-badge {
+  padding: var(--space-xs) var(--space-sm);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-widget);
+  color: var(--color-text-primary);
+  font-size: var(--text-xs);
+}
+
+#desktop-mcp-servers .mcp-status-badge[data-mcp-status='ready'] {
+  color: var(--color-success);
+}
+
+#desktop-mcp-servers .mcp-status-badge[data-mcp-status='sign_in'] {
+  color: var(--color-warning);
+}
+
+#desktop-mcp-servers .mcp-status-badge[data-mcp-status='failed'] {
+  color: var(--color-danger, var(--color-error));
+}
+
+#desktop-mcp-servers .mcp-server-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+#desktop-mcp-servers input:not([type='checkbox']),
+#desktop-mcp-servers select,
+#desktop-mcp-servers textarea {
+  box-sizing: border-box;
+  max-width: 100%;
+  background: var(--color-input-bg, var(--color-widget));
+  color: var(--color-text-primary);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  padding: var(--space-xs) var(--space-sm);
+  font: inherit;
+}
+
+#desktop-mcp-servers textarea {
+  resize: vertical;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-mcp-servers :is([data-mcp-tool-list], [data-mcp-test-tools]) {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}

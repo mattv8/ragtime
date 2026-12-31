@@ -258,6 +258,9 @@ const localPreviewOriginPlugin: Plugin = {
 };
 
 const modelLibraryFiles: Record<string, string> = {
+  'jquery.min.js': 'jquery/dist/jquery.min.js',
+  'jquery.dataTables.min.js': 'datatables.net/js/jquery.dataTables.min.js',
+  'jquery.dataTables.min.css': 'datatables.net-dt/css/jquery.dataTables.min.css',
   'occt-import-js/occt-import-js-worker.js': 'occt-import-js/dist/occt-import-js-worker.js',
   'occt-import-js/occt-import-js.js': 'occt-import-js/dist/occt-import-js.js',
   'occt-import-js/occt-import-js.wasm': 'occt-import-js/dist/occt-import-js.wasm',
@@ -298,7 +301,11 @@ const selfHostModelLibraries: Plugin = {
       if (!file) return next();
       res.setHeader(
         'Content-Type',
-        file.endsWith('.wasm') ? 'application/wasm' : 'text/javascript',
+        file.endsWith('.wasm')
+          ? 'application/wasm'
+          : file.endsWith('.css')
+            ? 'text/css'
+            : 'text/javascript',
       );
       fs.createReadStream(resolve(__dirname, 'node_modules', file))
         .on('error', next)

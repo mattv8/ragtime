@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -24,7 +25,14 @@ namespace Ragtime.SolidWorks.Host
             try
             {
                 var request = ScriptWorkerFiles.ReadRequest(folder);
-                var result = CompileAndRun(folder, request);
+#if RAGTIME_DESKTOP
+                using var api = DesktopInterops.ForProcess((int?)request["process_id"] ?? 0,
+                    (DateTime?)request["process_start_utc"] ?? DateTime.MinValue, HostLog.ReportApiLoadFailure);
+#else
+                // The server ZIP continues to compile against its pinned, adjacent assemblies.
+                DesktopInterops? api = null;
+#endif
+                var result = CompileAndRun(folder, request, api);
                 ScriptWorkerFiles.WriteResult(folder, result);
                 return 0;
             }
@@ -36,14 +44,15 @@ namespace Ragtime.SolidWorks.Host
             }
         }
 
-        private static JObject CompileAndRun(string folder, JObject request)
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static JObject CompileAndRun(string folder, JObject request, DesktopInterops? api)
         {
             var watch = Stopwatch.StartNew();
             var output = Path.Combine(folder, "script.dll");
             var temp = Path.Combine(folder, "compile");
             Directory.CreateDirectory(temp);
             var source = File.ReadAllText(Path.Combine(folder, ScriptWorkerFiles.SourceName), Encoding.UTF8);
-            var host = (string?)request["host_folder"] ?? throw new InvalidDataException("Missing host_folder.");
+            var host = AppDomain.CurrentDomain.BaseDirectory;
             CompilerResults compiled;
             try
             {
@@ -59,8 +68,13 @@ namespace Ragtime.SolidWorks.Host
                     };
                     foreach (var name in new[] { "System.dll", "System.Core.dll", "Microsoft.CSharp.dll" })
                         options.ReferencedAssemblies.Add(name);
-                    foreach (var name in new[] { "SolidWorks.Interop.sldworks.dll", "SolidWorks.Interop.swconst.dll", "Newtonsoft.Json.dll", "Ragtime.SolidWorks.Scripting.dll" })
+                    foreach (var name in new[] { "Newtonsoft.Json.dll", "Ragtime.SolidWorks.Scripting.dll" })
                         options.ReferencedAssemblies.Add(Path.Combine(host, name));
+                    if (api != null)
+                        foreach (var path in api.CompilerReferences) options.ReferencedAssemblies.Add(path);
+                    else
+                        foreach (var name in new[] { "SolidWorks.Interop.sldworks.dll", "SolidWorks.Interop.swconst.dll" })
+                            options.ReferencedAssemblies.Add(Path.Combine(host, name));
                     compiled = provider.CompileAssemblyFromSource(options, source);
                 }
             }
@@ -95,7 +109,7 @@ namespace Ragtime.SolidWorks.Host
             Exception? failure = null;
             var thread = new Thread(() =>
             {
-                try { result = Execute(folder, request, method); }
+                try { result = Execute(folder, request, method, api); }
                 catch (Exception error) { failure = error; }
             });
             thread.SetApartmentState(ApartmentState.STA);
@@ -106,7 +120,7 @@ namespace Ragtime.SolidWorks.Host
             return result;
         }
 
-        private static JObject Execute(string folder, JObject request, MethodInfo method)
+        private static JObject Execute(string folder, JObject request, MethodInfo method, DesktopInterops? api)
         {
             var deadline = (DateTime?)request["deadline_utc"] ?? throw new InvalidDataException("Missing deadline.");
             var filter = new ScriptMessageFilter(deadline.ToUniversalTime());
@@ -129,6 +143,7 @@ namespace Ragtime.SolidWorks.Host
                 }
                 catch (Exception) { return new JObject { ["status"] = "attach_failed" }; }
 
+                api?.RequireRevision(app.RevisionNumber());
                 var attached = (bool?)request["attached"] ?? false;
                 var oldUserControl = attached && app.UserControl;
                 var oldVisible = attached && app.Visible;

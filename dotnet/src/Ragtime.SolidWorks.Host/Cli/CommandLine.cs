@@ -6,6 +6,7 @@ namespace Ragtime.SolidWorks.Host
     internal static class CommandNames
     {
         public const string Serve = "serve";
+        public const string Desktop = "desktop";
         public const string Call = "call";
         public const string Install = "install";
         public const string Stop = "stop";
@@ -134,6 +135,7 @@ namespace Ragtime.SolidWorks.Host
 
         private static bool IsKnownWithoutOptions(string name) =>
             name == CommandNames.Serve
+            || name == CommandNames.Desktop
             || name == CommandNames.PdmAccess
             || name == CommandNames.Install
             || name == CommandNames.Uninstall

@@ -2258,6 +2258,73 @@ class RequestScopedLLMResolutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolution.provider, "github_copilot")
         self.assertEqual(rag._app_settings, fresh_settings)
 
+    def test_resolve_model_presentation_all_providers_without_network(self) -> None:
+        cases = [
+            ("openai", "gpt-4.1", None, "GPT 4.1", "OpenAI GPT 4.1", "OpenAI"),
+            ("openai_codex", "gpt-6.2-sol", None, "GPT 6.2 Sol", "OpenAI Codex GPT 6.2 Sol", "OpenAI Codex"),
+            ("openai_codex", "gpt-5.3", None, "GPT 5.3", "OpenAI Codex GPT 5.3", "OpenAI Codex"),
+            ("openai_codex", "gpt-5.3-codex", None, "GPT 5.3 Codex", "OpenAI Codex GPT 5.3 Codex", "OpenAI Codex"),
+            ("anthropic", "claude-sonnet-4-5-20250929", "Claude Sonnet 4.5", "Claude Sonnet 4.5", "Anthropic Claude Sonnet 4.5", "Anthropic"),
+            ("claude_code", "claude-opus-4-6", None, "Claude Opus 4 6", "Claude Code Claude Opus 4 6", "Claude Code"),
+            ("github_copilot", "gemini-2.5-pro", None, "Google Gemini 2.5 Pro", "Google Gemini 2.5 Pro", "GitHub Copilot"),
+            ("openrouter", "anthropic/claude-sonnet-4.5", None, "Anthropic Claude Sonnet 4.5", "Anthropic Claude Sonnet 4.5", "OpenRouter"),
+            ("ollama", "llama3.2:latest", None, "Llama3.2 Latest", "Llama3.2 Latest", "Ollama"),
+            ("llama_cpp", "mistral-small-24b-instruct", None, "Mistral Small 24B Instruct", "Mistral Small 24B Instruct", "llama.cpp"),
+            ("lmstudio", "deepseek-r1-distill-qwen-7b", None, "Qwen Deepseek R1 Distill Qwen 7B", "Qwen Deepseek R1 Distill Qwen 7B", "LM Studio"),
+            ("omlx", "mlx-community/Qwen3-30B-A3B-4bit", None, "Mlx Community Qwen3 30B A3B 4bit", "Mlx Community Qwen3 30B A3B 4bit", "oMLX"),
+            ("openai_compatible", "gpt-4o", None, "gpt-4o", "gpt-4o (OpenAI-compatible)", "OpenAI-compatible"),
+        ]
+        model_limits.invalidate_cache()
+        try:
+            with mock.patch("ragtime.core.model_limits._fetch_models_dev_data", side_effect=AssertionError("unexpected fetch")):
+                for provider, model_id, raw_name, expected_friendly, expected_selector, expected_host in cases:
+                    with self.subTest(provider=provider, model_id=model_id):
+                        resolved = model_limits.resolve_model_presentation(provider, model_id, raw_name)
+                        self.assertEqual(resolved.friendly_name, expected_friendly)
+                        self.assertEqual(resolved.selector_label, expected_selector)
+                        self.assertEqual(resolved.host_provider_label, expected_host)
+                compatible = model_limits.resolve_model_presentation("openai_compatible", "custom-id", None, host_provider_name="My Gateway")
+                self.assertEqual(compatible.friendly_name, "custom-id")
+                self.assertEqual(compatible.selector_label, "custom-id (My Gateway)")
+                self.assertIsNone(compatible.model_provider_label)
+                self.assertEqual(format_model_display_label("Claude Sonnet 4.5 (2025-09-29)"), "Claude Sonnet 4.5 (2025-09-29)")
+                with (
+                    mock.patch.dict(
+                        model_limits._models_dev_provider_snapshots,
+                        {
+                            "openai": {"models": {"gpt-6.2-sol": {"name": "GPT-6.2 Sol"}}},
+                            "anthropic": {"models": {"claude-opus-4-6": {"name": "Claude Opus 4.6"}}},
+                            "amazon-bedrock": {"models": {"claude-opus-4-6": {"name": "Claude Opus 4.6 (AWS Bedrock)"}}},
+                        },
+                        clear=True,
+                    ),
+                    mock.patch.dict(
+                        model_limits._model_display_names_cache,
+                        {"claude-opus-4-6": "Claude Opus 4.6 (AWS Bedrock)"},
+                        clear=True,
+                    ),
+                    mock.patch.dict(
+                        model_limits._model_family_labels_cache,
+                        {"phonellm-mini-alpha": "phonellm-mini"},
+                        clear=True,
+                    ),
+                    mock.patch.dict(
+                        model_limits._model_freshness_cache,
+                        {"phonellm-mini-alpha": 1792022400},
+                        clear=True,
+                    ),
+                ):
+                    cached_codex = model_limits.resolve_model_presentation("openai_codex", "gpt-6.2-sol")
+                    self.assertEqual(cached_codex.friendly_name, "GPT 6.2 Sol")
+                    cached_claude = model_limits.resolve_model_presentation("claude_code", "claude-opus-4-6")
+                    self.assertEqual(cached_claude.friendly_name, "Claude Opus 4.6")
+                    self.assertNotIn("Bedrock", cached_claude.selector_label)
+                    no_fuzzy = model_limits.resolve_model_presentation("openrouter", "vendor/alpha", "Alpha")
+                    self.assertEqual(no_fuzzy.friendly_name, "Vendor Alpha")
+                    self.assertIsNone(no_fuzzy.freshness_rank)
+        finally:
+            model_limits.invalidate_cache()
+
 
 if __name__ == "__main__":
     unittest.main()

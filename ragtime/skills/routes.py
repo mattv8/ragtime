@@ -3,13 +3,13 @@
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from prisma.errors import UniqueViolationError
 from pydantic import ValidationError
 
 from ragtime.core.app_settings import invalidate_settings_cache
+from ragtime.core.profiles import desktop_launch
 from ragtime.core.security import require_admin
+from ragtime.desktop_db_types import UniqueViolationError
 from ragtime.indexer.repository import repository as tool_repository
-from ragtime.mcp.server import notify_tools_changed
 from ragtime.rag import rag
 from ragtime.skills import proposal_repository, repository
 from ragtime.skills.builtin import list_builtin_skills
@@ -28,6 +28,12 @@ from ragtime.skills.models import (
 router = APIRouter(prefix="/indexes", tags=["Instruction Skills"], dependencies=[Depends(require_admin)])
 
 
+def notify_tools_changed() -> None:
+    from ragtime.mcp.server import notify_tools_changed as notify_server_tools_changed  # inline-import: keep; hosted MCP is not loaded on desktop.
+
+    notify_server_tools_changed()
+
+
 async def _list_owned(owner_kind: SkillOwnerKind, owner_id: str) -> list[InstructionSkill]:
     if not await repository.owner_exists(owner_kind, owner_id):
         raise HTTPException(status_code=404, detail=f"{owner_kind.capitalize()} not found")
@@ -37,6 +43,10 @@ async def _list_owned(owner_kind: SkillOwnerKind, owner_id: str) -> list[Instruc
 async def _refresh(owner_kind: SkillOwnerKind) -> None:
     if owner_kind == "tool":
         invalidate_settings_cache()
+    if desktop_launch() is not None:
+        if owner_kind == "tool":
+            await rag.refresh_desktop_tool_configs()
+        return
     notify_tools_changed()
     if owner_kind == "tool":
         await rag.initialize()
@@ -215,6 +225,8 @@ async def list_tool_skill_proposals(
     tool_id: str, status: Literal["pending", "all"] = "pending", limit: int = Query(default=100, ge=1, le=200), offset: int = Query(default=0, ge=0)
 ) -> list[InstructionSkillProposal]:
     skills = await _list_owned("tool", tool_id)
+    if desktop_launch() is not None:
+        return []
     proposals = await proposal_repository.list_proposals(tool_id, status, limit, offset)
     return [_proposal_response(proposal, skills) for proposal in proposals]
 
@@ -281,4 +293,4 @@ async def delete_tool_skill_proposal(tool_id: str, proposal_id: str) -> dict[str
 
 @router.get("/skills/summary")
 async def get_instruction_skill_summary() -> dict[str, Any]:
-    return {**await repository.instruction_skill_summary(), "proposals": await proposal_repository.pending_counts()}
+    return {**await repository.instruction_skill_summary(), "proposals": {} if desktop_launch() is not None else await proposal_repository.pending_counts()}

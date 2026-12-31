@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useMemo, useState } from 'react';
+import type { ComponentProps } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -806,5 +807,165 @@ describe('ToolSelectorDropdown placement', () => {
     expect(dropdown.style.left).toBe('110px');
     expect(Number.parseFloat(dropdown.style.left) + 320).toBe(430);
     rectSpy.mockRestore();
+  });
+});
+
+describe('ToolSelectorDropdown trigger and surface options', () => {
+  function renderStandalone(props: Partial<ComponentProps<typeof ToolSelectorDropdown>> = {}) {
+    return render(
+      <ToolSelectorDropdown
+        availableTools={[]}
+        selectedToolIds={new Set()}
+        onSelectionChange={vi.fn()}
+        title="Conversation Tools"
+        {...props}
+      />,
+    );
+  }
+
+  it('focuses the zero-tool dialog and restores trigger focus on Escape', async () => {
+    const user = userEvent.setup();
+    renderStandalone({ hideBulkToggle: true, triggerId: 'tools-trigger' });
+    const trigger = screen.getByRole('button', { name: 'Conversation Tools (0/0 selected)' });
+    await user.click(trigger);
+    const dialog = screen.getByRole('dialog', { name: 'Conversation Tools' });
+    await waitFor(() => expect(document.activeElement).toBe(dialog));
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(trigger.id).toBe('tools-trigger');
+  });
+
+  it('closes after a footer action runs', async () => {
+    const user = userEvent.setup();
+    const action = vi.fn();
+    renderStandalone({ footer: <button onClick={action}>Manage tools</button> });
+    await user.click(screen.getByRole('button', { name: 'Conversation Tools (0/0 selected)' }));
+    await user.click(screen.getByRole('button', { name: 'Manage tools' }));
+    expect(action).toHaveBeenCalledOnce();
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('closes when the route becomes inactive', () => {
+    const props = {
+      availableTools: [],
+      selectedToolIds: new Set<string>(),
+      onSelectionChange: vi.fn(),
+    };
+    const { rerender } = render(<ToolSelectorDropdown {...props} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Tools (0/0 selected)' }));
+    rerender(<ToolSelectorDropdown {...props} routeActive={false} />);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('activates an interactive badge without changing selection', async () => {
+    const user = userEvent.setup();
+    const action = vi.fn();
+    const onSelectionChange = vi.fn();
+    renderStandalone({
+      availableTools: [ungroupedTool],
+      selectedToolIds: new Set([ungroupedTool.id]),
+      onSelectionChange,
+      getToolStatusBadge: () => ({ label: 'Read-only', tone: 'read', onClick: action }),
+    });
+    await user.click(screen.getByRole('button', { name: 'Conversation Tools (1/1 selected)' }));
+    await user.click(screen.getByRole('button', { name: 'Read-only' }));
+    expect(action).toHaveBeenCalledOnce();
+    expect(onSelectionChange).not.toHaveBeenCalled();
+    expectCheckbox('Ungrouped Tool', true);
+  });
+
+  it('renders an unlabeled Wrench trigger with aria state and no count badge at zero', () => {
+    renderStandalone({ triggerIcon: 'wrench' });
+
+    const trigger = screen.getByRole('button', { name: 'Conversation Tools (0/0 selected)' });
+    expect(trigger.textContent).toBe('');
+    expect(trigger.querySelector('.lucide-wrench')).not.toBeNull();
+    expect(trigger.querySelector('.tool-count-badge')).toBeNull();
+    expect(trigger.getAttribute('type')).toBe('button');
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(document.querySelector('.userspace-tool-dropdown-surface')).not.toBeNull();
+  });
+
+  it('shows the selected count badge on the Wrench trigger when count is above zero', () => {
+    renderStandalone({
+      triggerIcon: 'wrench',
+      builtInTools: [builtInTool],
+      selectedBuiltInToolIds: new Set([builtInTool.id]),
+    });
+
+    const trigger = screen.getByRole('button', { name: 'Conversation Tools (1/1 selected)' });
+    expect(trigger.querySelector('.lucide-wrench')).not.toBeNull();
+    expect(trigger.querySelector('.tool-count-badge')?.textContent).toBe('1');
+  });
+
+  it('keeps the settings trigger and always-shown badge by default', () => {
+    renderStandalone();
+
+    const trigger = screen.getByRole('button', { name: 'Conversation Tools (0/0 selected)' });
+    expect(trigger.querySelector('.lucide-settings')).not.toBeNull();
+    expect(trigger.querySelector('.tool-count-badge')?.textContent).toBe('0');
+  });
+
+  it('renders subtitle and footer inside the dropdown surface', () => {
+    renderStandalone({
+      builtInTools: [builtInTool],
+      selectedBuiltInToolIds: new Set(),
+      subtitle: 'Pick tools for this chat',
+      footer: <span>Manage in Tools</span>,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation Tools (0/1 selected)' }));
+
+    const surface = document.querySelector('.userspace-tool-dropdown-surface') as HTMLElement;
+    const subtitle = surface.querySelector('[data-tool-selector-subtitle]');
+    const footer = surface.querySelector('[data-tool-selector-footer]');
+    expect(subtitle?.textContent).toBe('Pick tools for this chat');
+    expect(subtitle?.classList.contains('userspace-tool-dropdown-subtitle')).toBe(true);
+    expect(footer?.textContent).toBe('Manage in Tools');
+    expect(footer?.classList.contains('userspace-tool-dropdown-footer')).toBe(true);
+    expect(surface.lastElementChild).toBe(footer);
+  });
+
+  it('hides the bulk toggle when hideBulkToggle is set', () => {
+    renderStandalone({
+      builtInTools: [builtInTool],
+      selectedBuiltInToolIds: new Set(),
+      hideBulkToggle: true,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation Tools (0/1 selected)' }));
+
+    expect(document.querySelector('.userspace-tool-bulk-toggle')).toBeNull();
+    expect(document.querySelector('.userspace-tool-dropdown-title h4')?.textContent).toBe(
+      'Conversation Tools',
+    );
+  });
+
+  it('shows emptyMessage instead of the no-match fallback when nothing is configured', () => {
+    renderStandalone({ emptyMessage: 'No tools configured yet.' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation Tools (0/0 selected)' }));
+
+    const empty = document.querySelector('[data-tool-selector-empty]');
+    expect(empty?.textContent).toBe('No tools configured yet.');
+    expect(empty?.classList.contains('model-selector-empty')).toBe(true);
+    expect(document.querySelector('.userspace-tool-list')?.contains(empty)).toBe(true);
+    expect(screen.queryByText(/No tools match/)).toBeNull();
+  });
+
+  it('keeps the no-match fallback when emptyMessage is not needed', () => {
+    renderStandalone({
+      builtInTools: [builtInTool],
+      selectedBuiltInToolIds: new Set(),
+      emptyMessage: 'No tools configured yet.',
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation Tools (0/1 selected)' }));
+
+    expect(document.querySelector('[data-tool-selector-empty]')).toBeNull();
   });
 });

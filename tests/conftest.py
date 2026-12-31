@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import tempfile
 
+import pytest
+
 # Ensure test imports never try writing to /data on host runs.
 base_index_data_path = os.environ.setdefault(
     "INDEX_DATA_PATH",
@@ -20,3 +22,8 @@ try:
 except Exception:
     # Some narrow tests intentionally stub prompt imports; keep collection alive.
     pass
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"

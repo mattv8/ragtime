@@ -1,0 +1,101 @@
+#desktop-engineering {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--workbench-section-gap, var(--space-md));
+  min-width: 0;
+  width: 100%;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+#desktop-engineering section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-sm);
+  min-width: 0;
+  margin: 0;
+  border: 1px solid var(--color-border);
+}
+
+#desktop-engineering section > button {
+  justify-self: start;
+}
+
+#desktop-engineering :is(h2, p, ul, pre) {
+  margin: 0;
+}
+
+#desktop-engineering h2 {
+  font-size: var(--text-lg);
+}
+
+#desktop-engineering .engineering-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+#desktop-engineering :is(input, select) {
+  box-sizing: border-box;
+  min-height: 28px;
+  max-width: 100%;
+  padding: var(--space-xs) var(--space-sm);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-widget);
+  color: inherit;
+  font: inherit;
+}
+
+#desktop-pdm-search input,
+#desktop-engineering .engineering-actions strong {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+
+#desktop-engineering ul {
+  list-style: none;
+  padding: 0;
+}
+
+#desktop-engineering :is(li, pre) {
+  background: var(--color-widget);
+  border-top: 1px solid var(--color-border);
+  padding: var(--space-sm);
+}
+
+#desktop-engineering li p {
+  margin: var(--space-sm) 0;
+}
+
+#desktop-engineering pre {
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+  max-height: 40vh;
+  overflow: auto;
+}
+
+#desktop-engineering img {
+  max-width: 100%;
+  max-height: 40vh;
+}
+
+#desktop-engineering [role='alert'] {
+  border-left: 3px solid var(--color-error);
+  padding: var(--space-sm);
+  background: var(--color-error-light);
+}
+
+#desktop-engineering :focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  #desktop-engineering :is(input, select, button) {
+    min-height: 44px;
+  }
+}

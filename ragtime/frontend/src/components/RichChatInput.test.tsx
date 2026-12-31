@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { RichChatInput } from './RichChatInput';
+import { createRef } from 'react';
+import { RichChatInput, type RichChatInputHandle } from './RichChatInput';
 const renderInput = (props: Partial<React.ComponentProps<typeof RichChatInput>> = {}) => {
   const onSubmit = vi.fn();
   render(
@@ -60,5 +61,39 @@ describe('RichChatInput paste handling', () => {
     expect(onChange.mock.invocationCallOrder[0]).toBeLessThan(
       onPasteText.mock.invocationCallOrder[0],
     );
+  });
+});
+
+describe('RichChatInput focus at end', () => {
+  afterEach(cleanup);
+
+  it.each(['hello', ''])('focuses and remembers the end of %j', (text) => {
+    const ref = createRef<RichChatInputHandle>();
+    const onChange = vi.fn();
+    const { input } = renderInput({
+      ref,
+      onChange,
+      segments: text ? [{ type: 'text', text }] : [],
+    });
+    expect(input.hasAttribute('aria-readonly')).toBe(false);
+    ref.current?.focusAtEnd();
+    const selection = window.getSelection()!;
+    expect(document.activeElement).toBe(input);
+    expect(selection.isCollapsed).toBe(true);
+    expect(selection.anchorNode).toBe(input);
+    expect(selection.anchorOffset).toBe(text ? 1 : 0);
+    input.blur();
+    selection.removeAllRanges();
+    ref.current?.insertReferenceAtCaret({ id: 'ref', path: 'file.ts', source: 'file' });
+    expect(onChange).toHaveBeenLastCalledWith([
+      ...(text ? [{ type: 'text', text }] : []),
+      expect.objectContaining({ type: 'ref' }),
+      { type: 'text', text: ' ' },
+    ]);
+  });
+
+  it('exposes read-only state', () => {
+    const { input } = renderInput({ disabled: true });
+    expect(input.getAttribute('aria-readonly')).toBe('true');
   });
 });

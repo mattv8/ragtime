@@ -6,7 +6,9 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
 
 from ragtime.indexer.embedding_errors import EmbeddingFailureKind, EmbeddingOperationError
 from ragtime.indexer.models import IndexJobPhase, IndexStatus
@@ -14,6 +16,7 @@ from ragtime.indexer.resource_governor import IndexingResourceGovernor, MiB, _Me
 from ragtime.indexer.service import IndexerService
 from ragtime.rag.components import RAGComponents
 from ragtime.rag.components import rag as global_rag
+from ragtime.search.retrieval import server
 
 
 class FakeEmbeddings:
@@ -147,6 +150,7 @@ class RagFaissHotLoadTests(unittest.IsolatedAsyncioTestCase):
             rag._create_agent = AsyncMock()
             rag.retrievers["hot-index"] = object()
             rag.faiss_dbs["hot-index"] = object()
+            rag._app_settings.update(embedding_provider="ollama", embedding_model="local", embedding_dimension=3, embedding_config_hash="ollama:local:default")
             rag._load_index_metadata = AsyncMock(
                 return_value=[
                     {
@@ -176,7 +180,7 @@ class RagFaissHotLoadTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("hot-index", rag.faiss_dbs)
                 self.assertEqual(rag._index_details["hot-index"]["status"], "error")
                 self.assertIn("Embedding dimension mismatch", rag._index_details["hot-index"]["error"])
-                rag._embedding_model = SimpleNamespace(aembed_query=AsyncMock(return_value=[0.1, 0.2, 0.3, 0.4]))
+                rag._app_settings["embedding_dimensions"] = 4
                 reloaded = await rag.load_faiss_index_from_metadata("hot-index")
 
         self.assertTrue(reloaded)
@@ -256,7 +260,7 @@ class RagFaissHotLoadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result, sentinel)
         get_embeddings_model.assert_awaited_once_with(rag._app_settings, return_none_on_error=True)
 
-    async def test_hot_load_dimension_probe_logs_sanitized_embedding_failure_and_uses_tracked_dimension(self):
+    async def test_legacy_hotload_never_probes_and_ignores_unrelated_tracking(self):
         rag = RAGComponents()
         rag._core_ready = True
         rag._app_settings = {
@@ -265,7 +269,10 @@ class RagFaissHotLoadTests(unittest.IsolatedAsyncioTestCase):
             "search_use_mmr": True,
             "search_mmr_lambda": 0.5,
             "tool_output_mode": "default",
-            "embedding_dimension": 3,
+            "embedding_provider": "ollama",
+            "embedding_model": "local",
+            "embedding_dimension": 4,
+            "embedding_config_hash": "ollama:unrelated:default",
         }
         rag._tool_configs = []
         rag._create_agent = AsyncMock()
@@ -303,15 +310,52 @@ class RagFaissHotLoadTests(unittest.IsolatedAsyncioTestCase):
                 patch("ragtime.rag.components.get_tool_configs", new=AsyncMock(return_value=[])),
                 patch("ragtime.rag.components.safe_load_faiss", return_value=FakeFaissIndex()),
                 patch("ragtime.rag.components.repository.update_index_memory_stats", new=AsyncMock(return_value=True)),
-                self.assertLogs("ragtime.rag.components", level="WARNING") as logs,
             ):
                 loaded = await rag.load_faiss_index_from_metadata("hot-index")
 
         self.assertTrue(loaded)
-        joined = "\n".join(logs.output)
-        self.assertIn("Could not connect to the Ollama embedding server for model 'nomic-embed-text:latest'", joined)
-        self.assertNotIn("private-embedding-host", joined)
-        self.assertIn("Using tracked dimension: 3", joined)
+        rag._embedding_model.aembed_query.assert_not_awaited()
+
+    async def test_real_legacy_faiss_hotloads_without_a_probe_and_searches_only_with_matching_identity(self):
+        rag = RAGComponents()
+        rag._core_ready = True
+        rag._create_agent = AsyncMock()
+        model = AsyncMock(spec=Embeddings)
+        model.provider, model.model, model.endpoint = "ollama", "nomic-embed-text", "offline"
+        model.aembed_query.return_value = [1.0, 0.0, 0.0]
+        rag._embedding_model = model
+        settings: dict[str, Any] = {"embedding_provider": "ollama", "embedding_model": "nomic-embed-text", "search_use_mmr": False, "embedding_dimension": 3}
+        db = AsyncMock()
+        current = SimpleNamespace(id="index-id", name="manual", enabled=True, sourceType="upload", vectorStoreType="faiss", embeddingDimension=3)
+        current.configSnapshot = {"embedding_model": "text-embedding-3-small", "vector_store_type": "faiss"}
+        db.indexmetadata.find_unique.return_value = current
+        with tempfile.TemporaryDirectory() as directory:
+            FAISS.from_embeddings([("servo manual", [1.0, 0.0, 0.0])], model, metadatas=[{"source": "motor.txt"}]).save_local(directory)
+            metadata = {"name": "manual", "path": directory, "id": "index-id", "source_type": "upload", "enabled": True, "chunk_count": 1}
+            with (
+                patch.object(rag, "_load_index_metadata", return_value=[metadata]),
+                patch("ragtime.rag.components.get_app_settings", return_value=settings),
+                patch("ragtime.rag.components.get_tool_configs", return_value=[]),
+                patch("ragtime.rag.components.repository.update_index_memory_stats", new=AsyncMock()),
+                patch.object(server, "get_db", return_value=db),
+                patch.object(server, "get_app_settings", return_value=settings),
+                patch.object(server.SearchStore, "active", return_value=None),
+                patch.object(server, "get_embeddings_model", return_value=model),
+            ):
+                self.assertTrue(await rag.load_faiss_index_from_metadata("manual"))
+                model.aembed_query.assert_not_awaited()
+                search = rag._create_knowledge_search_tool()
+                for tracked in (None, "ollama:other:default", "ollama:nomic-embed-text:default"):
+                    settings["embedding_config_hash"] = tracked
+                    message = await search.ainvoke({"query": "drive", "index_name": "manual"})
+                    self.assertNotIn("servo manual", message)
+                    self.assertIn("rebuild", message)
+                    self.assertIn("charge", message)
+                model.aembed_query.assert_not_awaited()
+                settings["embedding_config_hash"] = None
+                current.configSnapshot["embedding_config_hash"] = "ollama:nomic-embed-text:default"
+                self.assertIn("servo manual", await search.ainvoke({"query": "drive", "index_name": "manual"}))
+                model.aembed_query.assert_awaited_once_with("drive")
 
     async def test_completed_index_job_hot_loads_specific_index(self):
         with tempfile.TemporaryDirectory() as directory:

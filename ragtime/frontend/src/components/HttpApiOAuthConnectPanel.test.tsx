@@ -24,7 +24,7 @@ const baseValue: HttpApiConnectionConfig = {
   oauth_scopes: ['openid'],
 };
 
-function renderPanel(overrides: Partial<HttpApiConnectionConfig> = {}) {
+function renderPanel(overrides: Partial<HttpApiConnectionConfig> = {}, allowOAuthRedirect = true) {
   const onChange = vi.fn();
   const onConnected = vi.fn();
   render(
@@ -33,6 +33,7 @@ function renderPanel(overrides: Partial<HttpApiConnectionConfig> = {}) {
       configuredSecretFields={[]}
       onChange={onChange}
       onConnected={onConnected}
+      allowOAuthRedirect={allowOAuthRedirect}
     />,
   );
   return { onChange, onConnected };
@@ -379,5 +380,51 @@ describe('HttpApiOAuthConnectPanel', () => {
     expect(screen.getByLabelText('Device authorization endpoint').getAttribute('type')).toBe('url');
     expect(screen.getByLabelText('Token endpoint').getAttribute('type')).toBe('url');
     expect(screen.getByLabelText('Issuer URL').classList.contains('form-input')).toBe(true);
+  });
+
+  describe('without OAuth redirect support', () => {
+    it('rewrites a stored PKCE grant to device_code through onChange', () => {
+      const { onChange } = renderPanel({ oauth_flow: 'authorization_code_pkce' }, false);
+
+      expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ oauth_flow: 'device_code' }));
+    });
+
+    it('shows only the device grant and does not change a device_code config', () => {
+      const { onChange } = renderPanel({ oauth_flow: 'device_code' }, false);
+
+      expect(document.querySelector('#oauth-flow')).toBeNull();
+      expect(screen.getByLabelText('Grant').textContent).toBe('Device authorization');
+      expect(screen.queryByText(/PKCE/)).toBeNull();
+      expect(onChange).not.toHaveBeenCalled();
+    });
+
+    it('blocks connecting when discovery finds no device flow instead of falling back to redirect', async () => {
+      vi.spyOn(api, 'discoverHttpApiOAuth').mockResolvedValue({
+        issuer: 'https://issuer.example.test',
+        authorization_endpoint: 'https://issuer.example.test/authorize',
+        token_endpoint: 'https://issuer.example.test/token',
+        grant_types_supported: ['authorization_code'],
+        code_challenge_methods_supported: ['S256'],
+        scopes_supported: ['openid'],
+        token_endpoint_auth_methods_supported: ['none'],
+      } as never);
+      const start = vi.spyOn(api, 'startHttpApiOAuth').mockResolvedValue({
+        status: 'pending',
+        session_id: 'session-1',
+      } as never);
+      const { onChange } = renderPanel({ oauth_flow: 'device_code' }, false);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Discover' }));
+
+      await waitFor(() =>
+        expect(screen.getByRole('alert').textContent).toContain('Device Code flow'),
+      );
+      expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ oauth_flow: 'device_code' }));
+      expect((screen.getByRole('button', { name: 'Connect' }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Connect' }));
+      expect(start).not.toHaveBeenCalled();
+    });
   });
 });

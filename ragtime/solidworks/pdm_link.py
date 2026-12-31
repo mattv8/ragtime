@@ -4,11 +4,12 @@ import json
 import logging
 import re
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from ragtime.core.database import get_db
 from ragtime.indexer.repository import repository
 from ragtime.indexer.utils import safe_tool_name
+from ragtime.search.contracts import SearchScope
 from ragtime.solidworks.linking import (
     any_effective_write as any_effective_write,
 )
@@ -45,7 +46,7 @@ PDM_DETAILS = ("summary", "full")
 MAX_LOOKUP_OFFSET = 1000
 MAX_RESULT_BYTES = 32768
 TOO_LARGE_NOTE = "One item is too large for detail=full; use detail=summary or document_id."
-SEMANTIC_UNAVAILABLE_NOTE = "Semantic search is unavailable (the embedding provider failed or is not configured); only filename matches are shown."
+SEMANTIC_UNAVAILABLE_NOTE = f"Semantic search is unavailable; matches may be limited to text and filenames. {_NOTE}"
 _SEARCH_ARGUMENTS = frozenset({"limit", "query", "document_type", "vault"})
 _LOOKUP_ARGUMENTS = frozenset({"limit", "document_id", "filename", "part_number", "configuration", "document_type", "offset", "detail", "vault"})
 _LOOKUP_KEYS = ("document_id", "filename", "part_number")
@@ -144,8 +145,37 @@ async def resolve_link_index_name(link: PdmLink) -> str:
         return link.index_name
     index_name = f"pdm_{safe_tool_name(link.tool_name)}"
     db = await get_db()
-    rows = await db.query_raw("SELECT 1 FROM pdm_embeddings WHERE index_name = $1 LIMIT 1", index_name)
+    rows = await db.query_raw(
+        """
+        SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM native_search_scopes WHERE source = 'pdm' AND index_id = $2 AND generation IS NOT NULL)
+          AND (EXISTS (SELECT 1 FROM pdm_document_state WHERE index_name = $1)
+               OR EXISTS (SELECT 1 FROM pdm_document_metadata WHERE index_name = $1)
+               OR EXISTS (SELECT 1 FROM pdm_embeddings WHERE index_name = $1))
+        """,
+        index_name,
+        link.tool_id,
+    )
     return index_name if rows else f"pdm_{link.tool_id}"
+
+
+def _linked_access(config: dict, link: PdmLink) -> Callable[[SearchScope], Awaitable[bool]]:
+    async def allowed(scope: SearchScope) -> bool:
+        if scope != SearchScope("pdm", link.tool_id):
+            return False
+        stored = await load_stored_pdm_settings(config)
+        if not stored or not stored["enabled"]:
+            return False
+        if not any(item["pdm_tool_id"] == link.tool_id for item in stored["pdm_links"]):
+            return False
+        tool = await repository.get_tool_config(link.tool_id)
+        return bool(
+            tool
+            and tool.enabled
+            and tool.tool_type == "solidworks_pdm"
+            and str((tool.connection_config or {}).get("database") or "").casefold() == link.vault.casefold()
+        )
+
+    return allowed
 
 
 def select_pdm_link(links: list[PdmLink], vault: str | None) -> PdmLink:
@@ -283,7 +313,7 @@ async def _index_result(link: PdmLink, items: list[dict]) -> dict:
 
 
 async def execute_index_operation(config: dict, link_or_links: PdmLink | list[PdmLink], operation: str, arguments: dict) -> dict:
-    from ragtime.indexer.pdm_service import lookup_pdm_document_page, search_pdm_documents  # inline-import: keep
+    from ragtime.indexer.pdm_service import PARTIAL_SEMANTIC_NOTE, lookup_pdm_document_page, search_pdm_documents  # inline-import: keep
 
     allowed = _SEARCH_ARGUMENTS if operation == "pdm.search" else _LOOKUP_ARGUMENTS
     if operation not in PDM_INDEX_OPERATIONS or not isinstance(arguments, dict) or arguments.keys() - allowed:
@@ -293,22 +323,33 @@ async def execute_index_operation(config: dict, link_or_links: PdmLink | list[Pd
     links = [link_or_links] if isinstance(link_or_links, PdmLink) else list(link_or_links)
     if operation == "pdm.search":
         query = _search_query(arguments)
+
+        def search_note(partial: bool, unavailable: bool) -> str:
+            if partial:
+                return f"{PARTIAL_SEMANTIC_NOTE} {_NOTE}"
+            return SEMANTIC_UNAVAILABLE_NOTE if unavailable else _NOTE
+
+        async def search_link(link: PdmLink):
+            return await search_pdm_documents(
+                query, link.index_name, document_type, limit, tool_config_id=link.tool_id, reauthorize=_linked_access(config, link)
+            )
+
         if arguments.get("vault") is not None or len(links) <= 1:
             link = select_pdm_link(links, arguments.get("vault"))
             link = replace(link, index_name=await resolve_link_index_name(link))
-            found = await search_pdm_documents(query, link.index_name, document_type, limit)
+            found = await search_link(link)
             result = await _index_result(link, found.items)
-            if found.semantic_unavailable:
-                result["note"] = SEMANTIC_UNAVAILABLE_NOTE
+            result["note"] = search_note(found.semantic_partial, found.semantic_unavailable)
             return _fit_to_budget(result)
         item_lists = []
         summaries = []
         unavailable = []
         semantic_unavailable = False
+        semantic_partial = False
         for link in links:
             try:
                 link = replace(link, index_name=await resolve_link_index_name(link))
-                found = await search_pdm_documents(query, link.index_name, document_type, limit)
+                found = await search_link(link)
                 index_result = await _index_result(link, found.items)
             except Exception:
                 unavailable.append({"vault": link.vault, "tool": link.tool_name, "error": "Search failed for this vault."})
@@ -316,8 +357,9 @@ async def execute_index_operation(config: dict, link_or_links: PdmLink | list[Pd
             summaries.append(index_result["index"])
             item_lists.append([{**item, "vault": link.vault, "tool": link.tool_name} for item in found.items])
             semantic_unavailable |= found.semantic_unavailable
+            semantic_partial |= found.semantic_partial
         items = [items[i] for i in range(limit) for items in item_lists if i < len(items)][:limit]
-        result = {"items": items, "indexes": summaries, "note": SEMANTIC_UNAVAILABLE_NOTE if semantic_unavailable else _NOTE}
+        result = {"items": items, "indexes": summaries, "note": search_note(semantic_partial, semantic_unavailable)}
         if unavailable:
             result["unavailable"] = unavailable
         return _fit_to_budget(result)
@@ -336,6 +378,8 @@ async def execute_index_operation(config: dict, link_or_links: PdmLink | list[Pd
         document_type=document_type,
         configuration=arguments.get("configuration"),
         detail=_detail_argument(arguments),
+        tool_config_id=link.tool_id,
+        reauthorize=_linked_access(config, link),
     )
     result = _fit_to_budget({**await _index_result(link, page.items), "next_offset": None})
     kept = len(result["items"])

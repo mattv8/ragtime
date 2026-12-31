@@ -13,6 +13,8 @@ import type {
   ImportFaissIndexResponse,
   AppSettings,
   GetSettingsResponse,
+  EmbeddingStatus,
+  SearchMode,
   UpdateSettingsRequest,
   OllamaTestRequest,
   OllamaTestResponse,
@@ -273,6 +275,7 @@ import {
   type AuthPurpose,
   type RequestAuthContext,
 } from '@/auth/sessionLifecycle';
+import { desktopFetch, isDesktop, isDesktopDeliveryUnconfirmed } from './desktopTransport';
 
 import type {
   AuthProviderConfig,
@@ -350,6 +353,15 @@ import type {
 
 const API_BASE = '/indexes';
 const AUTH_BASE = '/auth';
+
+function searchAdoption(mode?: SearchMode) {
+  return mode ? { search_mode: mode, adopt_search_settings: true } : {};
+}
+
+function toolIndexBody(fullReindex = false, mode?: SearchMode): string {
+  if (mode && !fullReindex) throw new Error('Changing search mode requires a full reindex.');
+  return JSON.stringify({ full_reindex: fullReindex, ...searchAdoption(mode) });
+}
 
 export type SshCleanupMode = 'disable_ssh' | 'pairing_only';
 export type ToolCleanupStepStatus = 'confirmed' | 'failed' | 'unconfirmed' | 'not_requested';
@@ -510,6 +522,11 @@ export async function apiFetch(
   purpose: AuthPurpose = 'session',
 ): Promise<Response> {
   const context = sessionLifecycle.capture(purpose);
+  if (isDesktop()) {
+    const response = await desktopFetch(url, options);
+    responseContexts.set(response, context);
+    return response;
+  }
   const headers = new Headers(options.headers ?? undefined);
   if (typeof window !== 'undefined' && window.location.origin) {
     headers.set('X-Ragtime-Browser-Origin', window.location.origin);
@@ -559,7 +576,10 @@ function requestRevalidationAfterChallenge401(response: Response): void {
 
 async function handleResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
-    const data = await response.json().catch(() => ({}));
+    const data = await response.json().catch((error) => {
+      if (isDesktopDeliveryUnconfirmed(error)) throw error;
+      return {};
+    });
     throw new ApiError(
       data.detail || `Request failed with status ${response.status}`,
       response.status,
@@ -1751,11 +1771,11 @@ export const api = {
   /**
    * Re-index a git-based index by pulling latest changes
    */
-  async reindexFromGit(name: string, gitToken?: string): Promise<IndexJob> {
+  async reindexFromGit(name: string, gitToken?: string, mode?: SearchMode): Promise<IndexJob> {
     const response = await apiFetch(`${API_BASE}/${encodeURIComponent(name)}/reindex`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ git_token: gitToken }),
+      body: JSON.stringify({ git_token: gitToken, ...searchAdoption(mode) }),
     });
     return handleResponse<IndexJob>(response);
   },
@@ -1914,6 +1934,18 @@ export const api = {
   async getSettings(): Promise<GetSettingsResponse> {
     const response = await apiFetch(`${API_BASE}/settings`, { cache: 'no-store' });
     return handleResponse<GetSettingsResponse>(response);
+  },
+
+  async getEmbeddingStatus(): Promise<EmbeddingStatus> {
+    const response = await apiFetch(`${API_BASE}/settings/embedding-status`, { cache: 'no-store' });
+    return handleResponse<EmbeddingStatus>(response);
+  },
+
+  async retryEmbeddingStatus(): Promise<EmbeddingStatus> {
+    const response = await apiFetch(`${API_BASE}/settings/embedding-status/retry`, {
+      method: 'POST',
+    });
+    return handleResponse<EmbeddingStatus>(response);
   },
 
   /**
@@ -2732,14 +2764,14 @@ export const api = {
    * Generate a new SSH keypair
    */
   async generateSSHKeypair(comment?: string, passphrase?: string): Promise<SSHKeyPairResponse> {
-    const params = new URLSearchParams();
-    if (comment) params.set('comment', comment);
-    if (passphrase) params.set('passphrase', passphrase);
-    const queryString = params.toString();
-    const url = queryString
-      ? `${API_BASE}/tools/ssh/generate-keypair?${queryString}`
-      : `${API_BASE}/tools/ssh/generate-keypair`;
-    const response = await apiFetch(url, { method: 'POST' });
+    const response = await apiFetch(`${API_BASE}/tools/ssh/generate-keypair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...(comment ? { comment } : {}),
+        ...(passphrase ? { passphrase } : {}),
+      }),
+    });
     return handleResponse<SSHKeyPairResponse>(response);
   },
 
@@ -2937,11 +2969,12 @@ export const api = {
   async triggerFilesystemIndex(
     toolId: string,
     fullReindex?: boolean,
+    mode?: SearchMode,
   ): Promise<import('@/types').FilesystemIndexJob> {
     const response = await apiFetch(`${API_BASE}/tools/${toolId}/filesystem/index`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ full_reindex: fullReindex ?? false }),
+      body: toolIndexBody(fullReindex, mode),
     });
     return handleResponse<import('@/types').FilesystemIndexJob>(response);
   },
@@ -3157,11 +3190,12 @@ export const api = {
   async triggerSchemaIndex(
     toolId: string,
     fullReindex?: boolean,
+    mode?: SearchMode,
   ): Promise<import('@/types').SchemaIndexJob> {
     const response = await apiFetch(`${API_BASE}/tools/${toolId}/schema/index`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ full_reindex: fullReindex ?? false }),
+      body: toolIndexBody(fullReindex, mode),
     });
     return handleResponse<import('@/types').SchemaIndexJob>(response);
   },
@@ -3245,11 +3279,12 @@ export const api = {
   async triggerPdmIndex(
     toolId: string,
     fullReindex?: boolean,
+    mode?: SearchMode,
   ): Promise<import('@/types').PdmIndexJob> {
     const response = await apiFetch(`${API_BASE}/tools/${toolId}/pdm/index`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ full_reindex: fullReindex ?? false }),
+      body: toolIndexBody(fullReindex, mode),
     });
     return handleResponse<import('@/types').PdmIndexJob>(response);
   },
@@ -3715,13 +3750,22 @@ export const api = {
     model: string,
     workspaceId?: string,
     provider?: LlmProviderWire,
+    options?: { onlyIfEmpty?: boolean; expectedModel?: string },
   ): Promise<Conversation> {
+    const body = options?.onlyIfEmpty
+      ? {
+          model,
+          provider,
+          only_if_empty: true,
+          expected_model: options.expectedModel ?? '',
+        }
+      : { model, provider };
     const response = await apiFetch(
       withWorkspaceQuery(`${API_BASE}/conversations/${conversationId}/model`, workspaceId),
       {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, provider }),
+        body: JSON.stringify(body),
       },
     );
     return handleResponse<Conversation>(response);
@@ -5059,11 +5103,16 @@ export const api = {
 
   async reindexUserSpaceCodeIndex(
     workspaceId: string,
+    mode?: SearchMode,
   ): Promise<UserSpaceCodeIndexAdminActionResponse> {
     const response = await apiFetch(
       `${API_BASE}/userspace/code-indexes/${encodeURIComponent(workspaceId)}/reindex`,
       {
         method: 'POST',
+        ...(mode && {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(searchAdoption(mode)),
+        }),
       },
     );
     return handleResponse<UserSpaceCodeIndexAdminActionResponse>(response);

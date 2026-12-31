@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from ragtime.indexer import routes as indexer_routes
 from ragtime.indexer.models import ToolType
 from ragtime.mcp import server as mcp_server
+from ragtime.search import ownership
 from ragtime.userspace import development_service as development_module
 from ragtime.userspace.development_access import DevelopmentPrincipal
 from ragtime.userspace.development_routes import DevelopmentOperationRequest, execute_operation, get_operations
@@ -54,20 +55,23 @@ class DevelopmentFinalContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((owner.value.id, owner.attr), ("conv", "user_id"))
 
     async def test_schema_and_pdm_names_resolve_through_durable_index_identity(self) -> None:
-        schema_tool = SimpleNamespace(id="schema-id", name="Sales DB", tool_type=ToolType.POSTGRES, description="Sales schemas", enabled=True)
-        pdm_tool = SimpleNamespace(id="pdm-id", name="Vault", tool_type=ToolType.SOLIDWORKS_PDM, description="Parts", enabled=True)
+        schema_tool = SimpleNamespace(
+            id="schema-id",
+            name="Sales DB",
+            toolType=ToolType.POSTGRES,
+            description="Sales schemas",
+            enabled=True,
+            connectionConfig={"schema_index_enabled": True},
+        )
+        pdm_tool = SimpleNamespace(id="pdm-id", name="Vault", toolType=ToolType.SOLIDWORKS_PDM, description="Parts", enabled=True, connectionConfig={})
         db = SimpleNamespace(
-            schemaindexjob=SimpleNamespace(find_first=mock.AsyncMock(side_effect=[SimpleNamespace(toolConfigId="schema-id"), None])),
+            toolconfig=SimpleNamespace(find_unique=mock.AsyncMock(side_effect=[schema_tool, pdm_tool])),
+            schemaindexjob=SimpleNamespace(find_first=mock.AsyncMock(return_value=SimpleNamespace(toolConfigId="schema-id"))),
             pdmindexjob=SimpleNamespace(find_first=mock.AsyncMock(return_value=SimpleNamespace(toolConfigId="pdm-id"))),
         )
         with (
-            mock.patch.object(development_module.repository, "get_index_metadata", mock.AsyncMock(return_value=None)),
             mock.patch.object(development_module, "get_db", mock.AsyncMock(return_value=db)),
-            mock.patch.object(
-                development_module.repository,
-                "get_tool_config",
-                mock.AsyncMock(side_effect=[schema_tool, pdm_tool]),
-            ),
+            mock.patch.object(ownership, "index_owner", side_effect=[ownership.IndexOwner("schema", "schema-id"), ownership.IndexOwner("pdm", "pdm-id")]),
         ):
             schema = await development_module.development_service._resolve_general_index_descriptor("schema_durable_key")
             pdm = await development_module.development_service._resolve_general_index_descriptor("pdm_durable_key")
@@ -81,7 +85,9 @@ class DevelopmentFinalContractTests(unittest.IsolatedAsyncioTestCase):
         active_principal = DevelopmentPrincipal(user_id="active", is_admin=False, scopes=frozenset({"read"}))
         expired_principal = DevelopmentPrincipal(user_id="expired", is_admin=False, scopes=frozenset({"read"}))
         denied_principal = DevelopmentPrincipal(user_id="denied", is_admin=False, scopes=frozenset({"read"}))
-        db = SimpleNamespace(workspaceindexgrant=SimpleNamespace(find_many=mock.AsyncMock(return_value=[SimpleNamespace(indexName="schema_durable_key")])))
+        db = SimpleNamespace(
+            workspaceindexgrant=SimpleNamespace(find_many=mock.AsyncMock(return_value=[SimpleNamespace(id="g", indexName="schema_durable_key")]))
+        )
 
         class ToolAccessDb:
             async def query_raw(self, query, *params):

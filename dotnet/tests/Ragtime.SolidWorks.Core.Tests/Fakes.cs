@@ -883,7 +883,7 @@ namespace Ragtime.SolidWorks.Core.Tests
                 Variables[pair.Key] = Convert.ToString(pair.Value, CultureInfo.InvariantCulture) ?? string.Empty;
             }
 
-            VariableWrites.Add(new Dictionary<string, object>(values));
+            VariableWrites.Add(values.ToDictionary(pair => pair.Key, pair => pair.Value));
             return values.Keys.ToList();
         }
 

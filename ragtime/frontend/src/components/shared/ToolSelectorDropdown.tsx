@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Settings, ChevronRight, X, Globe2 } from 'lucide-react';
+import { Settings, ChevronRight, X, Globe2, Wrench } from 'lucide-react';
 import { ContextMenu } from './ContextMenu';
 import { Popover } from '../Popover';
 import { useAnchoredMenuPosition } from '@/hooks/useAnchoredMenuPosition';
@@ -59,6 +59,9 @@ export interface ToolSelectorStatusBadge {
   tone: 'read' | 'write' | 'warning';
   scope?: 'global' | 'conversation' | 'workspace';
   title?: string;
+  onClick?: () => void;
+  ariaLabel?: string;
+  disabled?: boolean;
 }
 
 export interface ToolSelectorStatusBadgeContext {
@@ -99,6 +102,18 @@ interface ToolSelectorDropdownProps {
   ) => ToolSelectorStatusBadge | null;
   focusRequest?: ToolSelectorFocusRequest | null;
   onRequestEnableWorkspaceTool?: (toolId: string) => void;
+  /** Trigger glyph: the default settings gear, or an unlabeled Wrench with a count badge. */
+  triggerIcon?: 'settings' | 'wrench';
+  /** Shown under the dropdown title. */
+  subtitle?: ReactNode;
+  /** Shown at the bottom of the dropdown surface. */
+  footer?: ReactNode;
+  /** Hides the Select all / Deselect all toggle in the title row. */
+  hideBulkToggle?: boolean;
+  /** Replaces the empty-state fallback when no tools are configured at all. */
+  emptyMessage?: ReactNode;
+  triggerId?: string;
+  routeActive?: boolean;
 }
 
 export function ToolSelectorDropdown({
@@ -125,6 +140,13 @@ export function ToolSelectorDropdown({
   getToolStatusBadge,
   focusRequest = null,
   onRequestEnableWorkspaceTool,
+  triggerIcon = 'settings',
+  subtitle,
+  footer,
+  hideBulkToggle = false,
+  emptyMessage,
+  triggerId,
+  routeActive = true,
 }: ToolSelectorDropdownProps) {
   const [showDropdown, setShowDropdown] = useState(false);
   const [expandedGroupId, setExpandedGroupId] = useState<string | null>(null);
@@ -132,6 +154,8 @@ export function ToolSelectorDropdown({
   const [highlightedFocusRequestId, setHighlightedFocusRequestId] = useState<number | null>(null);
   const [focusRetryTick, setFocusRetryTick] = useState(0);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const triggerButtonRef = useRef<HTMLButtonElement>(null);
+  const titleId = useId();
   const menuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const contextMenuRef = useRef<HTMLDivElement>(null);
@@ -209,6 +233,27 @@ export function ToolSelectorDropdown({
     setSearchQuery('');
   }, [markFocusRequestHandled]);
 
+  useEffect(() => {
+    if (!routeActive && showDropdown) closeDropdown();
+  }, [closeDropdown, routeActive, showDropdown]);
+
+  useEffect(() => {
+    if (!showDropdown) return;
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key !== 'Escape' || contextMenu) return;
+      if (searchQuery && document.activeElement === searchInputRef.current) {
+        event.preventDefault();
+        setSearchQuery('');
+        return;
+      }
+      event.preventDefault();
+      closeDropdown();
+      triggerButtonRef.current?.focus();
+    }
+    document.addEventListener('keydown', handleEscape);
+    return () => document.removeEventListener('keydown', handleEscape);
+  }, [closeDropdown, contextMenu, searchQuery, showDropdown]);
+
   // Close dropdown when clicking outside
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -285,7 +330,15 @@ export function ToolSelectorDropdown({
       setSearchQuery('');
       return;
     }
-    const handle = setTimeout(() => searchInputRef.current?.focus(), 0);
+    const handle = setTimeout(() => {
+      const target =
+        searchInputRef.current ??
+        menuRef.current?.querySelector<HTMLElement>(
+          'input:not(:disabled), button:not(:disabled), a[href]',
+        ) ??
+        menuRef.current;
+      target?.focus();
+    }, 0);
     return () => clearTimeout(handle);
   }, [showDropdown]);
 
@@ -351,6 +404,11 @@ export function ToolSelectorDropdown({
 
   const searchNeedle = searchQuery.trim().toLowerCase();
   const isSearching = searchNeedle.length > 0;
+  const showEmptyMessage =
+    !isSearching &&
+    availableTools.length === 0 &&
+    builtInTools.length === 0 &&
+    Boolean(emptyMessage);
   const toolMatchesSearch = useCallback(
     (tool: ToolSelectorTool) => {
       if (!searchNeedle) return true;
@@ -509,7 +567,7 @@ export function ToolSelectorDropdown({
         <span className="userspace-tool-item-body">
           <span className="userspace-tool-item-title-row">
             <strong>{tool.name}</strong>
-            {statusBadge && (
+            {statusBadge && !statusBadge.onClick && (
               <span
                 className={`userspace-tool-status-badge userspace-tool-status-badge-${statusBadge.tone} ${statusBadge.scope ? `userspace-tool-status-badge-${statusBadge.scope}` : ''}`}
                 title={statusBadge.title}
@@ -563,15 +621,31 @@ export function ToolSelectorDropdown({
       },
     };
 
-    const item = toolAvailable ? (
-      <label key={tool.id} {...commonProps}>
-        {body}
-      </label>
-    ) : (
-      <div key={tool.id} {...commonProps}>
-        {body}
-      </div>
-    );
+    const item =
+      toolAvailable && statusBadge?.onClick ? (
+        <div key={tool.id} {...commonProps}>
+          <label className="userspace-tool-item-check-label">{body}</label>
+          <button
+            type="button"
+            className={`userspace-tool-status-badge userspace-tool-status-badge-${statusBadge.tone} ${statusBadge.scope ? `userspace-tool-status-badge-${statusBadge.scope}` : ''}`}
+            title={statusBadge.title}
+            aria-label={statusBadge.ariaLabel || statusBadge.title || statusBadge.label}
+            aria-pressed={statusBadge.tone === 'write'}
+            disabled={statusBadge.disabled}
+            onClick={statusBadge.onClick}
+          >
+            {statusBadge.label}
+          </button>
+        </div>
+      ) : toolAvailable ? (
+        <label key={tool.id} {...commonProps}>
+          {body}
+        </label>
+      ) : (
+        <div key={tool.id} {...commonProps}>
+          {body}
+        </div>
+      );
 
     return item;
   };
@@ -593,6 +667,9 @@ export function ToolSelectorDropdown({
   return (
     <div className="userspace-tool-picker-wrap" ref={dropdownRef}>
       <button
+        id={triggerId}
+        ref={triggerButtonRef}
+        type="button"
         className={`btn btn-secondary btn-sm btn-icon userspace-toolbar-action-btn ${showDropdown ? 'active' : ''}`}
         onClick={() => {
           if (showDropdown) {
@@ -602,10 +679,23 @@ export function ToolSelectorDropdown({
           }
         }}
         title={`${title} (${effectiveSelectedCount}/${totalToolCount} selected)`}
+        aria-label={`${title} (${effectiveSelectedCount}/${totalToolCount} selected)`}
+        aria-expanded={showDropdown}
+        aria-haspopup="dialog"
         disabled={disabled}
       >
-        <Settings size={14} />
-        <span className="tool-count-badge">{effectiveSelectedCount}</span>
+        {triggerIcon === 'wrench' ? (
+          <Wrench size={16} aria-hidden="true" />
+        ) : (
+          <Settings size={14} aria-hidden="true" />
+        )}
+        {triggerIcon === 'wrench' ? (
+          effectiveSelectedCount > 0 && (
+            <span className="tool-count-badge">{effectiveSelectedCount}</span>
+          )
+        ) : (
+          <span className="tool-count-badge">{effectiveSelectedCount}</span>
+        )}
       </button>
       {showDropdown &&
         createPortal(
@@ -627,29 +717,43 @@ export function ToolSelectorDropdown({
               visibility: dropdownPosition ? 'visible' : 'hidden',
             }}
           >
-            <div ref={menuRef} className="userspace-tool-dropdown-surface">
+            <div
+              ref={menuRef}
+              className="userspace-tool-dropdown-surface"
+              data-tool-selector-surface
+              role="dialog"
+              aria-labelledby={titleId}
+              tabIndex={-1}
+            >
               <div className="userspace-tool-dropdown-title">
-                <h4>{title}</h4>
+                <h4 id={titleId}>{title}</h4>
                 <div className="userspace-tool-title-actions">
                   {saving && (
                     <span className="userspace-muted userspace-tool-saving">Saving...</span>
                   )}
-                  <button
-                    type="button"
-                    className="userspace-tool-bulk-toggle"
-                    onClick={handleBulkToggle}
-                    disabled={readOnly || disabled || allVisibleCount === 0}
-                  >
-                    {allVisibleSelected || bulkAction === 'deselect_all'
-                      ? isSearching
-                        ? 'Deselect visible'
-                        : 'Deselect all'
-                      : isSearching
-                        ? 'Select visible'
-                        : 'Select all'}
-                  </button>
+                  {!hideBulkToggle && (
+                    <button
+                      type="button"
+                      className="userspace-tool-bulk-toggle"
+                      onClick={handleBulkToggle}
+                      disabled={readOnly || disabled || allVisibleCount === 0}
+                    >
+                      {allVisibleSelected || bulkAction === 'deselect_all'
+                        ? isSearching
+                          ? 'Deselect visible'
+                          : 'Deselect all'
+                        : isSearching
+                          ? 'Select visible'
+                          : 'Select all'}
+                    </button>
+                  )}
                 </div>
               </div>
+              {subtitle && (
+                <div className="userspace-tool-dropdown-subtitle" data-tool-selector-subtitle>
+                  {subtitle}
+                </div>
+              )}
               {readOnly && <p className="userspace-muted">Read-only access</p>}
               {(availableTools.length > 1 || builtInTools.length > 1) && (
                 <div className="model-selector-search userspace-tool-search">
@@ -660,16 +764,6 @@ export function ToolSelectorDropdown({
                     placeholder="Search tools..."
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Escape') {
-                        e.preventDefault();
-                        if (searchQuery) {
-                          setSearchQuery('');
-                        } else {
-                          closeDropdown();
-                        }
-                      }
-                    }}
                     aria-label="Filter tools"
                   />
                   {searchQuery && (
@@ -773,7 +867,13 @@ export function ToolSelectorDropdown({
                     );
                   })}
                 {filteredUngroupedTools.map(renderToolItem)}
-                {filteredBuiltInTools.length === 0 &&
+                {showEmptyMessage && (
+                  <div className="model-selector-empty" data-tool-selector-empty>
+                    {emptyMessage}
+                  </div>
+                )}
+                {!showEmptyMessage &&
+                  filteredBuiltInTools.length === 0 &&
                   filteredGroups.length === 0 &&
                   filteredUngroupedTools.length === 0 && (
                     <div className="model-selector-empty">
@@ -794,6 +894,17 @@ export function ToolSelectorDropdown({
                       <span className="toggle-slider"></span>
                     </label>
                   </label>
+                </div>
+              )}
+              {footer && (
+                <div
+                  className="userspace-tool-dropdown-footer"
+                  data-tool-selector-footer
+                  onClick={(event) => {
+                    if ((event.target as Element | null)?.closest('button, a')) closeDropdown();
+                  }}
+                >
+                  {footer}
                 </div>
               )}
             </div>

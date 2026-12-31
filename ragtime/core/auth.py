@@ -18,7 +18,7 @@ import secrets
 import ssl
 import traceback
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
@@ -41,9 +41,6 @@ from ldap3.core.exceptions import (  # type: ignore[import-untyped]
     LDAPOperationResult,
 )
 from ldap3.utils.conv import escape_filter_chars  # type: ignore[import-untyped]
-from prisma import Json, types
-from prisma.enums import AuthProvider, TotpPolicy, UserRole
-from prisma.errors import UniqueViolationError
 from pydantic import BaseModel
 
 from ragtime.config.settings import settings
@@ -68,6 +65,10 @@ from ragtime.core.ldap_errors import (
 )
 from ragtime.core.logging import get_logger
 from ragtime.core.oauth_grants import OAuthGrantError, lock_user_security_generation, revoke_user_auth
+from ragtime.desktop_db_types import AuthProvider, Json, TotpPolicy, UniqueViolationError, UserRole
+
+if TYPE_CHECKING:
+    from prisma import types
 
 logger = get_logger(__name__)
 

@@ -18,7 +18,12 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import ConfigDict, Field
 
-from ragtime.core.claude_code import _terminate_process, build_claude_code_subscription_env
+from ragtime.core.claude_code import (
+    _terminate_process,
+    build_claude_code_subscription_env,
+    resolve_claude_code_command,
+    revalidate_claude_code_command,
+)
 from ragtime.core.claude_code_auth import REQUEST_PATH_WAIT_SECONDS, ensure_claude_code_token_fresh
 from ragtime.core.logging import get_logger
 
@@ -259,13 +264,27 @@ class ClaudeCodeChatModel(BaseChatModel):
             return None
         return {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}}
 
+    def _allow_in_flight_token_refresh(self) -> bool:
+        return True
+
+    def _verify_before_spawn(self) -> None:
+        pass
+
+    def _prepare_child_environment(self, working_directory: str) -> dict[str, str]:
+        return self._child_environment()
+
     async def _invoke_cli(self, payload: bytes, system_prompt: str) -> dict[str, Any]:
+        lookup = resolve_claude_code_command(self.command)
+        if lookup.command is None:
+            raise RuntimeError(lookup.error or "Claude Code CLI is unavailable.")
         # The CLI refreshes an expiring login itself when it starts a request. A failed
         # or slow refresh check must not block the request, so the stored token is used.
-        try:
-            await ensure_claude_code_token_fresh(REQUEST_PATH_WAIT_SECONDS)
-        except Exception:
-            logger.warning("Claude Code token refresh check failed; continuing with the stored login", exc_info=True)
+        self._verify_before_spawn()
+        if self._allow_in_flight_token_refresh():
+            try:
+                await ensure_claude_code_token_fresh(REQUEST_PATH_WAIT_SECONDS)
+            except Exception:
+                logger.warning("Claude Code token refresh check failed; continuing with the stored login", exc_info=True)
         process: asyncio.subprocess.Process | None = None
         process_group = os.name != "nt"
         subprocess_kwargs: dict[str, Any] = {}
@@ -279,9 +298,14 @@ class ClaudeCodeChatModel(BaseChatModel):
             with open(system_prompt_file, "w", encoding="utf-8") as prompt_file:
                 prompt_file.write(system_prompt)
             os.chmod(system_prompt_file, 0o600)
+            # Re-check after the token-refresh await and immediately before the spawn.
+            checked = revalidate_claude_code_command(lookup)
+            if checked.command is None:
+                raise RuntimeError(checked.error or "Claude Code CLI is unavailable.")
+            self._verify_before_spawn()
             try:
                 process = await asyncio.create_subprocess_exec(
-                    self.command,
+                    checked.command,
                     "--print",
                     "--verbose",
                     "--output-format",
@@ -308,7 +332,7 @@ class ClaudeCodeChatModel(BaseChatModel):
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     cwd=working_directory,
-                    env=self._child_environment(),
+                    env=self._prepare_child_environment(working_directory),
                     **subprocess_kwargs,
                 )
                 stdout, _ = await asyncio.wait_for(process.communicate(payload), timeout=self.timeout)

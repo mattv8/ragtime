@@ -15,7 +15,7 @@ import json
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Dict, List, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Dict, List, Optional, Union, cast
 
 import httpx
 import openai
@@ -48,6 +48,7 @@ from ragtime.core.event_bus import task_event_bus
 from ragtime.core.generation_policy import GenerationSurface, generation_context, require_generation
 from ragtime.core.logging import get_logger
 from ragtime.core.model_providers import normalize_provider_name
+from ragtime.core.profiles import desktop_launch
 from ragtime.core.scheduling import is_anchored_schedule_due
 from ragtime.core.sql_utils import strip_table_metadata
 from ragtime.core.usage_accounting import (
@@ -59,7 +60,6 @@ from ragtime.core.usage_accounting import (
 from ragtime.indexer.chat_attachments import cleanup_expired_chat_attachments
 from ragtime.indexer.chat_events import append_reasoning_event, finalize_reasoning_block
 from ragtime.indexer.denial_notices import is_denial_notice, persist_chat_denial
-from ragtime.indexer.filesystem_service import filesystem_indexer
 from ragtime.indexer.models import (
     ChatMessage,
     ChatTaskStatus,
@@ -69,11 +69,15 @@ from ragtime.indexer.models import (
 )
 from ragtime.indexer.repository import repository
 from ragtime.indexer.schema_service import SCHEMA_INDEXER_CAPABLE_TYPES, schema_indexer
-from ragtime.indexer.service import indexer
 from ragtime.indexer.task_policy import activity_summary, policy_requires_action, required_action_termination
 from ragtime.indexer.utils import safe_tool_name
 from ragtime.rag import rag
 from ragtime.solidworks.artifacts import cleanup_expired_artifacts
+
+if TYPE_CHECKING or desktop_launch() is None:
+    from ragtime.git_webhooks.repository import build_stored_git_index_config, stored_git_index_snapshot
+    from ragtime.indexer.filesystem_service import filesystem_indexer
+    from ragtime.indexer.service import indexer
 
 logger = get_logger(__name__)
 
@@ -130,6 +134,10 @@ def _explicit_provider_from_model(model: object) -> str | None:
 
 def _generic_exception_error(exc: BaseException, provider: str | None) -> tuple[str, str] | None:
     """Keep terminal generic-provider exception text safe without changing classifiers."""
+    if desktop_launch() is not None:
+        from ragtime.desktop_models import chat_failure  # inline-import: keep
+
+        return chat_failure(exc)
     if provider != "openai_compatible":
         return None
     code = str(getattr(exc, "code", "") or "")
@@ -554,18 +562,19 @@ class BackgroundTaskService:
 
     async def start(self):
         """Start the background task service."""
+        await self.start_chat()
+        self._filesystem_scheduler_task = asyncio.create_task(self._filesystem_reindex_scheduler())
+        self._schema_scheduler_task = asyncio.create_task(self._schema_reindex_scheduler())
+        self._git_scheduler_task = asyncio.create_task(self._git_reindex_scheduler())
+
+    async def start_chat(self) -> None:
+        """Start the shared chat recovery and maintenance without index schedulers."""
         logger.info("Background task service starting")
         self._shutdown = False
         # Resume any pending/running tasks from previous session
         await self._resume_stale_tasks()
         # Start cleanup task
         self._cleanup_task = asyncio.create_task(self._cleanup_loop())
-        # Start filesystem re-indexing scheduler
-        self._filesystem_scheduler_task = asyncio.create_task(self._filesystem_reindex_scheduler())
-        # Start schema re-indexing scheduler
-        self._schema_scheduler_task = asyncio.create_task(self._schema_reindex_scheduler())
-        # Start git re-indexing scheduler
-        self._git_scheduler_task = asyncio.create_task(self._git_reindex_scheduler())
 
     async def stop(self):
         """Stop the background task service."""
@@ -883,8 +892,7 @@ class BackgroundTaskService:
 
             for metadata in git_indexes:
                 try:
-                    # Get config snapshot
-                    config_snapshot = metadata.configSnapshot
+                    config_snapshot = stored_git_index_snapshot(metadata)
                     if not isinstance(config_snapshot, dict):
                         continue
 
@@ -929,33 +937,10 @@ class BackgroundTaskService:
 
                     git_token = decrypt_secret(metadata.gitToken) if metadata.gitToken else None
 
-                    # Build config from snapshot
-                    from ragtime.indexer.models import IndexConfig, OcrMode, OcrProvider
-
-                    # Handle legacy enable_ocr field and convert to ocr_mode
-                    ocr_mode_str = config_snapshot.get("ocr_mode", "disabled")
-                    if ocr_mode_str == "disabled" and config_snapshot.get("enable_ocr", False):
-                        ocr_mode_str = "tesseract"  # Legacy compatibility
-
-                    config = IndexConfig(
+                    config = build_stored_git_index_config(
                         name=metadata.name,
-                        description=metadata.description or "",
-                        file_patterns=config_snapshot.get("file_patterns", ["**/*"]),
-                        exclude_patterns=config_snapshot.get(
-                            "exclude_patterns",
-                            ["**/test/**", "**/tests/**", "**/__pycache__/**"],
-                        ),
-                        chunk_size=config_snapshot.get("chunk_size", 1000),
-                        chunk_overlap=config_snapshot.get("chunk_overlap", 200),
-                        max_file_size_kb=config_snapshot.get("max_file_size_kb", 500),
-                        ocr_mode=OcrMode(ocr_mode_str),
-                        ocr_provider=(OcrProvider(config_snapshot["ocr_provider"]) if config_snapshot.get("ocr_provider") else None),
-                        ocr_vision_model=config_snapshot.get("ocr_vision_model"),
-                        git_clone_timeout_minutes=config_snapshot.get("git_clone_timeout_minutes", 5),
-                        git_history_depth=config_snapshot.get("git_history_depth", 1),
-                        reindex_interval_hours=interval_hours,
-                        reindex_start_minute=config_snapshot.get("reindex_start_minute"),
-                        reindex_timezone=config_snapshot.get("reindex_timezone"),
+                        description=metadata.description,
+                        config_snapshot=config_snapshot,
                     )
 
                     # Trigger re-indexing
@@ -988,6 +973,7 @@ class BackgroundTaskService:
         *,
         execution_policy: Optional[dict[str, Any]] = None,
         protection_surface: str = "chat",
+        dispatch_ready: asyncio.Event | None = None,
     ) -> str:
         """
         Start a background task for processing a chat message.
@@ -1002,8 +988,20 @@ class BackgroundTaskService:
             The task ID
         """
         task_id = existing_task_id or ""
+        desktop = desktop_launch() is not None
+
+        def dispatch_allowed() -> bool:
+            if not desktop:
+                return True
+            grant = current_user_context.get("desktop_grant") if current_user_context else None
+            return not self._shutdown and rag.desktop_tools.can_dispatch(conversation_id, grant)
 
         async def run_with_policy_context() -> None:
+            if dispatch_ready is not None:
+                await dispatch_ready.wait()
+            if not dispatch_allowed():
+                await repository.cancel_chat_task(task_id)
+                return
             # Keep both identities bound for every nested provider boundary,
             # including calls made after the request's ContextVar is gone.
             conversation = await repository.get_conversation(conversation_id)
@@ -1049,7 +1047,15 @@ class BackgroundTaskService:
                         effective_execution_policy = stored_policy
 
                 # Update status to running
-                await repository.update_chat_task_status(task_id, ChatTaskStatus.running)
+                if not dispatch_allowed():
+                    await repository.cancel_chat_task(task_id)
+                    return
+                started = await repository.update_chat_task_status(task_id, ChatTaskStatus.running)
+                if desktop and not started:
+                    return
+                if not dispatch_allowed():
+                    await repository.cancel_chat_task(task_id)
+                    return
 
                 # Notify conversation subscribers (SSE) that a task has started.
                 # Both authenticated ChatPanel and PublicSharedChatView listen on
@@ -1214,6 +1220,8 @@ class BackgroundTaskService:
 
                 request_user_id = str(current_user_context.get("user_id") or "").strip() if current_user_context else ""
 
+                if not dispatch_allowed():
+                    raise asyncio.CancelledError
                 _stream = rag.process_query_stream(
                     parsed_user_message,
                     chat_history,
@@ -1345,7 +1353,9 @@ class BackgroundTaskService:
                                 "invalid_catalog",
                                 "invalid_model_limits",
                             }
-                            if code == "payment_required" or (resolved_provider == "openai_compatible" and code in generic_terminal_codes):
+                            if desktop:
+                                generic_terminal_codes.add("provider_error")
+                            if code == "payment_required" or ((desktop or resolved_provider == "openai_compatible") and code in generic_terminal_codes):
                                 provider_error_code = code
                                 provider_error_content = str(event.get("content") or "").strip()
                                 provider_error_provider = resolved_provider
@@ -1538,7 +1548,13 @@ class BackgroundTaskService:
                     )
                     await task_event_bus.publish(
                         task_id,
-                        {"completed": True, "status": "failed", "error": safe_message, "content": full_response},
+                        {
+                            "completed": True,
+                            "status": "failed",
+                            "error": safe_message,
+                            "content": full_response,
+                            **({"termination_reason": provider_error_code} if desktop else {}),
+                        },
                     )
                     await task_event_bus.publish(
                         f"conversation:{conversation_id}",
@@ -1824,7 +1840,7 @@ class BackgroundTaskService:
                     # Do not include classifier/provider exception text in logs,
                     # persisted state, or SSE.  A denied turn is terminal.
                     logger.warning("Background task %s stopped by content protection", task_id)
-                else:
+                elif not desktop:
                     logger.exception(f"Background task {task_id} failed")
                 try:
                     if protection_error is not None:
@@ -1867,6 +1883,11 @@ class BackgroundTaskService:
                     generic_error = _generic_exception_error(e, resolved_provider)
                     if generic_error and not termination_reason:
                         termination_reason, error_message = generic_error
+                    if desktop and not is_protection_error:
+                        from ragtime import desktop_models  # inline-import: keep
+
+                        termination_reason, error_message = desktop_models.safe_failure(e)
+                        desktop_models.log_failure(e, termination_reason)
                     if protection_error is not None:
                         detail = protection_error.public_detail()
                         error_message = str(detail.get("message") or "This content is not available under your access profile.")
@@ -1901,6 +1922,7 @@ class BackgroundTaskService:
                             "completed": True,
                             "status": "failed",
                             "error": error_message,
+                            **({"termination_reason": termination_reason} if desktop and termination_reason and not detail else {}),
                             **(detail or {}),
                             **({"refusal": detail} if detail else {}),
                         },
@@ -1926,7 +1948,8 @@ class BackgroundTaskService:
                 except Exception as db_err:
                     logger.warning(f"Task {task_id}: Could not update task status (database may be disconnected): {db_err}")
             finally:
-                self._running_tasks.pop(task_id, None)
+                if not desktop or self._running_tasks.get(task_id) is asyncio.current_task():
+                    self._running_tasks.pop(task_id, None)
                 self._subagent_children_by_parent_task.pop(task_id, None)
 
         # Create and track the task.
@@ -1949,6 +1972,13 @@ class BackgroundTaskService:
         # For now, we return empty and the caller should poll for it
         if existing_task_id:
             self._running_tasks[existing_task_id] = asyncio_task
+            if desktop:
+                # Cancellation can happen before the coroutine's first instruction.
+                def forget_worker(done: asyncio.Task[None]) -> None:
+                    if self._running_tasks.get(existing_task_id) is done:
+                        self._running_tasks.pop(existing_task_id, None)
+
+                asyncio_task.add_done_callback(forget_worker)
             return existing_task_id
         else:
             # Return placeholder - caller should create task first
@@ -1968,6 +1998,7 @@ class BackgroundTaskService:
         caller_user_id: Optional[str] = None,
         replace_message_id: Optional[str] = None,
         replace_message_index: Optional[int] = None,
+        desktop_view: Any = None,
     ) -> str:
         """Start conversation compaction as a linked background task."""
         task = await repository.create_chat_task_if_idle(conversation_id, COMPACTION_TASK_USER_MESSAGE)
@@ -1988,6 +2019,7 @@ class BackgroundTaskService:
                 caller_user_id=caller_user_id,
                 replace_message_id=replace_message_id,
                 replace_message_index=replace_message_index,
+                **({"desktop_view": desktop_view} if desktop_view is not None else {}),
             )
         )
         self._running_tasks[task.id] = asyncio_task
@@ -2008,6 +2040,7 @@ class BackgroundTaskService:
         caller_user_id: Optional[str] = None,
         replace_message_id: Optional[str] = None,
         replace_message_index: Optional[int] = None,
+        desktop_view: Any = None,
     ) -> None:
         try:
             conv = await repository.get_conversation(conversation_id)
@@ -2015,7 +2048,9 @@ class BackgroundTaskService:
             surface: GenerationSurface = "userspace" if getattr(conv, "workspace_id", None) else "chat"
             await require_generation(caller_user_id, getattr(conv, "user_id", None), surface=surface)
             await authorize_history(messages_to_summarize, context=protection_context)
-            await repository.update_chat_task_status(task_id, ChatTaskStatus.running)
+            started = await repository.update_chat_task_status(task_id, ChatTaskStatus.running)
+            if desktop_launch() is not None and (not started or self._shutdown):
+                return
             await task_event_bus.publish(
                 f"conversation:{conversation_id}",
                 {
@@ -2030,7 +2065,7 @@ class BackgroundTaskService:
                 generation_context(surface, caller_user_id, getattr(conv, "user_id", None)),
                 bind_content_protection_context(protection_context),
             ):
-                summary = await rag.summarize_for_compaction(messages_to_summarize, model)
+                summary = await (desktop_view or rag).summarize_for_compaction(messages_to_summarize, model)
                 await authorize_auxiliary(summary, context=protection_context, operation="compaction")
             compacted = await repository.compact_conversation(
                 conversation_id,
@@ -2082,20 +2117,26 @@ class BackgroundTaskService:
             raise
         except Exception as e:
             public_detail = getattr(e, "public_detail", None)
-            error_message = str(e)
+            desktop_reason = None
             detail: dict[str, str] | None = None
             if callable(public_detail):
                 logger.warning("Compaction task %s stopped by content protection", task_id)
                 detail = cast(Callable[[], dict[str, str]], public_detail)()
                 error_message = str(detail.get("message") or "This content is not available under your access profile.")
+            elif desktop_launch() is not None:
+                from ragtime import desktop_models  # inline-import: keep
+
+                desktop_reason, error_message = desktop_models.safe_failure(e)
+                desktop_models.log_failure(e, desktop_reason)
             else:
+                error_message = str(e)
                 logger.warning(f"Compaction task {task_id} failed: {e}")
             await repository.update_chat_task_status(
                 task_id,
                 ChatTaskStatus.failed,
                 error_message,
                 response_content=error_message if detail else None,
-                termination_reason=str(detail.get("code") or "content_protection") if detail else None,
+                termination_reason=str(detail.get("code") or "content_protection") if detail else desktop_reason,
                 outcome_summary={"refusal": detail} if detail else None,
             )
             await task_event_bus.publish(
@@ -2105,6 +2146,7 @@ class BackgroundTaskService:
                     "status": "failed",
                     "error": error_message,
                     "task_kind": "compaction",
+                    **({"termination_reason": desktop_reason} if desktop_reason else {}),
                     **(detail or {}),
                     **({"refusal": detail} if detail else {}),
                 },
@@ -2118,6 +2160,7 @@ class BackgroundTaskService:
                     "status": "failed",
                     "error": error_message,
                     "task_kind": "compaction",
+                    **({"termination_reason": desktop_reason} if desktop_reason else {}),
                     **(detail or {}),
                     **({"refusal": detail} if detail else {}),
                 },
@@ -2184,6 +2227,16 @@ class BackgroundTaskService:
         )
 
         return task.id
+
+    async def settle_desktop_dispatch(self, task_id: str) -> None:
+        """Join only the worker for this returned claim before clearing its slot."""
+        worker = self._running_tasks.get(task_id)
+        if worker is not None:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            if self._running_tasks.get(task_id) is worker:
+                self._running_tasks.pop(task_id, None)
+        await repository.cancel_chat_task(task_id)
 
     def cancel_task(self, task_id: str) -> bool:
         """

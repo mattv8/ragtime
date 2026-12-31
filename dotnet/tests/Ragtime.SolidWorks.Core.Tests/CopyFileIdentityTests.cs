@@ -9,6 +9,7 @@ using Xunit;
 
 namespace Ragtime.SolidWorks.Core.Tests
 {
+    [Collection("WindowsDirectoryPins")]
     public class CopyFileIdentityTests
     {
         [NonWindowsFact]
@@ -46,7 +47,8 @@ namespace Ragtime.SolidWorks.Core.Tests
         [WindowsFact]
         public void ReadGuardBlocksWritesAndDeleteAndHashesFromStart()
         {
-            var folder = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            var folder = Path.Combine(root, "target");
             Directory.CreateDirectory(folder);
             var path = Path.Combine(folder, "part.sldprt");
             File.WriteAllText(path, "abc");
@@ -65,7 +67,7 @@ namespace Ragtime.SolidWorks.Core.Tests
                 }
                 File.WriteAllText(path, "changed");
             }
-            finally { Directory.Delete(folder, true); }
+            finally { Directory.Delete(root, true); }
         }
 
         [WindowsFact]
@@ -160,7 +162,8 @@ namespace Ragtime.SolidWorks.Core.Tests
         [WindowsFact]
         public void DirectoryPinsPreventRenameUntilDisposed()
         {
-            var folder = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            var folder = Path.Combine(root, "target");
             Directory.CreateDirectory(folder);
             try
             {
@@ -169,7 +172,7 @@ namespace Ragtime.SolidWorks.Core.Tests
                 Directory.Move(folder, folder + "-moved");
                 Directory.Move(folder + "-moved", folder);
             }
-            finally { Directory.Delete(folder, true); }
+            finally { Directory.Delete(root, true); }
         }
 
         [WindowsFact]
@@ -199,7 +202,8 @@ namespace Ragtime.SolidWorks.Core.Tests
         [WindowsFact]
         public void FailedChainReleasesPreviouslyOpenedDirectories()
         {
-            var folder = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+            var folder = Path.Combine(root, "target");
             Directory.CreateDirectory(folder);
             try
             {
@@ -207,7 +211,7 @@ namespace Ragtime.SolidWorks.Core.Tests
                 Directory.Move(folder, folder + "-moved");
                 Directory.Move(folder + "-moved", folder);
             }
-            finally { Directory.Delete(folder, true); }
+            finally { Directory.Delete(root, true); }
         }
 
         [WindowsFact]
@@ -343,5 +347,10 @@ namespace Ragtime.SolidWorks.Core.Tests
         {
             if (OperatingSystem.IsWindows()) Skip = "Tests the non-Windows failure path.";
         }
+    }
+
+    [CollectionDefinition("WindowsDirectoryPins", DisableParallelization = true)]
+    public sealed class WindowsDirectoryPinsCollection
+    {
     }
 }

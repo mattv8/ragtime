@@ -1,0 +1,68 @@
+#desktop-support {
+  display: grid;
+  gap: var(--space-sm);
+  padding-block: var(--space-md);
+  border-top: 1px solid var(--color-border);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+#desktop-start-screen #desktop-support {
+  width: min(32rem, 92vw);
+  margin: var(--space-md) auto 0;
+  max-height: 45dvh;
+  overflow: auto;
+  padding-inline: var(--space-xs);
+}
+
+#desktop-support h2 {
+  margin: 0;
+  font-size: var(--text-lg);
+}
+
+#desktop-support-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+#desktop-start-screen #desktop-support-actions {
+  justify-content: center;
+}
+
+#desktop-support summary {
+  cursor: pointer;
+  padding-block: var(--space-xs);
+}
+
+#desktop-support p {
+  margin: var(--space-sm) 0;
+}
+
+#desktop-shortcut-list {
+  display: grid;
+  gap: var(--space-xs);
+  margin: var(--space-sm) 0;
+  padding-inline-start: var(--space-md);
+}
+
+#desktop-support textarea {
+  display: block;
+  width: 100%;
+  margin-top: var(--space-xs);
+  background: var(--color-panel);
+  color: inherit;
+  border: 1px solid var(--color-border);
+  user-select: text;
+}
+
+#desktop-support :focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+#desktop-support [role='alert'] {
+  color: var(--color-error);
+}

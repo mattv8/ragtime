@@ -9,6 +9,7 @@ This module centralizes:
 """
 
 import asyncio
+import math
 import time
 from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional
@@ -22,7 +23,7 @@ from ragtime.core.app_setting_defaults import DEFAULT_OLLAMA_EMBEDDING_TIMEOUT_S
 from ragtime.core.app_settings import get_app_settings
 from ragtime.core.database import get_db
 from ragtime.core.logging import get_logger
-from ragtime.core.model_providers import resolve_provider_api_key
+from ragtime.core.model_providers import get_provider, resolve_provider_api_key
 from ragtime.core.openai_codex_auth import ensure_openai_codex_token_fresh
 from ragtime.core.openai_compatible import normalize_base_url
 from ragtime.core.openai_compatible_client import compatible_embedding_options
@@ -36,12 +37,19 @@ from ragtime.indexer.faiss_docstore_stats import (
     FAISS_SOURCE_METADATA_KEYS,
     count_faiss_docstore_stats,
 )
+from ragtime.search.policy import policy_from_settings
 
 logger = get_logger(__name__)
 
 PGVECTOR_MAX_INDEX_DIM = 2000
 _PGVECTOR_VALIDATED = False
 FILESYSTEM_STAGING_PREFIX = "__filesystem_staging__"
+
+
+def public_index_name(name: str) -> bool:
+    """Only published general indexes may be selected by their public name."""
+    return bool(name and name.strip()) and not name.strip().lower().startswith((".", FILESYSTEM_STAGING_PREFIX, "userspace_")) and ".previous-" not in name
+
 
 # Default column sets for common embedding tables
 # Base columns shared across all embedding tables
@@ -144,23 +152,14 @@ async def ensure_embedding_column(
               AND NOT a.attisdropped
         """)
 
-        current_dim: Optional[int] = None
-        if result:
-            typmod = result[0].get("typmod")
-            if isinstance(typmod, int) and typmod > 0:
-                current_dim = typmod
-
-        dimension_changed = current_dim is not None and current_dim != embedding_dim
-
         if not result:
             log.info(f"Adding embedding column to {table_name} (vector({embedding_dim}))")
             await db.execute_raw(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS embedding vector({embedding_dim})")
-        elif dimension_changed:
-            log.warning(f"Embedding dimension changed for {table_name}: {current_dim} -> {embedding_dim}. Clearing existing embeddings and updating column.")
-            # Must clear existing embeddings before changing dimension - vectors can't be cast
-            await db.execute_raw(f"UPDATE {table_name} SET embedding = NULL")
-            await db.execute_raw(f"DROP INDEX IF EXISTS {index_name}")
-            await db.execute_raw(f"ALTER TABLE {table_name} ALTER COLUMN embedding TYPE vector({embedding_dim})")
+        elif result[0].get("typmod") != embedding_dim:
+            raise ValueError(
+                f"Shared {table_name} embedding dimension {result[0].get('typmod')} is incompatible with {embedding_dim}; "
+                "use the existing model or explicitly migrate storage."
+            )
 
         if embedding_dim > max_index_dim:
             log.warning(
@@ -177,7 +176,7 @@ async def ensure_embedding_column(
             WHERE c.relname = '{index_name}'
         """)
 
-        if dimension_changed or not index_info:
+        if not index_info:
             await db.execute_raw(f"DROP INDEX IF EXISTS {index_name}")
             log.info(f"Creating IVFFlat index for {table_name} embeddings with dimension {embedding_dim}")
             await db.execute_raw(f"""
@@ -257,15 +256,19 @@ async def embed_documents_subbatched(
     total = len(texts)
     batch_start = 0
     current_sub_batch_size = max(1, sub_batch_size)
+    builtin = getattr(embeddings, "provider", None) == "builtin"
     uses_ollama = _uses_ollama_embeddings(embeddings)
-    embedding_timeout = await _get_embedding_timeout()
+    embedding_timeout = None if builtin else await _get_embedding_timeout()
 
     while batch_start < total:
         batch_end = min(batch_start + current_sub_batch_size, total)
         batch_texts = texts[batch_start:batch_end]
 
         try:
-            if resource_job_id:
+            if builtin:
+                # The local scheduler owns admission and cancellation for each batch.
+                batch_embeddings = await embeddings.aembed_documents(batch_texts)
+            elif resource_job_id:
                 # Provider requests execute in the API process, so they acquire
                 # their own lease rather than using the subprocess supervisor.
                 from ragtime.indexer.resource_governor import resource_governor
@@ -387,9 +390,67 @@ async def _embed_documents_guarded(
     return await _run_embed()
 
 
+class _BuiltinEmbeddings(Embeddings):
+    """Bind the local scheduler to LangChain's FAISS interface and a fixed pack identity."""
+
+    def __init__(self, client: Any, fingerprint: str) -> None:
+        self._client = client
+        self.provider = client.provider
+        self.model = client.model
+        self.endpoint = client.endpoint
+        self.dimension = client.dimension
+        self.fingerprint = fingerprint
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return self._client.embed_documents(texts)
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._client.embed_query(text)
+
+    async def aembed_documents(self, texts: list[str]) -> list[list[float]]:
+        return await self._client.aembed_documents(texts)
+
+    async def aembed_query(self, text: str) -> list[float]:
+        return await self._client.aembed_query(text)
+
+
+async def get_external_embedding_dimension(settings: Any, *, search_mode: str | None = None) -> int | None:
+    """Resolve a new external index's dimension, probing the selected model only as a last resort."""
+    mode = _get_setting(settings, "search_mode", "hybrid") if search_mode is None else search_mode
+    if mode == "text":
+        return None
+    if mode != "hybrid":
+        raise ValueError("Index search mode must be hybrid or text")
+    provider = _get_setting(settings, "embedding_provider", "builtin")
+    if provider == "builtin":
+        return None
+
+    descriptor = get_provider(provider) if isinstance(provider, str) else None
+    model = _get_setting(settings, "embedding_model")
+    if not descriptor or not descriptor.supports_embeddings or descriptor.name != provider or not isinstance(model, str) or not model.strip():
+        raise ValueError("An external index requires a supported provider and an explicit embedding model")
+
+    if _get_setting(settings, "embedding_dimensions") is not None:
+        return policy_from_settings(settings, search_mode=mode).dimension
+    tracked = _get_setting(settings, "embedding_dimension")
+    if isinstance(tracked, int) and not isinstance(tracked, bool) and tracked > 0:
+        policy = policy_from_settings(settings, dimension=tracked, search_mode=mode)
+        if policy.config_hash == _get_setting(settings, "embedding_config_hash"):
+            return tracked
+
+    embeddings = await get_embeddings_model(settings, search_mode=mode)
+    if embeddings is None:
+        raise build_embedding_configuration_error(settings, operation="configure")
+    vector = await embeddings.aembed_query("test")
+    if not vector or any(type(value) not in (float, int) or not math.isfinite(value) for value in vector):
+        raise ValueError("Embedding provider returned an invalid probe vector")
+    return len(vector)
+
+
 async def get_embeddings_model(
     settings: Any,
     *,
+    search_mode: str | None = None,
     allow_missing_api_key: bool = False,
     return_none_on_error: bool = False,
     logger_override=None,
@@ -397,7 +458,26 @@ async def get_embeddings_model(
     """Build an embeddings model from settings (dict or settings object)."""
     log = logger_override or logger
 
+    mode = _get_setting(settings, "search_mode") if search_mode is None else search_mode
+    if mode == "text":
+        return None
+
     provider = str(_get_setting(settings, "embedding_provider", "ollama") or "").lower()
+    if provider == "builtin":
+        from ragtime.search.local import BUILTIN_MODEL, builtin_fingerprint, get_builtin_embeddings  # inline-import: keep; only for hybrid builtin requests.
+
+        try:
+            fingerprint = await asyncio.to_thread(builtin_fingerprint)
+            if not fingerprint:
+                raise ValueError("Unbound built-in embedding pack")
+            return _BuiltinEmbeddings(get_builtin_embeddings(), fingerprint)
+        except Exception as exc:
+            if return_none_on_error or allow_missing_api_key:
+                log.warning("Built-in embedding setup failed (%s)", type(exc).__name__)
+                return None
+            identity = {"embedding_provider": provider, "embedding_model": BUILTIN_MODEL}
+            raise build_embedding_configuration_error(identity, operation="configure", cause=exc, endpoint=provider) from exc
+
     model = str(_get_setting(settings, "embedding_model", "") or "")
     dimensions = _get_setting(settings, "embedding_dimensions")
     configured_timeout = max(

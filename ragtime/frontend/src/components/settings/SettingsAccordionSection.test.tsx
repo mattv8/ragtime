@@ -174,6 +174,29 @@ describe('SettingsAccordionSection', () => {
     expect(body.hasAttribute('hidden')).toBe(false);
   });
 
+  it('accepts a generic section id and reports it unchanged', async () => {
+    const onToggle = vi.fn();
+    render(
+      <SettingsAccordionSection
+        id="desktop-startup"
+        title="Startup"
+        open={false}
+        onToggle={onToggle}
+      >
+        <p>Body content</p>
+      </SettingsAccordionSection>,
+    );
+
+    const section = getBody().parentElement;
+    expect(section?.getAttribute('data-settings-accordion-section')).toBe('desktop-startup');
+    expect(screen.getByRole('button').getAttribute('aria-controls')).toBe(
+      'settings-accordion-body-desktop-startup',
+    );
+
+    await userEvent.click(screen.getByRole('button'));
+    expect(onToggle).toHaveBeenCalledWith('desktop-startup');
+  });
+
   it('visually flattens direct fieldset children to avoid nested bordered panels', () => {
     const css = readFileSync(join(cwd(), 'src/styles/components.css'), 'utf8');
     const fieldsetRule = css.match(/\.settings-accordion-body\s*>\s*fieldset\s*\{(?<body>[^}]*)\}/);

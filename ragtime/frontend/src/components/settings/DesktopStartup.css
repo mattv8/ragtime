@@ -1,0 +1,33 @@
+#desktop-startup {
+  display: grid;
+  gap: var(--space-xs);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+#desktop-startup legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+#desktop-startup label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+#desktop-startup label:has(input:disabled) {
+  color: var(--color-text-secondary);
+  opacity: 0.7;
+}
+
+#desktop-startup [role='alert'] {
+  margin: 0;
+  color: var(--color-danger, var(--color-error));
+}

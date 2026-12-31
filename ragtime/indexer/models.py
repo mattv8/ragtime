@@ -58,6 +58,7 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_QUERY_TIMEOUT_SECONDS,
     DEFAULT_SCRATCHPAD_WINDOW_SIZE,
     DEFAULT_SEARCH_MMR_LAMBDA,
+    DEFAULT_SEARCH_MODE,
     DEFAULT_SEARCH_RESULTS_K,
     DEFAULT_SEARCH_USE_MMR,
     DEFAULT_SEQUENTIAL_INDEX_LOADING,
@@ -77,10 +78,6 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_USERSPACE_MOUNT_SYNC_INTERVAL_SECONDS,
 )
 from ragtime.core.datetimes import utc_now
-from ragtime.core.embedding_models import (
-    get_embedding_models,
-    get_model_dimensions_sync,
-)
 from ragtime.core.openai_compatible import CompatibleProviderError, ModelLimitOverride, normalize_base_url
 from ragtime.core.userspace_limits import (
     ARCHIVE_MAX_FILE_COUNT_DEFAULT,
@@ -111,6 +108,7 @@ from ragtime.core.userspace_preview_sandbox import (
 from ragtime.core.visualization_tools import VisualizationToolType
 from ragtime.http_api.models import HTTP_API_SECRET_FIELDS, redact_http_api_connection_config, sanitize_persisted_http_api_connection_config
 from ragtime.indexer.job_warnings import IndexingWarnings
+from ragtime.search.local import BUILTIN_DIMENSION, BUILTIN_MODEL, BUILTIN_PROVIDER
 
 DEFAULT_USERSPACE_CODE_INDEX_MAX_CONCURRENCY = 1
 MIN_USERSPACE_CODE_INDEX_MAX_CONCURRENCY = 1
@@ -194,6 +192,9 @@ class OcrProvider(str, Enum):
     LLAMA_CPP = "llama_cpp"
 
 
+SearchMode = Literal["hybrid", "text"]
+
+
 class VectorStoreType(str, Enum):
     """Vector store backend for indexes (both document and filesystem)."""
 
@@ -232,7 +233,11 @@ class IndexConfig(BaseModel):
         le=10000,
         description="Maximum file size in KB to include (files larger are skipped). Default 500KB.",
     )
-    embedding_model: str = Field(default="text-embedding-3-small")
+    search_mode: SearchMode | None = None
+    adopt_search_settings: bool = Field(default=False, exclude=True)
+    adoption_owner_id: str | None = Field(default=None, exclude=True)
+    adoption_generation: str | None = Field(default=None, exclude=True)
+    embedding_model: str = Field(default=DEFAULT_EMBEDDING_MODEL)
     vector_store_type: VectorStoreType = Field(
         default=VectorStoreType.FAISS,
         description="Vector store backend: 'faiss' (in-memory, default for document indexes) or 'pgvector' (PostgreSQL, persistent)",
@@ -276,6 +281,17 @@ class IndexConfig(BaseModel):
         default=None,
         description="IANA timezone used with reindex_start_minute.",
     )
+
+    def job_snapshot(self) -> dict[str, Any]:
+        """Persist rebuild intent only with the job, never with published settings."""
+        snapshot = self.model_dump(mode="json")
+        if self.adopt_search_settings:
+            snapshot.update(
+                adopt_search_settings=True,
+                adoption_owner_id=self.adoption_owner_id,
+                adoption_generation=self.adoption_generation,
+            )
+        return snapshot
 
 
 class IndexJob(BaseModel):
@@ -330,6 +346,7 @@ class IndexJob(BaseModel):
 class IndexConfigSnapshot(BaseModel):
     """Snapshot of index configuration settings used during indexing."""
 
+    search_mode: SearchMode | None = None
     file_patterns: List[str] = Field(default=["**/*"])
     exclude_patterns: List[str] = Field(default_factory=list)
     chunk_size: int = Field(default=1000)
@@ -348,6 +365,7 @@ class IndexConfigSnapshot(BaseModel):
 class IndexInfo(BaseModel):
     """Information about an existing index."""
 
+    search_mode: SearchMode | None = None
     name: str  # Safe tool name (lowercase, alphanumeric with underscores)
     display_name: Optional[str] = None  # Human-readable name for UI display
     path: str
@@ -379,6 +397,7 @@ class IndexInfo(BaseModel):
 class CreateIndexRequest(BaseModel):
     """Request to create a new index."""
 
+    search_mode: SearchMode | None = None
     name: str = Field(description="Name for the index")
     git_url: Optional[str] = Field(default=None, description="Git repository URL to clone")
     git_branch: str = Field(default="main", description="Git branch to use")
@@ -481,6 +500,7 @@ class IndexAnalysisResult(BaseModel):
 class AnalyzeIndexRequest(BaseModel):
     """Request to analyze a git repository before indexing."""
 
+    search_mode: SearchMode | None = None
     index_name: Optional[str] = Field(default=None, description="Index name to use for optimistic metadata/token storage")
     git_url: str = Field(description="Git repository URL to analyze")
     git_branch: str = Field(default="main", description="Git branch to analyze")
@@ -658,9 +678,10 @@ class AppSettings(BaseModel):
     )
 
     # Embedding Configuration (for FAISS indexing)
+    search_mode: SearchMode = Field(default=DEFAULT_SEARCH_MODE, description="Default search mode for new indexes.")
     embedding_provider: str = Field(
         default=DEFAULT_EMBEDDING_PROVIDER,
-        description="Embedding provider: 'ollama', 'openai', 'llama_cpp', or 'lmstudio'",
+        description="Built-in local embeddings or an explicitly configured external embedding provider.",
     )
     embedding_model: str = Field(
         default=DEFAULT_EMBEDDING_MODEL,
@@ -1299,6 +1320,8 @@ class AppSettings(BaseModel):
 
     def get_embedding_config_hash(self) -> str:
         """Generate a hash for current embedding provider+model+dimensions configuration."""
+        if self.embedding_provider == BUILTIN_PROVIDER:
+            return f"{BUILTIN_PROVIDER}:{BUILTIN_MODEL}:{BUILTIN_DIMENSION}"
         dims = self.embedding_dimensions or "default"
         base = f"{self.embedding_provider}:{self.embedding_model}:{dims}"
         if self.embedding_provider == "openai_compatible":
@@ -1363,15 +1386,15 @@ class AppSettings(BaseModel):
                 )
             )
 
-        # Fetch LiteLLM model data for intelligent checks
-        embedding_models = await get_embedding_models()
+        if self.search_mode == "text":
+            return warnings
 
         # pgvector's IVFFlat maximum dimension limit
         PGVECTOR_IVFFLAT_MAX_DIM = 2000
 
         # Check actual embedding dimension vs pgvector index limit
         # This is the authoritative check - we know the actual dimension in use
-        if self.embedding_dimension and self.embedding_dimension > PGVECTOR_IVFFLAT_MAX_DIM:
+        if self.embedding_provider != "builtin" and self.embedding_dimension and self.embedding_dimension > PGVECTOR_IVFFLAT_MAX_DIM:
             warnings.append(
                 ConfigurationWarning(
                     level="warning",
@@ -1382,10 +1405,8 @@ class AppSettings(BaseModel):
                     "indexed queries, especially for large datasets (>10k chunks).",
                 )
             )
-        elif not self.embedding_dimension:
-            # No embeddings yet - check if the selected model will exceed the limit
-            # This provides a heads-up before they start indexing
-            model_dims = get_model_dimensions_sync(self.embedding_model or "", embedding_models)
+        elif self.embedding_provider != "builtin" and not self.embedding_dimension:
+            model_dims = self.embedding_dimensions
             if model_dims and model_dims > PGVECTOR_IVFFLAT_MAX_DIM:
                 warnings.append(
                     ConfigurationWarning(
@@ -1447,7 +1468,9 @@ class EmbeddingStatus(BaseModel):
     stored_dimension: Optional[int] = None
     has_mismatch: bool = False
     requires_reindex: bool = False
-    message: str = ""
+    state: Literal["idle", "loading", "ready", "unavailable", "disabled"] = "disabled"
+    device: str | None = None
+    message: str | None = None
 
 
 class ConfigurationWarning(BaseModel):
@@ -1553,6 +1576,7 @@ class UpdateSettingsRequest(BaseModel):
     openrouter_low_credit_threshold_usd: Optional[float] = Field(default=None, ge=0)
     openrouter_management_api_key: Optional[str] = None
     # Embedding settings
+    search_mode: SearchMode | None = None
     embedding_provider: Optional[str] = None
     embedding_model: Optional[str] = None
     embedding_dimensions: Optional[int] = Field(default=None, ge=256, le=3072)
@@ -2037,6 +2061,7 @@ class FilesystemMountType(str, Enum):
 class PostgresConnectionConfig(BaseModel):
     """Connection configuration for PostgreSQL tool."""
 
+    search_mode: SearchMode | None = None
     host: str = Field(default="", description="PostgreSQL host (leave empty for Docker)")
     port: int = Field(default=5432, ge=1, le=65535, description="PostgreSQL port")
     user: str = Field(default="", description="PostgreSQL username")
@@ -2071,6 +2096,7 @@ class PostgresConnectionConfig(BaseModel):
 class MssqlConnectionConfig(BaseModel):
     """Connection configuration for MSSQL/SQL Server tool."""
 
+    search_mode: SearchMode | None = None
     host: str = Field(description="MSSQL server hostname or IP address")
     port: int = Field(default=1433, ge=1, le=65535, description="MSSQL port")
     user: str = Field(description="MSSQL username (e.g., 'sa' or 'domain\\user')")
@@ -2100,6 +2126,7 @@ class MssqlConnectionConfig(BaseModel):
 class MysqlConnectionConfig(BaseModel):
     """Connection configuration for MySQL/MariaDB tool."""
 
+    search_mode: SearchMode | None = None
     host: str = Field(default="", description="MySQL/MariaDB server hostname or IP address")
     port: int = Field(default=3306, ge=1, le=65535, description="MySQL port")
     user: str = Field(default="", description="MySQL username")
@@ -2273,6 +2300,7 @@ class SolidworksConnectionConfig(SSHShellConnectionConfig):
 class FilesystemConnectionConfig(BaseModel):
     """Connection configuration for filesystem indexer tool."""
 
+    search_mode: SearchMode | None = None
     # Mount configuration
     mount_type: FilesystemMountType = Field(
         default=FilesystemMountType.DOCKER_VOLUME,
@@ -2443,7 +2471,21 @@ class FilesystemIndexJobResponse(BaseModel):
     completed_at: Optional[datetime] = None
 
 
-class TriggerFilesystemIndexRequest(BaseModel):
+class SearchRebuildRequest(BaseModel):
+    """Changing an existing search policy requires explicit full adoption."""
+
+    search_mode: SearchMode | None = None
+    adopt_search_settings: bool = False
+    full_reindex: bool = False
+
+    @model_validator(mode="after")
+    def validate_adoption(self) -> "SearchRebuildRequest":
+        if self.adopt_search_settings and (not self.full_reindex or not self.search_mode):
+            raise ValueError("Adopting search settings requires full_reindex and search_mode")
+        return self
+
+
+class TriggerFilesystemIndexRequest(SearchRebuildRequest):
     """Request to trigger filesystem indexing for a tool config."""
 
     full_reindex: bool = Field(
@@ -4052,7 +4094,7 @@ class SchemaIndexJobResponse(BaseModel):
     completed_at: Optional[datetime] = None
 
 
-class TriggerSchemaIndexRequest(BaseModel):
+class TriggerSchemaIndexRequest(SearchRebuildRequest):
     """Request to trigger schema indexing for a tool config."""
 
     full_reindex: bool = Field(
@@ -4229,7 +4271,7 @@ class PdmIndexJobResponse(BaseModel):
     completed_at: Optional[datetime] = None
 
 
-class TriggerPdmIndexRequest(BaseModel):
+class TriggerPdmIndexRequest(SearchRebuildRequest):
     """Request to trigger PDM indexing for a tool config."""
 
     full_reindex: bool = Field(
@@ -4379,6 +4421,7 @@ class PdmDocumentInfo(BaseModel):
 class SolidworksPdmConnectionConfig(BaseModel):
     """Connection configuration for SolidWorks PDM indexer tool."""
 
+    search_mode: SearchMode | None = None
     # MSSQL Connection (same as MssqlConnectionConfig)
     host: str = Field(description="PDM SQL Server hostname or IP")
     port: int = Field(default=1433, ge=1, le=65535, description="SQL Server port")

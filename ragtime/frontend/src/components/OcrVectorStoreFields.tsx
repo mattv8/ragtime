@@ -55,6 +55,7 @@ interface OcrVectorStoreFieldsProps {
   visionOcrAvailable?: boolean;
   ollamaAvailable?: boolean;
   vectorStoreType: VectorStoreType;
+  showVectorStore?: boolean;
   setVectorStoreType: (val: VectorStoreType) => void;
   /** If true, vector store selection is disabled (locked after first index) */
   vectorStoreDisabled?: boolean;
@@ -241,6 +242,7 @@ export function OcrVectorStoreFields({
   visionOcrAvailable,
   ollamaAvailable = false,
   vectorStoreType,
+  showVectorStore = true,
   setVectorStoreType,
   vectorStoreDisabled = false,
   defaultOcrProviderLabel,
@@ -326,24 +328,26 @@ export function OcrVectorStoreFields({
           </p>
         </div>
 
-        <div className="form-group" style={{ flex: 1 }}>
-          <label htmlFor={`${fieldIdPrefix}-vector-store`}>Vector Store</label>
-          <select
-            id={`${fieldIdPrefix}-vector-store`}
-            value={vectorStoreType}
-            onChange={handleVectorStoreChange}
-            disabled={isLoading || vectorStoreDisabled}
-          >
-            <option value="faiss">FAISS (In-memory)</option>
-            <option value="pgvector">pgvector (PostgreSQL)</option>
-          </select>
-          <p className="field-help">
-            {vectorStoreType === 'pgvector'
-              ? 'pgvector stores embeddings in PostgreSQL. Persistent and scalable. Recommended for larger indexes.'
-              : 'FAISS stores embeddings in memory with disk persistence. Faster searches but uses more RAM.'}
-            {vectorStoreDisabled && ' (Locked to match existing indexes)'}
-          </p>
-        </div>
+        {showVectorStore && (
+          <div className="form-group" style={{ flex: 1 }}>
+            <label htmlFor={`${fieldIdPrefix}-vector-store`}>Vector Store</label>
+            <select
+              id={`${fieldIdPrefix}-vector-store`}
+              value={vectorStoreType}
+              onChange={handleVectorStoreChange}
+              disabled={isLoading || vectorStoreDisabled}
+            >
+              <option value="faiss">FAISS (In-memory)</option>
+              <option value="pgvector">pgvector (PostgreSQL)</option>
+            </select>
+            <p className="field-help">
+              {vectorStoreType === 'pgvector'
+                ? 'pgvector stores embeddings in PostgreSQL. Persistent and scalable. Recommended for larger indexes.'
+                : 'FAISS stores embeddings in memory with disk persistence. Faster searches but uses more RAM.'}
+              {vectorStoreDisabled && ' (Locked to match existing indexes)'}
+            </p>
+          </div>
+        )}
       </div>
       {isVisionMode && (
         <div

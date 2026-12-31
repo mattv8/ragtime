@@ -1,0 +1,204 @@
+/* Desktop Appearance settings. Every rule is scoped to #desktop-appearance so
+   nothing outside this section changes. Colors, spacing, and type come from the
+   active theme pack tokens. */
+
+#desktop-appearance {
+  display: grid;
+  gap: var(--space-md);
+  min-width: 0;
+}
+
+#desktop-appearance h3 {
+  margin: 0;
+  color: var(--color-text-strong);
+  font-size: var(--text-lg);
+  font-weight: 600;
+}
+
+#desktop-appearance .form-group {
+  margin-bottom: 0;
+  min-width: 0;
+}
+
+#desktop-appearance .desktop-appearance-label {
+  display: block;
+  margin-bottom: var(--space-xs);
+  color: var(--color-text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+#desktop-appearance .desktop-appearance-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-sm);
+}
+
+#desktop-appearance .desktop-appearance-options .btn {
+  min-height: 32px;
+  padding: var(--space-xs) var(--space-md);
+  color: var(--color-text-primary);
+  background: var(--color-widget);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+#desktop-appearance .desktop-appearance-options .btn:hover:not(:disabled) {
+  background: var(--color-surface-hover);
+}
+
+#desktop-appearance .desktop-appearance-options .btn[aria-pressed='true'] {
+  color: var(--color-text-primary);
+  background: var(--color-primary-light);
+  border-color: var(--color-primary);
+}
+
+#desktop-appearance .desktop-appearance-options .btn:disabled {
+  color: var(--color-text-muted);
+  background: var(--color-widget);
+  border-color: var(--color-border);
+  cursor: not-allowed;
+}
+
+#desktop-appearance .desktop-appearance-options .btn:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+#desktop-appearance .desktop-appearance-zoom-button {
+  min-width: 2.25rem;
+  padding-inline: var(--space-sm);
+}
+
+#desktop-appearance .desktop-appearance-zoom-value {
+  min-width: 4ch;
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+@media (pointer: coarse) {
+  #desktop-appearance .desktop-appearance-options .btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: var(--space-sm);
+  min-height: 14rem;
+  padding: var(--space-md);
+  text-align: left;
+  background: var(--appearance-card-background);
+  color: var(--appearance-card-text);
+  border: 1px solid color-mix(in srgb, var(--appearance-card-text) 14%, transparent);
+  border-radius: var(--radius-md);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card:hover {
+  background: var(--appearance-card-background);
+  border-color: var(--color-primary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card[aria-pressed='true'] {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 2px var(--color-primary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 4px;
+  background: var(--appearance-card-background);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-check {
+  color: var(--appearance-card-primary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  margin-top: auto;
+  padding: var(--space-sm);
+  border-radius: var(--radius-md);
+  background: var(--appearance-card-background);
+  border: 1px solid color-mix(in srgb, var(--appearance-card-text) 14%, transparent);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance :is(.appearance-theme-card-preview-header, .appearance-theme-card-surface, .appearance-swatches) {
+  display: flex;
+  align-items: center;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-preview-header {
+  gap: 6px;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-preview-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--appearance-card-text) 24%, transparent);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-surface {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-xs);
+  padding: var(--space-sm);
+  border-radius: var(--radius-sm);
+  background: var(--appearance-card-surface);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-accent {
+  width: 2.5rem;
+  height: 0.4rem;
+  border-radius: var(--radius-full);
+  background: var(--appearance-card-primary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-preview-copy {
+  display: block;
+  color: var(--appearance-card-text);
+  opacity: 0.78;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-preview-copy-strong {
+  opacity: 1;
+  font-weight: 700;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-swatches {
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance :is(.appearance-theme-card-desc, .appearance-swatches-compact) {
+  display: none;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-swatch {
+  border: 1px solid color-mix(in srgb, var(--appearance-card-text) 24%, transparent);
+}
+
+@media (forced-colors: active) {
+  :root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card[aria-pressed='true'] {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 4px;
+  }
+}

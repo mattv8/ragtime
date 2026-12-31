@@ -350,6 +350,8 @@ async def list_models(
             continue
         seen_ids.add(model_id)
         context, output = _live_limits(row)
+        if context is None:
+            context = _positive_int(_nested(row, "meta").get("n_ctx"))
         context_source = "provider" if context is not None else None
         output_source = "provider" if output is not None else None
         catalog = catalog_index.get(model_id)

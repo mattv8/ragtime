@@ -14,7 +14,7 @@ import { UploadForm } from './UploadForm';
 import { ImportFaissForm } from './ImportFaissForm';
 import { IndexCard } from './IndexCard';
 import { DeleteConfirmButton } from './DeleteConfirmButton';
-import { AnimatedCreateButton } from './AnimatedCreateButton';
+import { IndexSectionHeader } from './IndexSectionHeader';
 import { IndexingPill } from './IndexingPill';
 import { isGitAuthenticationError, useGitTokenValidation } from './gitTokenValidation';
 
@@ -498,10 +498,10 @@ export function IndexesList({
 
   return (
     <div className="card">
-      <div className="section-header">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-          <h2>Document Indexes</h2>
-          {memoryEstimate && indexes.length > 0 && (
+      <IndexSectionHeader
+        title="Document Indexes"
+        badge={
+          memoryEstimate && indexes.length > 0 ? (
             <span
               className="memory-badge"
               title={`${formatSizeMB(memoryEstimate.enabled)} loaded / ${formatSizeMB(memoryEstimate.total)} total`}
@@ -511,29 +511,20 @@ export function IndexesList({
                 <span className="memory-total"> / {formatSizeMB(memoryEstimate.total)}</span>
               )}
             </span>
-          )}
-        </div>
-        {showCreateWizard ? (
-          <AnimatedCreateButton
-            isExpanded={true}
-            onClick={() => {
-              setRecoverName(null);
-              setShowCreateWizard(false);
-            }}
-            label="Add Document Index"
-          />
-        ) : (
-          <AnimatedCreateButton
-            isExpanded={false}
-            onClick={() => {
-              setRecoverName(null);
-              setActiveSource('git');
-              setShowCreateWizard(true);
-            }}
-            label="Add Document Index"
-          />
-        )}
-      </div>
+          ) : undefined
+        }
+        isExpanded={showCreateWizard}
+        onAction={() => {
+          setRecoverName(null);
+          if (showCreateWizard) {
+            setShowCreateWizard(false);
+          } else {
+            setActiveSource('git');
+            setShowCreateWizard(true);
+          }
+        }}
+        actionLabel="Add Document Index"
+      />
 
       <p className="section-description">
         FAISS-based indexes created from uploaded archives or Git repositories. Used for document

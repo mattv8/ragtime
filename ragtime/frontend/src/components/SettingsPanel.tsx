@@ -1,5 +1,10 @@
+import {
+  toScopedModelIdentifier,
+  toggleScopedModelSelection,
+  initSelectedFromAllowed,
+} from '@/utils/modelSelection';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Lock, LockOpen, Info, ExternalLink, KeyRound, Pencil } from 'lucide-react';
+import { Lock, LockOpen, Info, KeyRound, Pencil } from 'lucide-react';
 import { api } from '@/api';
 import { generateCredentialValue } from '@/utils/credentialGenerator';
 import type {
@@ -105,8 +110,10 @@ import { AgentBehaviorSettingsSection } from './settings/AgentBehaviorSettingsSe
 import { ContentProtectionSettingsSection } from './settings/ContentProtectionSettingsSection';
 import { McpSettingsSection } from './settings/McpSettingsSection';
 import { MasterToggle } from './settings/MasterToggle';
+import { AuthorizationCodePanel, DeviceCodeAuthPanel } from './settings/ProviderSignInPanels';
 import { ServerBackupRestoreSettingsSection } from './settings/ServerBackupRestoreSettingsSection';
 import { IndexingResourcesSettings } from './settings/IndexingResourcesSettings';
+import { SearchSettings } from './settings/SearchSettings';
 import { useIndexResourceStatus } from '@/hooks/useIndexResourceStatus';
 import { getLdapGroupDisplayName, type LdapGroup } from './LdapGroupSelect';
 import {
@@ -466,33 +473,6 @@ function parseLdapServerUrl(serverUrl: string | null | undefined): {
   };
 }
 
-function getScopedModelId(selectionKey: string): string {
-  const delimiter = selectionKey.indexOf('::');
-  return delimiter >= 0 ? selectionKey.slice(delimiter + 2) : selectionKey;
-}
-
-function toggleScopedModelSelection(
-  currentSelection: Set<string>,
-  model: AvailableModel,
-): Set<string> {
-  const selectionKey = toScopedModelIdentifier(model);
-  const nextSelection = new Set(currentSelection);
-
-  if (nextSelection.has(selectionKey)) {
-    nextSelection.delete(selectionKey);
-    return nextSelection;
-  }
-
-  for (const key of Array.from(nextSelection)) {
-    if (getScopedModelId(key) === model.id) {
-      nextSelection.delete(key);
-    }
-  }
-
-  nextSelection.add(selectionKey);
-  return nextSelection;
-}
-
 const AUTH_PROVIDER_OPTIONS = [
   {
     value: 'local_managed',
@@ -507,10 +487,6 @@ const AUTH_PROVIDER_OPTIONS = [
       'Configure the LDAP/AD server connection, lazy-sync behavior, and optionally pre-import LDAP identities into the local cache.',
   },
 ] as const;
-
-function toScopedModelIdentifier(model: AvailableModel): string {
-  return `${model.provider}::${model.id}`;
-}
 
 function compactModelLabelKey(value: string | null | undefined): string {
   return (value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -531,15 +507,7 @@ function availableModelSettingsLabel(model: AvailableModel): string {
   return label;
 }
 
-type SharedLlmEmbeddingProvider =
-  | 'openai'
-  | 'openrouter'
-  | 'openai_codex'
-  | 'ollama'
-  | 'llama_cpp'
-  | 'lmstudio'
-  | 'omlx'
-  | 'openai_compatible';
+type SharedLlmEmbeddingProvider = Exclude<AppSettings['embedding_provider'], 'builtin'>;
 
 function getDefaultEmbeddingModelForProvider(provider: SharedLlmEmbeddingProvider): string {
   if (provider === 'ollama') {
@@ -614,6 +582,7 @@ function getEmbeddingSettingsFormData(
   data: AppSettings,
 ): Pick<
   UpdateSettingsRequest,
+  | 'search_mode'
   | 'embedding_provider'
   | 'embedding_model'
   | 'embedding_dimensions'
@@ -643,7 +612,8 @@ function getEmbeddingSettingsFormData(
   | 'ocr_concurrency_limit'
 > {
   return {
-    embedding_provider: data.embedding_provider,
+    search_mode: data.search_mode ?? 'hybrid',
+    embedding_provider: data.embedding_provider ?? 'builtin',
     embedding_model: data.embedding_model,
     embedding_dimensions: data.embedding_dimensions,
     ollama_protocol: data.ollama_protocol,
@@ -951,9 +921,7 @@ export function SettingsPanel({
   const [copilotDeviceCode, setCopilotDeviceCode] = useState<string>('');
   const [copilotVerificationUri, setCopilotVerificationUri] = useState<string>('');
   const [copilotRequestId, setCopilotRequestId] = useState<string | null>(null);
-  const [copilotCodeCopied, setCopilotCodeCopied] = useState(false);
   const [copilotWizardVisible, setCopilotWizardVisible] = useState(false);
-  const [copilotWizardStep, setCopilotWizardStep] = useState<1 | 2 | 3>(1);
   const [copilotAuthMode, setCopilotAuthMode] = useState<'oauth' | 'pat'>('oauth');
   const copilotPollTimerRef = useRef<number | null>(null);
   const copilotPollGenerationRef = useRef(0);
@@ -965,9 +933,7 @@ export function SettingsPanel({
   const [openAiCodexDeviceCode, setOpenAiCodexDeviceCode] = useState<string>('');
   const [openAiCodexVerificationUri, setOpenAiCodexVerificationUri] = useState<string>('');
   const [openAiCodexRequestId, setOpenAiCodexRequestId] = useState<string | null>(null);
-  const [openAiCodexCodeCopied, setOpenAiCodexCodeCopied] = useState(false);
   const [openAiCodexWizardVisible, setOpenAiCodexWizardVisible] = useState(false);
-  const [openAiCodexWizardStep, setOpenAiCodexWizardStep] = useState<1 | 2 | 3>(1);
   const openAiCodexPollTimerRef = useRef<number | null>(null);
   const openAiCodexPollGenerationRef = useRef(0);
 
@@ -1073,6 +1039,11 @@ export function SettingsPanel({
 
   // Form state
   const [formData, setFormData] = useState<UpdateSettingsRequest>({});
+  const embeddingModelDrafts = useRef<Partial<Record<SharedLlmEmbeddingProvider, string>>>({});
+  const searchMode = formData.search_mode ?? 'hybrid';
+  const embeddingProvider = formData.embedding_provider ?? 'builtin';
+  const externalProvider =
+    searchMode === 'hybrid' && embeddingProvider !== 'builtin' ? embeddingProvider : null;
   const [userspaceExecTimeoutDefaultDraft, setUserspaceExecTimeoutDefaultDraft] = useState(
     String(USERSPACE_EXEC_TIMEOUT_DEFAULT_SECONDS),
   );
@@ -1109,7 +1080,6 @@ export function SettingsPanel({
   }, [userspaceExecTimeoutDefaultDraft, userspaceExecTimeoutMaxDraft]);
 
   // Track if we've already auto-tested Ollama
-  const hasAutoTestedOllama = useRef(false);
   const hasAutoTestedLlmOllama = useRef(false);
 
   const resetEmbeddingOllamaState = useCallback(() => {
@@ -1460,9 +1430,7 @@ export function SettingsPanel({
               setCopilotRequestId(null);
               setCopilotDeviceCode('');
               setCopilotVerificationUri('');
-              setCopilotCodeCopied(false);
               setCopilotWizardVisible(false);
-              setCopilotWizardStep(1);
               await refreshCopilotStatus({ quiet: true });
               toast.success('GitHub Copilot connected successfully');
               const selectedProvider = formData.llm_provider || 'openai';
@@ -1477,9 +1445,7 @@ export function SettingsPanel({
             setCopilotRequestId(null);
             setCopilotDeviceCode('');
             setCopilotVerificationUri('');
-            setCopilotCodeCopied(false);
             setCopilotWizardVisible(false);
-            setCopilotWizardStep(1);
             reportLlmModelsFailure(
               normalizeProviderPayloadMessage(
                 response.message,
@@ -1492,9 +1458,7 @@ export function SettingsPanel({
             setCopilotRequestId(null);
             setCopilotDeviceCode('');
             setCopilotVerificationUri('');
-            setCopilotCodeCopied(false);
             setCopilotWizardVisible(false);
-            setCopilotWizardStep(1);
             const status =
               typeof err === 'object' && err !== null && 'status' in err
                 ? (err as { status?: number }).status
@@ -1527,9 +1491,7 @@ export function SettingsPanel({
     setLlmModelsError(null);
     setCopilotConnecting(true);
     clearCopilotPollTimer();
-    setCopilotCodeCopied(false);
     setCopilotWizardVisible(false);
-    setCopilotWizardStep(1);
 
     try {
       const response = await api.startCopilotDeviceFlow({ deployment_type: 'github.com' });
@@ -1546,7 +1508,6 @@ export function SettingsPanel({
       setCopilotDeviceCode(response.user_code);
       setCopilotVerificationUri(response.verification_uri);
       setCopilotWizardVisible(true);
-      setCopilotWizardStep(1);
       const pollGeneration = copilotPollGenerationRef.current + 1;
       copilotPollGenerationRef.current = pollGeneration;
       await pollCopilotDeviceFlow(response.request_id, response.interval || 5, pollGeneration);
@@ -1554,7 +1515,6 @@ export function SettingsPanel({
       setCopilotConnecting(false);
       setCopilotRequestId(null);
       setCopilotWizardVisible(false);
-      setCopilotWizardStep(1);
       reportLlmModelsFailure(
         normalizeProviderFailureMessage(err, 'Failed to start GitHub Copilot authorization'),
       );
@@ -1567,9 +1527,7 @@ export function SettingsPanel({
     setCopilotRequestId(null);
     setCopilotDeviceCode('');
     setCopilotVerificationUri('');
-    setCopilotCodeCopied(false);
     setCopilotWizardVisible(false);
-    setCopilotWizardStep(1);
     try {
       await api.clearCopilotAuth();
       await refreshCopilotStatus({ quiet: true });
@@ -1590,27 +1548,29 @@ export function SettingsPanel({
 
   const handleCopilotDeviceCodeCopied = useCallback(() => {
     toast.success('Device code copied');
-    setCopilotCodeCopied(true);
-    window.setTimeout(() => setCopilotCodeCopied(false), 2000);
   }, [toast]);
 
   const handleCopilotDeviceCodeCopyError = useCallback(() => {
     setLlmModelsError('Unable to copy device code. Please copy it manually.');
   }, []);
 
+  const cancelCopilotDeviceFlow = useCallback(() => {
+    clearCopilotPollTimer();
+    setCopilotConnecting(false);
+    setCopilotRequestId(null);
+    setCopilotDeviceCode('');
+    setCopilotVerificationUri('');
+    setCopilotWizardVisible(false);
+  }, [clearCopilotPollTimer]);
+
   const openCopilotAuthorizationPage = useCallback(() => {
     if (!copilotVerificationUri) {
       return;
     }
-    if (
-      !openAuthorizationPopup(
-        copilotVerificationUri,
-        'GitHub Copilot authorization popup was blocked. Allow popups and try again.',
-      )
-    ) {
-      return;
-    }
-    setCopilotWizardStep(3);
+    openAuthorizationPopup(
+      copilotVerificationUri,
+      'GitHub Copilot authorization popup was blocked. Allow popups and try again.',
+    );
   }, [copilotVerificationUri, openAuthorizationPopup]);
 
   const fetchOpenAiCodexModels = useCallback(
@@ -1689,9 +1649,7 @@ export function SettingsPanel({
               setOpenAiCodexRequestId(null);
               setOpenAiCodexDeviceCode('');
               setOpenAiCodexVerificationUri('');
-              setOpenAiCodexCodeCopied(false);
               setOpenAiCodexWizardVisible(false);
-              setOpenAiCodexWizardStep(1);
               await refreshOpenAiCodexStatus({ quiet: true });
               toast.success('OpenAI Codex connected successfully');
               const selectedProvider = formData.llm_provider || 'openai';
@@ -1706,9 +1664,7 @@ export function SettingsPanel({
             setOpenAiCodexRequestId(null);
             setOpenAiCodexDeviceCode('');
             setOpenAiCodexVerificationUri('');
-            setOpenAiCodexCodeCopied(false);
             setOpenAiCodexWizardVisible(false);
-            setOpenAiCodexWizardStep(1);
             reportLlmModelsFailure(
               normalizeProviderPayloadMessage(
                 response.message,
@@ -1721,9 +1677,7 @@ export function SettingsPanel({
             setOpenAiCodexRequestId(null);
             setOpenAiCodexDeviceCode('');
             setOpenAiCodexVerificationUri('');
-            setOpenAiCodexCodeCopied(false);
             setOpenAiCodexWizardVisible(false);
-            setOpenAiCodexWizardStep(1);
             const status =
               typeof err === 'object' && err !== null && 'status' in err
                 ? (err as { status?: number }).status
@@ -1756,9 +1710,7 @@ export function SettingsPanel({
     setLlmModelsError(null);
     setOpenAiCodexConnecting(true);
     clearOpenAiCodexPollTimer();
-    setOpenAiCodexCodeCopied(false);
     setOpenAiCodexWizardVisible(false);
-    setOpenAiCodexWizardStep(1);
 
     try {
       const response = await api.startOpenAICodexDeviceFlow({ deployment_type: 'openai.com' });
@@ -1775,7 +1727,6 @@ export function SettingsPanel({
       setOpenAiCodexDeviceCode(response.user_code);
       setOpenAiCodexVerificationUri(response.verification_uri);
       setOpenAiCodexWizardVisible(true);
-      setOpenAiCodexWizardStep(1);
       const pollGeneration = openAiCodexPollGenerationRef.current + 1;
       openAiCodexPollGenerationRef.current = pollGeneration;
       await pollOpenAiCodexDeviceFlow(response.request_id, response.interval || 5, pollGeneration);
@@ -1783,7 +1734,6 @@ export function SettingsPanel({
       setOpenAiCodexConnecting(false);
       setOpenAiCodexRequestId(null);
       setOpenAiCodexWizardVisible(false);
-      setOpenAiCodexWizardStep(1);
       reportLlmModelsFailure(
         normalizeProviderFailureMessage(err, 'Failed to start OpenAI Codex authorization'),
       );
@@ -1796,9 +1746,7 @@ export function SettingsPanel({
     setOpenAiCodexRequestId(null);
     setOpenAiCodexDeviceCode('');
     setOpenAiCodexVerificationUri('');
-    setOpenAiCodexCodeCopied(false);
     setOpenAiCodexWizardVisible(false);
-    setOpenAiCodexWizardStep(1);
     try {
       await api.clearOpenAICodexAuth();
       await refreshOpenAiCodexStatus({ quiet: true });
@@ -1819,27 +1767,29 @@ export function SettingsPanel({
 
   const handleOpenAiCodexDeviceCodeCopied = useCallback(() => {
     toast.success('Device code copied');
-    setOpenAiCodexCodeCopied(true);
-    window.setTimeout(() => setOpenAiCodexCodeCopied(false), 2000);
   }, [toast]);
 
   const handleOpenAiCodexDeviceCodeCopyError = useCallback(() => {
     setLlmModelsError('Unable to copy device code. Please copy it manually.');
   }, []);
 
+  const cancelOpenAiCodexDeviceFlow = useCallback(() => {
+    clearOpenAiCodexPollTimer();
+    setOpenAiCodexConnecting(false);
+    setOpenAiCodexRequestId(null);
+    setOpenAiCodexDeviceCode('');
+    setOpenAiCodexVerificationUri('');
+    setOpenAiCodexWizardVisible(false);
+  }, [clearOpenAiCodexPollTimer]);
+
   const openOpenAiCodexAuthorizationPage = useCallback(() => {
     if (!openAiCodexVerificationUri) {
       return;
     }
-    if (
-      !openAuthorizationPopup(
-        openAiCodexVerificationUri,
-        'OpenAI Codex authorization popup was blocked. Allow popups and try again.',
-      )
-    ) {
-      return;
-    }
-    setOpenAiCodexWizardStep(3);
+    openAuthorizationPopup(
+      openAiCodexVerificationUri,
+      'OpenAI Codex authorization popup was blocked. Allow popups and try again.',
+    );
   }, [openAiCodexVerificationUri, openAuthorizationPopup]);
 
   const refreshClaudeCodeStatus = useCallback(
@@ -2381,55 +2331,6 @@ export function SettingsPanel({
     settings?.has_claude_code_auth,
   ]);
 
-  const initSelectedFromAllowed = (
-    models: AvailableModel[],
-    allowedModels: string[],
-  ): Set<string> => {
-    const toScopedKey = (model: AvailableModel): string => `${model.provider}::${model.id}`;
-    const modelIdVariants = (modelId: string): Set<string> => {
-      const raw = modelId.trim().replace(/^\/+/, '').toLowerCase();
-      if (!raw) return new Set();
-      const variants = new Set([raw]);
-      if (raw.includes('/')) {
-        variants.add(raw.split('/').slice(1).join('/'));
-      }
-      return variants;
-    };
-    const scopedAllowedMatchesModel = (allowed: string, model: AvailableModel): boolean => {
-      const [allowedProvider, allowedModelId] = allowed.trim().split('::', 2);
-      if (
-        normalizeLlmProvider(allowedProvider as LlmProviderWire) !== model.provider ||
-        !allowedModelId
-      )
-        return false;
-      const allowedVariants = modelIdVariants(allowedModelId);
-      return [...modelIdVariants(model.id)].some((variant) => allowedVariants.has(variant));
-    };
-    if (allowedModels.length > 0) {
-      const hasScopedEntries = allowedModels.some((value) => value.includes('::'));
-      if (hasScopedEntries) {
-        return new Set(
-          models
-            .filter((model) =>
-              allowedModels.some((allowed) => scopedAllowedMatchesModel(allowed, model)),
-            )
-            .map((model) => toScopedKey(model)),
-        );
-      }
-      const legacyIds = new Set(
-        allowedModels.map((value) => value.trim().toLowerCase()).filter(Boolean),
-      );
-      return new Set(
-        models
-          .filter((model) =>
-            [...modelIdVariants(model.id)].some((variant) => legacyIds.has(variant)),
-          )
-          .map((model) => toScopedKey(model)),
-      );
-    }
-    return new Set(models.map((m) => toScopedKey(m)));
-  };
-
   // Open model filter modal and load all available models
   const openModelFilterModal = useCallback(async () => {
     setModelsLoading(true);
@@ -2451,12 +2352,24 @@ export function SettingsPanel({
     setSelectedModels((prev) => toggleScopedModelSelection(prev, model));
   };
 
-  const selectAllModels = () => {
-    setSelectedModels(new Set(allAvailableModels.map((m) => `${m.provider}::${m.id}`)));
+  const selectAllModels = (visibleModels?: AvailableModel[]) => {
+    setSelectedModels(
+      (previous) =>
+        new Set([
+          ...previous,
+          ...(visibleModels ?? allAvailableModels).map(toScopedModelIdentifier),
+        ]),
+    );
   };
 
-  const deselectAllModels = () => {
-    setSelectedModels(new Set());
+  const deselectAllModels = (visibleModels?: AvailableModel[]) => {
+    setSelectedModels((previous) => {
+      const next = new Set(previous);
+      (visibleModels ?? allAvailableModels).forEach((model) =>
+        next.delete(toScopedModelIdentifier(model)),
+      );
+      return next;
+    });
   };
 
   const saveModelFilter = async () => {
@@ -2496,12 +2409,24 @@ export function SettingsPanel({
     setSelectedOpenapiModels((prev) => toggleScopedModelSelection(prev, model));
   };
 
-  const selectAllOpenapiModels = () => {
-    setSelectedOpenapiModels(new Set(openapiAvailableModels.map((m) => `${m.provider}::${m.id}`)));
+  const selectAllOpenapiModels = (visibleModels?: AvailableModel[]) => {
+    setSelectedOpenapiModels(
+      (previous) =>
+        new Set([
+          ...previous,
+          ...(visibleModels ?? openapiAvailableModels).map(toScopedModelIdentifier),
+        ]),
+    );
   };
 
-  const deselectAllOpenapiModels = () => {
-    setSelectedOpenapiModels(new Set());
+  const deselectAllOpenapiModels = (visibleModels?: AvailableModel[]) => {
+    setSelectedOpenapiModels((previous) => {
+      const next = new Set(previous);
+      (visibleModels ?? openapiAvailableModels).forEach((model) =>
+        next.delete(toScopedModelIdentifier(model)),
+      );
+      return next;
+    });
   };
 
   const saveOpenapiModelFilter = async () => {
@@ -2724,18 +2649,6 @@ export function SettingsPanel({
           /* OpenAI Codex status is best-effort */
         });
 
-      // Auto-test Ollama if using ollama embedding provider
-      if (data.embedding_provider === 'ollama' && !hasAutoTestedOllama.current) {
-        hasAutoTestedOllama.current = true;
-        if (data.ollama_host?.trim()) {
-          testOllamaConnection(
-            data.ollama_protocol || DEFAULT_OLLAMA_PROTOCOL,
-            data.ollama_host,
-            data.ollama_port || DEFAULT_OLLAMA_PORT,
-          );
-        }
-      }
-
       // Auto-test LLM Ollama if using ollama LLM provider
       if (data.llm_provider === 'ollama' && !hasAutoTestedLlmOllama.current) {
         hasAutoTestedLlmOllama.current = true;
@@ -2824,7 +2737,6 @@ export function SettingsPanel({
     resetLlmModelsState,
     resetLlmOllamaState,
     testLlmOllamaConnection,
-    testOllamaConnection,
     toast,
   ]);
 
@@ -3202,7 +3114,6 @@ export function SettingsPanel({
     }
   };
 
-  // Save Embedding Configuration
   const handleSaveEmbedding = async () => {
     if (
       formData.default_ocr_mode === 'vision' &&
@@ -3214,49 +3125,55 @@ export function SettingsPanel({
     setEmbeddingSaving(true);
 
     try {
+      const externalSettings: UpdateSettingsRequest = externalProvider
+        ? {
+            embedding_model: formData.embedding_model,
+            embedding_dimensions: formData.embedding_dimensions ?? null,
+            ollama_protocol: formData.ollama_protocol,
+            ollama_host: formData.ollama_host,
+            ollama_port: formData.ollama_port,
+            ollama_base_url: buildOllamaBaseUrl(
+              formData.ollama_protocol,
+              formData.ollama_host,
+              formData.ollama_port,
+            ),
+            llama_cpp_protocol: formData.llama_cpp_protocol,
+            llama_cpp_host: formData.llama_cpp_host,
+            llama_cpp_port: formData.llama_cpp_port,
+            llama_cpp_base_url: buildLocalBaseUrl(
+              formData.llama_cpp_protocol,
+              formData.llama_cpp_host,
+              formData.llama_cpp_port,
+              PROVIDER_CONNECTIONS.llamaCppEmbedding,
+            ),
+            lmstudio_protocol: formData.lmstudio_protocol,
+            lmstudio_host: formData.lmstudio_host,
+            lmstudio_port: formData.lmstudio_port,
+            lmstudio_base_url: buildLocalBaseUrl(
+              formData.lmstudio_protocol,
+              formData.lmstudio_host,
+              formData.lmstudio_port,
+              PROVIDER_CONNECTIONS.lmstudioEmbedding,
+            ),
+            lmstudio_api_key: formData.lmstudio_api_key,
+            openrouter_api_key: formData.openrouter_api_key,
+            omlx_protocol: formData.omlx_protocol,
+            omlx_host: formData.omlx_host,
+            omlx_port: formData.omlx_port,
+            omlx_base_url: buildLocalBaseUrl(
+              formData.omlx_protocol,
+              formData.omlx_host,
+              formData.omlx_port,
+              PROVIDER_CONNECTIONS.omlxEmbedding,
+            ),
+            omlx_api_key: formData.omlx_api_key,
+            ollama_embedding_timeout_seconds: formData.ollama_embedding_timeout_seconds,
+          }
+        : {};
       const dataToSave: UpdateSettingsRequest = {
-        embedding_provider: formData.embedding_provider,
-        embedding_model: formData.embedding_model,
-        embedding_dimensions: formData.embedding_dimensions ?? null,
-        ollama_protocol: formData.ollama_protocol,
-        ollama_host: formData.ollama_host,
-        ollama_port: formData.ollama_port,
-        ollama_base_url: buildOllamaBaseUrl(
-          formData.ollama_protocol,
-          formData.ollama_host,
-          formData.ollama_port,
-        ),
-        llama_cpp_protocol: formData.llama_cpp_protocol,
-        llama_cpp_host: formData.llama_cpp_host,
-        llama_cpp_port: formData.llama_cpp_port,
-        llama_cpp_base_url: buildLocalBaseUrl(
-          formData.llama_cpp_protocol,
-          formData.llama_cpp_host,
-          formData.llama_cpp_port,
-          PROVIDER_CONNECTIONS.llamaCppEmbedding,
-        ),
-        lmstudio_protocol: formData.lmstudio_protocol,
-        lmstudio_host: formData.lmstudio_host,
-        lmstudio_port: formData.lmstudio_port,
-        lmstudio_base_url: buildLocalBaseUrl(
-          formData.lmstudio_protocol,
-          formData.lmstudio_host,
-          formData.lmstudio_port,
-          PROVIDER_CONNECTIONS.lmstudioEmbedding,
-        ),
-        lmstudio_api_key: formData.lmstudio_api_key,
-        openrouter_api_key: formData.openrouter_api_key,
-        omlx_protocol: formData.omlx_protocol,
-        omlx_host: formData.omlx_host,
-        omlx_port: formData.omlx_port,
-        omlx_base_url: buildLocalBaseUrl(
-          formData.omlx_protocol,
-          formData.omlx_host,
-          formData.omlx_port,
-          PROVIDER_CONNECTIONS.omlxEmbedding,
-        ),
-        omlx_api_key: formData.omlx_api_key,
-        ollama_embedding_timeout_seconds: formData.ollama_embedding_timeout_seconds,
+        search_mode: searchMode,
+        ...(searchMode === 'hybrid' && { embedding_provider: embeddingProvider }),
+        ...externalSettings,
         sequential_index_loading: formData.sequential_index_loading,
         chunking_max_workers: formData.chunking_max_workers,
         chunking_max_batch_size: formData.chunking_max_batch_size,
@@ -3266,7 +3183,7 @@ export function SettingsPanel({
         default_ocr_vision_model: formData.default_ocr_vision_model,
         ocr_concurrency_limit: formData.ocr_concurrency_limit,
       };
-      if (formData.embedding_provider === 'openai_compatible') {
+      if (externalProvider === 'openai_compatible') {
         dataToSave.openai_compatible_base_url = formData.openai_compatible_base_url;
         dataToSave.openai_compatible_api_key = formData.openai_compatible_api_key;
         dataToSave.openai_compatible_provider_name =
@@ -3276,20 +3193,24 @@ export function SettingsPanel({
       setSettings(updated);
       setFormData((prev) => ({
         ...prev,
-        ...getEmbeddingSettingsFormData(updated),
-        openai_compatible_base_url: updated.openai_compatible_base_url || '',
-        openai_compatible_api_key: updated.openai_compatible_api_key || '',
-        openai_compatible_provider_name: updated.openai_compatible_provider_name || '',
+        ...(externalProvider && getEmbeddingSettingsFormData(updated)),
+        search_mode: updated.search_mode ?? searchMode,
+        ...(externalProvider === 'openai_compatible' && {
+          openai_compatible_base_url: updated.openai_compatible_base_url || '',
+          openai_compatible_api_key: updated.openai_compatible_api_key || '',
+          openai_compatible_provider_name: updated.openai_compatible_provider_name || '',
+        }),
       }));
-      if (formData.embedding_provider === 'openai_compatible') {
+      if (externalProvider === 'openai_compatible') {
         setOpenAiCompatibleLoadedKey(updated.openai_compatible_api_key || '');
         refreshModels();
         await refreshDefaultChatModelPreview();
       }
       await onSettingsSaved?.();
-      toast.success('Embedding configuration saved');
+      toast.success('Search and OCR settings saved');
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to save embedding settings');
+      const detail = err instanceof Error && err.message ? `: ${err.message}` : '';
+      toast.error(`Failed to save search and OCR settings${detail}`);
     } finally {
       setEmbeddingSaving(false);
     }
@@ -4340,7 +4261,7 @@ export function SettingsPanel({
   const embeddingOpenAiCompatibleConfigured = openAiCompatibleConfigured;
   const llmProviderForEmbeddingCopy = (() => {
     const provider = normalizeLlmProvider(formData.llm_provider || 'openai');
-    if (provider !== (formData.embedding_provider || 'ollama')) {
+    if (provider !== externalProvider) {
       return null;
     }
     switch (provider) {
@@ -4365,7 +4286,7 @@ export function SettingsPanel({
     }
   })();
   const embeddingProviderForLlmCopy = (() => {
-    const provider = formData.embedding_provider || 'ollama';
+    const provider = externalProvider;
     if (provider !== normalizeLlmProvider(formData.llm_provider || 'openai')) {
       return null;
     }
@@ -4486,7 +4407,7 @@ export function SettingsPanel({
     filteredChatModels,
   );
   const hostedEmbeddingProviderConfig = (() => {
-    if (formData.embedding_provider === 'openai') {
+    if (externalProvider === 'openai') {
       return {
         provider: 'openai' as const,
         label: 'OpenAI',
@@ -4504,7 +4425,7 @@ export function SettingsPanel({
         },
       };
     }
-    if (formData.embedding_provider === 'openai_codex') {
+    if (externalProvider === 'openai_codex') {
       const connected = Boolean(
         openAiCodexAuthStatus?.connected || settings?.has_openai_codex_auth,
       );
@@ -4519,7 +4440,7 @@ export function SettingsPanel({
         loadedHelp: () => 'Select an embedding model verified by the configured endpoint.',
       };
     }
-    if (formData.embedding_provider === 'openrouter') {
+    if (externalProvider === 'openrouter') {
       return {
         provider: 'openrouter' as const,
         label: 'OpenRouter',
@@ -6719,7 +6640,6 @@ export function SettingsPanel({
                             setCopilotConnecting(false);
                             setCopilotRequestId(null);
                             setCopilotWizardVisible(false);
-                            setCopilotWizardStep(1);
                             resetLlmModelsState();
                           }}
                         />
@@ -6793,116 +6713,18 @@ export function SettingsPanel({
                     copilotRequestId &&
                     copilotDeviceCode &&
                     copilotVerificationUri && (
-                      <div className="settings-auth-wizard" id="copilot-auth-wizard">
-                        <div style={{ fontWeight: 700, marginBottom: '0.5rem' }}>
-                          GitHub Authorization
-                        </div>
-                        {copilotWizardStep === 1 && (
-                          <div>
-                            <div>
-                              <strong>Step 1: Copy your device code</strong>
-                            </div>
-                            <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '0.5rem',
-                                marginTop: '0.45rem',
-                                flexWrap: 'wrap',
-                              }}
-                            >
-                              <code
-                                style={{
-                                  fontSize: '1.1rem',
-                                  fontWeight: 700,
-                                  letterSpacing: '0.08em',
-                                  padding: '0.35rem 0.55rem',
-                                }}
-                              >
-                                {copilotDeviceCode}
-                              </code>
-                              <InlineCopyButton
-                                copyText={copilotDeviceCode}
-                                className="copilot-device-copy-btn"
-                                title="Copy device code"
-                                ariaLabel="Copy device code"
-                                copiedTitle="Device code copied"
-                                copiedAriaLabel="Device code copied"
-                                iconSize={16}
-                                feedbackMs={2000}
-                                onCopySuccess={handleCopilotDeviceCodeCopied}
-                                onCopyError={handleCopilotDeviceCodeCopyError}
-                              />
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => setCopilotWizardStep(2)}
-                                disabled={!copilotCodeCopied}
-                                style={{ marginLeft: '0.25rem' }}
-                              >
-                                Continue
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {copilotWizardStep === 2 && (
-                          <div>
-                            <div>
-                              <strong>Step 2: Open the authorization page</strong>
-                            </div>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-secondary"
-                              onClick={openCopilotAuthorizationPage}
-                              style={{
-                                marginTop: '0.45rem',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '0.4rem',
-                                fontSize: '1.05rem',
-                                fontWeight: 700,
-                              }}
-                            >
-                              Open GitHub Authorization
-                              <ExternalLink size={16} />
-                            </button>
-                            <div className="muted" style={{ marginTop: '0.45rem' }}>
-                              {copilotVerificationUri}
-                            </div>
-                            <div style={{ marginTop: '0.65rem' }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-secondary"
-                                onClick={() => setCopilotWizardStep(1)}
-                              >
-                                Back
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {copilotWizardStep === 3 && (
-                          <div>
-                            <div>
-                              <strong>Step 3: Complete authorization in GitHub</strong>
-                            </div>
-                            <div className="muted" style={{ marginTop: '0.45rem' }}>
-                              After you approve access in GitHub, Ragtime will connect
-                              automatically.
-                            </div>
-                            <div style={{ marginTop: '0.65rem' }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-secondary"
-                                onClick={openCopilotAuthorizationPage}
-                              >
-                                Reopen Authorization Page
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
+                      <DeviceCodeAuthPanel
+                        id="copilot-auth-wizard"
+                        title="GitHub Authorization"
+                        providerName="GitHub"
+                        deviceCode={copilotDeviceCode}
+                        verificationUri={copilotVerificationUri}
+                        openLabel="Open GitHub Authorization"
+                        onCopySuccess={handleCopilotDeviceCodeCopied}
+                        onCopyError={handleCopilotDeviceCodeCopyError}
+                        onOpenAuthorization={openCopilotAuthorizationPage}
+                        onCancel={cancelCopilotDeviceFlow}
+                      />
                     )}
                   {llmModelsError && formData.llm_provider === 'github_copilot' && (
                     <p className="field-error" role="alert">
@@ -6959,116 +6781,18 @@ export function SettingsPanel({
                     openAiCodexRequestId &&
                     openAiCodexDeviceCode &&
                     openAiCodexVerificationUri && (
-                      <div className="settings-auth-wizard" id="openai-codex-auth-wizard">
-                        <div style={{ fontWeight: 700, marginBottom: '0.5rem' }}>
-                          OpenAI Codex Authorization
-                        </div>
-                        {openAiCodexWizardStep === 1 && (
-                          <div>
-                            <div>
-                              <strong>Step 1: Copy your device code</strong>
-                            </div>
-                            <div
-                              style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '0.5rem',
-                                marginTop: '0.45rem',
-                                flexWrap: 'wrap',
-                              }}
-                            >
-                              <code
-                                style={{
-                                  fontSize: '1.1rem',
-                                  fontWeight: 700,
-                                  letterSpacing: '0.08em',
-                                  padding: '0.35rem 0.55rem',
-                                }}
-                              >
-                                {openAiCodexDeviceCode}
-                              </code>
-                              <InlineCopyButton
-                                copyText={openAiCodexDeviceCode}
-                                className="copilot-device-copy-btn"
-                                title="Copy device code"
-                                ariaLabel="Copy device code"
-                                copiedTitle="Device code copied"
-                                copiedAriaLabel="Device code copied"
-                                iconSize={16}
-                                feedbackMs={2000}
-                                onCopySuccess={handleOpenAiCodexDeviceCodeCopied}
-                                onCopyError={handleOpenAiCodexDeviceCodeCopyError}
-                              />
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => setOpenAiCodexWizardStep(2)}
-                                disabled={!openAiCodexCodeCopied}
-                                style={{ marginLeft: '0.25rem' }}
-                              >
-                                Continue
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {openAiCodexWizardStep === 2 && (
-                          <div>
-                            <div>
-                              <strong>Step 2: Open the authorization page</strong>
-                            </div>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-secondary"
-                              onClick={openOpenAiCodexAuthorizationPage}
-                              style={{
-                                marginTop: '0.45rem',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: '0.4rem',
-                                fontSize: '1.05rem',
-                                fontWeight: 700,
-                              }}
-                            >
-                              Open OpenAI Authorization
-                              <ExternalLink size={16} />
-                            </button>
-                            <div className="muted" style={{ marginTop: '0.45rem' }}>
-                              {openAiCodexVerificationUri}
-                            </div>
-                            <div style={{ marginTop: '0.65rem' }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-secondary"
-                                onClick={() => setOpenAiCodexWizardStep(1)}
-                              >
-                                Back
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        {openAiCodexWizardStep === 3 && (
-                          <div>
-                            <div>
-                              <strong>Step 3: Complete authorization in OpenAI</strong>
-                            </div>
-                            <div className="muted" style={{ marginTop: '0.45rem' }}>
-                              After you approve access in OpenAI, Ragtime will connect
-                              automatically.
-                            </div>
-                            <div style={{ marginTop: '0.65rem' }}>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-secondary"
-                                onClick={openOpenAiCodexAuthorizationPage}
-                              >
-                                Reopen Authorization Page
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
+                      <DeviceCodeAuthPanel
+                        id="openai-codex-auth-wizard"
+                        title="OpenAI Codex Authorization"
+                        providerName="OpenAI"
+                        deviceCode={openAiCodexDeviceCode}
+                        verificationUri={openAiCodexVerificationUri}
+                        openLabel="Open OpenAI Authorization"
+                        onCopySuccess={handleOpenAiCodexDeviceCodeCopied}
+                        onCopyError={handleOpenAiCodexDeviceCodeCopyError}
+                        onOpenAuthorization={openOpenAiCodexAuthorizationPage}
+                        onCancel={cancelOpenAiCodexDeviceFlow}
+                      />
                     )}
                   {llmModelsError && formData.llm_provider === 'openai_codex' && (
                     <p className="field-error" role="alert">
@@ -7123,59 +6847,30 @@ export function SettingsPanel({
                     </button>
                   </div>
                   {claudeCodeWizardVisible && claudeCodeRequestId && claudeCodeAuthorizationUrl && (
-                    <div className="settings-auth-wizard" id="claude-code-auth-wizard">
-                      <div style={{ fontWeight: 700, marginBottom: '0.5rem' }}>
-                        Claude Code Authorization
-                      </div>
-                      <div className="muted" style={{ marginBottom: '0.65rem' }}>
-                        Complete sign-in in the Claude browser tab. After you authorize, Claude will
-                        display an authorization code. Copy that code and paste it here.
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-secondary"
-                        onClick={openClaudeCodeAuthorizationPage}
-                      >
-                        Reopen Claude Authorization
-                        <ExternalLink size={14} />
-                      </button>
-                      <input
-                        type="text"
-                        value={claudeCodeCallbackCode}
-                        onChange={(event) => {
-                          const value = event.target.value;
-                          setClaudeCodeCallbackCode(value);
-                          // Auto-complete when a valid-looking code is pasted (format: base64#base64, ~88 chars with #)
-                          const trimmed = value.trim();
-                          if (
-                            trimmed.length >= 80 &&
-                            trimmed.includes('#') &&
-                            !claudeCodeConnecting
-                          ) {
-                            completeClaudeCodeAuth(trimmed);
-                          }
-                        }}
-                        placeholder="Paste authorization code (e.g. SBYLRk...#OlMEg...)"
-                        style={{ marginTop: '0.65rem' }}
-                        disabled={claudeCodeConnecting}
-                      />
-                      <div
-                        style={{
-                          marginTop: '0.65rem',
-                          display: 'flex',
-                          gap: '0.5rem',
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-secondary"
-                          onClick={cancelClaudeCodeAuth}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
+                    <AuthorizationCodePanel
+                      id="claude-code-auth-wizard"
+                      title="Claude Code Authorization"
+                      description="Complete sign-in in the Claude browser tab. After you authorize, Claude will display an authorization code. Copy that code and paste it here."
+                      reopenLabel="Reopen Claude Authorization"
+                      code={claudeCodeCallbackCode}
+                      placeholder="Paste authorization code (e.g. SBYLRk...#OlMEg...)"
+                      busy={claudeCodeConnecting}
+                      onReopen={openClaudeCodeAuthorizationPage}
+                      onCodeChange={(value) => {
+                        setClaudeCodeCallbackCode(value);
+                        // Auto-complete when a valid-looking code is pasted (format: base64#base64, ~88 chars with #)
+                        const trimmed = value.trim();
+                        if (
+                          trimmed.length >= 80 &&
+                          trimmed.includes('#') &&
+                          !claudeCodeConnecting
+                        ) {
+                          completeClaudeCodeAuth(trimmed);
+                        }
+                      }}
+                      onSubmit={completeClaudeCodeAuth}
+                      onCancel={cancelClaudeCodeAuth}
+                    />
                   )}
                   {claudeCodeAuthStatus &&
                     (() => {
@@ -7238,7 +6933,7 @@ export function SettingsPanel({
                 formData.llm_provider === 'lmstudio' ||
                 formData.llm_provider === 'github_copilot' ||
                 formData.llm_provider === 'openai_codex') &&
-                formData.embedding_provider === 'openai' && (
+                externalProvider === 'openai' && (
                   <div className="form-group">
                     <label>OpenAI API Key (for embeddings)</label>
                     <input
@@ -7693,177 +7388,57 @@ export function SettingsPanel({
             </fieldset>
           </SettingsAccordionSection>
 
-          {/* Embedding Configuration */}
           <SettingsAccordionSection
             id="embedding"
-            title="Embedding Configuration"
+            title="Search & Embeddings"
             open={openAccordionSections.embedding}
             onToggle={handleToggleAccordionSection}
-            status={embeddingProviderStatus}
+            status={
+              externalProvider
+                ? embeddingProviderStatus
+                : searchMode === 'text'
+                  ? 'Text & structure only'
+                  : 'Built-in (local)'
+            }
           >
             <fieldset id="setting-embedding_config">
-              <legend>Embedding Configuration</legend>
-              <p className="fieldset-help">
-                Configure how document embeddings are generated for FAISS indexes.
-              </p>
+              <legend>Search &amp; Embeddings</legend>
+              <SearchSettings
+                mode={searchMode}
+                provider={embeddingProvider}
+                savedMode={settings?.search_mode ?? 'hybrid'}
+                savedProvider={settings?.embedding_provider ?? 'builtin'}
+                open={openAccordionSections.embedding && settings !== null}
+                saving={embeddingSaving}
+                onModeChange={(search_mode) => {
+                  resetEmbeddingModelsState();
+                  resetEmbeddingOllamaState();
+                  setFormData({ ...formData, search_mode });
+                }}
+                onProviderChange={(provider) => {
+                  if (externalProvider) {
+                    embeddingModelDrafts.current[externalProvider] = formData.embedding_model ?? '';
+                  }
+                  resetEmbeddingOllamaState();
+                  resetEmbeddingModelsState();
+                  setFormData({
+                    ...formData,
+                    embedding_provider: provider,
+                    embedding_model:
+                      provider === 'builtin'
+                        ? formData.embedding_model
+                        : (embeddingModelDrafts.current[provider] ??
+                          getDefaultEmbeddingModelForProvider(provider)),
+                  });
+                }}
+                onCopyLlm={
+                  llmProviderForEmbeddingCopy
+                    ? () => copyLlmProviderToEmbeddings(llmProviderForEmbeddingCopy)
+                    : undefined
+                }
+              />
 
-              <div className="form-row">
-                <div className="form-group" id="setting-embedding_provider">
-                  <label>Provider</label>
-                  <div className="input-with-button input-with-actions">
-                    <select
-                      value={formData.embedding_provider}
-                      onChange={(e) => {
-                        const newProvider = e.target.value as
-                          | 'ollama'
-                          | 'openai'
-                          | 'openrouter'
-                          | 'llama_cpp'
-                          | 'lmstudio'
-                          | 'omlx'
-                          | 'openai_compatible';
-                        setFormData({
-                          ...formData,
-                          embedding_provider: newProvider,
-                          // Set sensible default model when switching providers
-                          embedding_model:
-                            newProvider === 'ollama'
-                              ? 'nomic-embed-text'
-                              : newProvider === 'llama_cpp'
-                                ? ''
-                                : newProvider === 'lmstudio'
-                                  ? ''
-                                  : newProvider === 'omlx'
-                                    ? ''
-                                    : newProvider === 'openai_compatible'
-                                      ? ''
-                                      : newProvider === 'openrouter'
-                                        ? ''
-                                        : 'text-embedding-3-small',
-                        });
-                        // Reset Ollama connection state when switching providers
-                        if (newProvider !== 'ollama') {
-                          resetEmbeddingOllamaState();
-                        }
-                        resetEmbeddingModelsState();
-                      }}
-                    >
-                      <option value="ollama">Ollama</option>
-                      <option value="llama_cpp">llama.cpp</option>
-                      <option value="lmstudio">LM Studio</option>
-                      <option value="omlx">oMLX</option>
-                      <option value="openai_compatible">OpenAI-compatible</option>
-                      <option value="openai">OpenAI</option>
-                      <option value="openrouter">OpenRouter</option>
-                      {formData.embedding_provider === 'openai_codex' && (
-                        <option value="openai_codex" disabled>
-                          OpenAI Codex (existing configuration)
-                        </option>
-                      )}
-                    </select>
-                    {llmProviderForEmbeddingCopy && (
-                      <button
-                        type="button"
-                        className="btn btn-test"
-                        onClick={() => copyLlmProviderToEmbeddings(llmProviderForEmbeddingCopy)}
-                      >
-                        Use LLM Provider
-                      </button>
-                    )}
-                  </div>
-                  <p className="field-help">
-                    Model capability filtering comes from the shared model metadata. Providers with
-                    no embedding-capable models will return an empty model list.
-                  </p>
-                  {(formData.embedding_provider as string) === 'openai_codex' && (
-                    <p className="field-help">
-                      Existing OpenAI Codex embedding configuration is retained. Its configured
-                      endpoint must verify embedding capability before indexing.
-                    </p>
-                  )}
-                </div>
-                {/* Show embedding dimension info */}
-                {(() => {
-                  // Get the dimension from the selected model if available
-                  const selectedOllamaModel = ollamaModels.find(
-                    (m) => m.name === formData.embedding_model,
-                  );
-                  const selectedOpenAIModel = embeddingModels.find(
-                    (m) => m.id === formData.embedding_model,
-                  );
-                  const selectedLlamaCppModel = embeddingModels.find(
-                    (m) => m.id === formData.embedding_model,
-                  );
-                  const selectedLmstudioModel = embeddingModels.find(
-                    (m) => m.id === formData.embedding_model,
-                  );
-                  const selectedModelDimension =
-                    selectedOllamaModel?.dimensions ||
-                    selectedOpenAIModel?.dimensions ||
-                    selectedLlamaCppModel?.dimensions ||
-                    selectedLmstudioModel?.dimensions;
-                  const storedDimension = settings?.embedding_dimension;
-
-                  // Determine if there's a mismatch between stored and selected
-                  const hasMismatch =
-                    storedDimension &&
-                    selectedModelDimension &&
-                    storedDimension !== selectedModelDimension;
-                  // Use selected model dimension if available, otherwise fall back to stored
-                  const displayDimension = selectedModelDimension || storedDimension;
-
-                  return (
-                    <div className="form-group" style={{ flex: '0 0 auto', minWidth: '180px' }}>
-                      <label>
-                        {selectedModelDimension ? 'Model Dimensions' : 'Current Dimensions'}
-                      </label>
-                      <div
-                        style={{
-                          padding: '0.5rem 1rem',
-                          backgroundColor: hasMismatch
-                            ? 'var(--color-warning-light)'
-                            : 'var(--color-bg-secondary)',
-                          borderRadius: '4px',
-                          border: `1px solid ${hasMismatch ? 'var(--color-warning)' : 'var(--color-border)'}`,
-                          fontFamily: 'var(--font-mono)',
-                          fontSize: '1.1rem',
-                          textAlign: 'center',
-                        }}
-                      >
-                        {displayDimension ? (
-                          <>
-                            {displayDimension.toLocaleString()}
-                            {hasMismatch && (
-                              <span
-                                style={{
-                                  color: 'var(--color-warning)',
-                                  fontSize: '0.75rem',
-                                  marginLeft: '0.25rem',
-                                }}
-                              >
-                                (change)
-                              </span>
-                            )}
-                          </>
-                        ) : (
-                          <span style={{ color: 'var(--color-text-muted)', fontSize: '0.9rem' }}>
-                            —
-                          </span>
-                        )}
-                      </div>
-                      <p className="field-help">
-                        {hasMismatch
-                          ? `Indexes use ${storedDimension?.toLocaleString()} dims. Re-index required.`
-                          : storedDimension
-                            ? 'Matches existing indexes.'
-                            : 'Will be set on first index.'}
-                      </p>
-                    </div>
-                  );
-                })()}
-              </div>
-
-              {formData.embedding_provider === 'ollama' && (
+              {externalProvider === 'ollama' && (
                 <OllamaConnectionForm
                   protocol={formData.ollama_protocol || 'http'}
                   host={formData.ollama_host || ''}
@@ -7894,7 +7469,7 @@ export function SettingsPanel({
                 />
               )}
 
-              {formData.embedding_provider === 'llama_cpp' && (
+              {externalProvider === 'llama_cpp' && (
                 <>
                   <OllamaConnectionForm
                     protocol={formData.llama_cpp_protocol || DEFAULT_LLAMA_CPP_PROTOCOL}
@@ -7941,7 +7516,7 @@ export function SettingsPanel({
                 </>
               )}
 
-              {formData.embedding_provider === 'lmstudio' && (
+              {externalProvider === 'lmstudio' && (
                 <>
                   <div className="form-group">
                     <label>LM Studio API Key</label>
@@ -8033,7 +7608,7 @@ export function SettingsPanel({
                 </>
               )}
 
-              {formData.embedding_provider === 'omlx' && (
+              {externalProvider === 'omlx' && (
                 <>
                   <div className="form-group">
                     <label>oMLX API Key</label>
@@ -8091,7 +7666,7 @@ export function SettingsPanel({
                 </>
               )}
 
-              {formData.embedding_provider === 'openai_compatible' && (
+              {externalProvider === 'openai_compatible' && (
                 <div id="embedding-provider-config-openai-compatible">
                   <p id="openai-compatible-embedding-connection-help" className="field-help">
                     This shared connection is also used by the OpenAI-compatible LLM provider.
@@ -8308,48 +7883,50 @@ export function SettingsPanel({
               <details style={{ marginBottom: '16px' }} id="setting-embedding_advanced">
                 <summary className="settings-advanced-summary">Advanced Settings</summary>
 
-                <div className="form-row">
-                  <div className="form-group" style={{ flex: 1 }}>
-                    <label>Embedding Timeout (seconds)</label>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                      <input
-                        type="range"
-                        min="30"
-                        max="600"
-                        step="10"
-                        style={{ flex: 1 }}
-                        value={
-                          formData.ollama_embedding_timeout_seconds ??
-                          settings?.ollama_embedding_timeout_seconds ??
-                          180
-                        }
-                        onChange={(e) =>
-                          setFormData({
-                            ...formData,
-                            ollama_embedding_timeout_seconds: parseInt(e.target.value, 10),
-                          })
-                        }
-                      />
-                      <span
-                        style={{
-                          minWidth: '48px',
-                          textAlign: 'right',
-                          fontFamily: 'var(--font-mono)',
-                        }}
-                      >
-                        {formData.ollama_embedding_timeout_seconds ??
-                          settings?.ollama_embedding_timeout_seconds ??
-                          180}
-                        s
-                      </span>
+                {externalProvider && (
+                  <div className="form-row">
+                    <div className="form-group" style={{ flex: 1 }}>
+                      <label>Embedding Timeout (seconds)</label>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        <input
+                          type="range"
+                          min="30"
+                          max="600"
+                          step="10"
+                          style={{ flex: 1 }}
+                          value={
+                            formData.ollama_embedding_timeout_seconds ??
+                            settings?.ollama_embedding_timeout_seconds ??
+                            180
+                          }
+                          onChange={(e) =>
+                            setFormData({
+                              ...formData,
+                              ollama_embedding_timeout_seconds: parseInt(e.target.value, 10),
+                            })
+                          }
+                        />
+                        <span
+                          style={{
+                            minWidth: '48px',
+                            textAlign: 'right',
+                            fontFamily: 'var(--font-mono)',
+                          }}
+                        >
+                          {formData.ollama_embedding_timeout_seconds ??
+                            settings?.ollama_embedding_timeout_seconds ??
+                            180}
+                          s
+                        </span>
+                      </div>
+                      <p className="field-help">
+                        Maximum time allowed per embedding sub-batch for any embedding provider. If
+                        a batch times out, it is automatically retried with a smaller batch size.
+                        Increase for slow hardware or large embedding models.
+                      </p>
                     </div>
-                    <p className="field-help">
-                      Maximum time allowed per embedding sub-batch for any embedding provider. If a
-                      batch times out, it is automatically retried with a smaller batch size.
-                      Increase for slow hardware or large embedding models.
-                    </p>
                   </div>
-                </div>
+                )}
 
                 <IndexingResourcesSettings
                   settings={settings}
@@ -8650,7 +8227,7 @@ export function SettingsPanel({
                   onClick={handleSaveEmbedding}
                   disabled={embeddingSaving}
                 >
-                  {embeddingSaving ? 'Saving...' : 'Save Embedding and OCR Configuration'}
+                  {embeddingSaving ? 'Saving...' : 'Save search and OCR settings'}
                 </button>
               </div>
             </fieldset>
@@ -9520,6 +9097,7 @@ export function SettingsPanel({
       {/* Chat Models Filter Modal */}
       <ModelFilterModal
         isOpen={showModelFilterModal}
+        dialogId="web-chat"
         title="Allowed Chat Models"
         onClose={() => setShowModelFilterModal(false)}
         allModels={allAvailableModels}
@@ -9535,6 +9113,7 @@ export function SettingsPanel({
       {/* OpenAPI Models Filter Modal */}
       <ModelFilterModal
         isOpen={showOpenapiModelModal}
+        dialogId="web-openapi"
         title="Allowed OpenAPI Models"
         onClose={() => setShowOpenapiModelModal(false)}
         allModels={openapiAvailableModels}

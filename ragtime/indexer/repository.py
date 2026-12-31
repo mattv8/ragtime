@@ -9,27 +9,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hashlib
 import hmac
 import importlib
 import json
 import os
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, List, Mapping, Optional, cast
 
 from fastapi import HTTPException
-from prisma import Json, Prisma
-from prisma.enums import ChatTaskStatus as PrismaChatTaskStatus
-from prisma.enums import IndexJobPhase as PrismaIndexJobPhase
-from prisma.enums import IndexStatus as PrismaIndexStatus
-from prisma.enums import McpAuthMethod
-from prisma.enums import ToolType as PrismaToolType
-from prisma.enums import VectorStoreType as PrismaVectorStoreType
-from prisma.models import IndexJob as PrismaIndexJob
-from prisma.models import IndexMetadata as PrismaIndexMetadata
-from prisma.types import AppSettingsUpdateInput
 
 from ragtime.chat_runtime.presets import CHAT_LEGACY_BUILTIN_TOOL_ID_ALIASES
 from ragtime.content_protection.hosted import authorize_persistence
@@ -78,6 +71,7 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_QUERY_TIMEOUT_SECONDS,
     DEFAULT_SCRATCHPAD_WINDOW_SIZE,
     DEFAULT_SEARCH_MMR_LAMBDA,
+    DEFAULT_SEARCH_MODE,
     DEFAULT_SEARCH_RESULTS_K,
     DEFAULT_SEARCH_USE_MMR,
     DEFAULT_SEQUENTIAL_INDEX_LOADING,
@@ -97,6 +91,7 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_USERSPACE_DUPLICATE_COPY_MOUNTS,
     DEFAULT_USERSPACE_MOUNT_SYNC_INTERVAL_SECONDS,
 )
+from ragtime.core.app_settings import invalidate_settings_cache
 from ragtime.core.database import get_db
 from ragtime.core.datetimes import (
     coerce_utc_datetime,
@@ -114,6 +109,7 @@ from ragtime.core.encryption import (
 )
 from ragtime.core.logging import get_logger
 from ragtime.core.performance import timed_operation
+from ragtime.core.profiles import desktop_launch
 from ragtime.core.sql import sql_quote_literal as _sql_quote_literal
 from ragtime.core.sql_utils import strip_table_metadata
 from ragtime.core.theme import canonicalize_theme_pack_id
@@ -131,6 +127,14 @@ from ragtime.core.userspace_preview_sandbox import (
     USERSPACE_PREVIEW_SANDBOX_DEFAULT_FLAGS,
     normalize_userspace_preview_sandbox_flags,
 )
+from ragtime.desktop_db_types import AppSettingsUpdateInput, Json, McpAuthMethod, Prisma
+from ragtime.desktop_db_types import ChatTaskStatus as PrismaChatTaskStatus
+from ragtime.desktop_db_types import IndexJob as PrismaIndexJob
+from ragtime.desktop_db_types import IndexJobPhase as PrismaIndexJobPhase
+from ragtime.desktop_db_types import IndexMetadata as PrismaIndexMetadata
+from ragtime.desktop_db_types import IndexStatus as PrismaIndexStatus
+from ragtime.desktop_db_types import ToolType as PrismaToolType
+from ragtime.desktop_db_types import VectorStoreType as PrismaVectorStoreType
 from ragtime.http_api.models import (
     HTTP_API_SECRET_FIELDS,
     merge_http_api_secret_updates,
@@ -188,9 +192,15 @@ from ragtime.indexer.models import (
 from ragtime.indexer.tool_health import tool_health_monitor
 from ragtime.indexer.tool_presentation import normalize_tool_presentation
 from ragtime.indexer.utils import safe_tool_name
-from ragtime.indexer.vector_backends import FAISS_INDEX_BASE_PATH, get_faiss_backend
+from ragtime.indexer.vector_backends import get_faiss_backend
+from ragtime.indexer.vector_utils import FILESYSTEM_STAGING_PREFIX
+from ragtime.search import ownership
+from ragtime.search.contracts import SearchScope
+from ragtime.search.storage import SearchStore
 
 logger = get_logger(__name__)
+
+FILESYSTEM_ANALYSIS_DRAFT = "_filesystem_analysis_draft"
 
 _CONVERSATION_WINDOW_PAGE_BUDGET_BYTES = 256 * 1024
 # Branch mutations rewrite whole-transcript JSON and may freeze every legacy
@@ -235,6 +245,63 @@ def _normalize_ocr_snapshot(config_snapshot: dict | None) -> dict | None:
     if mode == "vision" and "ocr_provider" not in normalized:
         normalized["ocr_provider"] = "ollama"
     return normalized
+
+
+EDITABLE_INDEX_CONFIG_SNAPSHOT_KEYS: tuple[str, ...] = (
+    "file_patterns",
+    "exclude_patterns",
+    "chunk_size",
+    "chunk_overlap",
+    "max_file_size_kb",
+    "ocr_mode",
+    "ocr_provider",
+    "ocr_vision_model",
+    "git_clone_timeout_minutes",
+    "git_history_depth",
+    "reindex_interval_hours",
+    "reindex_start_minute",
+    "reindex_timezone",
+)
+
+PUBLIC_INDEX_CONFIG_SNAPSHOT_KEYS: tuple[str, ...] = (
+    "search_mode",
+    "vector_store_type",
+    *EDITABLE_INDEX_CONFIG_SNAPSHOT_KEYS,
+)
+
+
+def public_index_config_snapshot(config_snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Return only public config fields, excluding server-owned identity, hashes, and provenance."""
+    if not isinstance(config_snapshot, Mapping):
+        return {}
+    return {key: copy.deepcopy(config_snapshot[key]) for key in PUBLIC_INDEX_CONFIG_SNAPSHOT_KEYS if key in config_snapshot}
+
+
+def merge_editable_index_config_snapshot(
+    existing_snapshot: Mapping[str, Any] | None,
+    incoming_snapshot: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Merge editable config fields onto the stored snapshot, preserving server-written provenance."""
+    merged: dict[str, Any] = copy.deepcopy(dict(existing_snapshot)) if isinstance(existing_snapshot, Mapping) else {}
+    if str(merged.get("ocr_mode") or "").strip().lower() == "ollama":
+        merged["ocr_mode"] = "vision"
+        if "ocr_provider" not in merged:
+            merged["ocr_provider"] = "ollama"
+    for key in EDITABLE_INDEX_CONFIG_SNAPSHOT_KEYS:
+        if key in incoming_snapshot:
+            merged[key] = copy.deepcopy(incoming_snapshot[key])
+    normalized = _normalize_ocr_snapshot(merged)
+    return normalized if isinstance(normalized, dict) else merged
+
+
+def schema_or_pdm_index_source(tool_type: ToolType | str) -> tuple[str, str] | None:
+    """Return (index_prefix, ownership_source) for schema-capable or PDM tools."""
+    value = tool_type.value if isinstance(tool_type, ToolType) else str(tool_type)
+    if value in {tool.value for tool in SCHEMA_INDEXER_CAPABLE_TOOL_TYPES}:
+        return ("schema", "schema")
+    if value == ToolType.SOLIDWORKS_PDM.value:
+        return ("pdm", "pdm")
+    return None
 
 
 def _sanitize_for_postgres(text: str) -> str:
@@ -644,6 +711,16 @@ def _normalize_faiss_search_concurrency_mode_value(
     return FaissSearchConcurrencyMode.PER_INDEX
 
 
+class _SearchTransaction:
+    """Join metadata's transaction rather than opening a second Prisma transaction."""
+
+    def __init__(self, transaction: Any) -> None:
+        self._transaction = transaction
+
+    def tx(self, *, timeout: int) -> nullcontext[Any]:
+        return nullcontext(self._transaction)
+
+
 class IndexerRepository:
     """Repository for indexer data persistence via Prisma."""
 
@@ -800,7 +877,46 @@ class IndexerRepository:
     async def create_job(self, job: IndexJob) -> IndexJob:
         """Create a new indexing job in the database."""
         db = await self._get_db()
+        observed = await db.indexmetadata.find_unique(where={"name": job.name})
+        display = observed.displayName if observed else None
+        async with db.tx() as tx:
+            await ownership.lock_index_names(tx, job.name, display or job.name)
+            metadata = await tx.indexmetadata.find_unique(where={"name": job.name})
+            if (metadata.id if metadata else None) != (observed.id if observed else None) or (metadata and metadata.displayName != display):
+                raise ownership.IndexOwnershipError("The document changed during admission.")
+            await ownership.check_index_owner(
+                tx,
+                job.name,
+                job.source_type,
+                owner_id=metadata.id if metadata else None,
+                allow_new=True,
+                require_idle=True,
+            )
+            if job.config.adopt_search_settings:
+                if not metadata or not job.config.search_mode:
+                    raise ownership.IndexOwnershipError("Adoption requires an existing index and an explicit search mode.")
+                if job.config.adoption_owner_id is None:
+                    active = await SearchStore(tx).active(SearchScope(job.source_type, job.name))
+                    job.config.adoption_owner_id = metadata.id
+                    job.config.adoption_generation = active.generation if active else None
+                else:
+                    await self.check_job_adoption(tx, job)
+            await self._insert_index_job(tx, job)
+        return job
 
+    async def check_job_adoption(self, tx: Any, job: IndexJob) -> None:
+        """Reject stale conversions under the caller's index-name fence."""
+        if not job.config.adopt_search_settings:
+            return
+        metadata = await tx.indexmetadata.find_unique(where={"name": job.name})
+        if not metadata or metadata.id != job.config.adoption_owner_id or metadata.sourceType != job.source_type:
+            raise ownership.IndexOwnershipError("The index was replaced after this rebuild was requested.")
+        active = await SearchStore(tx).active(SearchScope(job.source_type, job.name))
+        if (active.generation if active else None) != job.config.adoption_generation:
+            raise ownership.IndexOwnershipError("A newer generation superseded this rebuild.")
+
+    @staticmethod
+    async def _insert_index_job(db: Any, job: IndexJob) -> None:
         # First create the config
         config_data = {
             "name": job.config.name,
@@ -810,7 +926,7 @@ class IndexerRepository:
             "chunkSize": job.config.chunk_size,
             "chunkOverlap": job.config.chunk_overlap,
             "embeddingModel": job.config.embedding_model,
-            "configSnapshot": Json(job.config.model_dump(mode="json")),
+            "configSnapshot": Json(job.config.job_snapshot()),
         }
 
         # Create job with nested config
@@ -839,7 +955,6 @@ class IndexerRepository:
         await db.indexjob.create(data=cast(Any, job_data), include={"config": True})
 
         logger.debug(f"Created job {job.id} in database")
-        return job
 
     async def get_job(self, job_id: str) -> Optional[IndexJob]:
         """Get a job by ID."""
@@ -864,8 +979,15 @@ class IndexerRepository:
         """Update an existing job."""
         db = await self._get_db()
 
-        await db.indexjob.update(
-            where={"id": job.id},
+        await db.indexjob.update_many(
+            where=cast(
+                Any,
+                {
+                    "id": job.id,
+                    "status": {"in": [PrismaIndexStatus.pending, PrismaIndexStatus.processing]},
+                    "phase": {"not": PrismaIndexJobPhase.cancelled},
+                },
+            ),
             data={  # type: ignore[arg-type]
                 "status": _to_prisma_index_status(job.status),
                 "phase": _to_prisma_index_job_phase(job.phase),
@@ -1020,9 +1142,12 @@ class IndexerRepository:
         preserve_git_token: bool = False,
         display_name: Optional[str] = None,
         vector_store_type: VectorStoreType = VectorStoreType.FAISS,
+        *,
+        tx: Any | None = None,
+        job_id: str | None = None,
     ) -> None:
         """Create or update index metadata."""
-        db = await self._get_db()
+        db = tx if tx is not None else await self._get_db()
 
         # Build create/update data - only include configSnapshot if it has a value
         # Encrypt gitToken for secure storage
@@ -1033,6 +1158,9 @@ class IndexerRepository:
         ocr_vision_model = None
         normalized_config_snapshot = _normalize_ocr_snapshot(config_snapshot)
         if isinstance(normalized_config_snapshot, dict):
+            normalized_config_snapshot.pop("adopt_search_settings", None)
+            normalized_config_snapshot.pop("adoption_owner_id", None)
+            normalized_config_snapshot.pop("adoption_generation", None)
             ocr_mode = _normalize_ocr_mode_value(normalized_config_snapshot.get("ocr_mode"))
             raw_ocr_provider = normalized_config_snapshot.get("ocr_provider")
             ocr_provider = getattr(raw_ocr_provider, "value", raw_ocr_provider)
@@ -1085,16 +1213,29 @@ class IndexerRepository:
             create_data["configSnapshot"] = Json(normalized_config_snapshot)
             update_data["configSnapshot"] = Json(normalized_config_snapshot)
 
-        await db.indexmetadata.upsert(
-            where={"name": name},
-            data=cast(
-                Any,
-                {
-                    "create": create_data,
-                    "update": update_data,
-                },
-            ),
-        )
+        observed = await db.indexmetadata.find_unique(where={"name": name})
+        old_display = observed.displayName if observed else None
+        async with db.tx() if tx is None else nullcontext(tx) as writer:
+            await ownership.lock_index_names(writer, name, old_display or name, display_name or name)
+            current = await writer.indexmetadata.find_unique(where={"name": name})
+            if (current.id if current else None) != (observed.id if observed else None) or (current and current.displayName != old_display):
+                raise ownership.IndexOwnershipError("The document changed before publication.")
+            await ownership.check_index_owner(
+                writer,
+                name,
+                source_type,
+                owner_id=current.id if current else None,
+                job_id=job_id,
+                allow_new=True,
+                require_idle=True,
+            )
+            if display_name and safe_tool_name(display_name) not in (safe_tool_name(name), safe_tool_name(old_display)):
+                await ownership.reserve_index_name(writer, safe_tool_name(display_name), job_id=job_id)
+            if job_id is not None:
+                running = await writer.indexjob.find_unique(where={"id": job_id})
+                if not running or running.name != name or running.sourceType != source_type or running.status not in ("pending", "processing"):
+                    raise ownership.IndexOwnershipError("The indexing job is no longer active.")
+            await writer.indexmetadata.upsert(where={"name": name}, data=cast(Any, {"create": create_data, "update": update_data}))
 
         logger.debug(f"Upserted metadata for index {name}")
 
@@ -1132,17 +1273,30 @@ class IndexerRepository:
         db = await self._get_db()
         return await db.indexmetadata.find_many(order={"createdAt": "desc"})
 
-    async def delete_index_metadata(self, name: str) -> bool:
+    async def delete_index_metadata(self, name: str, *, tx: Any | None = None) -> bool:
         """Delete metadata for an index."""
-        db = await self._get_db()
-
-        try:
-            await db.indexmetadata.delete(where={"name": name})
-            logger.debug(f"Deleted metadata for index {name}")
-            return True
-        except Exception as e:
-            logger.warning(f"Failed to delete metadata for index {name}: {e}")
+        db = tx if tx is not None else await self._get_db()
+        observed = await db.indexmetadata.find_unique(where={"name": name})
+        if not observed:
             return False
+        lock_names = [name]
+        if observed.displayName and safe_tool_name(observed.displayName):
+            lock_names.append(observed.displayName)
+        async with db.tx() if tx is None else nullcontext(tx) as writer:
+            await ownership.lock_index_names(writer, *lock_names)
+            metadata = await writer.indexmetadata.find_unique(where={"name": name})
+            if not metadata or metadata.id != observed.id or metadata.displayName != observed.displayName or metadata.sourceType != observed.sourceType:
+                raise ownership.IndexOwnershipError("The document changed before deletion.")
+            if metadata.sourceType == "unknown":
+                await ownership.check_unknown_document_delete(writer, name, owner_id=metadata.id)
+                grant_names = sorted({n for n in (name, metadata.displayName) if n and safe_tool_name(n)})
+                await ownership.retire_index_grants(writer, *grant_names)
+                await writer.execute_raw("DELETE FROM filesystem_embeddings WHERE index_name = $1", name)
+            else:
+                await ownership.check_index_owner(writer, name, metadata.sourceType, owner_id=metadata.id, require_idle=True)
+                await ownership.retire_index_grants(writer, name)
+            await writer.indexmetadata.delete(where={"name": name})
+        return True
 
     async def set_index_enabled(self, name: str, enabled: bool) -> bool:
         """Set the enabled status for an index."""
@@ -1229,103 +1383,107 @@ class IndexerRepository:
         clear_git_token: bool = False,
     ) -> bool:
         """Update the git branch and/or config snapshot for an index."""
+        if git_branch is None and config_snapshot is None and not clear_git_token and not git_token:
+            return True
+
         db = await self._get_db()
-
-        update_data: dict[str, Any] = {}
-        if git_branch is not None:
-            update_data["gitBranch"] = git_branch
-        if config_snapshot is not None:
-            update_data["configSnapshot"] = Json(_normalize_ocr_snapshot(config_snapshot))
-        if clear_git_token:
-            update_data["gitToken"] = None
-        elif git_token:
-            update_data["gitToken"] = encrypt_secret(git_token.strip())
-
-        if not update_data:
-            return True  # Nothing to update
+        observed = await db.indexmetadata.find_unique(where={"name": name})
+        if not observed:
+            return False
+        old_display = getattr(observed, "displayName", None)
+        lock_names = [name]
+        if old_display and safe_tool_name(old_display):
+            lock_names.append(old_display)
 
         try:
-            await db.indexmetadata.update(where={"name": name}, data=cast(Any, update_data))
-            logger.debug(f"Updated config for index {name}")
-            return True
+            async with db.tx() as tx:
+                await ownership.lock_index_names(tx, *lock_names)
+                current = await tx.indexmetadata.find_unique(where={"name": name})
+                if not current:
+                    return False
+                if (
+                    getattr(current, "id", None) != getattr(observed, "id", None)
+                    or getattr(current, "displayName", None) != old_display
+                    or getattr(current, "sourceType", None) != getattr(observed, "sourceType", None)
+                ):
+                    raise ownership.IndexOwnershipError("The document changed before config update.")
+
+                update_data: dict[str, Any] = {}
+                if git_branch is not None:
+                    update_data["gitBranch"] = git_branch
+                if config_snapshot is not None:
+                    current_snapshot = getattr(current, "configSnapshot", None)
+                    merged_snapshot = merge_editable_index_config_snapshot(
+                        current_snapshot if isinstance(current_snapshot, Mapping) else None,
+                        config_snapshot,
+                    )
+                    update_data["configSnapshot"] = Json(merged_snapshot)
+                if clear_git_token:
+                    update_data["gitToken"] = None
+                elif git_token:
+                    update_data["gitToken"] = encrypt_secret(git_token.strip())
+
+                if not update_data:
+                    return True
+
+                await tx.indexmetadata.update(where={"name": name}, data=cast(Any, update_data))
+                logger.debug(f"Updated config for index {name}")
+                return True
+        except ownership.IndexOwnershipError:
+            raise
         except Exception as e:
             logger.warning(f"Failed to update config for index {name}: {e}")
             return False
 
-    async def rename_index(self, old_name: str, new_name: str, display_name: Optional[str] = None) -> bool:
-        """
-        Rename an index in the database.
-
-        Updates the index_metadata name (primary key) and associated index_jobs.
-        The caller is responsible for renaming the FAISS index directory on disk.
-
-        Args:
-            old_name: Current index name (safe tool name)
-            new_name: New index name (safe tool name)
-            display_name: Human-readable display name (original user input)
-
-        Returns:
-            True if rename succeeded, False otherwise
-        """
+    async def rename_index(
+        self, old_name: str, new_name: str, display_name: Optional[str] = None, *, index_root: Path | None = None, owner_id: str | None = None
+    ) -> bool:
+        """Move an owned document and its grants under the same name fence."""
         db = await self._get_db()
-
-        try:
-            # Check if new name already exists
-            existing = await db.indexmetadata.find_unique(where={"name": new_name})
-            if existing:
-                logger.warning(f"Cannot rename index: name '{new_name}' already exists")
-                return False
-
-            # Get the existing metadata
-            metadata = await db.indexmetadata.find_unique(where={"name": old_name})
-            if not metadata:
-                logger.warning(f"Cannot rename index: '{old_name}' not found")
-                return False
-
-            # Update the path to reflect the new name
-            # Only replace the directory name at the end, not other occurrences
-            base_dir = os.path.dirname(metadata.path)
-            new_path = os.path.join(base_dir, new_name)
-
-            # Build create data - only include configSnapshot if it has a value
-            # Use new display_name if provided, otherwise preserve existing
-            metadata_any = cast(Any, metadata)
-            create_data: dict[str, Any] = {
-                "name": new_name,
-                "displayName": (display_name if display_name is not None else getattr(metadata_any, "displayName", None)),
-                "description": metadata.description,
-                "path": new_path,
-                "documentCount": metadata.documentCount,
-                "chunkCount": metadata.chunkCount,
-                "sizeBytes": metadata.sizeBytes,
-                "enabled": metadata.enabled,
-                "searchWeight": getattr(metadata_any, "searchWeight", 1.0),
-                "sourceType": metadata.sourceType,
-                "source": metadata.source,
-                "gitBranch": getattr(metadata_any, "gitBranch", None),
-                # gitToken is already encrypted in the database, just copy it
-                "gitToken": getattr(metadata_any, "gitToken", None),
-                "createdAt": metadata.createdAt,
-                "lastModified": metadata.lastModified,
-            }
-
-            # Only include configSnapshot if we have actual data
-            if metadata.configSnapshot is not None:
-                create_data["configSnapshot"] = Json(metadata.configSnapshot)
-
-            # Use a transaction to ensure atomicity - delete and create together
-            # Also update index_jobs that reference this index name
-            async with db.tx() as tx:
-                # Update index_jobs.name to new name
-                await tx.indexjob.update_many(where={"name": old_name}, data={"name": new_name})
-                await tx.indexmetadata.delete(where={"name": old_name})
-                await tx.indexmetadata.create(data=cast(Any, create_data))
-
-            logger.info(f"Renamed index '{old_name}' to '{new_name}' in database")
-            return True
-        except Exception as e:
-            logger.exception(f"Failed to rename index '{old_name}' to '{new_name}': {e}")
+        previous = await db.indexmetadata.find_unique(where={"name": old_name})
+        if not previous:
             return False
+        if not all(name and name not in (".", "..") and Path(name).name == name for name in (old_name, new_name)):
+            raise ownership.IndexOwnershipError("Invalid document name.")
+        old_display = previous.displayName or old_name
+        moved: tuple[Path, Path] | None = None
+        try:
+            async with db.tx() as tx:
+                await ownership.lock_index_names(tx, old_name, old_display, new_name, display_name or new_name)
+                await ownership.check_index_owner(tx, old_name, previous.sourceType, owner_id=owner_id or previous.id, require_idle=True)
+                await ownership.reserve_index_name(tx, new_name)
+                if display_name and safe_tool_name(display_name) != safe_tool_name(new_name):
+                    await ownership.reserve_index_name(tx, safe_tool_name(display_name))
+                metadata = await tx.indexmetadata.find_unique(where={"name": old_name})
+                if not metadata or metadata.id != previous.id or metadata.displayName != previous.displayName or metadata.sourceType not in ("git", "upload"):
+                    raise ownership.IndexOwnershipError("The document changed during rename.")
+                scope = SearchScope(metadata.sourceType, old_name)
+                active = await SearchStore(tx).active(scope)
+                if active and active.policy.backend == "pgvector" and active.policy.provider not in ("", "builtin"):
+                    await tx.execute_raw("UPDATE filesystem_embeddings SET index_name = $2 WHERE index_name = $1", old_name, new_name)
+                elif await tx.filesystemembedding.find_first(where={"indexName": old_name}):
+                    raise ownership.IndexOwnershipError("Cannot establish document vector ownership.")
+                updates = {"name": new_name, "displayName": display_name or new_name}
+                if metadata.path:
+                    path = Path(metadata.path)
+                    root = path.parent.parent if path.parent.name == ".generations" else path
+                    updates["path"] = str(root.with_name(new_name) / path.relative_to(root))
+                await ownership.move_index_grants(tx, old_name, new_name)
+                await tx.indexmetadata.update(where={"name": old_name}, data=cast(Any, updates))
+                await tx.indexjob.update_many(where={"name": old_name}, data={"name": new_name})
+                await SearchStore(_SearchTransaction(tx)).rename(scope, SearchScope(metadata.sourceType, new_name))
+                if index_root is not None:
+                    source, destination = index_root / old_name, index_root / new_name
+                    if destination.exists() or destination.is_symlink():
+                        raise ownership.IndexOwnershipError("The destination already has index files.")
+                    if source.exists():
+                        source.rename(destination)
+                        moved = (source, destination)
+        except BaseException:
+            if moved:
+                moved[1].rename(moved[0])
+            raise
+        return True
 
     # -------------------------------------------------------------------------
     # Application Settings Operations
@@ -1434,6 +1592,7 @@ class IndexerRepository:
             chat_enabled=getattr(settings, "chatEnabled", True),
             userspace_generation_enabled=getattr(settings, "userspaceGenerationEnabled", True),
             # Embedding settings
+            search_mode=getattr(settings, "searchMode", DEFAULT_SEARCH_MODE),
             embedding_provider=getattr(settings, "embeddingProvider", DEFAULT_EMBEDDING_PROVIDER),
             embedding_model=getattr(settings, "embeddingModel", DEFAULT_EMBEDDING_MODEL),
             embedding_dimensions=getattr(settings, "embeddingDimensions", None),
@@ -1807,6 +1966,11 @@ class IndexerRepository:
 
     async def update_settings(self, updates: dict) -> AppSettings:
         """Update application settings with provided fields."""
+        await self.write_settings(updates)
+        return await self.get_settings()
+
+    async def write_settings(self, updates: dict) -> None:
+        """Persist application settings; returns once the write commits, without a read-back."""
         db = await self._get_db()
 
         # A credential is bound to its normalized compatible API root. API
@@ -1839,6 +2003,7 @@ class IndexerRepository:
             "openrouter_low_credit_threshold_usd": "openrouterLowCreditThresholdUsd",
             "openrouter_management_api_key": "openrouterManagementApiKey",
             # Embedding settings
+            "search_mode": "searchMode",
             "embedding_provider": "embeddingProvider",
             "embedding_model": "embeddingModel",
             "embedding_dimensions": "embeddingDimensions",
@@ -2107,6 +2272,8 @@ class IndexerRepository:
         # These may need explicit clearing to NULL.
         if "github_copilot_token_expires_at" in updates:
             update_data["githubCopilotTokenExpiresAt"] = updates["github_copilot_token_expires_at"]
+        if "openai_codex_token_expires_at" in updates:
+            update_data["openaiCodexTokenExpiresAt"] = updates["openai_codex_token_expires_at"]
 
         if "github_copilot_enterprise_url" in updates:
             enterprise_value = updates["github_copilot_enterprise_url"]
@@ -2116,7 +2283,7 @@ class IndexerRepository:
                 update_data["githubCopilotEnterpriseUrl"] = enterprise_value
 
         if not update_data:
-            return await self.get_settings()
+            return
 
         # Ensure default settings exist
         await self.get_settings()
@@ -2127,7 +2294,6 @@ class IndexerRepository:
         )
 
         logger.info(f"Updated settings: {list(update_data.keys())}")
-        return await self.get_settings()
 
     async def rotate_openai_codex_tokens_if_refresh_token_matches(
         self,
@@ -2189,7 +2355,8 @@ class IndexerRepository:
                 },
             ),
         )  # type: ignore[arg-type]
-        logger.info(f"Updated embedding tracking: dimension={dimension}, hash={config_hash}")
+        invalidate_settings_cache()
+        logger.info("Updated embedding tracking: dimension=%s", dimension)
         return await self.get_settings()
 
     async def clear_embedding_tracking(self) -> AppSettings:
@@ -2210,6 +2377,7 @@ class IndexerRepository:
                 },
             ),
         )  # type: ignore[arg-type]
+        invalidate_settings_cache()
         logger.info("Cleared embedding tracking")
         return await self.get_settings()
 
@@ -2241,17 +2409,99 @@ class IndexerRepository:
         if config.group_id:
             create_data["groupId"] = config.group_id
 
-        prisma_config = await db.toolconfig.create(
-            data=create_data,  # type: ignore[arg-type]
-            include={"group": True},
-        )
+        indexed_source = schema_or_pdm_index_source(config.tool_type)
+        needs_tx = config.tool_type == ToolType.FILESYSTEM_INDEXER or indexed_source is not None
+        async with db.tx() if needs_tx else nullcontext(db) as writer:
+            if config.tool_type == ToolType.FILESYSTEM_INDEXER:
+                names = {connection_config.get("index_name") or "", safe_tool_name(config.name)}
+                await ownership.lock_index_names(writer, *names)
+                await self._reserve_folder_names(writer, names)
+            elif indexed_source is not None:
+                prefix, _source = indexed_source
+                safe_name = safe_tool_name(config.name)
+                if not safe_name:
+                    raise ownership.IndexOwnershipError("Reserved or empty index name.")
+                derived_name = f"{prefix}_{safe_name}"
+                await ownership.lock_index_names(writer, derived_name)
+                await ownership.reserve_index_name(writer, derived_name)
+            prisma_config = await writer.toolconfig.create(data=cast(Any, create_data), include={"group": True})
 
         logger.info(f"Created tool config: {config.name} ({config.tool_type.value})")
         return self._prisma_tool_config_to_model(prisma_config)
 
-    async def get_tool_config(self, config_id: str) -> Optional[ToolConfig]:
-        """Get a tool configuration by ID."""
+    @staticmethod
+    async def _reserve_folder_names(tx: Any, names: set[str]) -> None:
+        backend = get_faiss_backend()
+        for name in sorted(names):
+            await ownership.reserve_index_name(tx, name)
+            if backend._get_index_path(name).exists() or backend._artifact_root(name).exists():
+                raise ownership.IndexOwnershipError("An index already owns the destination files.")
+
+    @asynccontextmanager
+    async def filesystem_write(self, tool: ToolConfig, *destinations: str) -> AsyncIterator[Any]:
+        """Fence the observed tool and every alias before touching storage or grants."""
+        tool_id = tool.id
+        if not tool_id:
+            raise ownership.IndexOwnershipError("The filesystem tool no longer exists.")
         db = await self._get_db()
+        physical = tool.connection_config.get("index_name") or ""
+        original = {physical, safe_tool_name(tool.name)}
+        async with db.tx(timeout=timedelta(seconds=60)) as tx:
+            await ownership.lock_index_names(tx, *original, *destinations)
+            await ownership.check_index_owner(tx, physical, "filesystem", owner_id=tool_id, require_idle=True)
+            current = await tx.toolconfig.find_unique(where={"id": tool_id})
+            current_cfg: dict[str, Any] = current.connectionConfig if current and isinstance(current.connectionConfig, dict) else {}
+            if (
+                not current
+                or current.name != tool.name
+                or current_cfg.get("index_name") != physical
+                or current_cfg.get(FILESYSTEM_ANALYSIS_DRAFT) != tool.connection_config.get(FILESYSTEM_ANALYSIS_DRAFT)
+            ):
+                raise ownership.IndexOwnershipError("The filesystem tool has changed. Reopen it before retrying.")
+            await self._reserve_folder_names(tx, set(destinations) - original)
+            yield tx
+
+    async def save_filesystem_tool(self, tool: ToolConfig, updates: dict[str, Any]) -> ToolConfig:
+        """Commit a folder identity change together with its inventory and grants."""
+        if not tool.id:
+            raise ownership.IndexOwnershipError("The filesystem tool no longer exists.")
+        old_name = tool.connection_config["index_name"]
+        display = safe_tool_name(updates.get("name") or tool.name)
+        incoming = updates.get("connection_config") or {}
+        new_name = safe_tool_name(incoming.get("index_name") or (display if updates.get("name") != tool.name and updates.get("name") else old_name))
+        incoming["index_name"] = new_name
+        updates["connection_config"] = incoming
+        backend = get_faiss_backend()
+        moving = False
+        try:
+            async with self.filesystem_write(tool, display, new_name) as tx:
+                if new_name != old_name:
+                    if tool.connection_config.get(FILESYSTEM_ANALYSIS_DRAFT):
+                        await ownership.retire_index_grants(tx, old_name)
+                    else:
+                        await ownership.move_index_grants(tx, old_name, new_name)
+                        await tx.execute_raw("UPDATE filesystem_embeddings SET index_name = $2 WHERE index_name = $1", old_name, new_name)
+                        await tx.execute_raw("UPDATE filesystem_file_metadata SET index_name = $2 WHERE index_name = $1", old_name, new_name)
+                saved = await self.update_tool_config(tool.id, updates, tx=tx)
+                if not saved:
+                    raise ownership.IndexOwnershipError("The filesystem tool no longer exists.")
+                if new_name != old_name and not tool.connection_config.get(FILESYSTEM_ANALYSIS_DRAFT):
+                    if backend._get_index_path(old_name).exists() or backend._artifact_root(old_name).exists():
+                        moving = True
+                        if not await backend.rename_index(old_name, new_name):
+                            raise ownership.IndexOwnershipError("Could not move the existing filesystem index.")
+            return saved
+        except BaseException:
+            # A cancelled move still finishes on disk before it raises. The fence
+            # proved the destination vacant, so any files there are this tool's.
+            if moving and (backend._get_index_path(new_name).exists() or backend._artifact_root(new_name).exists()):
+                if not await backend.rename_index(new_name, old_name):
+                    logger.error("Could not restore the files of filesystem index %s after a failed rename", old_name)
+            raise
+
+    async def get_tool_config(self, config_id: str, *, tx: Any | None = None) -> Optional[ToolConfig]:
+        """Get a tool configuration by ID."""
+        db = tx if tx is not None else await self._get_db()
 
         prisma_config = await db.toolconfig.find_unique(where={"id": config_id}, include={"group": True})
         if prisma_config is None:
@@ -2507,43 +2757,41 @@ class IndexerRepository:
 
         configs = [self._prisma_tool_config_to_model(c) for c in prisma_configs]
 
-        # Auto-disable FAISS filesystem indexes if file is missing
-        # This handles cases where indexing failed or was interrupted, preventing
-        # the UI from showing a "green" toggle for a broken index.
+        # Native search can serve text without a root-level FAISS artifact.
         for config in configs:
-            if config.tool_type == ToolType.FILESYSTEM_INDEXER:
-                conn_config = config.connection_config or {}
-                # Check for explicit 'faiss' type (defaults to pgvector if unset)
-                if conn_config.get("vector_store_type") == "faiss":
-                    index_name = conn_config.get("index_name")
-                    if index_name:
-                        index_dir = FAISS_INDEX_BASE_PATH / index_name
-                        faiss_file = index_dir / "index.faiss"
-
-                        if not await asyncio.to_thread(faiss_file.exists):
-                            reason = f"FAISS file missing at {faiss_file}"
-                            config.disabled_reason = reason
-
-                            if config.enabled:
-                                logger.warning(f"Auto-disabling filesystem index '{config.name}': {reason}")
-                                if not config.id:
-                                    continue
-                                # Update DB
-                                await db.toolconfig.update(
-                                    where={"id": config.id},
-                                    data={"enabled": False},  # type: ignore[arg-type]
-                                )
-                                # Update local object so UI reflects change immediately
-                                config.enabled = False
+            if config.tool_type != ToolType.FILESYSTEM_INDEXER:
+                continue
+            connection = config.connection_config
+            index_name = connection.get("index_name")
+            if connection.get("vector_store_type") != "faiss" or not index_name or connection.get(FILESYSTEM_ANALYSIS_DRAFT):
+                continue
+            if config.id and await SearchStore(db).active(SearchScope("filesystem", config.id)):
+                continue
+            if config.id and connection.get(FILESYSTEM_ANALYSIS_DRAFT) is False and not connection.get("last_indexed_at"):
+                # Saving the draft and starting its first job are separate requests.
+                job = await db.filesystemindexjob.find_first(where={"toolConfigId": config.id}, order={"createdAt": "desc"})
+                if job is None or job.status in ("pending", "indexing"):
+                    continue
+            try:
+                path = await asyncio.to_thread(get_faiss_backend()._serving_index_path, index_name)
+                if await asyncio.to_thread((path / "index.faiss").is_file):
+                    continue
+            except RuntimeError:
+                logger.warning("Invalid FAISS serving manifest for %s", index_name)
+            config.disabled_reason = "No usable FAISS index was found."
+            if config.enabled and config.id:
+                logger.warning("Auto-disabling filesystem index %s: %s", config.name, config.disabled_reason)
+                await db.toolconfig.update(where={"id": config.id}, data={"enabled": False})
+                config.enabled = False
 
         if enabled_only:
             return [c for c in configs if c.enabled]
 
         return configs
 
-    async def update_tool_config(self, config_id: str, updates: dict[str, Any]) -> Optional[ToolConfig]:
+    async def update_tool_config(self, config_id: str, updates: dict[str, Any], *, tx: Any | None = None) -> Optional[ToolConfig]:
         """Update a tool configuration."""
-        db = await self._get_db()
+        db = tx if tx is not None else await self._get_db()
 
         # Map snake_case to camelCase
         field_mapping = {
@@ -2601,7 +2849,7 @@ class IndexerRepository:
             update_data["groupId"] = None if gid in (None, "") else gid
 
         if not update_data:
-            return await self.get_tool_config(config_id)
+            return await self.get_tool_config(config_id, tx=tx)
 
         try:
             await db.toolconfig.update(
@@ -2616,7 +2864,7 @@ class IndexerRepository:
                     config_id,
                 )
             logger.info(f"Updated tool config {config_id}: {list(update_data.keys())}")
-            return await self.get_tool_config(config_id)
+            return await self.get_tool_config(config_id, tx=tx)
         except Exception as e:
             logger.error(f"Failed to update tool config {config_id}: {e}")
             return None
@@ -2646,9 +2894,9 @@ class IndexerRepository:
             WHERE t.id = v.id
             """)
 
-    async def delete_tool_config(self, config_id: str) -> bool:
+    async def delete_tool_config(self, config_id: str, *, tx: Any | None = None) -> bool:
         """Delete a tool configuration."""
-        db = await self._get_db()
+        db = tx if tx is not None else await self._get_db()
 
         try:
             pairing_rows = await db.query_raw(
@@ -2711,68 +2959,86 @@ class IndexerRepository:
         old_safe_name = safe_tool_name(tool.name)
         new_safe_name = safe_tool_name(new_name)
 
+        if tool.tool_type == ToolType.FILESYSTEM_INDEXER:
+            return await self.save_filesystem_tool(tool, {"name": new_name}), update_counts
+
+        indexed_source = schema_or_pdm_index_source(tool.tool_type)
+        if indexed_source is not None and (not old_safe_name or not new_safe_name):
+            raise ownership.IndexOwnershipError("Reserved or empty index name.")
+
         # If safe names are the same, just update the display name
         if old_safe_name == new_safe_name:
             updated = await self.update_tool_config(config_id, {"name": new_name})
             return updated, update_counts
 
         try:
-            # Update based on tool type
-            if tool.tool_type in SCHEMA_INDEXER_CAPABLE_TOOL_TYPES:
-                # Schema embeddings: schema_{old_safe_name} -> schema_{new_safe_name}
-                old_index_name = f"schema_{old_safe_name}"
-                new_index_name = f"schema_{new_safe_name}"
+            if indexed_source is not None:
+                prefix, source = indexed_source
+                old_index_name = f"{prefix}_{old_safe_name}"
+                new_index_name = f"{prefix}_{new_safe_name}"
+                id_index_name = f"{prefix}_{config_id}"
 
-                result = await db.execute_raw(f"UPDATE schema_embeddings SET index_name = '{new_index_name}' WHERE index_name = '{old_index_name}'")
-                update_counts["schema_embeddings"] = result if isinstance(result, int) else 0
+                async with db.tx(timeout=timedelta(seconds=60)) as tx:
+                    await ownership.lock_index_names(tx, old_index_name, new_index_name, id_index_name)
+                    await ownership.check_index_owner(tx, old_index_name, source, owner_id=config_id, require_idle=True)
+                    current = await tx.toolconfig.find_unique(where={"id": config_id})
+                    if not current or safe_tool_name(current.name) != old_safe_name:
+                        raise ownership.IndexOwnershipError("The tool changed before rename.")
+                    await ownership.reserve_index_name(tx, new_index_name)
 
-                # Also update schema_index_jobs.index_name
-                result = await db.execute_raw(f"UPDATE schema_index_jobs SET index_name = '{new_index_name}' WHERE tool_config_id = '{config_id}'")
-                update_counts["schema_index_jobs"] = result if isinstance(result, int) else 0
+                    if source == "schema":
+                        result = await tx.execute_raw(
+                            "UPDATE schema_embeddings SET index_name = $1 WHERE index_name = $2",
+                            new_index_name,
+                            old_index_name,
+                        )
+                        update_counts["schema_embeddings"] = result if isinstance(result, int) else 0
 
-            elif tool.tool_type == ToolType.SOLIDWORKS_PDM:
-                # PDM embeddings: pdm_{old_safe_name} -> pdm_{new_safe_name}
-                old_index_name = f"pdm_{old_safe_name}"
-                new_index_name = f"pdm_{new_safe_name}"
+                        result = await tx.execute_raw(
+                            "UPDATE schema_index_jobs SET index_name = $1 WHERE tool_config_id = $2",
+                            new_index_name,
+                            config_id,
+                        )
+                        update_counts["schema_index_jobs"] = result if isinstance(result, int) else 0
+                    else:
+                        result = await tx.execute_raw(
+                            "UPDATE pdm_embeddings SET index_name = $1 WHERE index_name = $2",
+                            new_index_name,
+                            old_index_name,
+                        )
+                        update_counts["pdm_embeddings"] = result if isinstance(result, int) else 0
 
-                result = await db.execute_raw("UPDATE pdm_embeddings SET index_name = $1 WHERE index_name = $2", new_index_name, old_index_name)
-                update_counts["pdm_embeddings"] = result if isinstance(result, int) else 0
+                        result = await tx.execute_raw(
+                            "UPDATE pdm_document_metadata SET index_name = $1 WHERE index_name = $2",
+                            new_index_name,
+                            old_index_name,
+                        )
+                        update_counts["pdm_document_metadata"] = result if isinstance(result, int) else 0
 
-                result = await db.execute_raw("UPDATE pdm_document_metadata SET index_name = $1 WHERE index_name = $2", new_index_name, old_index_name)
-                update_counts["pdm_document_metadata"] = result if isinstance(result, int) else 0
+                        result = await tx.execute_raw(
+                            "UPDATE pdm_document_state SET index_name = $1 WHERE index_name = $2",
+                            new_index_name,
+                            old_index_name,
+                        )
+                        update_counts["pdm_document_state"] = result if isinstance(result, int) else 0
 
-                result = await db.execute_raw("UPDATE pdm_document_state SET index_name = $1 WHERE index_name = $2", new_index_name, old_index_name)
-                update_counts["pdm_document_state"] = result if isinstance(result, int) else 0
+                        result = await tx.execute_raw(
+                            "UPDATE pdm_index_jobs SET index_name = $1 WHERE tool_config_id = $2",
+                            new_index_name,
+                            config_id,
+                        )
+                        update_counts["pdm_index_jobs"] = result if isinstance(result, int) else 0
 
-                # Also update pdm_index_jobs.index_name
-                result = await db.execute_raw(f"UPDATE pdm_index_jobs SET index_name = '{new_index_name}' WHERE tool_config_id = '{config_id}'")
-                update_counts["pdm_index_jobs"] = result if isinstance(result, int) else 0
-
-            elif tool.tool_type == ToolType.FILESYSTEM_INDEXER:
-                # Filesystem embeddings use connection_config.index_name
-                fs_old_index_name = tool.connection_config.get("index_name") if tool.connection_config else None
-                fs_new_index_name = new_safe_name
-
-                if fs_old_index_name and fs_old_index_name != fs_new_index_name:
-                    # Update embeddings table
-                    result = await db.execute_raw(
-                        f"UPDATE filesystem_embeddings SET index_name = '{fs_new_index_name}' WHERE index_name = '{fs_old_index_name}'"
+                    await ownership.move_index_grants(tx, old_index_name, new_index_name)
+                    prisma_updated = await tx.toolconfig.update(
+                        where={"id": config_id},
+                        data={"name": new_name},
+                        include={"group": True},
                     )
-                    update_counts["filesystem_embeddings"] = result if isinstance(result, int) else 0
-
-                    # Update file metadata table
-                    result = await db.execute_raw(
-                        f"UPDATE filesystem_file_metadata SET index_name = '{fs_new_index_name}' WHERE index_name = '{fs_old_index_name}'"
-                    )
-                    update_counts["filesystem_file_metadata"] = result if isinstance(result, int) else 0
-
-                    # Update connection_config.index_name
-                    updated_config = dict(tool.connection_config)
-                    updated_config["index_name"] = fs_new_index_name
-                    await self.update_tool_config(config_id, {"connection_config": updated_config})
-
-            # Update the tool name
-            updated = await self.update_tool_config(config_id, {"name": new_name})
+                    updated = self._prisma_tool_config_to_model(prisma_updated) if prisma_updated else None
+            else:
+                # Update the tool name
+                updated = await self.update_tool_config(config_id, {"name": new_name})
 
             total_updates = sum(update_counts.values())
             if total_updates > 0:
@@ -2782,6 +3048,8 @@ class IndexerRepository:
 
             return updated, update_counts
 
+        except ownership.IndexOwnershipError:
+            raise
         except Exception as e:
             logger.error(f"Failed to rename tool config {config_id}: {e}")
             return None, update_counts
@@ -3517,6 +3785,7 @@ class IndexerRepository:
         limit: Optional[int] = None,
         cursor_updated_at: Optional[datetime] = None,
         cursor_id: Optional[str] = None,
+        excluded_ids: Optional[list[str]] = None,
     ) -> list[Conversation]:
         """
         List conversations, newest first.
@@ -3578,15 +3847,20 @@ class IndexerRepository:
             cursor_id_sql = _sql_quote_literal(cursor_id or "")
             where_parts.append(f"(c.updated_at < {cursor_updated_at_sql} OR (c.updated_at = {cursor_updated_at_sql} AND c.id < {cursor_id_sql}))")
 
+        if excluded_ids:
+            where_parts.append("c.id <> ALL($1::text[])")
         where_clause = " AND ".join(where_parts) if where_parts else "TRUE"
         limit_clause = f"LIMIT {int(limit)}" if limit is not None else ""
-        id_rows = await db.query_raw(f"""
+        id_rows = await db.query_raw(
+            f"""
             SELECT c.id
             FROM conversations c
             WHERE {where_clause}
             ORDER BY c.updated_at DESC, c.id DESC
             {limit_clause}
-            """)
+            """,
+            *([excluded_ids] if excluded_ids else []),
+        )
 
         conversation_ids = [str(row.get("id") or "") for row in id_rows if row.get("id")]
         if not conversation_ids:
@@ -3625,6 +3899,7 @@ class IndexerRepository:
         cursor_updated_at: Optional[datetime] = None,
         cursor_id: Optional[str] = None,
         owner_scope: str = "all",
+        excluded_ids: Optional[list[str]] = None,
     ) -> list[ConversationSummaryResponse]:
         """List conversations without materializing message payloads."""
         db = await self._get_db()
@@ -3668,9 +3943,12 @@ class IndexerRepository:
             cursor_id_sql = _sql_quote_literal(cursor_id or "")
             where_parts.append(f"(c.updated_at < {cursor_updated_at_sql} OR (c.updated_at = {cursor_updated_at_sql} AND c.id < {cursor_id_sql}))")
 
+        if excluded_ids:
+            where_parts.append("c.id <> ALL($1::text[])")
         where_clause = " AND ".join(where_parts)
         limit_clause = f"LIMIT {int(limit)}" if limit is not None else ""
-        rows = await db.query_raw(f"""
+        rows = await db.query_raw(
+            f"""
             SELECT
                 c.id,
                 c.title,
@@ -3708,7 +3986,9 @@ class IndexerRepository:
             WHERE {where_clause}
             ORDER BY c.updated_at DESC, c.id DESC
             {limit_clause}
-            """)
+            """,
+            *([excluded_ids] if excluded_ids else []),
+        )
 
         summaries = [
             ConversationSummaryResponse(
@@ -3913,6 +4193,7 @@ class IndexerRepository:
         workspace_id: Optional[str] = None,
         since: Optional[datetime] = None,
         until: Optional[datetime] = None,
+        excluded_ids: Optional[list[str]] = None,
     ) -> int:
         """Count conversations without materializing any conversation payloads."""
         db = await self._get_db()
@@ -3941,12 +4222,17 @@ class IndexerRepository:
         if until is not None:
             where_parts.append(f"c.updated_at < {_sql_quote_literal(until.isoformat())}::timestamp")
 
+        if excluded_ids:
+            where_parts.append("c.id <> ALL($1::text[])")
         where_clause = " AND ".join(where_parts)
-        rows = await db.query_raw(f"""
+        rows = await db.query_raw(
+            f"""
             SELECT COUNT(*) AS conversation_count
             FROM conversations c
             WHERE {where_clause}
-            """)
+            """,
+            *([excluded_ids] if excluded_ids else []),
+        )
         if not rows:
             return 0
         return int(rows[0].get("conversation_count") or 0)
@@ -4299,6 +4585,36 @@ class IndexerRepository:
         except Exception as e:
             logger.warning(f"Failed to update conversation model: {e}")
             return None
+
+    async def reconcile_empty_conversation_model(
+        self,
+        conversation_id: str,
+        *,
+        expected_model: str,
+        new_model: str,
+    ) -> tuple[Optional[Conversation], bool]:
+        """Atomically update a conversation's model only while it remains empty, idle, and on ``expected_model``."""
+        db = await self._get_db()
+
+        async with db.tx() as tx:
+            locked = await tx.query_raw("SELECT id FROM conversations WHERE id = $1 FOR UPDATE", conversation_id)
+            if not locked:
+                return None, False
+            prisma_conv = await tx.conversation.find_unique(
+                where={"id": conversation_id},
+                include={"user": True},
+            )
+            if prisma_conv is None:
+                return None, False
+            conv = self._prisma_conversation_to_model(prisma_conv)
+            if conv.model != expected_model or conv.messages or conv.active_task_id:
+                return conv, False
+            updated = await tx.conversation.update(
+                where={"id": conversation_id},
+                data={"model": new_model, "updatedAt": utc_now()},
+                include={"user": True},
+            )
+            return self._prisma_conversation_to_model(updated), True
 
     async def update_conversation_tool_output_mode(self, conversation_id: str, tool_output_mode: str) -> Optional[Conversation]:
         """Update a conversation's tool output mode."""
@@ -6136,20 +6452,26 @@ class IndexerRepository:
         task = await tx.chattask.create(
             data={"id": task_id, "conversationId": conversation_id, "status": _to_prisma_task_status(ChatTaskStatus.pending), "userMessage": message}
         )
-        claim_guard = (
-            "active_task_id IS NULL"
-            if stale_active_task_id is None
-            else f"(active_task_id IS NULL OR active_task_id = {_sql_quote_literal(stale_active_task_id)})"
-        )
         claimed_rows = await tx.execute_raw(
-            f"UPDATE conversations SET active_task_id = {_sql_quote_literal(task_id)}, updated_at = NOW() WHERE id = {_sql_quote_literal(conversation_id)} AND {claim_guard}"
+            """UPDATE conversations SET active_task_id = $1, updated_at = NOW()
+               WHERE id = $2 AND (active_task_id IS NULL OR active_task_id = $3::text)""",
+            task_id,
+            conversation_id,
+            stale_active_task_id,
         )
         if claimed_rows != 1:
             raise RuntimeError("Conversation task claim lost")
         new_message = {"role": "user", "content": message, "timestamp": utc_now().isoformat(), "message_id": str(uuid.uuid4())}
         token_delta = _estimate_message_tokens(new_message)
         appended_rows = await tx.execute_raw(
-            f"UPDATE conversations SET messages = COALESCE(messages, '[]'::jsonb) || {_sql_jsonb_literal(new_message)}, total_tokens = total_tokens + {int(token_delta)}, updated_at = NOW() WHERE id = {_sql_quote_literal(conversation_id)} AND active_task_id = {_sql_quote_literal(task_id)}"
+            """UPDATE conversations
+               SET messages = COALESCE(messages, '[]'::jsonb) || $1::jsonb,
+                   total_tokens = total_tokens + $2::integer, updated_at = NOW()
+               WHERE id = $3 AND active_task_id = $4""",
+            json.dumps(_sanitize_json_for_postgres(new_message), ensure_ascii=False),
+            token_delta,
+            conversation_id,
+            task_id,
         )
         if appended_rows != 1:
             raise RuntimeError("Failed to append claimed queue message")
@@ -6287,20 +6609,26 @@ class IndexerRepository:
                 }
                 token_delta = _estimate_message_tokens(new_message)
                 computed_total = _estimate_effective_conversation_tokens(messages[:branch_point_index]) + token_delta
-                updated_rows = await tx.execute_raw(f"""
+                updated_rows = await tx.execute_raw(
+                    """
                     UPDATE conversations
                     SET
                         messages = (
                             SELECT COALESCE(jsonb_agg(elem ORDER BY ord), '[]'::jsonb)
                             FROM jsonb_array_elements(messages) WITH ORDINALITY AS t(elem, ord)
-                            WHERE ord <= {int(branch_point_index)}
-                        ) || {_sql_jsonb_literal(new_message)},
-                        total_tokens = {int(computed_total)},
+                            WHERE ord <= $1::integer
+                        ) || $2::jsonb,
+                        total_tokens = $3::integer,
                         active_branch_id = NULL,
                         updated_at = NOW()
-                    WHERE id = {_sql_quote_literal(conversation_id)}
-                    AND active_task_id = {_sql_quote_literal(task_id)}
-                    """)
+                    WHERE id = $4 AND active_task_id = $5
+                    """,
+                    branch_point_index,
+                    json.dumps(_sanitize_json_for_postgres(new_message), ensure_ascii=False),
+                    computed_total,
+                    conversation_id,
+                    task_id,
+                )
                 if updated_rows != 1:
                     raise ClaimFailed
 
@@ -6469,6 +6797,25 @@ class IndexerRepository:
 
         if status == ChatTaskStatus.running:
             update_data["startedAt"] = utc_now()
+            if desktop_launch() is not None:
+                # Lock the conversation slot before the guarded task transition,
+                # in the same order as FIFO claims and branch replacement.
+                async with db.tx() as tx:
+                    active = await tx.query_raw(
+                        """SELECT c.id FROM conversations c JOIN chat_tasks t ON t.conversation_id = c.id
+                           WHERE c.active_task_id = t.id AND t.id = $1 AND t.status = 'pending' FOR UPDATE OF c""",
+                        task_id,
+                    )
+                    if not active:
+                        return None
+                    updated = await tx.chattask.update_many(
+                        where={"id": task_id, "status": PrismaChatTaskStatus.pending},
+                        data={"status": PrismaChatTaskStatus.running, "startedAt": utc_now(), "lastUpdateAt": utc_now()},
+                    )
+                    if not updated:
+                        return None
+                    running = await tx.chattask.find_unique(where={"id": task_id})
+                    return self._prisma_task_to_model(running) if running else None
         elif status in (
             ChatTaskStatus.completed,
             ChatTaskStatus.failed,
@@ -6917,7 +7264,7 @@ class IndexerRepository:
             created_at=prisma_record.createdAt,
         )
 
-    async def cleanup_orphaned_embeddings(self) -> dict[str, int]:
+    async def cleanup_orphaned_embeddings(self, *, preserve_staging: bool = False) -> dict[str, int]:
         """
         Remove orphaned embeddings from pgvector tables.
 
@@ -6947,8 +7294,6 @@ class IndexerRepository:
             valid_schema_indexes: set[str] = set()
             valid_pdm_indexes: set[str] = set()
 
-            from ragtime.indexer.utils import safe_tool_name
-
             for tool in all_tools:
                 tool_safe_name = safe_tool_name(tool.name)
 
@@ -6977,51 +7322,38 @@ class IndexerRepository:
 
             userspace_code_index_like = f"{USERSPACE_WORKSPACE_CODE_INDEX_PREFIX}%"
             valid_filesystem_indexes.update(get_faiss_backend().active_folder_stages())
-            if valid_filesystem_indexes:
-                valid_list = ", ".join(f"'{n}'" for n in valid_filesystem_indexes)
-                result = await db.execute_raw(
-                    f"DELETE FROM filesystem_embeddings WHERE index_name NOT IN ({valid_list}) AND index_name NOT LIKE '{userspace_code_index_like}'"
+            stage_guard = f"substr(index_name, 1, {len(FILESYSTEM_STAGING_PREFIX)}) <> '{FILESYSTEM_STAGING_PREFIX}'"
+            if not preserve_staging:
+                # Document and workspace staging UUIDs are independent of job IDs.
+                # Reclaim the shared prefix only at an idle startup.
+                stage_guard += (
+                    " OR (NOT EXISTS (SELECT 1 FROM index_jobs WHERE status IN ('pending', 'processing'))"
+                    " AND NOT EXISTS (SELECT 1 FROM filesystem_index_jobs WHERE status IN ('pending', 'indexing'))"
+                    " AND NOT EXISTS (SELECT 1 FROM workspace_code_index_jobs WHERE status IN ('pending', 'indexing')))"
                 )
-                deleted["filesystem_embeddings"] = result if isinstance(result, int) else 0
+            filesystem_guard = (
+                f"index_name NOT LIKE '{userspace_code_index_like}' AND ({stage_guard})"
+                " AND index_name NOT IN (SELECT name FROM index_metadata WHERE vector_store_type = 'pgvector' AND source_type IN ('upload', 'git'))"
+            )
 
-                result = await db.execute_raw(
-                    f"DELETE FROM filesystem_file_metadata WHERE index_name NOT IN ({valid_list}) AND index_name NOT LIKE '{userspace_code_index_like}'"
-                )
-                deleted["filesystem_file_metadata"] = result if isinstance(result, int) else 0
-            else:
-                # No valid indexes - delete all orphans (only if tables have data)
-                result = await db.execute_raw(f"DELETE FROM filesystem_embeddings WHERE index_name NOT LIKE '{userspace_code_index_like}'")
-                deleted["filesystem_embeddings"] = result if isinstance(result, int) else 0
-                result = await db.execute_raw(f"DELETE FROM filesystem_file_metadata WHERE index_name NOT LIKE '{userspace_code_index_like}'")
-                deleted["filesystem_file_metadata"] = result if isinstance(result, int) else 0
-
-            # Clean up orphaned schema embeddings
-            if valid_schema_indexes:
-                valid_list = ", ".join(f"'{n}'" for n in valid_schema_indexes)
-                result = await db.execute_raw(f"DELETE FROM schema_embeddings WHERE index_name NOT IN ({valid_list})")
-                deleted["schema_embeddings"] = result if isinstance(result, int) else 0
-            else:
-                result = await db.execute_raw("DELETE FROM schema_embeddings")
-                deleted["schema_embeddings"] = result if isinstance(result, int) else 0
-
-            # Clean up orphaned PDM embeddings
-            if valid_pdm_indexes:
-                valid_indexes = sorted(valid_pdm_indexes)
-                result = await db.execute_raw("DELETE FROM pdm_embeddings WHERE NOT (index_name = ANY($1::text[]))", valid_indexes)
-                deleted["pdm_embeddings"] = result if isinstance(result, int) else 0
-
-                result = await db.execute_raw("DELETE FROM pdm_document_metadata WHERE NOT (index_name = ANY($1::text[]))", valid_indexes)
-                deleted["pdm_document_metadata"] = result if isinstance(result, int) else 0
-
-                result = await db.execute_raw("DELETE FROM pdm_document_state WHERE NOT (index_name = ANY($1::text[]))", valid_indexes)
-                deleted["pdm_document_state"] = result if isinstance(result, int) else 0
-            else:
-                result = await db.execute_raw("DELETE FROM pdm_embeddings")
-                deleted["pdm_embeddings"] = result if isinstance(result, int) else 0
-                result = await db.execute_raw("DELETE FROM pdm_document_metadata")
-                deleted["pdm_document_metadata"] = result if isinstance(result, int) else 0
-                result = await db.execute_raw("DELETE FROM pdm_document_state")
-                deleted["pdm_document_state"] = result if isinstance(result, int) else 0
+            # Manual collection can overlap publication. Check live jobs in each
+            # DELETE snapshot rather than gathering their IDs before cleanup.
+            schema_guard = "index_name NOT IN (SELECT 'schema-stage:' || id FROM schema_index_jobs WHERE status IN ('pending', 'indexing'))"
+            pdm_guard = "index_name NOT IN (SELECT 'pdm:staging:' || id FROM pdm_index_jobs WHERE status IN ('pending', 'indexing'))"
+            for table, guard, names in (
+                ("filesystem_embeddings", filesystem_guard, valid_filesystem_indexes),
+                ("filesystem_file_metadata", filesystem_guard, valid_filesystem_indexes),
+                ("schema_embeddings", schema_guard, valid_schema_indexes),
+                ("pdm_embeddings", pdm_guard, valid_pdm_indexes),
+                ("pdm_document_metadata", pdm_guard, valid_pdm_indexes),
+                ("pdm_document_state", pdm_guard, valid_pdm_indexes),
+            ):
+                sql = f"DELETE FROM {table} WHERE {guard}"
+                if names:
+                    result = await db.execute_raw(sql + " AND NOT (index_name = ANY($1::text[]))", sorted(names))
+                else:
+                    result = await db.execute_raw(sql)
+                deleted[table] = result if isinstance(result, int) else 0
 
             total = sum(deleted.values())
             if total > 0:

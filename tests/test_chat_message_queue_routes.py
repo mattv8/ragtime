@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -53,6 +54,91 @@ def _task(task_id: str = "task-1", status: ChatTaskStatus = ChatTaskStatus.pendi
 
 
 class QueueRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_desktop_cancellation_before_commit_does_not_shield_the_claim(self) -> None:
+        entered = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def claim(*args, **kwargs):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        with (
+            mock.patch.object(routes, "desktop_launch", return_value=object()),
+            mock.patch.object(routes.background_task_service, "_shutdown", False),
+            mock.patch.object(routes.repository, "list_queued_chat_messages", return_value=([SimpleNamespace(id="head")], None, False)),
+            mock.patch.object(routes, "_prepare_queued_message_dispatch", return_value=object()),
+            mock.patch.object(routes.repository, "claim_queued_chat_message", side_effect=claim),
+            mock.patch.object(routes, "_start_claimed_queue_task") as dispatch,
+            mock.patch.object(routes.repository, "cancel_chat_task") as cleanup,
+        ):
+            handler = asyncio.create_task(routes._dispatch_queue_after_normal_completion("chat"))
+            await asyncio.wait_for(entered.wait(), 2)
+            handler.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(handler, 2)
+            self.assertTrue(cancelled.is_set())
+            dispatch.assert_not_awaited()
+            cleanup.assert_not_awaited()
+
+    async def test_desktop_shutdown_after_claim_does_not_start_or_replay_the_turn(self) -> None:
+        head = SimpleNamespace(id="queued-1", message="first")
+        conversation = SimpleNamespace(model="model", disabled_builtin_tool_ids=[])
+        admission = SimpleNamespace(desktop_grant="active", conversation=conversation, resolved_model="model", user=_user())
+
+        async def claim(*args, **kwargs):
+            routes.background_task_service._shutdown = True
+            return "started", (head, conversation, _task("just-claimed"))
+
+        with (
+            mock.patch.object(routes, "desktop_launch", return_value=object()),
+            mock.patch.object(routes.rag, "desktop_tools", SimpleNamespace(can_dispatch=lambda *_: True), create=True),
+            mock.patch.object(routes.background_task_service, "_shutdown", False),
+            mock.patch.object(routes.repository, "list_queued_chat_messages", return_value=([head], None, False)),
+            mock.patch.object(routes, "_prepare_queued_message_dispatch", return_value=admission),
+            mock.patch.object(routes.repository, "claim_queued_chat_message", side_effect=claim) as claimed,
+            mock.patch.object(routes.repository, "cancel_chat_task") as cancel,
+            mock.patch.object(routes, "_apply_validated_conversation_model", side_effect=AssertionError("Started during shutdown")),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await routes._dispatch_queue_after_normal_completion("chat")
+            claimed.assert_awaited_once_with("chat", expected_item_id="queued-1")
+            cancel.assert_awaited_once_with("just-claimed")
+
+    async def test_desktop_repeated_cancellation_drains_only_post_claim_cleanup(self) -> None:
+        head = SimpleNamespace(id="queued-1")
+        cleaning = asyncio.Event()
+        finish = asyncio.Event()
+        settled = []
+
+        async def cleanup(task_id: str) -> None:
+            cleaning.set()
+            await finish.wait()
+            settled.append(task_id)
+
+        with (
+            mock.patch.object(routes, "desktop_launch", return_value=object()),
+            mock.patch.object(routes.background_task_service, "_shutdown", False),
+            mock.patch.object(routes.repository, "list_queued_chat_messages", return_value=([head], None, False)),
+            mock.patch.object(routes, "_prepare_queued_message_dispatch", return_value=object()),
+            mock.patch.object(routes.repository, "claim_queued_chat_message", return_value=("started", (head, object(), _task("claimed")))) as claim,
+            mock.patch.object(routes, "_start_claimed_queue_task", side_effect=asyncio.CancelledError) as dispatch,
+            mock.patch.object(routes.repository, "cancel_chat_task", side_effect=cleanup),
+        ):
+            handler = asyncio.create_task(routes._dispatch_queue_after_normal_completion("chat"))
+            await asyncio.wait_for(cleaning.wait(), 2)
+            for _ in range(2):
+                handler.cancel()
+                await asyncio.sleep(0)
+            finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(handler, 2)
+            self.assertEqual(settled, ["claimed"])
+            claim.assert_awaited_once()
+            dispatch.assert_awaited_once()
+
     async def test_enqueue_keeps_canonical_multimodal_message_when_started(self) -> None:
         message = '[{"type":"text","text":"See [a.py:1]"},{"type":"file","attachment_id":"file-1","attachment_source":"chat_upload"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]'
         user = _user()

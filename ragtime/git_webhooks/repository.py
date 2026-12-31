@@ -22,7 +22,7 @@ from ragtime.git_webhooks.models import (
     GitWebhookTargetType,
     format_git_webhook_target_key,
 )
-from ragtime.indexer.models import IndexConfig, OcrMode, OcrProvider
+from ragtime.indexer.models import IndexConfig, OcrMode, OcrProvider, VectorStoreType
 
 
 def _unique_violation_error_type() -> type[Exception] | None:
@@ -92,6 +92,16 @@ def _webhook_url(base_url: str, webhook_id: str | None) -> str | None:
     return f"{cleaned_base_url}/webhooks/git/{cleaned_id}"
 
 
+def stored_git_index_snapshot(metadata: Any) -> dict[str, Any] | None:
+    """Use the persisted backend even for snapshots predating backend selection."""
+    snapshot = getattr(metadata, "configSnapshot", None)
+    config = snapshot if isinstance(snapshot, dict) else None
+    backend = getattr(metadata, "vectorStoreType", None)
+    if backend is None:
+        return config
+    return {**(config or {}), "vector_store_type": getattr(backend, "value", backend)}
+
+
 def build_stored_git_index_config(*, name: str, description: str | None, config_snapshot: dict[str, Any] | None) -> IndexConfig:
     config_data = config_snapshot if isinstance(config_snapshot, dict) else {}
     ocr_mode_str = str(config_data.get("ocr_mode") or "disabled")
@@ -100,6 +110,8 @@ def build_stored_git_index_config(*, name: str, description: str | None, config_
     return IndexConfig(
         name=name,
         description=description or "",
+        search_mode=config_data.get("search_mode"),
+        vector_store_type=VectorStoreType(config_data.get("vector_store_type") or VectorStoreType.FAISS),
         file_patterns=config_data.get("file_patterns", ["**/*"]),
         exclude_patterns=config_data.get("exclude_patterns", ["**/test/**", "**/tests/**", "**/__pycache__/**"]),
         chunk_size=config_data.get("chunk_size", 1000),
@@ -679,7 +691,7 @@ class GitWebhookRepository:
             description=str(getattr(row, "description", "") or "") or None,
             source=source or None,
             git_token=(decrypt_secret(encrypted_token) if encrypted_token else None),
-            config_snapshot=(getattr(row, "configSnapshot", None) if isinstance(getattr(row, "configSnapshot", None), dict) else None),
+            config_snapshot=stored_git_index_snapshot(row),
         )
 
     def _workspace_target_from_row(self, row: Any) -> GitWebhookTarget:
