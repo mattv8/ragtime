@@ -163,6 +163,9 @@ On Windows, Microsoft's WebView2 component sends diagnostic data to Microsoft. I
    # PostgreSQL password (used by both database container and ragtime)
    POSTGRES_PASSWORD=changeme
 
+   # Development only: PostgreSQL on 127.0.0.1. Set this in the primary checkout.
+   # RAGTIME_DEV_DB_PORT=15434
+
    # -----------------------------------------------------------------------------
    # Authentication Configuration
    # -----------------------------------------------------------------------------
@@ -1063,7 +1066,7 @@ If only macOS can connect, restart Colima and the stack:
 
 ```bash
 colima stop && colima start
-docker compose -f docker/docker-compose.dev.yml up --build
+bash scripts/dev-stack.sh start
 ```
 
 If the problem persists, kill stale Lima usernet helpers: `ps ax | grep 'limactl usernet'` and keep only the PID in `~/.colima/_lima/_networks/user-v2/usernet_user-v2.pid`.

@@ -70,7 +70,7 @@ mkdir -p dotnet/artifacts
 docker run --rm -v "$PWD/dotnet":/src:ro -v "$PWD/dotnet/artifacts":/out -v ragtime-sw-nuget:/root/.nuget/packages mcr.microsoft.com/dotnet/sdk:8.0 bash -c 'cp -r /src /build && cd /build && dotnet restore RagtimeSolidWorks.sln --locked-mode && bash build-host-zip.sh /out'
 ```
 
-Then recreate the dev `ragtime` service (`docker compose -f docker/docker-compose.dev.yml up -d ragtime`) so the mount appears.
+Then run `bash scripts/dev-stack.sh start` from the selected Ragtime checkout so the new mount appears.
 
 ## Qualifying a candidate package
 

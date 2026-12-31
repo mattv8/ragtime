@@ -102,10 +102,10 @@ def _baseline_alias_map(items: list[object], legacy: set[tuple[str, str]]) -> di
 def validate_down_sql(sql: str) -> None:
     """Allow only static reversal statements that fit inside one transaction."""
     try:
-        statements = sqlglot.parse(sql, read="postgres")
+        parsed = sqlglot.parse(sql, read="postgres")
     except Exception as exc:
         raise Refusal(f"invalid down SQL: {exc}") from exc
-    statements = [statement for statement in statements if statement is not None]
+    statements = [statement for statement in parsed if statement is not None]
     if not statements:
         raise Refusal("down SQL is empty")
     allowed = (exp.Alter, exp.Drop, exp.Delete, exp.TruncateTable)
@@ -116,12 +116,23 @@ def validate_down_sql(sql: str) -> None:
 
 def read_active_history(connection: Any, legacy: set[tuple[str, str]]) -> list[dict[str, str]]:
     with connection.cursor() as cursor:
+        # Prisma creates its history table on the first deploy. Never infer a
+        # fresh database from a missing history table in an occupied schema.
+        cursor.execute(
+            """SELECT to_regclass('public._prisma_migrations') IS NOT NULL,
+                      NOT EXISTS (SELECT FROM pg_class WHERE relnamespace = 'public'::regnamespace)"""
+        )
+        history_exists, schema_empty = cursor.fetchone()
+        if not history_exists:
+            if not schema_empty:
+                raise Refusal("database has objects but no Prisma migration history")
+            return []
         cursor.execute(
             """SELECT id, migration_name, checksum FROM "_prisma_migrations"
                WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
                ORDER BY started_at ASC, id ASC"""
         )
-        rows = [dict(zip(("id", "name", "sha256"), row)) for row in cursor.fetchall()]
+        rows: list[dict[str, str]] = [dict(zip(("id", "name", "sha256"), row)) for row in cursor.fetchall()]
         cursor.execute(
             """SELECT migration_name FROM "_prisma_migrations"
                WHERE finished_at IS NULL AND rolled_back_at IS NULL"""
@@ -213,10 +224,11 @@ def _cache_definition(state: Path, migration: Migration) -> tuple[str, str] | No
         return None
     down_sql = candidate.read_text(encoding="utf-8")
     validate_down_sql(down_sql)
+    down_sha = digest(down_sql.encode())
     identity = (migration.name, migration.sha256)
     existing = _load_cached_definition(state, identity)
     if existing is not None:
-        if existing != (down_sql, digest(down_sql.encode())):
+        if existing != (down_sql, down_sha):
             raise Refusal(f"cached down SQL conflicts with target definition: {migration.name}")
         return existing
     path = _cache_path(state, identity)
@@ -226,11 +238,11 @@ def _cache_definition(state: Path, migration: Migration) -> tuple[str, str] | No
         "name": migration.name,
         "migration_sha256": migration.sha256,
         "migration_sql": Path(migration.path).read_text(encoding="utf-8"),
-        "down_sha256": digest(down_sql.encode()),
+        "down_sha256": down_sha,
         "down_sql": down_sql,
     }
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    return down_sql, payload["down_sha256"]
+    return down_sql, down_sha
 
 
 def _down_for(identity: tuple[str, str], state: Path, definitions: dict[tuple[str, str], Path], registry: dict[str, Any]) -> tuple[str, str] | None:

@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,17 @@ class FakeRunner(Runner):
     def __init__(self, primary: Path, target: Path, *, storage: bool = True):
         self.calls: list[list[str]] = []
         self.primary, self.target, self.storage = primary, target, storage
+        self.present = {"ragtime-dev", "runtime-dev", "ragtime-db-dev", "searxng-dev"}
+        if storage:
+            self.present.add("runtime-s3-dev")
+        self.ports = {"ragtime-dev": 8124, "ragtime-db-dev": 15434}
+        self.foreign = ""
+        self.reverse = ["old"]
+        self.forward = ["new"]
+        self.volume_created = "2026-12-31T10:00:00Z"
+        self.db_health = "healthy"
+        self.api_port = "8124"
+        self.public_port = "8124"
         self.image_refs = {"ragtime": "docker-ragtime", "runtime": "docker-runtime", "runtime-s3": "docker-runtime-s3"}
         self.explicit_images: dict[str, str] = {}
         self.image_ids = {
@@ -58,7 +70,7 @@ class FakeRunner(Runner):
                     "Env": ["PORT=8123", "API_PORT=8124", "DATABASE_URL=postgresql://ragtime:ragtime_dev@ragtime-db:5432/ragtime"],
                     "Labels": {"com.docker.compose.project": "docker"},
                 },
-                "NetworkSettings": {"Networks": {"docker_default": {}}},
+                "NetworkSettings": {"Networks": {"docker_default": {}}, "Ports": {"8124/tcp": [{"HostPort": "8124"}]}},
                 "Mounts": mounts,
                 "Image": self.old_container_image_ids["ragtime"],
             }
@@ -72,8 +84,11 @@ class FakeRunner(Runner):
                 "Image": self.old_container_image_ids["runtime"],
             }
         if container == "runtime-s3-dev":
-            return {"State": {"Running": True}, "Mounts": mounts, "Image": self.actual_container_image_ids["runtime-s3"]}
-        return {"State": {"Running": True}, "Mounts": [{"Name": "docker_ragtime-db-data", "Destination": "/var/lib/postgresql", "RW": True}]}
+            return {"State": {"Running": True, "Health": {"Status": "healthy"}}, "Mounts": mounts, "Image": self.actual_container_image_ids["runtime-s3"]}
+        return {
+            "State": {"Running": True, "Health": {"Status": self.db_health}},
+            "Mounts": [{"Name": "docker_ragtime-db-data", "Destination": "/var/lib/postgresql", "RW": True}],
+        }
 
     def run(self, args: Sequence[str], *, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess[str]:
         args_list = list(args)
@@ -82,6 +97,17 @@ class FakeRunner(Runner):
         text = ""
         if args_list[:3] == ["docker", "context", "show"]:
             text = "default"
+        elif args_list[:3] == ["docker", "context", "inspect"]:
+            text = "unix:///var/run/docker.sock"
+        elif args_list[:3] == ["docker", "volume", "ls"]:
+            text = "docker_ragtime-db-data" if self.volume_created else ""
+        elif args_list[:3] == ["docker", "volume", "inspect"]:
+            text = self.volume_created
+        elif args_list[:2] == ["docker", "ps"]:
+            if "--all" in args_list:
+                text = "\n".join(sorted(self.present))
+            else:
+                text = "\n".join(f"{name}\t127.0.0.1:{port}->5432/tcp" for name, port in self.ports.items())
         elif args_list[:2] == ["git", "-C"]:
             if "--git-common-dir" in args_list:
                 text = str(self.primary / ".git")
@@ -93,7 +119,7 @@ class FakeRunner(Runner):
                 services["runtime-s3"] = {}
                 for service, mount in self.storage_mounts.items():
                     services[service]["volumes"] = [mount]
-            text = json.dumps({"services": services})
+            text = json.dumps({"name": "docker", "services": services})
         elif " config --format json" in joined:
             services = {
                 "ragtime": {"environment": ["DATABASE_URL=postgresql://ragtime:ragtime_dev@ragtime-db:5432/ragtime"]},
@@ -101,9 +127,22 @@ class FakeRunner(Runner):
             }
             if self.storage:
                 services["runtime-s3"] = {}
+            services["ragtime"]["ports"] = [{"published": self.public_port, "target": int(self.api_port)}]
+            services["ragtime"]["environment"] = {
+                "DATABASE_URL": "postgresql://ragtime:ragtime_dev@ragtime-db:5432/ragtime",
+                "PORT": "8123",
+                "API_PORT": self.api_port,
+            }
+            services["ragtime-db"] = {
+                "ports": [{"published": "15434", "target": 5432, "host_ip": "127.0.0.1"}],
+                "volumes": [{"source": "ragtime-db-data", "target": "/var/lib/postgresql", "type": "volume"}],
+            }
+            services["searxng"] = {}
+            for name, service_config in services.items():
+                service_config["container_name"] = f"{name}-dev"
             for service, reference in self.explicit_images.items():
                 services[service]["image"] = reference
-            text = json.dumps({"services": services})
+            text = json.dumps({"name": "docker", "services": services, "volumes": {"ragtime-db-data": {"name": "docker_ragtime-db-data"}}})
         elif " config --services" in joined:
             text = "ragtime\nruntime" + ("\nruntime-s3" if self.storage else "")
         elif " config --images " in f" {joined} ":
@@ -119,7 +158,16 @@ class FakeRunner(Runner):
             # and emits the ID without Docker inspect's sha256 prefix.
             text = self.old_container_image_ids[args_list[-1]].removeprefix("sha256:")
         elif args_list[:2] == ["docker", "inspect"] and len(args_list) == 3:
-            text = json.dumps([self.inspect_payload(args_list[-1])])
+            name = args_list[-1]
+            payload = self.inspect_payload(name)
+            payload["Id"] = f"id-{name}"
+            payload.setdefault("Config", {})["Labels"] = {
+                "com.docker.compose.project": "other" if name == self.foreign else "docker",
+                "com.docker.compose.service": name.removesuffix("-dev"),
+                "com.docker.compose.project.working_dir": str(self.primary / "docker"),
+            }
+            payload.setdefault("NetworkSettings", {})["Networks"] = {"docker_default": {}}
+            text = json.dumps([payload])
         elif " inspect " in f" {joined} ":
             container = args_list[-1]
             if "com.docker.compose.project" in joined:
@@ -138,14 +186,17 @@ class FakeRunner(Runner):
                     "status": "ready",
                     "reasons": [],
                     "warnings": ["forward has down"],
-                    "reverse": ["old"],
-                    "forward": ["new"],
+                    "reverse": self.reverse,
+                    "forward": self.forward,
                     "plan": "/switch-state/runs/x/plan.json",
                 }
             )
         elif "worktree_migrations.py" in joined:
             text = "{}"
-        elif "urllib.request" in joined:
+        elif "--wait" in args_list:
+            self.present.update({"ragtime-db-dev", "searxng-dev"})
+            self.volume_created = "2026-12-31T10:00:00Z"
+        elif "urllib.request" in joined or args_list[0] == "curl":
             text = json.dumps({"status": "healthy"})
         return subprocess.CompletedProcess(args_list, returncode=0, stdout=text, stderr="")
 
@@ -173,6 +224,202 @@ class SwitchTests(unittest.TestCase):
         item = Worktree(target, "h", "branch", False, False)
         patcher = mock.patch("scripts.switch_dev_worktree.worktrees", return_value=[item])
         return runner, Switcher(runner, primary, item, dry_run), patcher
+
+    def test_cold_start_bootstraps_only_infrastructure_before_migration_check(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        (primary / ".data").rmdir()
+        runner, switch, patcher = self.switch(primary, target)
+        runner.present.clear()
+        runner.ports.clear()
+        runner.volume_created = ""
+        runner.reverse = []
+        with patcher, mock.patch("socket.socket"):
+            switch.run(action="start")
+        calls = [" ".join(call) for call in runner.calls]
+        start = next(i for i, call in enumerate(calls) if "--wait " in call)
+        self.assertIn("--no-deps", calls[start])
+        self.assertTrue(calls[start].endswith("ragtime-db searxng"))
+        self.assertLess(start, next(i for i, call in enumerate(calls) if "worktree_migrations.py check" in call))
+        self.assertTrue(any(call.startswith("curl ") and "localhost:8124/health" in call for call in calls))
+        self.assertEqual(json.loads((switch.state_root / "state.json").read_text())["target"], str(target))
+
+    def test_unknown_retained_volume_is_never_attached(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        runner.present.clear()
+        runner.ports.clear()
+        with patcher, self.assertRaisesRegex(SwitchRefusal, "retained.*volume"):
+            switch.run(action="start")
+        self.assertFalse(any(set(call) & {"up", "apply", "run"} for call in runner.calls))
+
+    def test_down_records_ownership_only_for_the_same_retained_volume(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        with patcher:
+            switch.run(action="down")
+        for replaced in (True, False):
+            with self.subTest(replaced=replaced):
+                runner, switch, patcher = self.switch(primary, target)
+                runner.present.clear()
+                runner.ports.clear()
+                runner.reverse = []
+                if replaced:
+                    runner.volume_created = "2027-01-01T00:00:00Z"
+                    with patcher, self.assertRaisesRegex(SwitchRefusal, "retained.*volume"):
+                        switch.run(action="start")
+                else:
+                    with patcher, mock.patch("socket.socket"):
+                        switch.run(action="start")
+                    self.assertTrue(any("apply" in call for call in runner.calls))
+
+    def test_switch_never_recreates_a_starting_database(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        runner.db_health = "starting"
+        runner.ports["odoo-postgres"] = 5434
+        with patcher, self.assertRaisesRegex(SwitchRefusal, "ragtime-db.*starting"):
+            switch.run()
+        self.assertFalse(any(set(call) & {"stop", "up", "build", "apply"} for call in runner.calls))
+
+    def test_reject_internal_listener_collision_and_port_range_before_migration(self):
+        for api, public, variable in (("8123", "8080", "API_PORT"), ("08124", "8124", "API_PORT"), ("8124", "8000-8002", "PORT")):
+            with self.subTest(api=api, public=public):
+                temp, primary, target = self.make_tree()
+                self.addCleanup(temp.cleanup)
+                runner, switch, patcher = self.switch(primary, target)
+                runner.api_port, runner.public_port = api, public
+                with patcher, self.assertRaisesRegex(SwitchRefusal, variable):
+                    switch.run(action="start")
+                self.assertFalse(any(set(call) & {"stop", "up", "build", "apply"} for call in runner.calls))
+
+    def test_port_conflict_is_reported_before_build_or_stop(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        runner.ports = {"odoo-postgres": 15434}
+        with patcher, self.assertRaisesRegex(SwitchRefusal, "15434.*odoo-postgres.*RAGTIME_DEV_DB_PORT"):
+            switch.run(action="start")
+        self.assertFalse(any(set(call) & {"stop", "up", "build", "apply"} for call in runner.calls))
+        self.assertFalse(switch.lock.exists())
+
+    def test_running_database_on_an_old_port_requires_stop_before_reconfiguration(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        runner.ports["ragtime-db-dev"] = 5434
+        with patcher, mock.patch("socket.socket"), self.assertRaisesRegex(SwitchRefusal, "5434.*stop"):
+            switch.run(action="start")
+        self.assertFalse(any(set(call) & {"stop", "up", "build", "apply"} for call in runner.calls))
+
+    def test_port_check_refuses_a_listener_but_allows_its_draining_connections(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        with patcher:
+            switch.validate()
+            switch.inspect_stack("start")
+        runner.ports.pop("ragtime-dev")
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            address = listener.getsockname()
+            switch.target_config["services"]["ragtime"]["ports"] = [{"published": str(address[1]), "host_ip": address[0]}]
+            with self.assertRaisesRegex(SwitchRefusal, "PORT"):
+                switch.check_ports("start")
+            with socket.create_connection(address, timeout=2) as client:
+                peer, _ = listener.accept()
+                listener.close()
+                peer.close()
+                self.assertEqual(client.recv(1), b"")
+                switch.check_ports("start")
+
+    def test_restart_only_restarts_validated_app_and_waits_for_health(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        runner.reverse = []
+        runner.forward = []
+        with patcher:
+            switch.run(action="restart")
+        restart = runner.calls.index(["docker", "restart", "id-ragtime-dev"])
+        self.assertTrue(any("http://localhost:8124/health" in call for call in runner.calls[restart + 1 :]))
+        self.assertFalse(any(set(call) & {"stop", "up", "build", "apply"} for call in runner.calls))
+
+    def test_restart_refuses_pending_migrations(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        runner.reverse = []
+        with patcher, self.assertRaisesRegex(SwitchRefusal, "pending migrations"):
+            switch.run(action="restart")
+        self.assertFalse(any("restart" in call for call in runner.calls))
+
+    def test_unhealthy_public_endpoint_never_reports_ready(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, _ = self.switch(primary, target)
+        original = runner.run
+
+        def initializing(args, **kwargs):
+            result = original(args, **kwargs)
+            if args[0] == "curl" and args[-1].endswith("/health"):
+                result.stdout = '{"status": "initializing"}'
+            return result
+
+        runner.run = initializing
+        self.assertFalse(switch._services_ready())
+
+    def test_automatic_rebuild_never_reverses_migrations(self):
+        temp, primary, target = self.make_tree()
+        self.addCleanup(temp.cleanup)
+        runner, switch, patcher = self.switch(primary, target)
+        with patcher, self.assertRaisesRegex(SwitchRefusal, "switch-dev-worktree"):
+            switch.run(action="rebuild")
+        self.assertTrue(any("--no-cache" in call for call in runner.calls))
+        self.assertFalse(any(set(call) & {"stop", "apply"} for call in runner.calls))
+
+    def test_stop_preserves_containers_and_down_never_removes_volumes(self):
+        for action in ("stop", "down"):
+            with self.subTest(action=action):
+                temp, primary, target = self.make_tree()
+                self.addCleanup(temp.cleanup)
+                runner, switch, patcher = self.switch(primary, target)
+                # Edited .env for the next start must not strand running containers.
+                runner.api_port = "8123"
+                with patcher:
+                    switch.run(action=action)
+                self.assertTrue(any(action in call for call in runner.calls))
+                forbidden = {"-v", "--volumes", "up", "build", "apply", "run"}
+                if action == "stop":
+                    forbidden.update({"rm", "down"})
+                self.assertFalse(any(set(call) & forbidden for call in runner.calls))
+
+    def test_refuse_foreign_container_even_in_partial_stack(self):
+        for action in ("start", "stop", "restart", "down", "rebuild"):
+            with self.subTest(action=action):
+                temp, primary, target = self.make_tree()
+                self.addCleanup(temp.cleanup)
+                runner, switch, patcher = self.switch(primary, target)
+                runner.foreign = "runtime-s3-dev"
+                with patcher, self.assertRaisesRegex(SwitchRefusal, "runtime-s3-dev"):
+                    switch.run(action=action)
+                self.assertFalse(any(set(call) & {"build", "stop", "down", "restart", "up", "apply"} for call in runner.calls))
+
+    def test_maintenance_refuses_different_mounted_worktree(self):
+        for action in ("stop", "restart", "down"):
+            with self.subTest(action=action):
+                temp, primary, target = self.make_tree()
+                self.addCleanup(temp.cleanup)
+                runner, switch, patcher = self.switch(primary, target)
+                runner.target = primary
+                with patcher, self.assertRaisesRegex(SwitchRefusal, "worktree"):
+                    switch.run(action=action)
+                self.assertFalse(any(action in call for call in runner.calls))
 
     def test_success_orders_build_check_stop_apply_recreate_and_verify(self):
         temp, primary, target = self.make_tree()
@@ -377,17 +624,17 @@ class SwitchTests(unittest.TestCase):
         temp, primary, target = self.make_tree()
         self.addCleanup(temp.cleanup)
         runner, switch, patcher = self.switch(primary, target)
-        original = runner.run
+        original = runner.inspect_payload
 
-        def wrong_url(args, **kwargs):
-            result = original(args, **kwargs)
-            if ".Config.Env" in " ".join(args):
-                result.stdout = "DATABASE_URL=postgresql://x@production:5432/ragtime\n"
+        def wrong_url(container):
+            result = original(container)
+            if container == "ragtime-dev":
+                result["Config"]["Env"] = ["DATABASE_URL=postgresql://x@production:5432/ragtime"]
             return result
 
-        runner.run = wrong_url
-        with patcher, self.assertRaises(SwitchRefusal):
-            switch.validate()
+        runner.inspect_payload = wrong_url
+        with patcher, self.assertRaisesRegex(SwitchRefusal, "DATABASE_URL"):
+            switch.run()
 
     def test_cancelled_selector_and_down_fingerprint(self):
         item = Worktree(Path("/tmp/a"), "h", "a", False, False)
@@ -586,7 +833,7 @@ class SwitchTests(unittest.TestCase):
         switch.inspect = inspect
         switch.services = ["ragtime", "runtime"]
         switch.db_volume = "docker_ragtime-db-data"
-        ticks = iter([0, 1, 91])
+        ticks = iter([0, 1, 301])
         with (
             mock.patch("scripts.switch_dev_worktree.time.monotonic", side_effect=lambda: next(ticks)),
             mock.patch("scripts.switch_dev_worktree.time.sleep") as sleep,
@@ -675,14 +922,20 @@ class SwitchTests(unittest.TestCase):
         self.assertIn("http://localhost:9002", stdout.getvalue())
         self.assertTrue(any("localhost:8123/health" in " ".join(call) for call in runner.calls))
 
-    def test_missing_published_port_metadata_reports_unavailable(self):
+    def test_missing_published_port_metadata_is_not_ready(self):
         temp, primary, target = self.make_tree()
         self.addCleanup(temp.cleanup)
-        runner, switch, patcher = self.switch(primary, target)
-        stdout = io.StringIO()
-        with patcher, mock.patch("sys.stdout", stdout):
-            switch.run()
-        self.assertIn("; App unavailable\n", stdout.getvalue())
+        runner, switch, _ = self.switch(primary, target)
+        original = runner.inspect_payload
+
+        def unpublished(container):
+            payload = original(container)
+            if container == "ragtime-dev":
+                payload["NetworkSettings"].pop("Ports")
+            return payload
+
+        runner.inspect_payload = unpublished
+        self.assertFalse(switch._services_ready())
 
     def test_repository_root_uses_common_dir(self):
         runner = mock.Mock()
@@ -697,6 +950,8 @@ class SwitchTests(unittest.TestCase):
         selected = Worktree(target, "target-head", "target-branch", False, False)
         switch = Switcher(runner, primary, selected, True, outgoing=outgoing)
         switch.validate = mock.Mock()
+        switch.inspect_stack = mock.Mock()
+        switch.ensure_dependencies = mock.Mock()
         switch.acquire_lock = mock.Mock()
         switch.release_lock = mock.Mock()
         switch.helper = mock.Mock(return_value=json.dumps({"status": "refused", "reasons": ["missing required down migration"], "warnings": []}))
@@ -730,6 +985,8 @@ class SwitchTests(unittest.TestCase):
         selected = Worktree(target, "target-head", "target", False, False)
         switch = Switcher(FakeRunner(primary, target), primary, selected, True, outgoing=Worktree(primary, "abcdef1234567890", "detached", False, True))
         switch.validate = mock.Mock()
+        switch.inspect_stack = mock.Mock()
+        switch.ensure_dependencies = mock.Mock()
         switch.acquire_lock = mock.Mock()
         switch.release_lock = mock.Mock()
         switch.helper = mock.Mock(return_value=json.dumps({"status": "refused", "reasons": [], "warnings": []}))
@@ -738,6 +995,8 @@ class SwitchTests(unittest.TestCase):
 
         unknown = Switcher(FakeRunner(primary, target), primary, selected, True)
         unknown.validate = mock.Mock()
+        unknown.inspect_stack = mock.Mock()
+        unknown.ensure_dependencies = mock.Mock()
         unknown.acquire_lock = mock.Mock()
         unknown.release_lock = mock.Mock()
         unknown.helper = mock.Mock(return_value=json.dumps({"status": "refused", "reasons": [], "warnings": []}))

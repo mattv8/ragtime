@@ -4,7 +4,7 @@
     {
       "type": "shell",
       "label": "Bootstrap Python Dev Environment",
-      "command": "PYTHON_BIN=\"$(command -v python3.12 || true)\"; if [ -z \"$PYTHON_BIN\" ]; then echo 'Error: python3.12 was not found on PATH. Install Python 3.12 so editor type checking matches the Docker runtime.'; exit 1; fi; if [ ! -x ${workspaceFolder}/.venv/bin/python ]; then echo 'Bootstrapping .venv...'; \"$PYTHON_BIN\" -m venv ${workspaceFolder}/.venv; elif ! ${workspaceFolder}/.venv/bin/python -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)'; then echo 'Error: .venv exists but is not Python 3.12. Remove .venv and rerun this task.'; exit 1; fi; ${workspaceFolder}/.venv/bin/python -m pip install --upgrade pip setuptools wheel; ${workspaceFolder}/.venv/bin/python -m pip install -e \"${workspaceFolder}[app,runtime,test]\"; PATH=\"${workspaceFolder}/.venv/bin:$PATH\" ${workspaceFolder}/.venv/bin/python -m prisma generate",
+      "command": "bash \"${workspaceFolder}/scripts/bootstrap-dev-python.sh\"",
       "isBackground": false,
       "problemMatcher": [],
       "options": {
@@ -53,24 +53,10 @@
     {
       "type": "shell",
       "label": "Start Development Stack",
-      "command": "if [ ! -f ${workspaceFolder}/.env ]; then echo 'Error: .env file not found. Copy .env.example to .env and configure it.'; exit 1; fi && docker compose -f ${workspaceFolder}/docker/docker-compose.dev.yml up --build",
-      "dependsOn": "Bootstrap Python Dev Environment",
-      "dependsOrder": "sequence",
+      "command": "bash \"${workspaceFolder}/scripts/dev-stack.sh\" start",
       "group": "build",
-      "isBackground": true,
-      "problemMatcher": {
-        "owner": "docker-compose",
-        "pattern": {
-          "regexp": "^(Error|ERROR|error):\\s+(.*)$",
-          "severity": 1,
-          "message": 2
-        },
-        "background": {
-          "activeOnStart": true,
-          "beginsPattern": "^\\[\\+\\] (Building|Running)",
-          "endsPattern": "(Application startup complete|Uvicorn running|Container .* Started)"
-        }
-      },
+      "isBackground": false,
+      "problemMatcher": [],
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -84,21 +70,9 @@
     {
       "type": "shell",
       "label": "Stop Development Stack",
-      "command": "docker compose -f ${workspaceFolder}/docker/docker-compose.dev.yml down",
+      "command": "bash \"${workspaceFolder}/scripts/dev-stack.sh\" stop",
       "isBackground": false,
-      "problemMatcher": {
-        "owner": "docker-compose",
-        "pattern": {
-          "regexp": "^(Error|ERROR|error):\\s+(.*)$",
-          "severity": 1,
-          "message": 2
-        },
-        "background": {
-          "activeOnStart": true,
-          "beginsPattern": "^\\[\\+\\] Running",
-          "endsPattern": "(Network .* Removed|removed)"
-        }
-      },
+      "problemMatcher": [],
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -111,7 +85,7 @@
     {
       "type": "shell",
       "label": "Restart Development Stack",
-      "command": "docker compose -f ${workspaceFolder}/docker/docker-compose.dev.yml restart ragtime",
+      "command": "bash \"${workspaceFolder}/scripts/dev-stack.sh\" restart",
       "group": {
         "kind": "build",
         "isDefault": true
@@ -131,21 +105,9 @@
     {
       "type": "shell",
       "label": "Rebuild Development Stack",
-      "command": "if [ ! -f ${workspaceFolder}/.env ]; then echo 'Error: .env file not found. Copy .env.example to .env and configure it.'; exit 1; fi && docker compose -f ${workspaceFolder}/docker/docker-compose.dev.yml build --no-cache && docker compose -f ${workspaceFolder}/docker/docker-compose.dev.yml up --force-recreate",
-      "isBackground": true,
-      "problemMatcher": {
-        "owner": "docker-compose",
-        "pattern": {
-          "regexp": "^(Error|ERROR|error):\\s+(.*)$",
-          "severity": 1,
-          "message": 2
-        },
-        "background": {
-          "activeOnStart": true,
-          "beginsPattern": "^\\[\\+\\] (Building|Running)",
-          "endsPattern": "(Application startup complete|Uvicorn running)"
-        }
-      },
+      "command": "bash \"${workspaceFolder}/scripts/dev-stack.sh\" rebuild",
+      "isBackground": false,
+      "problemMatcher": [],
       "options": {
         "cwd": "${workspaceFolder}"
       },
@@ -154,7 +116,22 @@
         "panel": "dedicated",
         "focus": true
       },
-      "detail": "Full rebuild with cache clear"
+      "detail": "Rebuild and start the selected checkout"
+    },
+    {
+      "type": "shell",
+      "label": "Tear Down Development Stack",
+      "command": "bash \"${workspaceFolder}/scripts/dev-stack.sh\" down",
+      "isBackground": false,
+      "problemMatcher": [],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated"
+      },
+      "detail": "Tear down the shared development stack"
     },
     {
       "type": "shell",

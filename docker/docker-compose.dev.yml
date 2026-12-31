@@ -2,7 +2,7 @@
 # Ragtime - Development Docker Compose
 # =============================================================================
 # Development compose file for local development with hot-reload.
-# Run from repository root: docker compose -f docker/docker-compose.dev.yml up --build
+# Run from the desired worktree: bash scripts/dev-stack.sh start
 
 services:
   # PostgreSQL database for Prisma persistence (with pgvector)
@@ -11,7 +11,7 @@ services:
     container_name: ragtime-db-dev
     restart: unless-stopped
     ports:
-      - "5434:5432"
+      - "127.0.0.1:${RAGTIME_DEV_DB_PORT:-15434}:5432"
     environment:
       POSTGRES_USER: ragtime
       POSTGRES_PASSWORD: ragtime_dev
