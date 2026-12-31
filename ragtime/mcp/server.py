@@ -1032,8 +1032,7 @@ def _register_handlers(
 
     server.request_handlers[ListToolsRequest] = list_for_transport
 
-    @server.call_tool()
-    async def call_tool(
+    async def run_tool_call(
         name: str,
         arguments: dict[str, Any],
         *,
@@ -1240,6 +1239,10 @@ def _register_handlers(
             plan.input_schema = tool_adapter.tool_input_schema(plan.definition)
         return plan
 
+    @server.call_tool()
+    async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent] | CallToolResult:
+        return await run_tool_call(name, arguments)
+
     async def call_tool_for_caller(request: CallToolRequest) -> ServerResult:
         """Validate and run a call against this caller's own schema.
 
@@ -1257,7 +1260,7 @@ def _register_handlers(
                     jsonschema.validate(instance=arguments, schema=plan.input_schema)
                 except jsonschema.ValidationError as error:
                     return server._make_error_result(f"Input validation error: {error.message}")
-            results = await call_tool(
+            results = await run_tool_call(
                 name,
                 arguments,
                 access=plan.access,
@@ -1269,7 +1272,7 @@ def _register_handlers(
             return server._make_error_result(str(error))
         if isinstance(results, CallToolResult):
             return ServerResult(results)
-        return ServerResult(CallToolResult(content=list(results), isError=False))
+        return ServerResult(CallToolResult(content=[*results], isError=False))
 
     server.request_handlers[CallToolRequest] = call_tool_for_caller
 
