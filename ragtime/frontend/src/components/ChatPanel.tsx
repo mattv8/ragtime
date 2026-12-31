@@ -91,7 +91,7 @@ import {
   messageModelArtifacts,
 } from './ModelArtifactActions';
 import { getThemeFontFamily, subscribeToThemeChanges } from '@/theme';
-import { isDesktopProviderId, providerNames, type Provider } from '@/desktopProviders';
+import { isDesktopProviderId, type Provider } from '@/desktopProviders';
 import type {
   Conversation,
   ConversationSummary,
@@ -6494,7 +6494,6 @@ export const ToolCallDisplay = memo(function ToolCallDisplay({
         parentConversationId={conversationId}
         onOpenWorkspaceFile={onOpenWorkspaceFile}
         onOpenSubagentConversation={onOpenSubagentConversation}
-        showToolCalls={true}
       />
     );
   }
@@ -8808,7 +8807,6 @@ export const ReasoningDisplay = memo(function ReasoningDisplay({
   parts,
   durationSeconds,
   visibility = 'compact',
-  showToolCalls = true,
   workspaceId,
   conversationId,
   onOpenWorkspaceFile,
@@ -8821,7 +8819,6 @@ export const ReasoningDisplay = memo(function ReasoningDisplay({
   parts?: ReasoningPart[];
   durationSeconds?: number;
   visibility?: 'compact' | 'expanded' | 'hidden';
-  showToolCalls?: boolean;
   workspaceId?: string;
   conversationId?: string;
   onOpenWorkspaceFile?: (path: string) => void;
@@ -8882,22 +8879,20 @@ export const ReasoningDisplay = memo(function ReasoningDisplay({
       .filter(Boolean) as ReasoningPart[];
   }, [parts, content, cleanToolCallXml]);
   const artifactParts = useMemo(() => {
-    if (!showToolCalls) return [];
     return renderedParts.flatMap((part, index) => {
       const toolCall = part.toolCall;
       if (!toolCall) return [];
       const artifact = parseModelArtifact(toolCall);
       return artifact ? [{ toolCall, artifact, index }] : [];
     });
-  }, [renderedParts, showToolCalls]);
+  }, [renderedParts]);
   const artifactIndexes = useMemo(
     () => new Set(artifactParts.map((part) => part.index)),
     [artifactParts],
   );
 
   const cleanedContent = useMemo(() => cleanToolCallXml(content), [content, cleanToolCallXml]);
-  const hasInlineToolCalls =
-    showToolCalls && renderedParts.some((part) => part.type === 'tool' && !!part.toolCall);
+  const hasInlineToolCalls = renderedParts.some((part) => part.type === 'tool' && !!part.toolCall);
 
   // Elapsed timer while streaming
   useEffect(() => {
@@ -9039,7 +9034,7 @@ export const ReasoningDisplay = memo(function ReasoningDisplay({
               <Clock size={10} /> {formatElapsed(resolvedElapsed)}
             </span>
           )}
-          {showToolCalls && toolCount > 0 && (
+          {toolCount > 0 && (
             <span
               className="reasoning-meta-item"
               title={`${toolCount} tool call${toolCount !== 1 ? 's' : ''}`}
@@ -9124,7 +9119,6 @@ export const ReasoningDisplay = memo(function ReasoningDisplay({
 
 const StreamingSegmentDisplay = memo(function StreamingSegmentDisplay({
   segment,
-  showToolCalls,
   workspaceId,
   conversationId,
   onOpenWorkspaceFile,
@@ -9133,7 +9127,6 @@ const StreamingSegmentDisplay = memo(function StreamingSegmentDisplay({
   inChatSearchOptions = EMPTY_IN_CHAT_SEARCH_OPTIONS,
 }: {
   segment: StreamingSegment;
-  showToolCalls: boolean;
   workspaceId?: string;
   conversationId?: string;
   onOpenWorkspaceFile?: (path: string) => void;
@@ -9158,7 +9151,6 @@ const StreamingSegmentDisplay = memo(function StreamingSegmentDisplay({
         isComplete={!!segment.isComplete}
         parts={segment.reasoningParts}
         durationSeconds={segment.durationSeconds}
-        showToolCalls={showToolCalls}
         workspaceId={workspaceId}
         conversationId={conversationId}
         onOpenWorkspaceFile={onOpenWorkspaceFile}
@@ -9166,12 +9158,7 @@ const StreamingSegmentDisplay = memo(function StreamingSegmentDisplay({
         inChatSearchOptions={inChatSearchOptions}
       />
     );
-  } else if (
-    segment.type === 'tool' &&
-    segment.toolCall &&
-    showToolCalls &&
-    !isHiddenToolCall(segment.toolCall)
-  ) {
+  } else if (segment.type === 'tool' && segment.toolCall && !isHiddenToolCall(segment.toolCall)) {
     if (segment.toolCall.tool === WORKSPACE_SUBAGENTS_TOOL_ID) {
       return (
         <ToolCallDisplay
@@ -9393,13 +9380,11 @@ function parseSubagentToolCall(toolCall: ActiveToolCall): SubAgentRunInfo[] {
 const SubAgentStreamCard = memo(function SubAgentStreamCard({
   run,
   workspaceId,
-  showToolCalls,
   onOpenWorkspaceFile,
   onOpenSubagentConversation,
 }: {
   run: SubAgentRunInfo;
   workspaceId?: string;
-  showToolCalls: boolean;
   onOpenWorkspaceFile?: (path: string) => void;
   onOpenSubagentConversation?: (conversationId: string) => void;
 }) {
@@ -9520,7 +9505,6 @@ const SubAgentStreamCard = memo(function SubAgentStreamCard({
             <StreamingSegmentDisplay
               key={`${run.taskId}-${idx}-${segment.type}`}
               segment={segment}
-              showToolCalls={showToolCalls}
               workspaceId={workspaceId}
               conversationId={run.conversationId}
               onOpenWorkspaceFile={onOpenWorkspaceFile}
@@ -9587,13 +9571,11 @@ function buildSubagentTranscriptSegments(message: ChatMessage): StreamingSegment
 const SubAgentTranscriptCard = memo(function SubAgentTranscriptCard({
   run,
   workspaceId,
-  showToolCalls,
   onOpenWorkspaceFile,
   onOpenSubagentConversation,
 }: {
   run: SubAgentRunInfo;
   workspaceId?: string;
-  showToolCalls: boolean;
   onOpenWorkspaceFile?: (path: string) => void;
   onOpenSubagentConversation?: (conversationId: string) => void;
 }) {
@@ -9759,7 +9741,6 @@ const SubAgentTranscriptCard = memo(function SubAgentTranscriptCard({
                   <StreamingSegmentDisplay
                     key={`${message.message_id || messageIndex}-${segmentIndex}-${segment.type}`}
                     segment={segment}
-                    showToolCalls={showToolCalls}
                     workspaceId={workspaceId}
                     conversationId={run.conversationId}
                     onOpenWorkspaceFile={onOpenWorkspaceFile}
@@ -9796,14 +9777,12 @@ const SubAgentToolDisplay = memo(function SubAgentToolDisplay({
   parentConversationId,
   onOpenWorkspaceFile,
   onOpenSubagentConversation,
-  showToolCalls,
 }: {
   toolCall: ActiveToolCall;
   workspaceId?: string;
   parentConversationId?: string;
   onOpenWorkspaceFile?: (path: string) => void;
   onOpenSubagentConversation?: (conversationId: string) => void;
-  showToolCalls: boolean;
 }) {
   const runs = useMemo(() => parseSubagentToolCall(toolCall), [toolCall]);
   const [childSummaries, setChildSummaries] = useState<ConversationSummary[]>([]);
@@ -9913,7 +9892,6 @@ const SubAgentToolDisplay = memo(function SubAgentToolDisplay({
             key={run.taskId || run.conversationId || run.index}
             run={run}
             workspaceId={workspaceId}
-            showToolCalls={showToolCalls}
             onOpenWorkspaceFile={onOpenWorkspaceFile}
             onOpenSubagentConversation={onOpenSubagentConversation}
           />
@@ -10567,7 +10545,6 @@ function desktopProviderError(error: unknown): DesktopProviderError {
 
 interface ChatPanelProps {
   desktop?: boolean;
-  desktopRecipient?: string;
   onOpenDesktopTools?: () => void;
   onOpenDesktopIndexer?: () => void;
   onOpenDesktopPairedServers?: (serverId: string) => void;
@@ -10648,7 +10625,6 @@ interface ChatPanelProps {
 
 export function ChatPanel({
   desktop = false,
-  desktopRecipient,
   onOpenDesktopTools,
   onOpenDesktopIndexer,
   onOpenDesktopPairedServers,
@@ -11883,10 +11859,6 @@ export function ChatPanel({
     return () => window.removeEventListener('keydown', handler);
   }, [openInChatSearch]);
 
-  const [showToolCalls, setShowToolCalls] = useState(() => {
-    const saved = localStorage.getItem('chat-show-tool-calls');
-    return saved !== null ? saved === 'true' : true;
-  });
   const [lastSentMessage, setLastSentMessage] = useState<string>('');
   const [isConnectionError, setIsConnectionError] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
@@ -12051,7 +12023,6 @@ export function ChatPanel({
   const {
     models: availableModels,
     loading: modelsLoading,
-    error: modelsError,
     meta: modelsMeta,
     readiness: modelsReadiness,
     refresh: refreshModels,
@@ -12105,30 +12076,6 @@ export function ChatPanel({
   const unavailableDesktopModelShortId = renderedConversation?.model
     ? parseScopedModelIdentifier(renderedConversation.model).modelId || renderedConversation.model
     : '';
-  const effectiveDesktopRecipient = useMemo(() => {
-    if (personalOnly && activeDesktopAdmittedModel) {
-      return isDesktopProviderId(activeDesktopAdmittedModel.provider)
-        ? providerNames[activeDesktopAdmittedModel.provider]
-        : activeDesktopAdmittedModel.host_provider_label || desktopRecipient;
-    }
-    if (desktopModelUnavailable || desktopModelChecking || desktopChatRestoring) return undefined;
-    if (personalOnly && renderedConversation?.model) {
-      const parsed = parseScopedModelIdentifier(renderedConversation.model);
-      if (parsed.provider && isDesktopProviderId(parsed.provider))
-        return providerNames[parsed.provider];
-      if (modelsError) return undefined;
-    }
-    return desktopRecipient;
-  }, [
-    activeDesktopAdmittedModel,
-    desktopModelUnavailable,
-    desktopModelChecking,
-    desktopChatRestoring,
-    desktopRecipient,
-    modelsError,
-    personalOnly,
-    renderedConversation?.model,
-  ]);
   const desktopActiveChatModel = useMemo<DesktopActiveChatModel>(() => {
     if (!personalOnly || needsModel) return null;
     if (desktopChatRestoring) {
@@ -14303,11 +14250,6 @@ export function ChatPanel({
             segment.type === 'tool' && segment.toolCall?.tool === WORKSPACE_SUBAGENTS_TOOL_ID,
         )
       : -1;
-
-  // Save showToolCalls preference to localStorage
-  useEffect(() => {
-    localStorage.setItem('chat-show-tool-calls', showToolCalls.toString());
-  }, [showToolCalls]);
 
   // Refresh available models once on mount (stable trigger, independent of model-fetch identity)
   useEffect(() => {
@@ -21031,8 +20973,6 @@ export function ChatPanel({
                     readOnly={false}
                     saving={savingTools}
                     title="Conversation Tools"
-                    showToolCalls={showToolCalls}
-                    onToggleToolCalls={setShowToolCalls}
                     getToolMenuItems={getToolMenuItems}
                     getToolGroupMenuItems={getToolGroupMenuItems}
                     getToolStatusBadge={getToolStatusBadge}
@@ -21373,7 +21313,6 @@ export function ChatPanel({
                                                       : undefined
                                                   }
                                                   durationSeconds={pendingReasoningDurationSeconds}
-                                                  showToolCalls={showToolCalls}
                                                   workspaceId={workspaceId}
                                                   conversationId={renderedConversation.id}
                                                   onOpenWorkspaceFile={onOpenWorkspaceFile}
@@ -21479,8 +21418,7 @@ export function ChatPanel({
                                                 }
                                                 if (
                                                   channel === 'commentary' &&
-                                                  ev.type === 'tool' &&
-                                                  showToolCalls
+                                                  ev.type === 'tool'
                                                 ) {
                                                   const toolCall = {
                                                     tool: ev.tool,
@@ -21903,9 +21841,7 @@ export function ChatPanel({
                                     <div className="chat-message-actions chat-message-actions-left">
                                       <ModelArtifactActions
                                         key={floatingSession.key}
-                                        artifacts={
-                                          showToolCalls ? messageModelArtifacts(msg.events) : []
-                                        }
+                                        artifacts={messageModelArtifacts(msg.events)}
                                         menuId={`model-artifact-menu-${entry.key}`}
                                       />
                                       {branchNav}
@@ -22111,7 +22047,6 @@ export function ChatPanel({
                                           key={run.taskId}
                                           run={run}
                                           workspaceId={workspaceId}
-                                          showToolCalls={showToolCalls}
                                           onOpenWorkspaceFile={onOpenWorkspaceFile}
                                           onOpenSubagentConversation={openSubagentConversation}
                                         />
@@ -22124,7 +22059,6 @@ export function ChatPanel({
                                   <StreamingSegmentDisplay
                                     key={`segment-${idx}-${segment.type}`}
                                     segment={segment}
-                                    showToolCalls={showToolCalls}
                                     workspaceId={workspaceId}
                                     conversationId={renderedConversation.id}
                                     onOpenWorkspaceFile={onOpenWorkspaceFile}
@@ -22467,7 +22401,7 @@ export function ChatPanel({
                           routeActive={desktopRouteActive}
                           triggerIcon="wrench"
                           openDirection="up"
-                          hideBulkToggle
+                          hideTitle
                           title={
                             !conversationForTools
                               ? 'Tools for this chat — send a message to start a chat first'
@@ -22491,92 +22425,88 @@ export function ChatPanel({
                             desktopReconnecting
                           }
                           saving={desktopChatTools.saving}
-                          showToolCalls={showToolCalls}
-                          onToggleToolCalls={setShowToolCalls}
                           getToolMenuItems={desktopChatTools.getToolMenuItems}
                           getToolStatusBadge={desktopChatTools.getToolStatusBadge}
                           emptyMessage="No tools available yet. Add a tool connection or index a local folder."
                           subtitle={
-                            <>
-                              <span>
-                                Inputs &amp; results go to{' '}
-                                <strong>{effectiveDesktopRecipient || 'the chosen model'}</strong>.
-                                Reset on quit.
-                              </span>
-                              {desktopChatTools.error && (
-                                <div role="alert" className="userspace-tool-dropdown-error">
-                                  <span>{desktopChatTools.error}</span>
-                                  <button
-                                    type="button"
-                                    className="btn btn-secondary btn-sm"
-                                    onClick={desktopChatTools.retry}
-                                  >
-                                    Retry
-                                  </button>
-                                </div>
-                              )}
-                              {desktopChatTools.pairedServers.length > 0 && (
-                                <span>
-                                  Server tools also send inputs to{' '}
-                                  <strong className="paired-server-host">
-                                    {desktopChatTools.pairedServers.map((s) => s.host).join(', ')}
-                                  </strong>
-                                  .
-                                </span>
-                              )}
-                              {desktopChatTools.pairedServers
-                                .filter(
-                                  (srv) => srv.state === 'auth_expired' || srv.state === 'offline',
-                                )
-                                .map((srv) => {
-                                  const refreshing =
-                                    desktopRefreshingServerIds?.has(srv.id) ?? false;
-                                  const refreshError = desktopServerRefreshErrors?.[srv.id];
-                                  return (
-                                    <div
-                                      key={srv.id}
-                                      className="userspace-tool-dropdown-recovery"
-                                      data-paired-server-recovery={srv.id}
+                            desktopChatTools.error || desktopChatTools.pairedServers.length > 0 ? (
+                              <>
+                                {desktopChatTools.error && (
+                                  <div role="alert" className="userspace-tool-dropdown-error">
+                                    <span>{desktopChatTools.error}</span>
+                                    <button
+                                      type="button"
+                                      className="btn btn-secondary btn-sm"
+                                      onClick={desktopChatTools.retry}
                                     >
-                                      {srv.state === 'auth_expired' ? (
-                                        <>
-                                          <span>
-                                            <strong className="paired-server-host">
-                                              {srv.host}
-                                            </strong>
-                                            : Sign-in expired.
-                                          </span>
-                                          <button
-                                            type="button"
-                                            className="btn btn-primary btn-sm"
-                                            onClick={() => onOpenDesktopPairedServers?.(srv.id)}
-                                          >
-                                            Sign in again
-                                          </button>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <span>
-                                            <strong className="paired-server-host">
-                                              {srv.host}
-                                            </strong>
-                                            : Offline.
-                                          </span>
-                                          <button
-                                            type="button"
-                                            className="btn btn-secondary btn-sm"
-                                            disabled={refreshing}
-                                            onClick={() => onRefreshDesktopPairedServer?.(srv.id)}
-                                          >
-                                            {refreshing ? 'Checking…' : 'Retry'}
-                                          </button>
-                                        </>
-                                      )}
-                                      {refreshError && <span role="alert">{refreshError}</span>}
-                                    </div>
-                                  );
-                                })}
-                            </>
+                                      Retry
+                                    </button>
+                                  </div>
+                                )}
+                                {desktopChatTools.pairedServers.length > 0 && (
+                                  <span>
+                                    Server tools send inputs to{' '}
+                                    <strong className="paired-server-host">
+                                      {desktopChatTools.pairedServers.map((s) => s.host).join(', ')}
+                                    </strong>
+                                    .
+                                  </span>
+                                )}
+                                {desktopChatTools.pairedServers
+                                  .filter(
+                                    (srv) =>
+                                      srv.state === 'auth_expired' || srv.state === 'offline',
+                                  )
+                                  .map((srv) => {
+                                    const refreshing =
+                                      desktopRefreshingServerIds?.has(srv.id) ?? false;
+                                    const refreshError = desktopServerRefreshErrors?.[srv.id];
+                                    return (
+                                      <div
+                                        key={srv.id}
+                                        className="userspace-tool-dropdown-recovery"
+                                        data-paired-server-recovery={srv.id}
+                                      >
+                                        {srv.state === 'auth_expired' ? (
+                                          <>
+                                            <span>
+                                              <strong className="paired-server-host">
+                                                {srv.host}
+                                              </strong>
+                                              : Sign-in expired.
+                                            </span>
+                                            <button
+                                              type="button"
+                                              className="btn btn-primary btn-sm"
+                                              onClick={() => onOpenDesktopPairedServers?.(srv.id)}
+                                            >
+                                              Sign in again
+                                            </button>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <span>
+                                              <strong className="paired-server-host">
+                                                {srv.host}
+                                              </strong>
+                                              : Offline.
+                                            </span>
+                                            <button
+                                              type="button"
+                                              className="btn btn-secondary btn-sm"
+                                              disabled={refreshing}
+                                              onClick={() => onRefreshDesktopPairedServer?.(srv.id)}
+                                            >
+                                              {refreshing ? 'Checking…' : 'Retry'}
+                                            </button>
+                                          </>
+                                        )}
+                                        {refreshError && <span role="alert">{refreshError}</span>}
+                                      </div>
+                                    );
+                                  })}
+                              </>
+                            ) : undefined
                           }
                           footer={
                             onOpenDesktopTools || onOpenDesktopIndexer ? (

@@ -261,13 +261,12 @@
   border-color: var(--color-error-border);
 }
 
-/* Recovery row under the chat tool picker's subtitle when a paired server needs attention. */
+/* Recovery row in the chat tool picker's notice area when a paired server needs attention. */
 .userspace-tool-dropdown-recovery {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-xs) var(--space-sm);
-  margin-top: var(--space-xs);
   padding: var(--space-xs) var(--space-sm);
   border: 1px solid var(--color-warning-border);
   border-radius: var(--radius-md);

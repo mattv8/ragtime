@@ -856,7 +856,7 @@ describe('ToolSelectorDropdown trigger and surface options', () => {
 
   it('focuses the zero-tool dialog and restores trigger focus on Escape', async () => {
     const user = userEvent.setup();
-    renderStandalone({ hideBulkToggle: true, triggerId: 'tools-trigger' });
+    renderStandalone({ hideTitle: true, triggerId: 'tools-trigger' });
     const trigger = screen.getByRole('button', { name: 'Conversation Tools (0/0 selected)' });
     await user.click(trigger);
     const dialog = screen.getByRole('dialog', { name: 'Conversation Tools' });
@@ -961,19 +961,36 @@ describe('ToolSelectorDropdown trigger and surface options', () => {
     expect(surface.lastElementChild).toBe(footer);
   });
 
-  it('hides the bulk toggle when hideBulkToggle is set', () => {
+  it('hides the title row while retaining the dialog name', () => {
     renderStandalone({
       builtInTools: [builtInTool],
       selectedBuiltInToolIds: new Set(),
-      hideBulkToggle: true,
+      hideTitle: true,
+      saving: true,
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Conversation Tools (0/1 selected)' }));
 
     expect(document.querySelector('.userspace-tool-bulk-toggle')).toBeNull();
-    expect(document.querySelector('.userspace-tool-dropdown-title h4')?.textContent).toBe(
-      'Conversation Tools',
-    );
+    const dialog = screen.getByRole('dialog', { name: 'Conversation Tools' });
+    expect(dialog.getAttribute('aria-label')).toBe('Conversation Tools');
+    expect(dialog.hasAttribute('aria-labelledby')).toBe(false);
+    expect(dialog.querySelector('.userspace-tool-dropdown-title')).toBeNull();
+    expect(dialog.querySelector('h4')).toBeNull();
+    expect(dialog.querySelector('.userspace-tool-list')?.getAttribute('aria-busy')).toBe('true');
+    expect(screen.queryByText('Saving...')).toBeNull();
+    expect(screen.queryByText('Show tool calls')).toBeNull();
+  });
+
+  it('keeps the title and saving status by default', () => {
+    renderStandalone({ saving: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation Tools (0/0 selected)' }));
+    const dialog = screen.getByRole('dialog', { name: 'Conversation Tools' });
+    expect(dialog.getAttribute('aria-labelledby')).toBeTruthy();
+    expect(dialog.querySelector('h4')?.textContent).toBe('Conversation Tools');
+    expect(dialog.querySelector('.userspace-tool-bulk-toggle')).not.toBeNull();
+    expect(dialog.querySelector('.userspace-tool-list')?.getAttribute('aria-busy')).toBe('true');
+    expect(screen.getByText('Saving...')).toBeTruthy();
   });
 
   it('shows emptyMessage instead of the no-match fallback when nothing is configured', () => {

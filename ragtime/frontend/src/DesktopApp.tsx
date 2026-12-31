@@ -896,7 +896,6 @@ function Workbench({
             <ChatPanel
               key={JSON.stringify(activity?.locked ?? [])}
               desktop
-              desktopRecipient={recipient}
               onOpenDesktopTools={() => {
                 setVisitedTools(true);
                 setActive('tools');

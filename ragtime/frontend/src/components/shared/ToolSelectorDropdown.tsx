@@ -102,9 +102,6 @@ interface ToolSelectorDropdownProps {
   saving?: boolean;
   title?: string;
   workspaceBuiltInSectionLabel?: string;
-  /** When provided, renders a "Show tool calls" toggle at the bottom of the dropdown. */
-  showToolCalls?: boolean;
-  onToggleToolCalls?: (value: boolean) => void;
   /** Generic right-click menu generator for configured tools. */
   getToolMenuItems?: (tool: ToolSelectorTool) => ToolSelectorMenuItem[];
   /** Generic right-click menu generator for configured tool groups. */
@@ -118,12 +115,12 @@ interface ToolSelectorDropdownProps {
   onRequestEnableWorkspaceTool?: (toolId: string) => void;
   /** Trigger glyph: the default settings gear, or an unlabeled Wrench with a count badge. */
   triggerIcon?: 'settings' | 'wrench';
-  /** Shown under the dropdown title. */
+  /** Shown above the search field and tool list. */
   subtitle?: ReactNode;
   /** Shown at the bottom of the dropdown surface. */
   footer?: ReactNode;
-  /** Hides the Select all / Deselect all toggle in the title row. */
-  hideBulkToggle?: boolean;
+  /** Hides the title row, including the bulk toggle. The title still names the trigger and dialog. */
+  hideTitle?: boolean;
   /** Replaces the empty-state fallback when no tools are configured at all. */
   emptyMessage?: ReactNode;
   triggerId?: string;
@@ -147,8 +144,6 @@ export function ToolSelectorDropdown({
   saving = false,
   title = 'Tools',
   workspaceBuiltInSectionLabel = 'Workspace Tools',
-  showToolCalls,
-  onToggleToolCalls,
   getToolMenuItems,
   getToolGroupMenuItems,
   getToolStatusBadge,
@@ -157,7 +152,7 @@ export function ToolSelectorDropdown({
   triggerIcon = 'settings',
   subtitle,
   footer,
-  hideBulkToggle = false,
+  hideTitle = false,
   emptyMessage,
   triggerId,
   routeActive = true,
@@ -752,16 +747,17 @@ export function ToolSelectorDropdown({
               className="userspace-tool-dropdown-surface"
               data-tool-selector-surface
               role="dialog"
-              aria-labelledby={titleId}
+              aria-label={hideTitle ? title : undefined}
+              aria-labelledby={hideTitle ? undefined : titleId}
               tabIndex={-1}
             >
-              <div className="userspace-tool-dropdown-title">
-                <h4 id={titleId}>{title}</h4>
-                <div className="userspace-tool-title-actions">
-                  {saving && (
-                    <span className="userspace-muted userspace-tool-saving">Saving...</span>
-                  )}
-                  {!hideBulkToggle && (
+              {!hideTitle && (
+                <div className="userspace-tool-dropdown-title">
+                  <h4 id={titleId}>{title}</h4>
+                  <div className="userspace-tool-title-actions">
+                    {saving && (
+                      <span className="userspace-muted userspace-tool-saving">Saving...</span>
+                    )}
                     <button
                       type="button"
                       className="userspace-tool-bulk-toggle"
@@ -776,9 +772,9 @@ export function ToolSelectorDropdown({
                           ? 'Select visible'
                           : 'Select all'}
                     </button>
-                  )}
+                  </div>
                 </div>
-              </div>
+              )}
               {subtitle && (
                 <div className="userspace-tool-dropdown-subtitle" data-tool-selector-subtitle>
                   {subtitle}
@@ -812,7 +808,7 @@ export function ToolSelectorDropdown({
                   )}
                 </div>
               )}
-              <div className="userspace-tool-list model-selector-dropdown-inner">
+              <div className="userspace-tool-list model-selector-dropdown-inner" aria-busy={saving}>
                 {builtInTools.length > 0 && (
                   <div className="userspace-tool-builtins">
                     {filteredWorkspaceBuiltInTools.length > 0 && (
@@ -930,21 +926,6 @@ export function ToolSelectorDropdown({
                     </div>
                   )}
               </div>
-              {onToggleToolCalls !== undefined && showToolCalls !== undefined && (
-                <div className="userspace-tool-calls-toggle">
-                  <label className="chat-toggle-control" title="Show/hide tool calls in messages">
-                    <span className="chat-toggle-label">Show tool calls</span>
-                    <label className="toggle-switch">
-                      <input
-                        type="checkbox"
-                        checked={showToolCalls}
-                        onChange={(e) => onToggleToolCalls(e.target.checked)}
-                      />
-                      <span className="toggle-slider"></span>
-                    </label>
-                  </label>
-                </div>
-              )}
               {footer && (
                 <div
                   className="userspace-tool-dropdown-footer"

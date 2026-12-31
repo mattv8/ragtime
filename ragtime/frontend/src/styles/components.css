@@ -1504,6 +1504,12 @@ textarea:focus {
   color: var(--color-text-secondary);
 }
 
+.userspace-tool-dropdown-subtitle {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
 .userspace-tool-dropdown-footer {
   display: flex;
   justify-content: space-between;
@@ -1515,7 +1521,6 @@ textarea:focus {
 .userspace-tool-dropdown-error {
   display: flex;
   gap: var(--space-xs);
-  margin-top: var(--space-xs);
   color: var(--color-error);
   align-items: center;
   flex-wrap: wrap;
@@ -1727,17 +1732,6 @@ textarea:focus {
   height: 1px;
   margin: 4px 0;
   background: var(--color-border);
-}
-
-.userspace-tool-calls-toggle {
-  margin-top: var(--space-xs);
-  padding-top: 2px;
-}
-
-.userspace-tool-calls-toggle .chat-toggle-control {
-  justify-content: space-between;
-  width: 100%;
-  padding: 4px 6px;
 }
 
 /* Tool group items in dropdown */

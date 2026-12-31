@@ -1614,7 +1614,6 @@ it('places desktop tools beside the expand button and opens management actions',
       currentUser={currentUser}
       desktop
       personalOnly
-      desktopRecipient="Local model"
       initialConversationId={conversation.id}
       onOpenDesktopTools={openTools}
       onOpenDesktopIndexer={openFolders}
@@ -1631,7 +1630,13 @@ it('places desktop tools beside the expand button and opens management actions',
     expect(picker?.textContent).toBe('');
     expect(container.querySelector('.chat-header-actions .lucide-wrench')).toBeNull();
     fireEvent.click(picker!);
-    expect(await screen.findByText('Local model')).toBeTruthy();
+    await screen.findByText('Local folder');
+    const dialog = screen.getByRole('dialog', { name: 'Tools for this chat' });
+    expect(dialog.querySelector('.userspace-tool-dropdown-title')).toBeNull();
+    expect(dialog.querySelector('[data-tool-selector-subtitle]')).toBeNull();
+    expect(dialog.textContent).not.toContain('Tools for this chat');
+    expect(dialog.textContent).not.toContain('Inputs & results');
+    expect(dialog.textContent).not.toContain('Show tool calls');
     expect(screen.getByText('Local folder')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Manage tools' }));
     fireEvent.click(picker!);
@@ -1640,6 +1645,106 @@ it('places desktop tools beside the expand button and opens management actions',
     expect(openFolders).toHaveBeenCalledOnce();
   } finally {
     fetchTools.mockRestore();
+  }
+});
+
+it.each(['online', 'offline', 'auth_expired'] as const)(
+  'shows the desktop server notice for %s servers',
+  async (state) => {
+    const conversation = makeConversation(`desktop-server-${state}`, 'Reply');
+    apiMock.listConversationSummaries.mockResolvedValue([]);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(conversation));
+    apiMock.getConversationMessageWindow.mockResolvedValue(makeWindow(conversation));
+    const fetchTools = vi.spyOn(clientModule, 'apiFetch').mockResolvedValue(
+      Response.json({
+        selected: [],
+        paired_servers: [
+          { id: 'server', host: 'example.test', origin: 'https://example.test', state },
+        ],
+      }),
+    );
+    try {
+      renderChatPanel(
+        <ChatPanel
+          currentUser={currentUser}
+          desktop
+          personalOnly
+          initialConversationId={conversation.id}
+        />,
+      );
+      await waitFor(() => expect(fetchTools).toHaveBeenCalled());
+      await waitFor(() =>
+        expect(
+          document.getElementById('chat-composer-tools-trigger')?.hasAttribute('disabled'),
+        ).toBe(false),
+      );
+      fireEvent.click(document.getElementById('chat-composer-tools-trigger')!);
+      await waitFor(() =>
+        expect(document.querySelector('[data-tool-selector-subtitle]')?.textContent).toContain(
+          'Server tools send inputs to example.test.',
+        ),
+      );
+      const notice = document.querySelector('[data-tool-selector-subtitle]')!;
+      expect(notice.textContent).not.toContain('also');
+      expect(notice.querySelector('[role="alert"]')).toBeNull();
+      expect(notice.children).toHaveLength(state === 'online' ? 1 : 2);
+      expect(Boolean(notice.querySelector('[data-paired-server-recovery]'))).toBe(
+        state !== 'online',
+      );
+    } finally {
+      fetchTools.mockRestore();
+    }
+  },
+);
+
+it('shows only the desktop tool loading error and retry action', async () => {
+  const conversation = makeConversation('desktop-tools-error', 'Reply');
+  apiMock.listConversationSummaries.mockResolvedValue([]);
+  apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(conversation));
+  apiMock.getConversationMessageWindow.mockResolvedValue(makeWindow(conversation));
+  const fetchTools = vi.spyOn(clientModule, 'apiFetch').mockRejectedValue(new Error('offline'));
+  try {
+    renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        desktop
+        personalOnly
+        initialConversationId={conversation.id}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        document.getElementById('chat-composer-tools-trigger')?.getAttribute('title'),
+      ).toContain('could not load tools'),
+    );
+    fireEvent.click(document.getElementById('chat-composer-tools-trigger')!);
+    const notice = document.querySelector('[data-tool-selector-subtitle]')!;
+    expect(notice.children).toHaveLength(1);
+    expect(notice.querySelector('[role="alert"]')?.textContent).toContain('Could not load tools');
+    expect(notice.querySelector('button')?.textContent).toBe('Retry');
+    expect(notice.querySelector('.paired-server-host')).toBeNull();
+    expect(notice.querySelector('[data-paired-server-recovery]')).toBeNull();
+  } finally {
+    fetchTools.mockRestore();
+  }
+});
+
+it('renders tool calls despite a legacy hidden-tool-calls preference', async () => {
+  localStorage.setItem('chat-show-tool-calls', 'false');
+  const conversation = makeConversation('legacy-tool-preference', 'Reply');
+  conversation.messages[1].events = [
+    { type: 'tool', channel: 'commentary', tool: 'legacy_test_tool', input: {}, output: 'done' },
+  ];
+  apiMock.listConversationSummaries.mockResolvedValue([]);
+  apiMock.getConversationLatestExchange.mockResolvedValue(makeWindow(conversation));
+  apiMock.getConversationMessageWindow.mockResolvedValue(makeWindow(conversation));
+  try {
+    renderChatPanel(
+      <ChatPanel currentUser={currentUser} personalOnly initialConversationId={conversation.id} />,
+    );
+    expect(await screen.findByText('legacy_test_tool')).toBeTruthy();
+  } finally {
+    localStorage.removeItem('chat-show-tool-calls');
   }
 });
 
@@ -4365,7 +4470,6 @@ describe('ChatPanel standalone first-paint loading', () => {
         desktop
         currentUser={currentUser}
         personalOnly
-        desktopRecipient="OpenAI Codex"
         activeProviderModel="GPT 6.2 Sol"
         initialConversationId={historyChat.id}
         onDesktopActiveModelChange={onDesktopActiveModelChange}
@@ -4413,7 +4517,7 @@ describe('ChatPanel standalone first-paint loading', () => {
     );
   });
 
-  it('uses the active chat provider for the tool menu recipient and provider errors', async () => {
+  it('uses the active chat provider for provider errors', async () => {
     const claudeChat = makeConversation('desktop-claude-chat', 'Earlier answer', {
       model: 'claude_code::claude-opus-4-6',
     });
@@ -4463,7 +4567,6 @@ describe('ChatPanel standalone first-paint loading', () => {
         desktop
         currentUser={currentUser}
         personalOnly
-        desktopRecipient="OpenAI Codex"
         activeProviderModel="GPT 6.2 Sol"
         initialConversationId={claudeChat.id}
         onDesktopProviderError={onDesktopProviderError}
@@ -4478,12 +4581,6 @@ describe('ChatPanel standalone first-paint loading', () => {
       modelName: 'Claude Opus 4.6',
       provider: 'claude_code',
     });
-
-    await userEvent
-      .setup()
-      .click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
-    expect(await screen.findByText(/Inputs & results go to/)).toBeTruthy();
-    expect(document.body.textContent).toContain('Inputs & results go to Claude Code.');
 
     const input = screen.getByLabelText('Message');
     await userEvent.setup().type(input, 'Check error provider');
@@ -4513,7 +4610,6 @@ describe('ChatPanel standalone first-paint loading', () => {
         desktop
         currentUser={currentUser}
         personalOnly
-        desktopRecipient="OpenAI Codex"
         activeProviderModel="GPT 6.2 Sol"
         initialConversationId={historyChat.id}
         onDesktopActiveModelChange={onDesktopActiveModelChange}
@@ -4528,10 +4624,6 @@ describe('ChatPanel standalone first-paint loading', () => {
     expect(modelTrigger?.getAttribute('title')).toBe('Loading models...');
     expect(modelTrigger?.textContent).toContain('Loading...');
     expect(modelTrigger?.textContent).not.toContain('GPT 6.2 Sol');
-    await userEvent
-      .setup()
-      .click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
-    expect(document.body.textContent).toContain('Inputs & results go to the chosen model.');
     expect(onDesktopActiveModelChange).toHaveBeenCalledWith({
       status: 'checking',
       modelId: 'claude-opus-4-6',
@@ -4565,10 +4657,6 @@ describe('ChatPanel standalone first-paint loading', () => {
       } as Response);
     });
     expect(await screen.findByTitle('Claude Code Claude Opus 4.6')).toBeDefined();
-    await userEvent
-      .setup()
-      .click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
-    expect(document.body.textContent).toContain('Inputs & results go to Claude Code.');
     expect(onDesktopActiveModelChange).toHaveBeenCalledWith({
       status: 'ready',
       modelId: 'claude-opus-4-6',
@@ -4641,7 +4729,6 @@ describe('ChatPanel standalone first-paint loading', () => {
         desktop
         currentUser={currentUser}
         personalOnly
-        desktopRecipient="Compatible server"
         initialConversationId={chat.id}
         onDesktopActiveModelChange={onDesktopActiveModelChange}
       />,
@@ -7920,7 +8007,15 @@ describe('ChatPanel bounded-window operation boundaries', () => {
       <ChatPanel currentUser={currentUser} initialConversationId={conversation.id} />,
     );
     await screen.findByText('partial reply');
-    expect((await screen.findAllByTitle(/Conversation Tools/)).length).toBeGreaterThan(0);
+    const triggers = await screen.findAllByTitle(/Conversation Tools/);
+    expect(triggers.length).toBeGreaterThan(0);
+    fireEvent.click(triggers[0]);
+    const dialog = screen.getByRole('dialog', { name: 'Conversation Tools' });
+    expect(dialog.querySelector('h4')?.textContent).toBe('Conversation Tools');
+    expect(dialog.querySelector('.userspace-tool-bulk-toggle')?.textContent).toMatch(
+      /Select all|Deselect all/,
+    );
+    expect(dialog.textContent).not.toContain('Show tool calls');
     expect(apiMock.getConversation).not.toHaveBeenCalled();
   });
 });

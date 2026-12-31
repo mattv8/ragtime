@@ -1472,9 +1472,6 @@ textarea.chat-header-title-input {
 .chat-toggle-control:hover {
   color: var(--color-text-primary);
 }
-.chat-toggle-label {
-  white-space: nowrap;
-}
 /* =============================================================================
    MESSAGES
    ============================================================================= */
