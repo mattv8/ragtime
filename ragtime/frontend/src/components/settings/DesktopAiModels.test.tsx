@@ -256,10 +256,15 @@ it('confirms disconnection inline and restores focus on cancellation', async () 
   vi.mocked(apiFetch).mockResolvedValue(new Response(JSON.stringify(data)));
   render(<DesktopAiModels onConnected={vi.fn()} />);
   const record = (await screen.findByText('API key saved')).closest('article')!;
-  fireEvent.click(within(record).getByRole('button', { name: 'Disconnect' }));
+  const opener = within(record).getByRole('button', { name: 'Disconnect' });
+  expect(opener.hasAttribute('aria-describedby')).toBe(false);
+  fireEvent.click(opener);
   const cancel = within(record).getByRole('button', { name: 'Cancel' });
   expect(document.activeElement).toBe(cancel);
-  expect(within(record).getByText(/You will need to connect another model/)).toBeTruthy();
+  const prompt = within(record).getByText(/You will need to connect another model/).closest('p')!;
+  const confirm = within(record).getByRole('button', { name: 'Disconnect OpenAI' });
+  expect(prompt.id).not.toBe('');
+  expect(confirm.getAttribute('aria-describedby')).toBe(prompt.id);
   fireEvent.click(cancel);
   await waitFor(() =>
     expect(document.activeElement).toBe(within(record).getByRole('button', { name: 'Disconnect' })),

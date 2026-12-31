@@ -140,6 +140,17 @@
   border: 1px solid var(--color-primary-border);
   --item-bg: var(--color-primary-light);
 }
+/* The first layer restores the row tint; the second hides the text behind the icons. */
+:root:not([data-theme-pack='modern']) .chat-conversation-item.active .chat-conversation-actions {
+  background:
+    linear-gradient(to right, transparent, var(--color-primary-light) 24px),
+    linear-gradient(to right, transparent, var(--color-bg-secondary) 24px);
+}
+/* Default only: the hovered row is a softer tone, so its muted meta line stays readable. */
+:root:not([data-theme-pack]) .chat-conversation-item:hover:not(.active) {
+  background: color-mix(in srgb, var(--color-surface-hover) 50%, var(--color-surface));
+  --item-bg: color-mix(in srgb, var(--color-surface-hover) 50%, var(--color-surface));
+}
 .chat-subagent-parent-group {
   margin-bottom: 2px;
 }
@@ -267,6 +278,10 @@
   line-height: 1.25;
   color: var(--color-text-muted);
 }
+:root:not([data-theme-pack]) .chat-conversation-item.active .chat-conversation-meta,
+:root:not([data-theme-pack]) .chat-conversation-item:hover .chat-conversation-meta {
+  color: var(--color-text-secondary);
+}
 .chat-meta-count {
   flex-shrink: 0;
 }
@@ -320,6 +335,17 @@
 }
 .chat-action-btn.cancel-delete {
   color: var(--color-error);
+  opacity: 1;
+}
+/* The resting 0.6 opacity leaves rename and delete under 3:1 on the active row. */
+:root:not([data-theme-pack='modern'])
+  .chat-conversation-item.active
+  .chat-action-btn:not(:disabled) {
+  opacity: 0.9;
+}
+:root:not([data-theme-pack='modern'])
+  .chat-conversation-item.active
+  .chat-action-btn:is(:hover, .confirm-delete, .cancel-delete):not(:disabled) {
   opacity: 1;
 }
 /* textarea.chat-title-input — specificity beats the global input[type="text"] rule */
@@ -1840,6 +1866,10 @@ textarea.chat-header-title-input {
 .chat-message-time {
   font-size: var(--text-xs);
   color: var(--color-text-muted);
+}
+/* Default only: the muted tone is 3.99:1 on the user bubble, so the time uses the secondary tone. */
+:root:not([data-theme-pack]) .chat-message-user .chat-message-time {
+  color: var(--color-text-secondary);
 }
 
 /* Action bar below messages — outside the bubble, flat on pane background */
@@ -5764,6 +5794,10 @@ button.tool-call-userspace-write-path-link:hover {
   text-transform: lowercase;
   opacity: 0.9;
 }
+/* Serif and Default: the 0.9 opacity drops the label below 4.5:1 on the light header. */
+:root:not([data-theme-pack='modern']) .markdown-codeblock-lang {
+  opacity: 1;
+}
 .markdown-codeblock-copy {
   display: inline-flex;
   align-items: center;
@@ -5785,6 +5819,19 @@ button.tool-call-userspace-write-path-link:hover {
 }
 [data-theme='light'] .markdown-codeblock-copy:hover {
   background: rgba(0, 0, 0, 0.06);
+}
+/* System mode on a light OS must match explicit light; these repeat the rules above. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) .markdown-codeblock {
+    background: rgba(0, 0, 0, 0.03);
+    border-color: rgba(0, 0, 0, 0.06);
+  }
+  :root:not([data-theme='dark']) .markdown-codeblock-header {
+    background: rgba(0, 0, 0, 0.04);
+  }
+  :root:not([data-theme='dark']) .markdown-codeblock-copy:hover {
+    background: rgba(0, 0, 0, 0.06);
+  }
 }
 .markdown-codeblock-copy.is-copied {
   color: var(--color-success);
@@ -5930,6 +5977,10 @@ button.tool-call-userspace-write-path-link:hover {
 .markdown-content a:hover {
   text-decoration: underline;
 }
+/* Modern keeps its own link tone; the shared link token applies to Serif and Default. */
+:root:not([data-theme-pack='modern']) .markdown-content a {
+  color: var(--color-link);
+}
 .chat-link {
   color: var(--color-accent);
   text-decoration: none;
@@ -6044,6 +6095,14 @@ button.tool-call-userspace-write-path-link:hover {
   color: inherit;
   padding: 0 1px;
   border-radius: var(--radius-xs);
+}
+/* A solid warning fill puts light text at about 2:1 in dark mode; a tint keeps the text readable. */
+:root:not([data-theme-pack='modern']) .chat-search-highlight {
+  background: color-mix(in srgb, var(--color-warning) 35%, transparent);
+}
+/* Snippets are muted text, which is too faint on the tint; the match takes the primary text tone. */
+:root:not([data-theme-pack='modern']) .chat-conversation-snippet .chat-search-highlight {
+  color: var(--color-text-primary);
 }
 .chat-search-focus-highlight {
   display: inline;

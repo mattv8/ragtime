@@ -88,3 +88,117 @@
     min-width: 44px;
   }
 }
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: var(--space-sm);
+  min-height: 14rem;
+  padding: var(--space-md);
+  text-align: left;
+  background: var(--appearance-card-background);
+  color: var(--appearance-card-text);
+  border: 1px solid color-mix(in srgb, var(--appearance-card-text) 14%, transparent);
+  border-radius: var(--radius-md);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card:hover {
+  background: var(--appearance-card-background);
+  border-color: var(--color-primary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card[aria-pressed='true'] {
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 2px var(--color-primary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 4px;
+  background: var(--appearance-card-background);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-check {
+  color: var(--appearance-card-primary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-sm);
+  margin-top: auto;
+  padding: var(--space-sm);
+  border-radius: var(--radius-md);
+  background: var(--appearance-card-background);
+  border: 1px solid color-mix(in srgb, var(--appearance-card-text) 14%, transparent);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance :is(.appearance-theme-card-preview-header, .appearance-theme-card-surface, .appearance-swatches) {
+  display: flex;
+  align-items: center;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-preview-header {
+  gap: 6px;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-preview-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--appearance-card-text) 24%, transparent);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-surface {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-xs);
+  padding: var(--space-sm);
+  border-radius: var(--radius-sm);
+  background: var(--appearance-card-surface);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-accent {
+  width: 2.5rem;
+  height: 0.4rem;
+  border-radius: var(--radius-full);
+  background: var(--appearance-card-primary);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-preview-copy {
+  display: block;
+  color: var(--appearance-card-text);
+  opacity: 0.78;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card-preview-copy-strong {
+  opacity: 1;
+  font-weight: 700;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-swatches {
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance :is(.appearance-theme-card-desc, .appearance-swatches-compact) {
+  display: none;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-swatch {
+  border: 1px solid color-mix(in srgb, var(--appearance-card-text) 24%, transparent);
+}
+
+@media (forced-colors: active) {
+  :root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card[aria-pressed='true'] {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+  }
+
+  :root:not([data-theme-pack='modern']) #desktop-workbench #desktop-appearance .appearance-theme-card:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 4px;
+  }
+}

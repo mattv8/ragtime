@@ -328,6 +328,24 @@ describe('Chat workbench surface contract', () => {
     );
   });
 
+  it('keeps the active Modern chat row readable on the solid primary fill', () => {
+    const css = read(cssPath);
+    const activeRow = getRuleBody(css, `[data-theme-pack='modern'] .chat-conversation-item.active`);
+    expect(activeRow).toContain('background: var(--color-primary);');
+    expect(activeRow).toContain('color: var(--color-primary-text);');
+    expect(activeRow).toContain('--item-bg: var(--color-primary);');
+    expect(css).toMatch(
+      /\.chat-conversation-item\.active \.chat-conversation-title,[^{}]*\.chat-conversation-item\.active \.chat-conversation-meta,[^{}]*\.chat-action-btn[^{}]*\{\s*color: var\(--color-primary-text\);\s*\}/,
+    );
+    expect(css).not.toMatch(/\.chat-conversation-item\.active \.chat-conversation-meta\s*\{\s*opacity/);
+    expect(
+      getRuleBody(
+        css,
+        `[data-theme-pack='modern'] .chat-conversation-item.active .chat-search-highlight`,
+      ),
+    ).toContain('color: var(--color-text-inverse);');
+  });
+
   it('wires chat sidebar resizing through the drag-end commit callback', () => {
     const chatPanel = read(chatPanelPath);
 

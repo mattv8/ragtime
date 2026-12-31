@@ -33,7 +33,7 @@
   --color-text-primary: #f5f4ed;
   --color-text-strong: var(--color-text-primary);
   --color-text-secondary: #b0aea5;
-  --color-text-muted: #87867f;
+  --color-text-muted: #9c9a92;
   --color-text-inverse: #141413;
 
   --color-primary: #d97757;
@@ -134,7 +134,7 @@
   --color-text-primary: #141413;
   --color-text-strong: var(--color-text-primary);
   --color-text-secondary: #5e5d59;
-  --color-text-muted: #87867f;
+  --color-text-muted: #66655f;
   --color-text-inverse: #faf9f5;
 
   --color-primary: #af5132;
@@ -147,9 +147,9 @@
   --color-accent: #d97757;
   --color-accent-hover: #c96442;
   --color-accent-light: rgba(217, 119, 87, 0.14);
-  --color-link: var(--color-accent);
+  --color-link: #9f4a2d;
 
-  --color-success: #3f7e4e;
+  --color-success: #33693f;
   --color-success-light: rgba(63, 126, 78, 0.12);
   --color-success-border: rgba(63, 126, 78, 0.3);
 
@@ -161,7 +161,7 @@
   --color-warning-light: rgba(184, 118, 46, 0.12);
   --color-warning-border: rgba(184, 118, 46, 0.3);
   --color-warning-bg: var(--color-warning-light);
-  --color-warning-text: var(--color-warning);
+  --color-warning-text: #875217;
 
   --color-info: #3898ec;
   --color-info-light: rgba(56, 152, 236, 0.12);
@@ -236,7 +236,7 @@
     --color-text-primary: #141413;
     --color-text-strong: var(--color-text-primary);
     --color-text-secondary: #5e5d59;
-    --color-text-muted: #87867f;
+    --color-text-muted: #66655f;
     --color-text-inverse: #faf9f5;
 
     --color-primary: #af5132;
@@ -249,9 +249,9 @@
     --color-accent: #d97757;
     --color-accent-hover: #c96442;
     --color-accent-light: rgba(217, 119, 87, 0.14);
-    --color-link: var(--color-accent);
+    --color-link: #9f4a2d;
 
-    --color-success: #3f7e4e;
+    --color-success: #33693f;
     --color-success-light: rgba(63, 126, 78, 0.12);
     --color-success-border: rgba(63, 126, 78, 0.3);
 
@@ -263,7 +263,7 @@
     --color-warning-light: rgba(184, 118, 46, 0.12);
     --color-warning-border: rgba(184, 118, 46, 0.3);
     --color-warning-bg: var(--color-warning-light);
-    --color-warning-text: var(--color-warning);
+    --color-warning-text: #875217;
 
     --color-info: #3898ec;
     --color-info-light: rgba(56, 152, 236, 0.12);

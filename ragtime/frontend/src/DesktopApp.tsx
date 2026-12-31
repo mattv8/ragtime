@@ -58,6 +58,8 @@ import { getStoredColorMode, resolveThemePackId, setColorMode, setThemePack } fr
 import type { User } from '@/types';
 import '@/styles/global.css';
 import '@/styles/desktop.css';
+import '@/styles/desktop-chat.css';
+import '@/styles/desktop-pages.css';
 
 type Activity = {
   mode: 'first' | 'ordinary' | 'upgrade';
@@ -668,6 +670,7 @@ function Workbench({
               type="button"
               className="btn btn-secondary btn-sm"
               id="desktop-status-chip"
+              data-ready={stateLabel === 'Ready'}
               onClick={() => setStatusOpen(!statusOpen)}
               aria-expanded={statusOpen}
               aria-controls="desktop-status-popover"

@@ -2712,6 +2712,52 @@ describe('ChatPanel standalone first-paint loading', () => {
     expect(apiMock.getConversation).not.toHaveBeenCalledWith(importedChat.id, expect.anything());
   });
 
+  it('marks only the open standalone chat as active in the sidebar', async () => {
+    const opened = makeConversation('sidebar-opened', 'Opened reply', { title: 'Opened chat' });
+    const other = makeConversation('sidebar-other', 'Other reply', { title: 'Other chat' });
+    const conversations = new Map([
+      [opened.id, opened],
+      [other.id, other],
+    ]);
+    const updatedAt = new Date().toISOString();
+    apiMock.listConversationSummaries.mockResolvedValue([
+      makeSummary(opened.id, opened.title, { updated_at: updatedAt }),
+      makeSummary(other.id, other.title, { updated_at: updatedAt }),
+    ]);
+    apiMock.getConversationLatestExchange.mockImplementation(async (id: string) =>
+      makeLatestExchange(conversations.get(id) ?? opened),
+    );
+    apiMock.getConversationMessageWindow.mockImplementation(async (id: string) =>
+      makeWindow(conversations.get(id) ?? opened),
+    );
+    apiMock.getConversation.mockImplementation(async (id: string) => conversations.get(id) ?? opened);
+    renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        personalOnly
+        needsModel
+        desktopRouteActive={false}
+        initialConversationId={opened.id}
+      />,
+    );
+    const rowFor = (title: string) =>
+      Array.from(document.querySelectorAll<HTMLElement>('.chat-conversation-item')).find((row) =>
+        row.textContent?.includes(title),
+      );
+
+    await waitFor(() => expect(rowFor('Opened chat')?.classList.contains('active')).toBe(true));
+    expect(rowFor('Opened chat')?.getAttribute('aria-current')).toBe('true');
+    expect(rowFor('Other chat')?.classList.contains('active')).toBe(false);
+    expect(rowFor('Other chat')?.hasAttribute('aria-current')).toBe(false);
+
+    fireEvent.click(rowFor('Other chat')!);
+
+    await waitFor(() => expect(rowFor('Other chat')?.classList.contains('active')).toBe(true));
+    expect(rowFor('Other chat')?.getAttribute('aria-current')).toBe('true');
+    expect(rowFor('Opened chat')?.classList.contains('active')).toBe(false);
+    expect(rowFor('Opened chat')?.hasAttribute('aria-current')).toBe(false);
+  });
+
   it('does not report empty archived conversations as persisted history', async () => {
     const onHasPersistedChatsChange = vi.fn();
     const emptyConversation = makeConversation('empty', '', { messages: [] });

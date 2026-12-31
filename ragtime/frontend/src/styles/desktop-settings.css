@@ -107,3 +107,34 @@
   align-items: center;
   gap: var(--space-sm);
 }
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-settings .settings-accordion-header {
+  min-height: 44px;
+  padding: 0 16px;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-settings .settings-accordion-body > * {
+  max-width: 960px;
+}
+
+:root:not([data-theme-pack]) #desktop-workbench #desktop-settings-sections {
+  gap: 8px;
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-settings .btn-danger:not([aria-describedby]) {
+  color: var(--color-error);
+  background: transparent;
+  border-color: var(--color-error-border);
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-settings .btn-danger:not([aria-describedby]):hover:not(:disabled) {
+  background: var(--color-error-light);
+}
+
+:root:not([data-theme-pack]) #desktop-workbench #desktop-settings .btn-danger:not([aria-describedby]) {
+  color: color-mix(in srgb, var(--color-error) 65%, var(--color-text-primary));
+}
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-settings input[type='range'] {
+  accent-color: var(--color-primary);
+}

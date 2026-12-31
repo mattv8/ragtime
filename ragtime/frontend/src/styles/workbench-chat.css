@@ -297,16 +297,31 @@
 [data-theme-pack='modern'] .chat-conversation-item.active {
   background: var(--color-primary);
   border-color: transparent;
-  color: var(--color-text-inverse);
+  color: var(--color-primary-text);
+  --item-bg: var(--color-primary);
+}
+
+[data-theme-pack='modern'] .chat-conversation-item.active:hover {
+  --item-bg: var(--color-primary-hover);
 }
 
 [data-theme-pack='modern'] .chat-conversation-item.active .chat-conversation-title,
-[data-theme-pack='modern'] .chat-conversation-item.active .chat-conversation-meta {
-  color: var(--color-text-inverse);
+[data-theme-pack='modern'] .chat-conversation-item.active .chat-conversation-meta,
+[data-theme-pack='modern'] .chat-conversation-item.active :is(.chat-action-btn, .chat-subagent-expand-btn, .chat-conversation-snippet, .chat-branch-search-chip, .chat-branch-search-snippet-label) {
+  color: var(--color-primary-text);
 }
 
-[data-theme-pack='modern'] .chat-conversation-item.active .chat-conversation-meta {
-  opacity: 0.82;
+[data-theme-pack='modern'] .chat-conversation-item.active .chat-action-btn:not(:disabled) {
+  opacity: 0.9;
+}
+
+[data-theme-pack='modern'] .chat-conversation-item.active :is(.chat-action-btn, .chat-subagent-expand-btn):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-primary-text) 20%, transparent);
+}
+
+/* The highlight fill is --color-warning, so inverse text keeps it readable in both modes. */
+[data-theme-pack='modern'] .chat-conversation-item.active .chat-search-highlight {
+  color: var(--color-text-inverse);
 }
 
 [data-theme-pack='modern'] .chat-header {

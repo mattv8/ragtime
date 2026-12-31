@@ -81,3 +81,9 @@
 #desktop-mcp-servers textarea {
   resize: vertical;
 }
+
+:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-mcp-servers :is([data-mcp-tool-list], [data-mcp-test-tools]) {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}

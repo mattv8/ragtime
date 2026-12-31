@@ -864,12 +864,14 @@ it('re-reads the saved provider when the AI model selection changes', async () =
   await waitFor(() =>
     expect(document.getElementById('desktop-status-chip')?.textContent).toBe('Ready'),
   );
+  expect(document.getElementById('desktop-status-chip')?.getAttribute('data-ready')).toBe('true');
   Object.assign(provider, { configured: false, provider: null, model: null, has_key: false });
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
   fireEvent.click(screen.getByText('Selection changed'));
   await waitFor(() =>
     expect(document.getElementById('desktop-status-chip')?.textContent).toBe('No model'),
   );
+  expect(document.getElementById('desktop-status-chip')?.getAttribute('data-ready')).toBe('false');
   expect(
     vi.mocked(apiFetch).mock.calls.filter(([path]) => path === '/desktop/provider').length,
   ).toBeGreaterThanOrEqual(2);

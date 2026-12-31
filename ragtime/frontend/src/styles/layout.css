@@ -1156,6 +1156,10 @@ legend {
   color: var(--color-warning);
   border-color: var(--color-warning-border);
 }
+/* Serif and Default use the darker warning text tone for 4.5:1 on light surfaces. */
+:root:not([data-theme-pack='modern']) .tool-badge.badge-warning {
+  color: var(--color-warning-text);
+}
 
 /* Two consumers: MCPRoutesPanel uses it as a plain wrapper around h3 + span;
    ToolsPanel merges it onto the editable name wrapper (see

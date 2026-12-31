@@ -19796,7 +19796,7 @@ export function ChatPanel({
     const messageCount = getConversationMessageCount(conv);
     const metaMessageCount = `${messageCount} msg${messageCount === 1 ? '' : 's'}`;
     const metaTimestamp = formatChatTimestamp(conv.updated_at);
-    const isActive = activeConversation?.id === conv.id;
+    const isActive = activeConversationId === conv.id;
     const branchSearchMatch = searchQuery.trim() ? options?.branchSearchMatch : undefined;
     const branchSnippet = branchSearchMatch?.snippet?.trim() || null;
     const snippet =
@@ -19827,6 +19827,7 @@ export function ChatPanel({
       <div
         key={conv.id}
         className={`chat-conversation-item ${isActive ? 'active' : ''}${editingTitle === conv.id ? ' is-renaming' : ''}${branchSearchMatch ? ' branch-search-result' : ''}${options?.isSubagentChild ? ' chat-conversation-item-subagent' : ''}`}
+        aria-current={isActive ? 'true' : undefined}
         onClick={() => {
           void handleItemClick();
         }}
