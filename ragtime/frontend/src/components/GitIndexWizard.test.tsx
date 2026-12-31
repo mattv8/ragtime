@@ -1,7 +1,9 @@
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { DesktopRequestError, type DesktopIndexSource } from '@/api/desktopIndexer';
 import type { GitWebhookConfig, GitWebhookEnableResponse, IndexInfo } from '@/types';
 import { deferred } from '@/testHelpers/deferred';
 import {
@@ -37,10 +39,6 @@ vi.mock('@/api', () => ({ api: apiMock }));
 
 vi.mock('./AnalysisStats', () => ({
   AnalysisStats: () => <div>analysis stats</div>,
-}));
-
-vi.mock('./IndexConfigFields', () => ({
-  IndexConfigFields: () => <div>config fields</div>,
 }));
 
 vi.mock('./FileTypeStatsTable', () => ({
@@ -176,6 +174,44 @@ const enabledWebhookWithSecret = () =>
     created_at: '2026-07-16T12:00:00Z',
   });
 
+const actionButtons = () => document.querySelector('[data-wizard-actions]') as HTMLElement;
+
+const editSourceFixture = (overrides: Partial<DesktopIndexSource> = {}): DesktopIndexSource => ({
+  id: 'source-1',
+  source_kind: 'git',
+  label: 'Repo',
+  state: 'ready',
+  processed: 0,
+  skipped: 0,
+  url: 'https://example.com/a/repo.git',
+  branch: 'main',
+  commit_sha: 'abcdef1234',
+  search_mode: 'hybrid',
+  include_code: true,
+  file_patterns: ['**/*'],
+  exclude_patterns: [],
+  requires_token: false,
+  ...overrides,
+});
+
+const editAdapter = (overrides: Record<string, unknown> = {}) => ({
+  gitAvailable: true,
+  fetchBranches: vi.fn(),
+  analyzeDraft: vi.fn(),
+  startDraft: vi.fn(),
+  editSource: editSourceFixture(),
+  analyzeSource: vi.fn().mockResolvedValue({
+    ...analysisResult,
+    label: 'Repo',
+    review_token: 'review',
+    chunk_limit: 8192,
+    over_limit: false,
+  }),
+  saveSource: vi.fn().mockResolvedValue({ id: 'source-1' }),
+  onBusyChange: vi.fn(),
+  ...overrides,
+});
+
 async function completeAnalysis() {
   fireEvent.change(
     screen.getByPlaceholderText(
@@ -233,6 +269,36 @@ afterEach(() => {
 });
 
 describe('GitIndexWizard', () => {
+  it('prevents cancellation while starting a desktop index', async () => {
+    const request = deferred<{ id: string }>();
+    const onCancel = vi.fn();
+    const adapter = {
+      gitAvailable: true,
+      fetchBranches: vi.fn(),
+      analyzeDraft: vi.fn().mockResolvedValue({
+        ...analysisResult,
+        draft_id: 'draft',
+        review_token: 'review',
+        over_limit: false,
+      }),
+      startDraft: vi.fn().mockReturnValue(request.promise),
+      onBusyChange: vi.fn(),
+    };
+    render(<GitIndexWizard desktopAdapter={adapter} onCancel={onCancel} />);
+    fireEvent.change(screen.getByLabelText('Git URL'), {
+      target: { value: 'https://example.com/a/b' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze Repository' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Indexing' }));
+    expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    fireEvent.keyDown(screen.getByRole('heading'), { key: 'Escape' });
+    expect(onCancel).not.toHaveBeenCalled();
+    expect(adapter.onBusyChange).toHaveBeenCalledWith(true);
+    await act(async () => request.resolve({ id: 'source' }));
+    expect(adapter.onBusyChange).toHaveBeenLastCalledWith(false);
+  });
   it('uses only the desktop adapter and invalidates review when options change', async () => {
     const adapter = {
       gitAvailable: true,
@@ -265,14 +331,14 @@ describe('GitIndexWizard', () => {
     );
     fireEvent.click(screen.getByLabelText('Include code files'));
     expect(start.disabled).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: 'Re-analyze' }));
+    fireEvent.click(within(actionButtons()).getByRole('button', { name: 'Re-analyze' }));
     await waitFor(() => expect(start.disabled).toBe(false));
-    fireEvent.click(screen.getByText('Advanced file filters'));
+    fireEvent.click(screen.getByText('Advanced Options'));
     fireEvent.change(screen.getByLabelText('Exclude Patterns'), {
       target: { value: '**/build/**' },
     });
     expect(start.disabled).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: 'Re-analyze' }));
+    fireEvent.click(within(actionButtons()).getByRole('button', { name: 'Re-analyze' }));
     await waitFor(() => expect(start.disabled).toBe(false));
     fireEvent.click(start);
     await waitFor(() => expect(onJobCreated).toHaveBeenCalledTimes(1));
@@ -366,7 +432,11 @@ describe('GitIndexWizard', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Analyze Repository' }));
     await screen.findByRole('button', { name: 'Start Indexing' });
-    expect(screen.getByRole('heading', { name: 'Review example/repo' })).toBeTruthy();
+    expect(
+      screen.getByRole('heading', { name: 'Analysis Results for: example/repo' }),
+    ).toBeTruthy();
+    expect(screen.getByText('main').className).toContain('meta-pill');
+    expect(screen.getByText('abcdef1').className).toContain('meta-pill');
     fireEvent.click(screen.getByRole('button', { name: 'Back' }));
     expect(screen.getByRole('heading', { name: 'Add Git repository' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Start Indexing' })).toBeNull();
@@ -375,6 +445,223 @@ describe('GitIndexWizard', () => {
     });
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
+  it('pre-populates Desktop edit mode from the saved source', () => {
+    const adapter = editAdapter({
+      editSource: editSourceFixture({
+        branch: 'dev',
+        search_mode: 'text',
+        include_code: false,
+        file_patterns: ['**/*.ts'],
+        exclude_patterns: ['dist/**'],
+      }),
+    });
+    render(<GitIndexWizard desktopAdapter={adapter} />);
+    expect(screen.getByRole('heading', { name: 'Edit Repo' })).toBeTruthy();
+    expect(screen.queryByLabelText('Git URL')).toBeNull();
+    expect((screen.getByLabelText('Branch') as HTMLInputElement).value).toBe('dev');
+    expect(
+      (screen.getByLabelText('File Patterns (comma-separated)') as HTMLInputElement).value,
+    ).toBe('**/*.ts');
+    expect((screen.getByLabelText('Exclude Patterns') as HTMLInputElement).value).toBe('dist/**');
+    expect((screen.getByLabelText('Include code files') as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByText('https://example.com/a/repo.git').className).toContain('meta-pill');
+    expect(screen.getByText('abcdef1').className).toContain('meta-pill');
+  });
+
+  it('re-analyzes an existing Desktop source offline and saves the edited options', async () => {
+    const onConfigSaved = vi.fn();
+    const adapter = editAdapter();
+    render(<GitIndexWizard desktopAdapter={adapter} onConfigSaved={onConfigSaved} />);
+    fireEvent.click(within(actionButtons()).getByRole('button', { name: 'Re-analyze' }));
+    await waitFor(() => expect(adapter.analyzeSource).toHaveBeenCalledTimes(1));
+    expect(adapter.analyzeSource).toHaveBeenCalledWith(
+      'source-1',
+      expect.objectContaining({ search_mode: 'hybrid', include_code: true }),
+    );
+    const save = screen.getByRole('button', { name: 'Save & rescan' }) as HTMLButtonElement;
+    await waitFor(() => expect(save.disabled).toBe(false));
+    fireEvent.click(screen.getByText('Advanced Options'));
+    fireEvent.change(screen.getByLabelText('Exclude Patterns'), {
+      target: { value: 'dist/**' },
+    });
+    fireEvent.click(save);
+    await waitFor(() => expect(onConfigSaved).toHaveBeenCalledTimes(1));
+    expect(adapter.saveSource).toHaveBeenCalledWith(
+      'source-1',
+      expect.objectContaining({
+        file_patterns: ['**/*'],
+        exclude_patterns: ['dist/**'],
+        branch: 'main',
+      }),
+    );
+    expect(adapter.saveSource.mock.calls[0][1]).not.toHaveProperty('git_token');
+    for (const mock of Object.values(apiMock)) expect(mock).not.toHaveBeenCalled();
+  });
+
+  it('asks for a token when a Desktop source needs one and recovers from a rejected token', async () => {
+    const onConfigSaved = vi.fn();
+    const adapter = editAdapter({
+      editSource: editSourceFixture({ requires_token: true }),
+      saveSource: vi
+        .fn()
+        .mockRejectedValueOnce(new DesktopRequestError('Unauthorized', 401))
+        .mockResolvedValueOnce({ id: 'source-1' }),
+    });
+    render(<GitIndexWizard desktopAdapter={adapter} onConfigSaved={onConfigSaved} />);
+    expect(
+      (screen.getByRole('button', { name: 'Save & rescan' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.change(screen.getByLabelText('Personal access token'), {
+      target: { value: 'ghp_bad' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save & rescan' }));
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      "That token didn't work. Check that it can read this repository.",
+    );
+    expect(adapter.saveSource).toHaveBeenCalledWith(
+      'source-1',
+      expect.objectContaining({ git_token: 'ghp_bad' }),
+    );
+    expect((screen.getByLabelText('Personal access token') as HTMLInputElement).value).toBe('');
+    expect(
+      (screen.getByRole('button', { name: 'Save & rescan' }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    fireEvent.change(screen.getByLabelText('Personal access token'), {
+      target: { value: 'ghp_good' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save & rescan' }));
+    await waitFor(() => expect(onConfigSaved).toHaveBeenCalledTimes(1));
+    expect(adapter.saveSource).toHaveBeenLastCalledWith(
+      'source-1',
+      expect.objectContaining({ git_token: 'ghp_good' }),
+    );
+  });
+
+  it('asks for a token with a prompt when a Desktop source is refused without one', async () => {
+    const adapter = editAdapter({
+      saveSource: vi.fn().mockRejectedValueOnce(new DesktopRequestError('Forbidden', 403)),
+    });
+    render(<GitIndexWizard desktopAdapter={adapter} onConfigSaved={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Save & rescan' }));
+    expect((await screen.findByRole('alert')).textContent).toBe(
+      'Enter a personal access token to refresh this repository.',
+    );
+    expect(screen.getByLabelText('Personal access token')).toBeTruthy();
+  });
+
+  it('discards an unstarted Desktop draft once when the wizard unmounts, even under StrictMode', async () => {
+    const adapter = {
+      gitAvailable: true,
+      fetchBranches: vi.fn(),
+      analyzeDraft: vi.fn().mockResolvedValue({
+        ...analysisResult,
+        draft_id: 'draft',
+        review_token: 'review',
+        over_limit: false,
+      }),
+      startDraft: vi.fn(),
+      discardDraft: vi.fn().mockResolvedValue({ ok: true }),
+    };
+    const { unmount } = render(
+      <StrictMode>
+        <GitIndexWizard desktopAdapter={adapter} />
+      </StrictMode>,
+    );
+    fireEvent.change(screen.getByLabelText('Git URL'), {
+      target: { value: 'https://example.com/a/b' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze Repository' }));
+    await screen.findByRole('button', { name: 'Start Indexing' });
+
+    unmount();
+
+    await waitFor(() => expect(adapter.discardDraft).toHaveBeenCalledTimes(1));
+    expect(adapter.discardDraft).toHaveBeenCalledWith('draft');
+    expect(adapter.startDraft).not.toHaveBeenCalled();
+  });
+
+  it('does not discard a Desktop draft twice when cancel already released it', async () => {
+    const adapter = {
+      gitAvailable: true,
+      fetchBranches: vi.fn(),
+      analyzeDraft: vi.fn().mockResolvedValue({
+        ...analysisResult,
+        draft_id: 'draft',
+        review_token: 'review',
+        over_limit: false,
+      }),
+      startDraft: vi.fn(),
+      discardDraft: vi.fn().mockResolvedValue({ ok: true }),
+    };
+    const onCancel = vi.fn();
+    const { unmount } = render(<GitIndexWizard desktopAdapter={adapter} onCancel={onCancel} />);
+    fireEvent.change(screen.getByLabelText('Git URL'), {
+      target: { value: 'https://example.com/a/b' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze Repository' }));
+    await screen.findByRole('button', { name: 'Start Indexing' });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    unmount();
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(adapter.discardDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it('links the Desktop edit over-limit alert to the disabled Save & rescan button', async () => {
+    const adapter = editAdapter({
+      analyzeSource: vi.fn().mockResolvedValue({
+        ...analysisResult,
+        label: 'Repo',
+        review_token: 'review',
+        chunk_limit: 8192,
+        over_limit: true,
+      }),
+    });
+    render(<GitIndexWizard desktopAdapter={adapter} />);
+    const save = screen.getByRole('button', { name: 'Save & rescan' }) as HTMLButtonElement;
+
+    fireEvent.click(within(actionButtons()).getByRole('button', { name: 'Re-analyze' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.id).toBe('desktop-git-edit-over-limit');
+    expect(alert.textContent).toMatch(/8,192-chunk limit/);
+    expect(save.disabled).toBe(true);
+    expect(save.getAttribute('aria-describedby')).toBe('desktop-git-edit-over-limit');
+  });
+
+  it('keeps the selected Desktop edit branch when Load branches returns it', async () => {
+    const adapter = editAdapter({
+      editSource: editSourceFixture({ branch: 'dev' }),
+      fetchBranches: vi.fn().mockResolvedValue({
+        branches: ['main', 'dev'],
+        default_branch: 'main',
+        visibility: 'public',
+      }),
+    });
+    render(<GitIndexWizard desktopAdapter={adapter} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load branches' }));
+
+    await waitFor(() => expect(adapter.fetchBranches).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect((screen.getByLabelText('Branch') as HTMLSelectElement).value).toBe('dev'),
+    );
+  });
+
+  it('shows the shared review with depth, advanced options and re-analyze on the web', async () => {
+    render(<GitIndexWizard onJobCreated={vi.fn()} />);
+    await completeAnalysis();
+    expect(screen.getByRole('heading', { name: 'Analysis Results for: repo' })).toBeTruthy();
+    expect(screen.getByText('Git History Depth')).toBeTruthy();
+    expect(screen.getByText('Advanced Options')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Re-analyze' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Back' })).toBeTruthy();
+  });
+
   it('does not show raw provider diagnostics after a queued rebuild fails', async () => {
     apiMock.getJob.mockResolvedValue({
       ...startingJob,

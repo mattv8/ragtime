@@ -1,25 +1,50 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { previewDesktopFile, searchDesktopSources } from '@/api/desktopIndexer';
 import type { DesktopIndexSource, DesktopSearchMatch } from '@/api/desktopIndexer';
+import { useDialogFocusTrap } from '@/hooks/useDialogFocusTrap';
 
 export interface DesktopSourceSearchProps {
   sources: DesktopIndexSource[];
   resetKey: string;
+  initialScope?: string;
 }
 
-export function DesktopSourceSearch({ sources, resetKey }: DesktopSourceSearchProps) {
+export interface DesktopSourceSearchDialogProps extends DesktopSourceSearchProps {
+  isOpen: boolean;
+  onClose: () => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
+}
+
+interface DesktopSourceSearchBodyProps extends DesktopSourceSearchProps {
+  searchInputRef?: RefObject<HTMLInputElement>;
+}
+
+function DesktopSourceSearchBody({
+  sources,
+  resetKey,
+  initialScope = '',
+  searchInputRef,
+}: DesktopSourceSearchBodyProps) {
   const [query, setQuery] = useState('');
-  const [scope, setScope] = useState('');
+  const [scope, setScope] = useState(initialScope);
   const [matches, setMatches] = useState<DesktopSearchMatch[]>();
   const [preview, setPreview] = useState<{ match: DesktopSearchMatch; content: string }>();
   const [loading, setLoading] = useState<'search' | 'preview'>();
   const [error, setError] = useState('');
   const generation = useRef(0);
+  const appliedInitialScope = useRef(initialScope);
 
   useEffect(() => {
     resetResults();
     setQuery('');
   }, [resetKey]);
+
+  useEffect(() => {
+    if (appliedInitialScope.current === initialScope) return;
+    appliedInitialScope.current = initialScope;
+    setScope(initialScope);
+    resetResults();
+  }, [initialScope]);
 
   useEffect(() => {
     if (
@@ -83,12 +108,7 @@ export function DesktopSourceSearch({ sources, resetKey }: DesktopSourceSearchPr
   }
 
   return (
-    <section
-      id="desktop-folder-search"
-      className="card"
-      aria-labelledby="desktop-folder-search-title"
-    >
-      <h2 id="desktop-folder-search-title">Search files</h2>
+    <>
       <form
         id="desktop-folder-query"
         role="search"
@@ -119,6 +139,7 @@ export function DesktopSourceSearch({ sources, resetKey }: DesktopSourceSearchPr
           ))}
         </select>
         <input
+          ref={searchInputRef}
           type="search"
           aria-label="Search files"
           placeholder="Search indexed text"
@@ -178,6 +199,69 @@ export function DesktopSourceSearch({ sources, resetKey }: DesktopSourceSearchPr
           })}
         </ul>
       )}
+    </>
+  );
+}
+
+export function DesktopSourceSearch(props: DesktopSourceSearchProps) {
+  return (
+    <section
+      id="desktop-folder-search"
+      className="card"
+      aria-labelledby="desktop-folder-search-title"
+    >
+      <h2 id="desktop-folder-search-title">Search files</h2>
+      <DesktopSourceSearchBody {...props} />
     </section>
   );
+}
+
+function DesktopSourceSearchModal({
+  onClose,
+  returnFocusRef,
+  ...props
+}: Omit<DesktopSourceSearchDialogProps, 'isOpen'>) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const backdropPointerDownRef = useRef(false);
+  useDialogFocusTrap(dialogRef, inputRef, { onEscape: onClose, returnFocusRef });
+
+  return (
+    <div
+      className="modal-overlay"
+      onMouseDown={(event) => {
+        backdropPointerDownRef.current = event.target === event.currentTarget;
+      }}
+      onClick={(event) => {
+        if (backdropPointerDownRef.current && event.target === event.currentTarget) onClose();
+        backdropPointerDownRef.current = false;
+      }}
+    >
+      <div
+        id="desktop-source-search-dialog"
+        className="modal-content"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="desktop-folder-search-dialog-title"
+        ref={dialogRef}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="modal-header">
+          <h2 id="desktop-folder-search-dialog-title">Search indexed files</h2>
+          <button type="button" className="close-btn" aria-label="Close search" onClick={onClose}>
+            ×
+          </button>
+        </div>
+        <div className="modal-body">
+          <p>Search indexed files and code on this computer. No AI model needed.</p>
+          <DesktopSourceSearchBody {...props} searchInputRef={inputRef} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function DesktopSourceSearchDialog({ isOpen, ...props }: DesktopSourceSearchDialogProps) {
+  if (!isOpen) return null;
+  return <DesktopSourceSearchModal {...props} />;
 }

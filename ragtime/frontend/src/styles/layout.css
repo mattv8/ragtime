@@ -535,11 +535,11 @@ legend {
   width: 100%;
   max-width: var(--container-max-width);
   margin: 0 auto var(--space-md);
-  background: rgba(251, 191, 36, 0.1);
-  border: 1px solid rgba(251, 191, 36, 0.3);
+  background: var(--color-warning-light);
+  border: 1px solid var(--color-warning);
   border-radius: var(--radius-md);
   padding: var(--space-sm) var(--space-md);
-  color: #fbbf24;
+  color: var(--color-text-primary);
 }
 
 .warnings-banner-content {
@@ -549,14 +549,14 @@ legend {
 }
 
 .warnings-banner-title {
-  color: #fbbf24;
+  color: var(--color-text-primary);
   flex-shrink: 0;
 }
 
 .warnings-banner-summary {
   flex: 1;
   min-width: 0;
-  color: #fcd34d;
+  color: var(--color-text-primary);
   font-size: var(--text-sm);
   line-height: 1.35;
 }
@@ -565,7 +565,7 @@ legend {
   margin-left: auto;
   background: transparent;
   border: none;
-  color: #fbbf24;
+  color: var(--color-warning);
   cursor: pointer;
   font-size: 0.9rem;
   padding: 0;
@@ -578,7 +578,7 @@ legend {
 }
 
 .warnings-banner-item {
-  color: #fcd34d;
+  color: var(--color-text-primary);
   font-size: 0.9rem;
 }
 
@@ -1609,6 +1609,27 @@ legend {
   color: var(--color-text-primary);
 }
 
+.close-btn:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
+.empty-state .muted {
+  color: var(--color-text-secondary);
+}
+
+.meta-pill.warning {
+  border-color: var(--color-warning);
+  background: var(--color-warning-light);
+  color: var(--color-text-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .meta-pill.indexing {
+    animation: none;
+  }
+}
+
 .wizard-progress {
   display: flex;
   gap: var(--space-sm);
@@ -1830,6 +1851,7 @@ legend {
 /* Wizard Actions (Cancel / Submit button row) */
 .wizard-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-md);
   justify-content: flex-end;
   margin-top: var(--space-lg);

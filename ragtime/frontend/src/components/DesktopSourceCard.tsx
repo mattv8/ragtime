@@ -8,11 +8,12 @@ import {
 import { formatSizeMB } from '@/utils/format';
 import { IndexCard } from './IndexCard';
 import { IndexingPill } from './IndexingPill';
-import { SearchModeField } from './SearchModeField';
 
 export interface DesktopSourceCardProps {
   source: DesktopIndexSource;
   busy: boolean;
+  onSearch?: (source: DesktopIndexSource, trigger: HTMLButtonElement) => void;
+  onEdit?: (source: DesktopIndexSource) => void;
   onScanFolder: (
     source: DesktopIndexSource,
     changes?: Partial<DesktopSourceOptions>,
@@ -26,15 +27,24 @@ export interface DesktopSourceCardProps {
   onRemove: (source: DesktopIndexSource) => Promise<void> | void;
 }
 
-const patterns = (value: string) =>
-  value
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean);
+type Drawer = 'remove' | 'token' | null;
+
+/** Focuses the first listed control that exists and is enabled. */
+function focusEnabled(ids: readonly string[]) {
+  for (const id of ids) {
+    const element = document.getElementById(id);
+    if (element && !element.matches(':disabled')) {
+      element.focus();
+      return;
+    }
+  }
+}
 
 export function DesktopSourceCard({
   source,
   busy,
+  onSearch,
+  onEdit,
   onScanFolder,
   onRefreshGit,
   onCancelScan,
@@ -44,20 +54,16 @@ export function DesktopSourceCard({
   const isFolder = source.source_kind === 'folder';
   const scanning = source.state === 'scanning';
   const reselect = isFolder && source.state === 'reselect';
+  const searchId = `desktop-search-${source.id}`;
   const editId = `desktop-edit-${source.id}`;
   const removeId = `desktop-remove-${source.id}`;
   const fetchId = `desktop-fetch-${source.id}`;
+  const actionId = `desktop-folder-action-${source.id}`;
   const errorId = `desktop-folder-reason-${source.id}`;
   const tokenHelpId = `desktop-token-help-${source.id}`;
   const removeDescriptionId = `desktop-remove-desc-${source.id}`;
-  const [drawer, setDrawer] = useState<'edit' | 'remove' | 'token' | null>(null);
-  const [mode, setMode] = useState(source.search_mode);
-  const [includeCode, setIncludeCode] = useState(source.include_code);
-  const [includePatterns, setIncludePatterns] = useState(source.file_patterns.join(', '));
-  const [excludePatterns, setExcludePatterns] = useState(source.exclude_patterns.join(', '));
+  const [drawer, setDrawer] = useState<Drawer>(null);
   const [token, setToken] = useState('');
-  const [tokenTrigger, setTokenTrigger] = useState(fetchId);
-  const [pendingOptions, setPendingOptions] = useState<Partial<DesktopSourceOptions> | undefined>();
   const [error, setError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [announcement, setAnnouncement] = useState('');
@@ -88,15 +94,17 @@ export function DesktopSourceCard({
       close(focusId);
     }
   };
-  const refresh = async (options?: Partial<DesktopSourceOptions>, gitToken?: string) => {
+  const refresh = async (gitToken?: string) => {
     setError('');
     setRefreshing(true);
+    let succeeded = false;
     try {
-      await onRefreshGit(source, { ...options, ...(gitToken ? { git_token: gitToken } : {}) });
-      close(drawer === 'edit' ? editId : drawer === 'token' ? tokenTrigger : undefined);
+      await onRefreshGit(source, gitToken ? { git_token: gitToken } : {});
+      succeeded = true;
+      setToken('');
+      setDrawer(null);
     } catch (err) {
       if (err instanceof DesktopRequestError && (err.status === 401 || err.status === 403)) {
-        setPendingOptions(options);
         setDrawer('token');
         if (gitToken) setError("That token didn't work. Check that it can read this repository.");
       } else {
@@ -105,63 +113,43 @@ export function DesktopSourceCard({
     } finally {
       setRefreshing(false);
     }
+    // Runs after the pull button is re-enabled, so focus never lands on a disabled control.
+    if (succeeded) requestAnimationFrame(() => focusEnabled([fetchId, searchId]));
   };
-  const fetchGit = (options?: Partial<DesktopSourceOptions>) => {
+  const fetchGit = () => {
     setToken('');
-    setTokenTrigger(options ? editId : fetchId);
     if (source.requires_token) {
-      setPendingOptions(options);
       setDrawer('token');
     } else {
-      void refresh(options);
-    }
-  };
-  const openEdit = () => {
-    if (drawer === 'edit') {
-      close(editId);
-      return;
-    }
-    setToken('');
-    setMode(source.search_mode);
-    setIncludeCode(source.include_code);
-    setIncludePatterns(source.file_patterns.join(', '));
-    setExcludePatterns(source.exclude_patterns.join(', '));
-    setDrawer('edit');
-  };
-  const save = async () => {
-    setError('');
-    const options = {
-      search_mode: mode,
-      include_code: includeCode,
-      file_patterns: patterns(includePatterns),
-      exclude_patterns: patterns(excludePatterns),
-    };
-    if (!isFolder) {
-      fetchGit(options);
-      return;
-    }
-    try {
-      await onScanFolder(source, options);
-      close(editId);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not scan folder.');
+      void refresh();
     }
   };
   const scan = async () => {
     setError('');
+    setRefreshing(true);
     try {
       await onScanFolder(source);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not scan folder.');
+    } finally {
+      setRefreshing(false);
     }
   };
 
   const metaPills = (
     <>
-      <span className="meta-pill">{isFolder ? 'Local folder' : 'Git'}</span>
-      {!isFolder && source.branch && <span className="meta-pill">{source.branch}</span>}
-      {!isFolder && source.commit_sha && (
-        <span className="meta-pill">{source.commit_sha.slice(0, 7)}</span>
+      {isFolder ? (
+        <span className="meta-pill">In-place folder</span>
+      ) : (
+        <>
+          {source.url && (
+            <span className="meta-pill path" title={source.url}>
+              {source.url}
+            </span>
+          )}
+          {source.branch && <span className="meta-pill">{source.branch}</span>}
+          {source.commit_sha && <span className="meta-pill">{source.commit_sha.slice(0, 7)}</span>}
+        </>
       )}
       {typeof source.file_count === 'number' && (
         <span className="meta-pill">{source.file_count.toLocaleString()} files</span>
@@ -203,62 +191,87 @@ export function DesktopSourceCard({
       {source.state === 'error' && <span className="meta-pill error">Scan failed</span>}
     </>
   );
+
+  const primaryAction = reselect ? (
+    <button
+      type="button"
+      className="btn btn-sm btn-primary"
+      id={actionId}
+      aria-label={`Select again: ${source.label}`}
+      aria-describedby={errorId}
+      disabled={busy}
+      onClick={() => void onSelectAgain(source)}
+    >
+      Select again
+    </button>
+  ) : scanning ? (
+    <button
+      type="button"
+      className="btn btn-sm"
+      id={actionId}
+      aria-label={`Cancel scan for ${source.label}`}
+      disabled={busy}
+      onClick={() => void onCancelScan(source)}
+    >
+      Cancel scan
+    </button>
+  ) : isFolder ? (
+    <button
+      type="button"
+      className="btn btn-sm btn-primary"
+      id={actionId}
+      aria-label={`Re-Index ${source.label}`}
+      disabled={busy || refreshing}
+      onClick={() => void scan()}
+    >
+      Re-Index
+    </button>
+  ) : (
+    <button
+      type="button"
+      className="btn btn-sm btn-primary"
+      id={fetchId}
+      aria-label={`Pull and re-index ${source.label}`}
+      disabled={busy || refreshing}
+      onClick={() => fetchGit()}
+    >
+      Pull &amp; Re-index
+    </button>
+  );
+
   const actions = (
     <div
       data-folder-actions={source.id}
       onKeyDown={(event) => {
-        if (drawer)
-          escape(event, drawer === 'remove' ? removeId : drawer === 'edit' ? editId : tokenTrigger);
+        if (drawer === 'remove') escape(event, removeId);
+        else if (drawer === 'token') escape(event, fetchId);
       }}
     >
+      {!reselect && onSearch && (
+        <button
+          type="button"
+          className="btn btn-sm btn-secondary"
+          id={searchId}
+          aria-label={`Search ${source.label}`}
+          disabled={busy}
+          onClick={(event) => onSearch(source, event.currentTarget)}
+        >
+          Search
+        </button>
+      )}
       {!reselect && (
         <button
           type="button"
           className="btn btn-sm btn-secondary"
           id={editId}
           aria-label={`Edit ${source.label}`}
-          aria-expanded={drawer === 'edit'}
           disabled={busy || scanning}
-          onClick={openEdit}
+          onClick={() => onEdit?.(source)}
         >
           Edit
         </button>
       )}
-      {reselect ? (
-        <button
-          type="button"
-          className="btn btn-sm btn-primary"
-          id={`desktop-folder-action-${source.id}`}
-          aria-label={`Select again: ${source.label}`}
-          aria-describedby={errorId}
-          disabled={busy}
-          onClick={() => void onSelectAgain(source)}
-        >
-          Select again
-        </button>
-      ) : scanning ? (
-        <button
-          type="button"
-          className="btn btn-sm"
-          id={`desktop-folder-action-${source.id}`}
-          aria-label={`Cancel scan for ${source.label}`}
-          disabled={busy}
-          onClick={() => void onCancelScan(source)}
-        >
-          Cancel scan
-        </button>
-      ) : (
-        <button
-          type="button"
-          className="btn btn-sm btn-primary"
-          id={isFolder ? undefined : fetchId}
-          aria-label={isFolder ? `Scan ${source.label}` : `Fetch and re-index ${source.label}`}
-          disabled={busy || refreshing}
-          onClick={() => (isFolder ? void scan() : fetchGit())}
-        >
-          {isFolder ? 'Scan' : 'Fetch & re-index'}
-        </button>
-      )}
+      {primaryAction}
       <button
         type="button"
         className="btn btn-sm btn-secondary"
@@ -279,6 +292,7 @@ export function DesktopSourceCard({
   return (
     <IndexCard
       as="li"
+      className="filesystem-index-item"
       id={`desktop-source-${source.source_kind}-${source.id}`}
       title={source.label}
       dataAttributes={{
@@ -315,7 +329,7 @@ export function DesktopSourceCard({
       {source.state === 'error' && source.error && <p role="alert">{source.error}</p>}
       {error && <p role="alert">{error}</p>}
       {drawer === 'token' && (
-        <div data-git-token={source.id} onKeyDown={(event) => escape(event, tokenTrigger)}>
+        <div data-git-token={source.id} onKeyDown={(event) => escape(event, fetchId)}>
           <label htmlFor={`desktop-token-${source.id}`}>Personal access token</label>
           <input
             ref={tokenRef}
@@ -335,7 +349,7 @@ export function DesktopSourceCard({
             <button
               type="button"
               className="btn btn-sm btn-secondary"
-              onClick={() => close(tokenTrigger)}
+              onClick={() => close(fetchId)}
             >
               Cancel
             </button>
@@ -346,74 +360,10 @@ export function DesktopSourceCard({
               onClick={() => {
                 const submitted = token;
                 setToken('');
-                void refresh(pendingOptions, submitted);
+                void refresh(submitted);
               }}
             >
               {refreshing ? 'Fetching…' : 'Fetch with token'}
-            </button>
-          </div>
-        </div>
-      )}
-      {drawer === 'edit' && (
-        <div data-desktop-edit={source.id} onKeyDown={(event) => escape(event, editId)}>
-          <SearchModeField
-            id={`desktop-edit-mode-${source.id}`}
-            provider="builtin"
-            mode={mode}
-            onChange={setMode}
-            disabled={busy}
-          />
-          <label className="checkbox-label">
-            <input
-              type="checkbox"
-              checked={includeCode}
-              disabled={busy}
-              onChange={(event) => setIncludeCode(event.target.checked)}
-            />
-            Include code files
-          </label>
-          <p>
-            {isFolder
-              ? "When included, code is searchable here only. Chats can't read code from local folders."
-              : 'Code is searchable here and can be read by chats that use this repository.'}
-          </p>
-          <div className="form-group">
-            <label htmlFor={`desktop-include-${source.id}`}>Include patterns</label>
-            <input
-              id={`desktop-include-${source.id}`}
-              type="text"
-              placeholder="docs/**, *.md (comma-separated)"
-              value={includePatterns}
-              disabled={busy}
-              onChange={(event) => setIncludePatterns(event.target.value)}
-            />
-          </div>
-          <div className="form-group">
-            <label htmlFor={`desktop-exclude-${source.id}`}>Exclude patterns</label>
-            <input
-              id={`desktop-exclude-${source.id}`}
-              type="text"
-              placeholder="docs/**, *.md (comma-separated)"
-              value={excludePatterns}
-              disabled={busy}
-              onChange={(event) => setExcludePatterns(event.target.value)}
-            />
-          </div>
-          <div className="wizard-actions">
-            <button
-              type="button"
-              className="btn btn-sm btn-secondary"
-              onClick={() => close(editId)}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={busy}
-              onClick={() => void save()}
-            >
-              Save &amp; rescan
             </button>
           </div>
         </div>
@@ -427,7 +377,7 @@ export function DesktopSourceCard({
         >
           <p id={removeDescriptionId}>
             {isFolder
-              ? 'Removing access clears the folder index, not your files. Past messages and backups may still contain file content.'
+              ? 'Removing access clears the search index, not your files on disk. Past messages and backups may still contain file content.'
               : 'Removing this repository deletes its local index and snapshot, not the remote repository. Past messages and backups may still contain file content.'}
           </p>
           <div className="wizard-actions">
@@ -445,7 +395,7 @@ export function DesktopSourceCard({
               disabled={busy}
               onClick={() => void onRemove(source)}
             >
-              Confirm removal
+              Remove {isFolder ? 'folder' : 'repository'}
             </button>
           </div>
         </div>

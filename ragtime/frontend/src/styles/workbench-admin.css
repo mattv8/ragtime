@@ -1170,7 +1170,7 @@
 }
 
 /* prettier-ignore */
-[data-theme-pack='modern'] :is(.btn:not(.btn-secondary, .btn-danger, .btn-success, .btn-link), .btn-danger, .btn-success, .active, .is-selected, [aria-pressed='true']:not(.appearance-theme-card), [aria-selected='true'], [data-active='true'], .selected) {
+[data-theme-pack='modern'] :is(.btn:not(.btn-secondary, .btn-danger, .btn-success, .btn-link), .active, .is-selected, [aria-pressed='true']:not(.appearance-theme-card), [aria-selected='true'], [data-active='true'], .selected) {
   background: var(--color-primary);
   border-color: transparent;
   color: var(--color-primary-text);
@@ -1206,20 +1206,30 @@
 
 [data-theme-pack='modern'] .btn-danger {
   background: var(--color-error);
+  border-color: transparent;
+  color: var(--color-text-inverse);
 }
 
 [data-theme-pack='modern'] .btn-success {
   background: var(--color-success);
+  border-color: transparent;
+  color: var(--color-text-inverse);
 }
 
 /* prettier-ignore */
-[data-theme-pack='modern'] :is(.btn:not(.btn-secondary, .btn-danger, .btn-success, .btn-link), .btn-danger, .btn-success):hover:not(:disabled) {
+[data-theme-pack='modern'] :is(.btn:not(.btn-secondary, .btn-danger, .btn-success, .btn-link)):hover:not(:disabled) {
   background: var(--color-primary-hover);
 }
 
 [data-theme-pack='modern'] .btn-danger:hover:not(:disabled) {
   background: var(--color-error);
   color: var(--color-text-inverse);
+}
+
+[data-theme-pack='modern'] .btn-success:hover:not(:disabled) {
+  background: var(--color-success);
+  color: var(--color-text-inverse);
+  filter: brightness(0.95);
 }
 
 [data-theme-pack='modern'] .btn-secondary:hover:not(:disabled) {

@@ -3,43 +3,34 @@ import {
   isPickerUnavailable,
   PICKER_UNAVAILABLE_MESSAGE,
 } from '@/api/desktopTransport';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { HardDrive } from 'lucide-react';
 import { formatSizeMB } from '@/utils/format';
 import {
-  analyzeFolderDraft,
-  discardFolderDraft,
-  pickFolderDraft,
-  startFolderDraft,
-  listDesktopFolders,
-  listDesktopGitSources,
-  scanDesktopFolder,
-  refreshDesktopGitSource,
-  cancelDesktopFolder,
-  cancelDesktopGitSource,
-  removeDesktopFolder,
-  removeDesktopGitSource,
-  fetchDesktopGitBranches,
   analyzeDesktopGitDraft,
-  startDesktopGitDraft,
+  analyzeDesktopGitSource,
   discardDesktopGitDraft,
-  type DesktopAnalysisResult,
-  type DesktopFolderDraftSelection,
-  type DesktopSourceOptions,
+  discardFolderDraft,
+  fetchDesktopGitBranches,
+  pickFolderDraft,
+  refreshDesktopGitSource,
+  startDesktopGitDraft,
   type DesktopIndexSource,
 } from '@/api/desktopIndexer';
-import { SearchModeField } from './SearchModeField';
-import { AnalysisStats } from './AnalysisStats';
-import { FileTypeStatsTable } from './FileTypeStatsTable';
-import { SuggestedExclusionsBanner } from './SuggestedExclusionsBanner';
-import { WarningsBanner } from './WarningsBanner';
+import { useDesktopSources } from '@/hooks/useDesktopSources';
+import { DesktopFolderWizard, type DesktopFolderWizardMode } from './DesktopFolderWizard';
 import { DesktopSourceCard } from './DesktopSourceCard';
-import { DesktopSourceSearch } from './DesktopSourceSearch';
+import { DesktopSourceSearchDialog } from './DesktopSourceSearch';
 import { GitIndexWizard } from './GitIndexWizard';
+import { IndexSectionHeader } from './IndexSectionHeader';
 import '@/styles/desktop-folders.css';
 
-const pollInterval = 1000;
 const addFolderFallback = 'Could not add the folder. Check access and try again.';
+
+const addFolderId = 'desktop-add-folder';
+const folderTitleId = 'desktop-folders-title';
+const addGitId = 'desktop-add-git';
+const gitTitleId = 'desktop-git-title';
 
 /** Tauri rejects with a plain string; only single-line, user-safe text is shown. */
 function folderPickerMessage(error: unknown): string {
@@ -49,597 +40,429 @@ function folderPickerMessage(error: unknown): string {
   return addFolderFallback;
 }
 
-function FolderDraftWizard({
-  draft,
-  onClose,
-  onStarted,
-}: {
-  draft: DesktopFolderDraftSelection;
-  onClose: () => void;
-  onStarted: (id: string) => void;
-}) {
-  const [options, setOptions] = useState<DesktopSourceOptions>({
-    search_mode: 'hybrid',
-    include_code: false,
-    file_patterns: [],
-    exclude_patterns: [],
-  });
-  const [include, setInclude] = useState('');
-  const [exclude, setExclude] = useState('');
-  const [result, setResult] = useState<DesktopAnalysisResult>();
-  const [stale, setStale] = useState(false);
-  const [applied, setApplied] = useState(false);
-  const [expanded, setExpanded] = useState(false);
-  const [busy, setBusy] = useState(true);
-  const [error, setError] = useState('');
-  const generation = useRef(0);
-  const headingRef = useRef<HTMLHeadingElement>(null);
-  const hasResult = Boolean(result);
-  useEffect(() => {
-    headingRef.current?.focus();
-  }, [hasResult]);
-  const analyze = useCallback(
-    async (next: DesktopSourceOptions) => {
-      const current = ++generation.current;
-      setBusy(true);
-      setError('');
-      setStale(true);
-      try {
-        const analysis = await analyzeFolderDraft(draft.draft_id, next);
-        if (generation.current === current) {
-          setResult(analysis);
-          setStale(false);
-          setApplied(false);
-        }
-      } catch (err) {
-        if (generation.current === current)
-          setError(err instanceof Error ? err.message : 'Analysis failed.');
-      } finally {
-        if (generation.current === current) setBusy(false);
-      }
-    },
-    [draft.draft_id],
-  );
-  useEffect(() => {
-    const currentGeneration = generation;
-    void analyze({
-      search_mode: 'hybrid',
-      include_code: false,
-      file_patterns: [],
-      exclude_patterns: [],
-    });
-    return () => {
-      currentGeneration.current++;
-    };
-  }, [analyze]);
-  const change = (next: DesktopSourceOptions) => {
-    setOptions(next);
-    setStale(true);
+type GitWizardMode = { mode: 'create' } | { mode: 'edit'; source: DesktopIndexSource };
+
+/**
+ * Focuses the first listed element that exists and is enabled. Disabled controls are skipped,
+ * and a non-focusable container such as a card gets tabindex -1 so it can take focus.
+ */
+function focusFirst(ids: readonly string[]) {
+  for (const id of ids) {
+    const element = id ? document.getElementById(id) : null;
+    if (!element || element.matches(':disabled')) continue;
+    if (element.tabIndex === -1 && !element.hasAttribute('tabindex'))
+      element.setAttribute('tabindex', '-1');
+    element.focus();
+    return;
+  }
+}
+
+/** Returns a stop function that reports whether focus moved to another element meanwhile. */
+function trackPickerFocus(button: HTMLElement | null) {
+  let moved = false;
+  const onFocusIn = (event: FocusEvent) => {
+    if (event.target !== button) moved = true;
   };
-  const cancel = () => {
-    generation.current++;
-    void discardFolderDraft(draft.draft_id).catch(() => {});
-    onClose();
+  document.addEventListener('focusin', onFocusIn);
+  return () => {
+    document.removeEventListener('focusin', onFocusIn);
+    return moved;
   };
-  const start = async () => {
-    if (!result || stale || busy || result.over_limit) return;
-    setBusy(true);
-    setError('');
-    try {
-      const source = await startFolderDraft(draft.draft_id, result.review_token, options);
-      onStarted(source.id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not start indexing.');
-      setBusy(false);
-    }
-  };
-  const patterns = (value: string) =>
-    value
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean);
+}
+
+function sizeBadge(bytes: number) {
+  if (bytes <= 0) return undefined;
   return (
-    <section
-      id="desktop-source-wizard"
-      onKeyDown={(event) => {
-        if (event.key === 'Escape') {
-          event.stopPropagation();
-          cancel();
-        }
-      }}
-    >
-      {!result ? (
-        <>
-          <h3 ref={headingRef} tabIndex={-1}>
-            {error ? `Could not check ${draft.label}` : `Checking ${draft.label}…`}
-          </h3>
-          {busy && <p role="status">Scanning files…</p>}
-        </>
-      ) : (
-        <>
-          <h3 ref={headingRef} tabIndex={-1}>
-            Review {draft.label}
-          </h3>
-          <WarningsBanner warnings={result.warnings} />
-          <SuggestedExclusionsBanner
-            exclusions={result.suggested_exclusions}
-            applied={applied}
-            onApply={() => {
-              const exclusions = [
-                ...new Set([...options.exclude_patterns, ...result.suggested_exclusions]),
-              ];
-              setExclude(exclusions.join(', '));
-              change({ ...options, exclude_patterns: exclusions });
-              setExpanded(true);
-              setApplied(true);
-            }}
-          />
-          <AnalysisStats result={result} chunkLimit={result.chunk_limit || 8192} />
-          <FileTypeStatsTable stats={result.file_type_stats} maxRows={10} />
-          <SearchModeField
-            id="desktop-draft-search-mode"
-            mode={options.search_mode}
-            provider="builtin"
-            disabled={busy}
-            onChange={(search_mode) => change({ ...options, search_mode })}
-          />
-          <label className="checkbox-label">
-            <input
-              type="checkbox"
-              checked={options.include_code}
-              disabled={busy}
-              onChange={(event) => change({ ...options, include_code: event.target.checked })}
-            />{' '}
-            Include code files
-          </label>
-          <p>
-            When included, code is searchable here only. Chats can't read code from local folders.
-          </p>
-          <details
-            data-desktop-filters
-            open={expanded}
-            onToggle={(event) => setExpanded(event.currentTarget.open)}
-          >
-            <summary>Advanced file filters</summary>
-            <div className="form-group">
-              <label htmlFor="desktop-draft-includes">Include patterns</label>
-              <input
-                id="desktop-draft-includes"
-                type="text"
-                placeholder="docs/**, *.md (comma-separated)"
-                value={include}
-                disabled={busy}
-                onChange={(event) => {
-                  setInclude(event.target.value);
-                  change({ ...options, file_patterns: patterns(event.target.value) });
-                }}
-              />
-            </div>
-            <div className="form-group">
-              <label htmlFor="desktop-draft-excludes">Exclude patterns</label>
-              <input
-                id="desktop-draft-excludes"
-                type="text"
-                placeholder="docs/**, *.md (comma-separated)"
-                value={exclude}
-                disabled={busy}
-                onChange={(event) => {
-                  setExclude(event.target.value);
-                  change({ ...options, exclude_patterns: patterns(event.target.value) });
-                }}
-              />
-            </div>
-          </details>
-          {busy && <p role="status">Analyzing…</p>}
-          {!busy && stale && (
-            <p role="status">Settings changed. Re-analyze before starting indexing.</p>
-          )}
-          {result.over_limit && (
-            <p id="desktop-draft-over-limit" role="alert">
-              This folder exceeds the 8,192-chunk limit. Exclude some files, then re-analyze.
-            </p>
-          )}
-        </>
-      )}
-      {error && <p role="alert">{error}</p>}
-      <div className="wizard-actions" data-wizard-actions>
-        <button type="button" className="btn btn-secondary" onClick={cancel}>
-          {result ? "Don't add" : 'Cancel'}
-        </button>
-        {(result || error) && (
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={busy}
-            onClick={() => void analyze(options)}
-          >
-            Re-analyze
-          </button>
-        )}
-        {result && (
-          <button
-            type="button"
-            className="btn"
-            disabled={busy || stale || result.over_limit}
-            aria-describedby={result.over_limit ? 'desktop-draft-over-limit' : undefined}
-            onClick={() => void start()}
-          >
-            Start indexing
-          </button>
-        )}
-      </div>
-    </section>
+    <span className="memory-badge" title="Index size on this computer">
+      <HardDrive size={12} /> {formatSizeMB(bytes / (1024 * 1024))}
+    </span>
   );
 }
 
 export function DesktopFolders({ onOpenTools }: { onOpenTools?: () => void }) {
-  const [sources, setSources] = useState<DesktopIndexSource[]>();
-  const [gitState, setGitState] = useState<'unknown' | 'available' | 'missing'>('unknown');
-  const [gitFailed, setGitFailed] = useState(false);
-  const gitSourcesRef = useRef<DesktopIndexSource[]>([]);
-  const [draft, setDraft] = useState<DesktopFolderDraftSelection>();
-  const [showGitWizard, setShowGitWizard] = useState(false);
-  const [revision, setRevision] = useState(0);
-  const [selectionRevision, setSelectionRevision] = useState(0);
-  const [listFailed, setListFailed] = useState(false);
-  const [actionError, setActionError] = useState('');
-  const [actionStatus, setActionStatus] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [focusId, setFocusId] = useState('');
-  const addButton = useRef<HTMLButtonElement>(null);
+  const {
+    folderSources,
+    gitSources,
+    allSources,
+    gitState,
+    foldersFailed,
+    gitFailed,
+    busy,
+    folderActionError,
+    gitActionError,
+    actionStatus,
+    selectionRevision,
+    settledRevision,
+    setFolderActionError,
+    setActionStatus,
+    reload,
+    notifyToolsChanged,
+    scanFolder,
+    refreshGit,
+    cancelScan,
+    removeSource,
+  } = useDesktopSources();
+  const [gitWizard, setGitWizard] = useState<GitWizardMode | null>(null);
+  const [folderWizard, setFolderWizard] = useState<DesktopFolderWizardMode | null>(null);
+  const [gitSubmitting, setGitSubmitting] = useState(false);
+  const [folderSubmitting, setFolderSubmitting] = useState(false);
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchScope, setSearchScope] = useState('');
+  const searchTriggerRef = useRef<HTMLElement | null>(null);
+  const mountedRef = useRef(false);
   const addGitButton = useRef<HTMLButtonElement>(null);
-  const draftRef = useRef<DesktopFolderDraftSelection>();
-  const pendingSourceFocus = useRef<string>();
-  const focusMoved = useRef(false);
-  const generation = useRef(0);
-  useEffect(
-    () => () => {
-      if (draftRef.current) void discardFolderDraft(draftRef.current.draft_id).catch(() => {});
-    },
-    [],
-  );
-  useEffect(() => {
-    if (pendingSourceFocus.current && sources) {
-      const card = document.getElementById(`desktop-source-folder-${pendingSourceFocus.current}`);
-      if (card) {
-        card.setAttribute('tabindex', '-1');
-        card.focus();
-      } else {
-        addButton.current?.focus();
-      }
-      pendingSourceFocus.current = undefined;
-    }
-  }, [sources]);
-  const reload = () => {
-    generation.current++;
-    setRevision((value) => value + 1);
-  };
+  const addFolderButton = useRef<HTMLButtonElement>(null);
+  /** Focus targets, in order, to restore once the native picker closes without a change */
+  const focusAfterPicker = useRef<string[] | null>(null);
+  /** Focus targets, in order, to restore once the next list reload settles */
+  const focusAfterList = useRef<string[] | null>(null);
 
   useEffect(() => {
-    if (!busy && focusId) {
-      const action =
-        focusId === 'add'
-          ? addButton.current
-          : document.getElementById(`desktop-folder-action-${focusId}`);
-      if (
-        !focusMoved.current &&
-        (document.activeElement === document.body || document.activeElement === action)
-      ) {
-        (action ?? addButton.current)?.focus();
-      }
-      setFocusId('');
-    }
-  }, [busy, focusId, sources]);
-
-  useEffect(() => {
-    const currentGeneration = generation;
-    const current = ++currentGeneration.current;
-    let timer: ReturnType<typeof setTimeout>;
-    async function refresh() {
-      try {
-        const [folders, git] = await Promise.all([
-          listDesktopFolders()
-            .then((value) => ({ value }))
-            .catch(() => ({ value: null })),
-          listDesktopGitSources()
-            .then((value) => ({ value }))
-            .catch(() => ({ value: null })),
-        ]);
-        if (currentGeneration.current !== current) return;
-        if (git.value) {
-          gitSourcesRef.current = git.value.sources;
-          setGitState(git.value.git_available ? 'available' : 'missing');
-          setGitFailed(false);
-        } else {
-          setGitFailed(true);
-        }
-        if (!folders.value) {
-          setListFailed(true);
-          return;
-        }
-        const next = [
-          ...folders.value.map((folder) => ({
-            ...folder,
-            source_kind: 'folder' as const,
-            search_mode: folder.search_mode ?? 'text',
-            include_code: folder.include_code ?? false,
-            file_patterns: folder.file_patterns ?? [],
-            exclude_patterns: folder.exclude_patterns ?? [],
-          })),
-          ...gitSourcesRef.current,
-        ];
-        setSources(next);
-        setListFailed(false);
-        if (next.some((source) => source.state === 'scanning'))
-          timer = setTimeout(refresh, pollInterval);
-      } catch {
-        if (currentGeneration.current === current) setListFailed(true);
-      }
-    }
-    void refresh();
+    mountedRef.current = true;
     return () => {
-      currentGeneration.current++;
-      clearTimeout(timer);
+      mountedRef.current = false;
     };
-  }, [revision]);
+  }, []);
 
-  function trackPickerFocus(button: HTMLElement | null) {
-    focusMoved.current = false;
-    const onFocus = (event: FocusEvent) => {
-      if (event.target !== button) focusMoved.current = true;
-    };
-    document.addEventListener('focusin', onFocus);
-    return () => document.removeEventListener('focusin', onFocus);
+  useEffect(() => {
+    if (pickingFolder || !focusAfterPicker.current) return;
+    focusFirst(focusAfterPicker.current);
+    focusAfterPicker.current = null;
+  }, [pickingFolder]);
+
+  useEffect(() => {
+    if (!focusAfterList.current) return;
+    focusFirst(focusAfterList.current);
+    // Cleared after one settled reload, so a later background poll never steals focus.
+    focusAfterList.current = null;
+  }, [settledRevision]);
+
+  function closeGitWizard() {
+    const id = gitWizard?.mode === 'edit' ? gitWizard.source.id : '';
+    setGitWizard(null);
+    setGitSubmitting(false);
+    requestAnimationFrame(() => focusFirst([id ? `desktop-edit-${id}` : '', addGitId, gitTitleId]));
+  }
+
+  function closeFolderWizard() {
+    const id = folderWizard?.mode === 'edit' ? folderWizard.source.id : '';
+    setFolderWizard(null);
+    setFolderSubmitting(false);
+    requestAnimationFrame(() =>
+      focusFirst([id ? `desktop-edit-${id}` : '', addFolderId, folderTitleId]),
+    );
+  }
+
+  async function addFolder() {
+    const stopTracking = trackPickerFocus(addFolderButton.current);
+    setPickingFolder(true);
+    setFolderActionError('');
+    let opened = false;
+    try {
+      const chosen = await pickFolderDraft();
+      if (!mountedRef.current) {
+        // The panel closed while the picker was open, so nothing can review this draft.
+        if (chosen && typeof chosen.draft_id === 'string')
+          void discardFolderDraft(chosen.draft_id).catch(() => {});
+        return;
+      }
+      if (chosen && typeof chosen.draft_id === 'string' && typeof chosen.label === 'string') {
+        opened = true;
+        setFolderWizard({ mode: 'draft', draft: chosen });
+      }
+    } catch (error) {
+      setFolderActionError(
+        isPickerUnavailable(error) ? PICKER_UNAVAILABLE_MESSAGE : folderPickerMessage(error),
+      );
+    } finally {
+      const moved = stopTracking();
+      setPickingFolder(false);
+      if (!opened && !moved) focusAfterPicker.current = [addFolderId, folderTitleId];
+    }
   }
 
   async function selectAgain(source: DesktopIndexSource) {
-    const stopTrackingFocus = trackPickerFocus(
-      document.getElementById(`desktop-folder-action-${source.id}`),
-    );
-    setBusy(true);
-    setActionError('');
+    const actionId = `desktop-folder-action-${source.id}`;
+    const stopTracking = trackPickerFocus(document.getElementById(actionId));
+    setPickingFolder(true);
+    setFolderActionError('');
     setActionStatus('');
+    let selected = false;
     try {
-      if (await invoke<boolean>('desktop_pick_folder')) {
-        setSelectionRevision((value) => value + 1);
-        setActionStatus('Folder list updated.');
-        reload();
-      }
+      selected = Boolean(await invoke<boolean>('desktop_pick_folder'));
+      if (selected) setActionStatus('Folder list updated.');
     } catch (error) {
-      setActionError(
+      setFolderActionError(
         isPickerUnavailable(error)
           ? PICKER_UNAVAILABLE_MESSAGE
           : `Could not select ${source.label} again. Check access and try again.`,
       );
     } finally {
-      stopTrackingFocus();
-      setFocusId(source.id);
-      setBusy(false);
-    }
-  }
-
-  async function addFolder() {
-    const stopTrackingFocus = trackPickerFocus(addButton.current);
-    setBusy(true);
-    setActionError('');
-    let opened = false;
-    try {
-      const chosen = await pickFolderDraft();
-      if (chosen && typeof chosen.draft_id === 'string' && typeof chosen.label === 'string') {
-        setShowGitWizard(false);
-        draftRef.current = chosen;
-        setDraft(chosen);
-        opened = true;
+      const moved = stopTracking();
+      setPickingFolder(false);
+      if (!moved) {
+        const targets = [actionId, addFolderId, folderTitleId];
+        if (selected) focusAfterList.current = targets;
+        else focusAfterPicker.current = targets;
       }
-    } catch (error) {
-      setActionError(
-        isPickerUnavailable(error) ? PICKER_UNAVAILABLE_MESSAGE : folderPickerMessage(error),
+      if (selected) notifyToolsChanged();
+    }
+  }
+
+  async function handleRemove(source: DesktopIndexSource) {
+    await removeSource(source);
+    requestAnimationFrame(() => {
+      if (document.getElementById(`desktop-source-${source.source_kind}-${source.id}`)) return;
+      focusFirst(
+        source.source_kind === 'git' ? [addGitId, gitTitleId] : [addFolderId, folderTitleId],
       );
-    } finally {
-      stopTrackingFocus();
-      if (!opened) setFocusId('add');
-      setBusy(false);
-    }
+    });
   }
 
-  async function action(operation: () => Promise<unknown>, failure: string) {
-    setBusy(true);
-    setActionError('');
-    try {
-      await operation();
-      reload();
-    } catch {
-      setActionError(failure);
-      throw new Error(failure);
-    } finally {
-      setBusy(false);
-    }
+  function handleOpenSearch(source: DesktopIndexSource, trigger: HTMLButtonElement) {
+    searchTriggerRef.current = trigger;
+    setSearchScope(`${source.source_kind}:${source.id}`);
+    setSearchOpen(true);
   }
 
-  function selectionChanged() {
-    setSelectionRevision((value) => value + 1);
-    window.dispatchEvent(new Event('ragtime-desktop-tools-changed'));
-    reload();
-  }
+  const gitBytes = gitSources?.reduce((sum, source) => sum + (source.size_bytes ?? 0), 0) ?? 0;
+  const folderBytes =
+    folderSources?.reduce((sum, source) => sum + (source.size_bytes ?? 0), 0) ?? 0;
+  const pickerBusy = busy || pickingFolder;
 
-  const gitAdapter = {
-    gitAvailable: gitState !== 'missing',
-    fetchBranches: fetchDesktopGitBranches,
-    analyzeDraft: analyzeDesktopGitDraft,
-    startDraft: startDesktopGitDraft,
-    discardDraft: discardDesktopGitDraft,
-  };
-  const totalBytes = sources?.reduce((sum, source) => sum + (source.size_bytes ?? 0), 0) ?? 0;
+  const renderCard = (source: DesktopIndexSource, onEdit: (item: DesktopIndexSource) => void) => (
+    <DesktopSourceCard
+      key={`${source.source_kind}:${source.id}`}
+      source={source}
+      busy={pickerBusy}
+      onSearch={handleOpenSearch}
+      onEdit={onEdit}
+      onScanFolder={scanFolder}
+      onRefreshGit={refreshGit}
+      onCancelScan={cancelScan}
+      onSelectAgain={selectAgain}
+      onRemove={handleRemove}
+    />
+  );
 
   return (
     <>
       <section
-        id="desktop-indexer-sources"
+        id="desktop-git-sources"
         className="card"
-        aria-labelledby="desktop-folders-title"
+        aria-labelledby="desktop-git-title"
+        onKeyDown={(event) => {
+          if (event.key !== 'Escape' || gitWizard === null || gitSubmitting) return;
+          if (event.target instanceof Element && event.target.closest('#desktop-git-wizard'))
+            return;
+          closeGitWizard();
+        }}
       >
-        <header id="desktop-folder-toolbar">
-          <h2 id="desktop-folders-title">Indexed sources</h2>
-          {totalBytes > 0 && (
-            <span className="memory-badge">
-              <HardDrive size={12} /> {formatSizeMB(totalBytes / (1024 * 1024))} indexed
-            </span>
-          )}
-          <div className="desktop-toolbar-actions" data-toolbar-actions>
-            <button
-              ref={addButton}
-              className="btn btn-sm"
-              disabled={busy || Boolean(draft) || showGitWizard}
-              onClick={() => void addFolder()}
-            >
-              Add a folder
-            </button>
-            <button
-              ref={addGitButton}
-              className="btn btn-sm"
-              disabled={busy || Boolean(draft) || showGitWizard}
-              onClick={() => {
-                if (draft) void discardFolderDraft(draft.draft_id).catch(() => {});
-                setDraft(undefined);
-                setShowGitWizard(true);
-              }}
-            >
-              Add Git repository
-            </button>
-          </div>
-        </header>
-        <p>
-          Ragtime reads only the folders and repositories you add. Git repositories are downloaded
-          from their host; indexing and search run on this computer. Choose which sources each chat
-          can read with the wrench button in the chat composer
-          {onOpenTools ? (
-            <>
-              {' '}
-              (manage connections in{' '}
-              <button type="button" className="btn-link" onClick={onOpenTools}>
-                Tools
-              </button>
-              ).
-            </>
-          ) : (
-            '.'
-          )}
-        </p>
-        {draft && (
-          <FolderDraftWizard
-            key={draft.draft_id}
-            draft={draft}
-            onClose={() => {
-              draftRef.current = undefined;
-              setDraft(undefined);
-              requestAnimationFrame(() => addButton.current?.focus());
-            }}
-            onStarted={(id) => {
-              draftRef.current = undefined;
-              pendingSourceFocus.current = id;
-              setDraft(undefined);
-              selectionChanged();
-            }}
-          />
-        )}
-        {showGitWizard && (
-          <div id="desktop-source-wizard">
+        <IndexSectionHeader
+          title="Git Repositories"
+          headingId={gitTitleId}
+          badge={sizeBadge(gitBytes)}
+          isExpanded={gitWizard !== null}
+          onAction={() => (gitWizard ? closeGitWizard() : setGitWizard({ mode: 'create' }))}
+          actionLabel="Add Git Repository"
+          closeLabel={
+            gitWizard?.mode === 'edit'
+              ? `Close Edit ${gitWizard.source.label}`
+              : 'Close Add Git Repository'
+          }
+          actionButtonId={addGitId}
+          actionButtonRef={addGitButton}
+          actionDisabled={gitSubmitting || (gitWizard === null && gitState === 'missing')}
+          actionDescribedBy={
+            gitWizard === null && gitState === 'missing' ? 'desktop-git-missing-notice' : undefined
+          }
+        />
+        {gitActionError && <p role="alert">{gitActionError}</p>}
+        {gitWizard ? (
+          <div id="desktop-git-wizard">
             <GitIndexWizard
-              desktopAdapter={gitAdapter}
+              key={gitWizard.mode === 'edit' ? `edit:${gitWizard.source.id}` : 'create'}
+              desktopAdapter={{
+                gitAvailable: gitState !== 'missing',
+                fetchBranches: fetchDesktopGitBranches,
+                analyzeDraft: analyzeDesktopGitDraft,
+                startDraft: startDesktopGitDraft,
+                discardDraft: discardDesktopGitDraft,
+                editSource: gitWizard.mode === 'edit' ? gitWizard.source : null,
+                analyzeSource: analyzeDesktopGitSource,
+                saveSource: refreshDesktopGitSource,
+                onBusyChange: setGitSubmitting,
+              }}
               onJobCreated={() => {
-                setShowGitWizard(false);
-                selectionChanged();
+                setGitWizard(null);
+                setGitSubmitting(false);
+                notifyToolsChanged();
+                requestAnimationFrame(() => focusFirst([addGitId, gitTitleId]));
               }}
-              onCancel={() => {
-                setShowGitWizard(false);
-                requestAnimationFrame(() => addGitButton.current?.focus());
+              onConfigSaved={() => {
+                const id = gitWizard.mode === 'edit' ? gitWizard.source.id : '';
+                setGitWizard(null);
+                setGitSubmitting(false);
+                focusAfterList.current = [`desktop-source-git-${id}`, addGitId, gitTitleId];
+                reload();
               }}
+              onCancel={closeGitWizard}
             />
           </div>
-        )}
-        {actionError && <p role="alert">{actionError}</p>}
-        {gitFailed && (
-          <p role="alert">
-            Could not refresh Git repositories.{' '}
-            <button className="btn btn-sm" onClick={reload}>
-              Retry
-            </button>
-          </p>
-        )}
-        <p role="status" id="desktop-folder-action-status">
-          {actionStatus}
-        </p>
-        {listFailed ? (
-          <p role="alert">
-            Could not refresh local folders.{' '}
-            <button className="btn btn-sm" onClick={reload}>
-              Retry
-            </button>
-          </p>
-        ) : !sources ? (
-          <p role="status">Loading indexed sources…</p>
         ) : (
-          !sources.length && <p>Add a folder or Git repository to start searching your files.</p>
-        )}
-        {!!sources?.length && (
-          <ul id="desktop-folder-list">
-            {sources.map((source) => (
-              <DesktopSourceCard
-                key={`${source.source_kind}:${source.id}`}
-                source={source}
-                busy={busy}
-                onScanFolder={async (item, changes) => {
-                  await scanDesktopFolder(item.id, changes);
-                  reload();
-                }}
-                onRefreshGit={async (item, params) => {
-                  await refreshDesktopGitSource(item.id, params ?? {});
-                  reload();
-                }}
-                onCancelScan={async (item) =>
-                  action(
-                    () =>
-                      item.source_kind === 'folder'
-                        ? cancelDesktopFolder(item.id)
-                        : cancelDesktopGitSource(item.id),
-                    `Could not cancel the scan for ${item.label}. Try again.`,
-                  ).catch(() => {})
-                }
-                onSelectAgain={selectAgain}
-                onRemove={async (item) => {
-                  await action(async () => {
-                    if (item.source_kind === 'folder') await removeDesktopFolder(item.id);
-                    else {
-                      await removeDesktopGitSource(item.id);
-                      gitSourcesRef.current = gitSourcesRef.current.filter(
-                        (source) => source.id !== item.id,
-                      );
-                    }
-                    setSources((current) =>
-                      current?.filter(
-                        (source) =>
-                          source.id !== item.id || source.source_kind !== item.source_kind,
-                      ),
-                    );
-                    setSelectionRevision((value) => value + 1);
-                    window.dispatchEvent(new Event('ragtime-desktop-tools-changed'));
-                    focusMoved.current = false;
-                    setFocusId('add');
-                  }, `Could not remove ${item.label}. Try again.`).catch(() => {});
-                }}
-              />
-            ))}
-          </ul>
+          <>
+            <p className="section-description">
+              Ragtime downloads a snapshot of each repository and indexes it on this computer.
+              Choose what each chat can read with the wrench button in the composer
+              {onOpenTools ? (
+                <>
+                  {' '}
+                  (manage connections in{' '}
+                  <button type="button" className="btn-link" onClick={onOpenTools}>
+                    Tools
+                  </button>
+                  )
+                </>
+              ) : null}
+              .
+            </p>
+            {gitState === 'missing' && (
+              <p id="desktop-git-missing-notice" role="status" className="folder-reason">
+                Git 2.31 or later is not installed on this computer. Install Git to add or refresh
+                repositories.
+              </p>
+            )}
+            {gitFailed && (
+              <div className="error-banner" role="alert">
+                <span>Could not refresh Git repositories.</span>
+                <button type="button" className="btn btn-sm btn-secondary" onClick={reload}>
+                  Retry
+                </button>
+              </div>
+            )}
+            {!gitSources && !gitFailed && <div className="empty-state">Loading...</div>}
+            {gitSources && gitSources.length === 0 && (
+              <div className="empty-state">
+                <p>No Git repositories configured yet.</p>
+                <p className="muted">
+                  Choose &quot;Add Git Repository&quot; to index an HTTPS repository on this
+                  computer.
+                </p>
+              </div>
+            )}
+            {gitSources && gitSources.length > 0 && (
+              <ul id="desktop-git-list" className="desktop-index-list">
+                {gitSources.map((source) =>
+                  renderCard(source, (item) => setGitWizard({ mode: 'edit', source: item })),
+                )}
+              </ul>
+            )}
+          </>
         )}
       </section>
-      <DesktopSourceSearch
-        sources={sources ?? []}
+
+      <section
+        id="desktop-local-folders"
+        className="card filesystem-index-panel"
+        aria-labelledby={folderTitleId}
+        onKeyDown={(event) => {
+          if (event.key !== 'Escape' || folderWizard === null || folderSubmitting) return;
+          if (event.target instanceof Element && event.target.closest('#desktop-folder-wizard'))
+            return;
+          closeFolderWizard();
+        }}
+      >
+        <IndexSectionHeader
+          title="Local Folders"
+          headingId={folderTitleId}
+          badge={sizeBadge(folderBytes)}
+          isExpanded={folderWizard !== null}
+          onAction={() => (folderWizard ? closeFolderWizard() : void addFolder())}
+          actionLabel="Add Local Folder"
+          closeLabel={
+            folderWizard?.mode === 'edit'
+              ? `Close Edit ${folderWizard.source.label}`
+              : 'Close Add Local Folder'
+          }
+          actionButtonId={addFolderId}
+          actionButtonRef={addFolderButton}
+          actionDisabled={(folderWizard === null && pickerBusy) || folderSubmitting}
+        />
+        {folderActionError && <p role="alert">{folderActionError}</p>}
+        {folderWizard ? (
+          <DesktopFolderWizard
+            key={
+              folderWizard.mode === 'draft'
+                ? `draft:${folderWizard.draft.draft_id}`
+                : `edit:${folderWizard.source.id}`
+            }
+            target={folderWizard}
+            onSubmittingChange={setFolderSubmitting}
+            onCancel={closeFolderWizard}
+            onStarted={(id) => {
+              setFolderWizard(null);
+              setFolderSubmitting(false);
+              focusAfterList.current = [`desktop-source-folder-${id}`, addFolderId, folderTitleId];
+              notifyToolsChanged();
+            }}
+            onSaved={(id) => {
+              setFolderWizard(null);
+              setFolderSubmitting(false);
+              focusAfterList.current = [`desktop-source-folder-${id}`, addFolderId, folderTitleId];
+              reload();
+            }}
+          />
+        ) : (
+          <>
+            <p className="section-description">
+              Ragtime reads these folders where they are and doesn&apos;t copy your files. The
+              search index stores extracted text on this computer. Choose what each chat can read
+              with the wrench button in the composer.
+            </p>
+            <p role="status" id="desktop-folder-action-status">
+              {actionStatus}
+            </p>
+            {foldersFailed && (
+              <div className="error-banner" role="alert">
+                <span>Could not refresh local folders.</span>
+                <button type="button" className="btn btn-sm btn-secondary" onClick={reload}>
+                  Retry
+                </button>
+              </div>
+            )}
+            {!folderSources && !foldersFailed && <div className="empty-state">Loading...</div>}
+            {folderSources && folderSources.length === 0 && (
+              <div className="empty-state">
+                <p>No local folders configured yet.</p>
+                <p className="muted">
+                  Choose &quot;Add Local Folder&quot; to pick a folder on this computer.
+                </p>
+              </div>
+            )}
+            {folderSources && folderSources.length > 0 && (
+              <ul id="desktop-folder-list" className="desktop-index-list">
+                {folderSources.map((source) =>
+                  renderCard(source, (item) => setFolderWizard({ mode: 'edit', source: item })),
+                )}
+              </ul>
+            )}
+          </>
+        )}
+      </section>
+
+      <DesktopSourceSearchDialog
+        isOpen={searchOpen}
+        initialScope={searchScope}
+        returnFocusRef={searchTriggerRef}
+        sources={allSources}
         resetKey={JSON.stringify([
           selectionRevision,
-          sources
-            ?.map((source) => [source.source_kind, source.id, source.state === 'reselect'])
+          allSources
+            .map((source) => [source.source_kind, source.id, source.state === 'reselect'])
             .sort(),
         ])}
+        onClose={() => setSearchOpen(false)}
       />
     </>
   );

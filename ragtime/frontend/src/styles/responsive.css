@@ -62,7 +62,7 @@
   .index-job-result .link-btn,
   .index-job-details .modal-close,
   #workspace-code-indexes-modal :is(button, select, .chat-toggle-control),
-  #desktop-indexer-sources
+  #desktop-git-sources
     :is(
       button,
       select,
@@ -71,7 +71,16 @@
       .toggle-container,
       summary
     ),
-  #desktop-folder-search
+  #desktop-local-folders
+    :is(
+      button,
+      select,
+      input:not([type='checkbox']):not([type='radio']),
+      .checkbox-label,
+      .toggle-container,
+      summary
+    ),
+  #desktop-source-search-dialog
     :is(button, select, input:not([type='checkbox']):not([type='radio']), summary),
   #settings-local-embedding-status button,
   [data-search-mode] :is(select, button),

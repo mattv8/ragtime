@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '@/api';
-import type {
-  DesktopAnalysisResult,
-  DesktopGitWizardAdapter,
-  DesktopSourceOptions,
+import {
+  DesktopRequestError,
+  type DesktopAnalysisResult,
+  type DesktopGitWizardAdapter,
+  type DesktopIndexSource,
+  type DesktopSourceOptions,
 } from '@/api/desktopIndexer';
 import type {
   GitWebhookConfig,
@@ -16,7 +18,9 @@ import type {
   SearchMode,
   VectorStoreType,
 } from '@/types';
-import { AnalysisStats } from './AnalysisStats';
+import { GitSourceFields } from './GitSourceFields';
+import { IndexConfigFields } from './IndexConfigFields';
+import { IndexReviewAndConfig } from './IndexReviewAndConfig';
 import {
   isSearchRebuildRejected,
   SearchModeField,
@@ -28,13 +32,13 @@ import {
   OcrVectorStoreFields,
   OCR_PROVIDER_LABELS,
 } from './OcrVectorStoreFields';
-import { FileTypeStatsTable } from './FileTypeStatsTable';
-import { SuggestedExclusionsBanner } from './SuggestedExclusionsBanner';
-import { WarningsBanner } from './WarningsBanner';
 import { ReindexIntervalSelect } from './ReindexIntervalSelect';
 import { defaultScheduleStartMinute, defaultScheduleTimezone } from './ScheduleStartTimeInput';
 import { GitWebhookSettings } from './GitWebhookSettings';
-import { GitHistoryDepthAndAdvancedOptions } from './GitHistoryDepthAndAdvancedOptions';
+import {
+  GitHistoryDepthAndAdvancedOptions,
+  GitHistoryDepthField,
+} from './GitHistoryDepthAndAdvancedOptions';
 import { isGitAuthenticationError, useGitTokenValidation } from './gitTokenValidation';
 import { IndexJobWarnings, getIndexJobWarningCount } from './shared/IndexJobWarnings';
 
@@ -143,33 +147,65 @@ function validDesktopGitUrl(value: string): boolean {
   }
 }
 
+type DesktopEditDefaults = {
+  branch: string;
+  searchMode: DesktopSourceOptions['search_mode'];
+  includeCode: boolean;
+  filePatterns: string;
+  excludePatterns: string;
+  needsToken: boolean;
+};
+
+function desktopEditDefaults(source: DesktopIndexSource | null): DesktopEditDefaults {
+  return {
+    branch: source?.branch ?? '',
+    searchMode: source?.search_mode ?? 'hybrid',
+    includeCode: source?.include_code ?? true,
+    filePatterns: source?.file_patterns.join(', ') || DEFAULT_FILE_PATTERNS,
+    excludePatterns: source?.exclude_patterns.join(', ') ?? '',
+    needsToken: Boolean(source?.requires_token),
+  };
+}
+
 function DesktopGitIndexWizard({
   desktopAdapter,
   onCancel,
   onJobCreated,
   onAnalysisStart,
   onAnalysisComplete,
+  onConfigSaved,
 }: GitIndexWizardProps & { desktopAdapter: DesktopGitWizardAdapter }) {
   const headingRef = useRef<HTMLHeadingElement>(null);
   const activeRef = useRef(true);
   const generationRef = useRef(0);
+  const submittingRef = useRef(false);
+  const latestDraftIdRef = useRef<string | null>(null);
+  const startedOrDiscardedRef = useRef(false);
+  const mountedRef = useRef(false);
+  const editSource = desktopAdapter.editSource ?? null;
+  const editDefaults = desktopEditDefaults(editSource);
   const [url, setUrl] = useState('');
   const [token, setToken] = useState('');
   const [isPrivate, setIsPrivate] = useState(false);
   const [branches, setBranches] = useState<string[]>([]);
-  const [branch, setBranch] = useState('');
-  const [searchMode, setSearchMode] = useState<DesktopSourceOptions['search_mode']>('hybrid');
-  const [includeCode, setIncludeCode] = useState(true);
-  const [filePatterns, setFilePatterns] = useState('**/*');
-  const [excludePatterns, setExcludePatterns] = useState('');
-  const [expanded, setExpanded] = useState(false);
+  const [branch, setBranch] = useState(editDefaults.branch);
+  const [searchMode, setSearchMode] = useState(editDefaults.searchMode);
+  const [includeCode, setIncludeCode] = useState(editDefaults.includeCode);
+  const [filePatterns, setFilePatterns] = useState(editDefaults.filePatterns);
+  const [excludePatterns, setExcludePatterns] = useState(editDefaults.excludePatterns);
+  const [expanded, setExpanded] = useState(Boolean(editSource));
   const [applied, setApplied] = useState(false);
   const [review, setReview] = useState<(DesktopAnalysisResult & { draft_id: string }) | null>(null);
+  const [editAnalysis, setEditAnalysis] = useState<DesktopAnalysisResult | null>(null);
+  const [needsToken, setNeedsToken] = useState(editDefaults.needsToken);
+  const [showEditToken, setShowEditToken] = useState(false);
   const [stale, setStale] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [branchNotice, setBranchNotice] = useState('');
   const hasReview = review !== null;
+  const editId = editSource?.id;
 
   useEffect(() => {
     activeRef.current = true;
@@ -178,10 +214,51 @@ function DesktopGitIndexWizard({
     };
   }, []);
 
+  // Release an unstarted draft when the wizard unmounts, e.g. the card header × or leaving the route.
+  useEffect(() => {
+    const mounted = mountedRef;
+    const latestDraftId = latestDraftIdRef;
+    const startedOrDiscarded = startedOrDiscardedRef;
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      // Defer so a StrictMode remount, which runs synchronously, can cancel the discard.
+      queueMicrotask(() => {
+        const draftId = latestDraftId.current;
+        if (mounted.current || startedOrDiscarded.current || !draftId) return;
+        startedOrDiscarded.current = true;
+        void desktopAdapter.discardDraft?.(draftId).catch(() => {});
+      });
+    };
+  }, [desktopAdapter]);
+
   // Move focus to the wizard heading on mount and when entering or leaving review.
   useEffect(() => {
     headingRef.current?.focus();
   }, [hasReview]);
+
+  // Load a different source's values, ignoring any request still running for the old one.
+  useEffect(() => {
+    if (!editId) return;
+    const next = desktopEditDefaults(desktopAdapter.editSource ?? null);
+    generationRef.current += 1;
+    setBranch(next.branch);
+    setSearchMode(next.searchMode);
+    setIncludeCode(next.includeCode);
+    setFilePatterns(next.filePatterns);
+    setExcludePatterns(next.excludePatterns);
+    setNeedsToken(next.needsToken);
+    setShowEditToken(false);
+    setToken('');
+    setBranches([]);
+    setEditAnalysis(null);
+    setStale(false);
+    setApplied(false);
+    setExpanded(true);
+    setError('');
+    // Only a different source id should reset the form.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editId]);
 
   // Results from requests started before a cancel are ignored.
   const isCurrentRequest = (generation: number) =>
@@ -200,8 +277,11 @@ function DesktopGitIndexWizard({
       .filter(Boolean),
   };
 
+  const repoUrl = editSource ? (editSource.url ?? '') : url;
+  const usesToken = editSource ? needsToken || showEditToken : isPrivate;
+
   const loadBranches = async () => {
-    if (!validDesktopGitUrl(url)) {
+    if (!validDesktopGitUrl(repoUrl)) {
       setError('Enter a valid HTTPS Git URL without credentials, query, or fragment.');
       return;
     }
@@ -211,12 +291,17 @@ function DesktopGitIndexWizard({
     setBranchNotice('');
     try {
       const result = await desktopAdapter.fetchBranches(
-        url,
-        isPrivate ? token.trim() || undefined : undefined,
+        repoUrl,
+        usesToken ? token.trim() || undefined : undefined,
       );
       if (!isCurrentRequest(generation)) return;
       setBranches(result.branches);
-      setBranch(result.default_branch || result.branches[0] || '');
+      // Keep a branch the user already chose when the repository still has it.
+      setBranch((current) =>
+        current && result.branches.includes(current)
+          ? current
+          : result.default_branch || result.branches[0] || '',
+      );
       if (result.visibility === 'error') {
         setError(result.message || 'Could not load branches.');
       } else if (result.branches.length === 0) {
@@ -255,6 +340,7 @@ function DesktopGitIndexWizard({
         void desktopAdapter.discardDraft?.(result.draft_id).catch(() => {});
         return;
       }
+      latestDraftIdRef.current = result.draft_id;
       setReview(result);
       setStale(false);
       setApplied(false);
@@ -267,9 +353,74 @@ function DesktopGitIndexWizard({
     }
   };
 
-  const start = async () => {
-    if (!review || stale || review.over_limit || busy) return;
+  const analyzeExisting = async () => {
+    if (!editSource || !desktopAdapter.analyzeSource) return;
     const generation = generationRef.current;
+    setBusy(true);
+    setError('');
+    onAnalysisStart?.();
+    try {
+      const result = await desktopAdapter.analyzeSource(editSource.id, options);
+      if (!isCurrentRequest(generation)) return;
+      setEditAnalysis(result);
+      setStale(false);
+      setApplied(false);
+    } catch (err) {
+      if (!isCurrentRequest(generation)) return;
+      setError(err instanceof Error ? err.message : 'Analysis failed.');
+    } finally {
+      if (isCurrentRequest(generation)) setBusy(false);
+      onAnalysisComplete?.();
+    }
+  };
+
+  const saveExisting = async () => {
+    if (!editSource || !desktopAdapter.saveSource || submittingRef.current) return;
+    const generation = generationRef.current;
+    const submittedToken = token.trim();
+    submittingRef.current = true;
+    setSubmitting(true);
+    desktopAdapter.onBusyChange?.(true);
+    setBusy(true);
+    setError('');
+    try {
+      await desktopAdapter.saveSource(editSource.id, {
+        ...options,
+        branch: branch.trim() || undefined,
+        ...(submittedToken ? { git_token: submittedToken } : {}),
+      });
+      if (!isCurrentRequest(generation)) return;
+      if (onConfigSaved) onConfigSaved();
+      else onJobCreated?.();
+    } catch (err) {
+      if (!isCurrentRequest(generation)) return;
+      if (err instanceof DesktopRequestError && (err.status === 401 || err.status === 403)) {
+        setNeedsToken(true);
+        setToken('');
+        setError(
+          submittedToken
+            ? "That token didn't work. Check that it can read this repository."
+            : 'Enter a personal access token to refresh this repository.',
+        );
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Could not save this repository.');
+    } finally {
+      submittingRef.current = false;
+      if (activeRef.current) setSubmitting(false);
+      desktopAdapter.onBusyChange?.(false);
+      if (isCurrentRequest(generation)) setBusy(false);
+    }
+  };
+
+  const start = async () => {
+    if (!review || stale || review.over_limit || busy || submittingRef.current) return;
+    const generation = generationRef.current;
+    // The draft is being consumed; an unmount during the request must not discard it.
+    startedOrDiscardedRef.current = true;
+    submittingRef.current = true;
+    setSubmitting(true);
+    desktopAdapter.onBusyChange?.(true);
     setBusy(true);
     setError('');
     try {
@@ -277,18 +428,42 @@ function DesktopGitIndexWizard({
       if (!isCurrentRequest(generation)) return;
       onJobCreated?.();
     } catch (err) {
+      // The draft was not consumed, so it may still be released on unmount.
+      startedOrDiscardedRef.current = false;
       if (!isCurrentRequest(generation)) return;
       setError(err instanceof Error ? err.message : 'Could not start indexing.');
       setBusy(false);
+    } finally {
+      submittingRef.current = false;
+      if (activeRef.current) setSubmitting(false);
+      desktopAdapter.onBusyChange?.(false);
     }
   };
 
   const cancel = () => {
+    if (submittingRef.current) return;
     generationRef.current += 1;
     setBusy(false);
-    if (review && desktopAdapter.discardDraft)
+    if (review && desktopAdapter.discardDraft) {
+      startedOrDiscardedRef.current = true;
       void desktopAdapter.discardDraft(review.draft_id).catch(() => {});
+    }
     onCancel?.();
+  };
+
+  const clearFields = () => {
+    setUrl('');
+    setToken('');
+    setIsPrivate(false);
+    setBranches([]);
+    setBranch('');
+    setBranchNotice('');
+    setSearchMode('hybrid');
+    setIncludeCode(true);
+    setFilePatterns(DEFAULT_FILE_PATTERNS);
+    setExcludePatterns('');
+    setExpanded(false);
+    setError('');
   };
 
   const handleWizardKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -296,6 +471,30 @@ function DesktopGitIndexWizard({
       event.stopPropagation();
       cancel();
     }
+  };
+
+  const applySuggestions = (suggestions: string[]) => {
+    setExcludePatterns([...new Set([...options.exclude_patterns, ...suggestions])].join(', '));
+    setExpanded(true);
+    setApplied(true);
+    setStale(true);
+  };
+
+  const changeSearchMode = (mode: DesktopSourceOptions['search_mode']) => {
+    setSearchMode(mode);
+    setStale(true);
+  };
+  const changeIncludeCode = (checked: boolean) => {
+    setIncludeCode(checked);
+    setStale(true);
+  };
+  const changeFilePatterns = (value: string) => {
+    setFilePatterns(value);
+    setStale(true);
+  };
+  const changeExcludePatterns = (value: string) => {
+    setExcludePatterns(value);
+    setStale(true);
   };
 
   if (!desktopAdapter.gitAvailable) {
@@ -308,56 +507,70 @@ function DesktopGitIndexWizard({
           Git 2.31 or later is not installed on this computer. Install Git to index remote
           repositories; local folders still work.
         </p>
-        <button type="button" className="btn btn-secondary" onClick={cancel}>
+        <button type="button" className="btn btn-secondary" onClick={cancel} disabled={submitting}>
           Cancel
         </button>
       </div>
     );
   }
 
-  const reviewSummary = review
-    ? [
-        review.branch && `Branch ${review.branch}`,
-        review.commit_sha && `Commit ${review.commit_sha.slice(0, 7)}`,
-      ]
-        .filter(Boolean)
-        .join(' · ')
-    : '';
+  const searchModeSlot = (
+    <SearchModeField
+      id="desktop-git-search-mode"
+      mode={searchMode}
+      provider="builtin"
+      disabled={busy}
+      onChange={changeSearchMode}
+    />
+  );
 
-  return (
-    <div id="desktop-git-index-wizard" onKeyDown={handleWizardKeyDown}>
+  const includeCodeSlot = (
+    <>
+      <label className="checkbox-label">
+        <input
+          type="checkbox"
+          checked={includeCode}
+          disabled={busy}
+          onChange={(event) => changeIncludeCode(event.target.checked)}
+        />{' '}
+        Include code files
+      </label>
+      <p className="fieldset-help">
+        Code is searchable here and can be read by chats that use this repository.
+      </p>
+    </>
+  );
+
+  const advancedSummaryStyle = {
+    cursor: 'pointer',
+    color: 'var(--color-text-primary)',
+    fontWeight: 500,
+  };
+
+  const inputView = (
+    <>
       <h3 ref={headingRef} tabIndex={-1}>
-        {review ? `Review ${review.label || url}` : 'Add Git repository'}
+        Add Git repository
       </h3>
-      {reviewSummary && <p>{reviewSummary}</p>}
       {error && <p role="alert">{error}</p>}
-      {!review && (
-        <>
-          <div className="form-group">
-            <label htmlFor="desktop-git-url">Git URL</label>
-            <input
-              id="desktop-git-url"
-              type="url"
-              value={url}
-              disabled={busy}
-              onChange={(event) => {
-                setUrl(event.target.value);
-                setBranches([]);
-                setBranch('');
-                setBranchNotice('');
-              }}
-            />
-          </div>
-          <label className="checkbox-label">
-            <input
-              type="checkbox"
-              checked={isPrivate}
-              disabled={busy}
-              onChange={(event) => setIsPrivate(event.target.checked)}
-            />{' '}
-            Private repository (requires personal access token)
-          </label>
-          {isPrivate && (
+      <GitSourceFields
+        idPrefix="desktop-git"
+        gitUrl={url}
+        onGitUrlChange={(next) => {
+          setUrl(next);
+          setBranches([]);
+          setBranch('');
+          setBranchNotice('');
+        }}
+        urlInputType="url"
+        urlPlaceholder="https://github.com/owner/repo.git"
+        urlHelpText="HTTPS repository URL without credentials, query, or fragment."
+        isPrivateRepo={isPrivate}
+        onPrivateRepoChange={setIsPrivate}
+        privateLabel="Private repository (requires personal access token)"
+        privateCheckboxBeforeBranch={true}
+        credentialsSlot={
+          isPrivate ? (
             <div className="form-group">
               <label htmlFor="desktop-git-token">Personal access token</label>
               <input
@@ -369,128 +582,125 @@ function DesktopGitIndexWizard({
                 onChange={(event) => setToken(event.target.value)}
               />
             </div>
+          ) : null
+        }
+        branchActionSlot={
+          <div style={{ marginBottom: 'var(--space-sm)' }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={() => void loadBranches()}
+            >
+              Load branches
+            </button>
+          </div>
+        }
+        branches={branches}
+        selectedBranch={branch}
+        onBranchChange={setBranch}
+        branchNotice={branchNotice}
+        disabled={busy}
+      />
+      {searchModeSlot}
+      {includeCodeSlot}
+      <details
+        data-desktop-filters
+        open={expanded}
+        onToggle={(event) => setExpanded(event.currentTarget.open)}
+      >
+        <summary style={advancedSummaryStyle}>Advanced Options</summary>
+        <IndexConfigFields
+          idPrefix="desktop-git"
+          isLoading={busy}
+          filePatterns={filePatterns}
+          setFilePatterns={changeFilePatterns}
+          excludePatterns={excludePatterns}
+          setExcludePatterns={changeExcludePatterns}
+        />
+      </details>
+      {busy && <p role="status">Analyzing…</p>}
+      <div className="wizard-actions" data-wizard-actions>
+        <button type="button" className="btn btn-secondary" onClick={cancel} disabled={submitting}>
+          Cancel
+        </button>
+        <button type="button" className="btn btn-secondary" onClick={clearFields} disabled={busy}>
+          Clear Fields
+        </button>
+        <button
+          type="button"
+          className="btn btn-secondary"
+          disabled={busy}
+          onClick={() => void analyze()}
+        >
+          Analyze Repository
+        </button>
+      </div>
+    </>
+  );
+
+  const reviewView = review ? (
+    <IndexReviewAndConfig
+      idPrefix="desktop-git-review"
+      heading={`Analysis Results for: ${review.label || url}`}
+      headingRef={headingRef}
+      contextPills={
+        review.branch || review.commit_sha ? (
+          <>
+            {review.branch && <span className="meta-pill">{review.branch}</span>}
+            {review.commit_sha && (
+              <span className="meta-pill">{review.commit_sha.slice(0, 7)}</span>
+            )}
+          </>
+        ) : undefined
+      }
+      analysisResult={review}
+      chunkLimit={review.chunk_limit || 8192}
+      exclusionsApplied={applied}
+      onApplySuggestedExclusions={() => applySuggestions(review.suggested_exclusions)}
+      searchModeSlot={searchModeSlot}
+      platformFieldsSlot={includeCodeSlot}
+      filePatterns={filePatterns}
+      onFilePatternsChange={changeFilePatterns}
+      excludePatterns={excludePatterns}
+      onExcludePatternsChange={changeExcludePatterns}
+      patternsExpanded={expanded}
+      onPatternsExpandedChange={setExpanded}
+      reanalyzeFooter={
+        <button
+          type="button"
+          className="btn btn-secondary"
+          disabled={busy}
+          onClick={() => void analyze()}
+          style={{ marginTop: 'var(--space-xs)' }}
+        >
+          Re-analyze
+        </button>
+      }
+      alertsSlot={
+        <>
+          {error && <p role="alert">{error}</p>}
+          {busy && !submitting && <p role="status">Analyzing…</p>}
+          {review.over_limit && (
+            <p id="desktop-git-over-limit" role="alert">
+              This repository exceeds the 8,192-chunk limit. Exclude more files, then re-analyze.
+            </p>
           )}
+          {!busy && stale && (
+            <p role="status">Review is out of date. Re-analyze before indexing.</p>
+          )}
+        </>
+      }
+      actionsSlot={
+        <>
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={busy}
-            onClick={() => void loadBranches()}
+            onClick={cancel}
+            disabled={submitting}
           >
-            Load branches
+            Cancel
           </button>
-          <div className="form-group">
-            <label htmlFor="desktop-git-branch">Branch</label>
-            {branches.length ? (
-              <select
-                id="desktop-git-branch"
-                value={branch}
-                disabled={busy}
-                onChange={(event) => setBranch(event.target.value)}
-              >
-                {branches.map((name) => (
-                  <option key={name}>{name}</option>
-                ))}
-              </select>
-            ) : (
-              <input
-                id="desktop-git-branch"
-                type="text"
-                value={branch}
-                disabled={busy}
-                onChange={(event) => setBranch(event.target.value)}
-              />
-            )}
-          </div>
-          {branchNotice && <p role="status">{branchNotice}</p>}
-        </>
-      )}
-      {review && (
-        <>
-          <WarningsBanner warnings={review.warnings} />
-          <SuggestedExclusionsBanner
-            exclusions={review.suggested_exclusions}
-            applied={applied}
-            onApply={() => {
-              setExcludePatterns(
-                [...new Set([...options.exclude_patterns, ...review.suggested_exclusions])].join(
-                  ', ',
-                ),
-              );
-              setExpanded(true);
-              setApplied(true);
-              setStale(true);
-            }}
-          />
-          <AnalysisStats result={review} chunkLimit={8192} />
-          <FileTypeStatsTable stats={review.file_type_stats} />
-        </>
-      )}
-      <SearchModeField
-        id="desktop-git-search-mode"
-        mode={searchMode}
-        provider="builtin"
-        disabled={busy}
-        onChange={(mode) => {
-          setSearchMode(mode);
-          setStale(true);
-        }}
-      />
-      <label className="checkbox-label">
-        <input
-          type="checkbox"
-          checked={includeCode}
-          disabled={busy}
-          onChange={(event) => {
-            setIncludeCode(event.target.checked);
-            setStale(true);
-          }}
-        />{' '}
-        Include code files
-      </label>
-      <p className="fieldset-help">
-        Code is searchable here and can be read by chats that use this repository.
-      </p>
-      <details open={expanded} onToggle={(event) => setExpanded(event.currentTarget.open)}>
-        <summary>Advanced file filters</summary>
-        <div className="form-group">
-          <label htmlFor="desktop-git-file-patterns">File Patterns</label>
-          <input
-            id="desktop-git-file-patterns"
-            type="text"
-            placeholder="**/* (comma-separated)"
-            value={filePatterns}
-            disabled={busy}
-            onChange={(event) => {
-              setFilePatterns(event.target.value);
-              setStale(true);
-            }}
-          />
-        </div>
-        <div className="form-group">
-          <label htmlFor="desktop-git-exclude-patterns">Exclude Patterns</label>
-          <input
-            id="desktop-git-exclude-patterns"
-            type="text"
-            placeholder="node_modules/**, *.min.js (comma-separated)"
-            value={excludePatterns}
-            disabled={busy}
-            onChange={(event) => {
-              setExcludePatterns(event.target.value);
-              setStale(true);
-            }}
-          />
-        </div>
-      </details>
-      {review?.over_limit && (
-        <p id="desktop-git-over-limit" role="alert">
-          This repository exceeds the 8,192-chunk limit. Exclude more files, then re-analyze.
-        </p>
-      )}
-      <div className="wizard-actions">
-        <button type="button" className="btn btn-secondary" onClick={cancel}>
-          Cancel
-        </button>
-        {review && (
           <button
             type="button"
             className="btn btn-secondary"
@@ -502,16 +712,16 @@ function DesktopGitIndexWizard({
           >
             Back
           </button>
-        )}
-        <button
-          type="button"
-          className="btn btn-secondary"
-          disabled={busy}
-          onClick={() => void analyze()}
-        >
-          {review ? 'Re-analyze' : 'Analyze Repository'}
-        </button>
-        {review && (
+          {stale && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={() => void analyze()}
+            >
+              Re-analyze
+            </button>
+          )}
           <button
             type="button"
             className="btn"
@@ -519,14 +729,166 @@ function DesktopGitIndexWizard({
             aria-describedby={review.over_limit ? 'desktop-git-over-limit' : undefined}
             onClick={() => void start()}
           >
-            Start Indexing
+            {submitting ? 'Starting…' : 'Start Indexing'}
           </button>
+        </>
+      }
+      disabled={busy}
+    />
+  ) : null;
+
+  const editBranchAndTokenSlot = editSource ? (
+    <div id="desktop-git-edit-source">
+      {editSource.url && (
+        <div style={{ marginBottom: 'var(--space-sm)' }}>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busy}
+            onClick={() => void loadBranches()}
+          >
+            Load branches
+          </button>
+        </div>
+      )}
+      <div className="form-group">
+        <label htmlFor="desktop-git-edit-branch">Branch</label>
+        {branches.length ? (
+          <select
+            id="desktop-git-edit-branch"
+            value={branch}
+            disabled={busy}
+            onChange={(event) => setBranch(event.target.value)}
+          >
+            {branches.map((name) => (
+              <option key={name}>{name}</option>
+            ))}
+          </select>
+        ) : (
+          <input
+            id="desktop-git-edit-branch"
+            type="text"
+            value={branch}
+            disabled={busy}
+            onChange={(event) => setBranch(event.target.value)}
+          />
         )}
       </div>
-      {busy && <p role="status">Analyzing…</p>}
-      {!busy && review && stale && (
-        <p role="status">Review is out of date. Re-analyze before indexing.</p>
+      {branchNotice && <p role="status">{branchNotice}</p>}
+      {!needsToken && (
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={showEditToken}
+            disabled={busy}
+            onChange={(event) => setShowEditToken(event.target.checked)}
+          />{' '}
+          Provide personal access token
+        </label>
       )}
+      {(needsToken || showEditToken) && (
+        <div className="form-group">
+          <label htmlFor="desktop-git-edit-token">Personal access token</label>
+          <input
+            id="desktop-git-edit-token"
+            type="password"
+            autoComplete="off"
+            value={token}
+            disabled={busy}
+            aria-describedby="desktop-git-edit-token-help"
+            onChange={(event) => setToken(event.target.value)}
+          />
+          <small id="desktop-git-edit-token-help" className="field-help">
+            {needsToken
+              ? "This repository needs a read-only access token. Ragtime uses it for this fetch and doesn't save it."
+              : "Read-only personal access token. Ragtime uses it for this fetch and doesn't save it."}
+          </small>
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  const editView = editSource ? (
+    <IndexReviewAndConfig
+      idPrefix="desktop-git-edit"
+      heading={`Edit ${editSource.label}`}
+      headingRef={headingRef}
+      contextPills={
+        <>
+          {editSource.url && <span className="meta-pill path">{editSource.url}</span>}
+          {editSource.branch && <span className="meta-pill">{editSource.branch}</span>}
+          {editSource.commit_sha && (
+            <span className="meta-pill">{editSource.commit_sha.slice(0, 7)}</span>
+          )}
+        </>
+      }
+      analysisResult={editAnalysis}
+      chunkLimit={editAnalysis?.chunk_limit || 8192}
+      exclusionsApplied={applied}
+      onApplySuggestedExclusions={() => applySuggestions(editAnalysis?.suggested_exclusions ?? [])}
+      searchModeSlot={searchModeSlot}
+      platformFieldsSlot={includeCodeSlot}
+      beforeAdvancedSlot={editBranchAndTokenSlot}
+      filePatterns={filePatterns}
+      onFilePatternsChange={changeFilePatterns}
+      excludePatterns={excludePatterns}
+      onExcludePatternsChange={changeExcludePatterns}
+      patternsExpanded={expanded}
+      onPatternsExpandedChange={setExpanded}
+      alertsSlot={
+        <>
+          {error && <p role="alert">{error}</p>}
+          {busy && !submitting && <p role="status">Analyzing…</p>}
+          {editAnalysis?.over_limit && (
+            <p id="desktop-git-edit-over-limit" role="alert">
+              This repository exceeds the 8,192-chunk limit. Exclude more files, then re-analyze.
+            </p>
+          )}
+          {editAnalysis && stale && (
+            <p role="status">
+              {editAnalysis.over_limit
+                ? 'Re-analyze to check whether the repository is now within the 8,192-chunk limit.'
+                : 'Settings changed. Re-analyze to update these estimates.'}
+            </p>
+          )}
+        </>
+      }
+      actionsSlot={
+        <>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={cancel}
+            disabled={submitting}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busy || !desktopAdapter.analyzeSource}
+            onClick={() => void analyzeExisting()}
+          >
+            Re-analyze
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy || Boolean(editAnalysis?.over_limit) || (needsToken && !token.trim())}
+            aria-describedby={editAnalysis?.over_limit ? 'desktop-git-edit-over-limit' : undefined}
+            onClick={() => void saveExisting()}
+          >
+            {submitting ? 'Saving…' : 'Save & rescan'}
+          </button>
+        </>
+      }
+      disabled={busy}
+    />
+  ) : null;
+
+  return (
+    <div id="desktop-git-index-wizard" onKeyDown={handleWizardKeyDown}>
+      {editSource ? editView : review ? reviewView : inputView}
     </div>
   );
 }
@@ -1770,7 +2132,7 @@ function WebGitIndexWizard({
           }}
         >
           <div className="form-group" style={{ flex: '1 1 160px', minWidth: '160px', margin: 0 }}>
-            <label>
+            <label htmlFor="git-index-edit-branch">
               Branch
               {loadingBranches && (
                 <span
@@ -1786,6 +2148,7 @@ function WebGitIndexWizard({
             </label>
             {branches.length > 0 ? (
               <select
+                id="git-index-edit-branch"
                 value={selectedBranch}
                 onChange={(e) => setSelectedBranch(e.target.value)}
                 style={{ width: '100%' }}
@@ -1799,6 +2162,7 @@ function WebGitIndexWizard({
               </select>
             ) : (
               <input
+                id="git-index-edit-branch"
                 type="text"
                 value={selectedBranch}
                 onChange={(e) => setSelectedBranch(e.target.value)}
@@ -1945,132 +2309,58 @@ function WebGitIndexWizard({
   if (wizardStep === 'input' || wizardStep === 'analyzing') {
     return (
       <div id="git-index-create-wizard">
-        <div className="form-group" style={{ marginBottom: '16px' }}>
-          <label>Git URL *</label>
-          <input
-            type="text"
-            value={gitUrl}
-            onChange={(e) => setGitUrl(e.target.value)}
-            placeholder="https://github.com/user/repo.git or https://your-git-server.com/user/repo.git"
-            disabled={isLoading}
-          />
-        </div>
-
-        {credentialsSection('git-index-create-credentials')}
-
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            gap: '16px',
-            marginBottom: '16px',
-            alignItems: 'flex-start',
-          }}
-        >
-          <div className="form-group" style={{ flex: '1 1 160px', minWidth: '160px', margin: 0 }}>
-            <label>
-              Branch
-              {loadingBranches && (
-                <span
-                  style={{
-                    marginLeft: '0.5rem',
-                    color: 'var(--color-text-muted)',
-                    fontSize: '0.85em',
-                  }}
-                >
-                  (loading...)
-                </span>
-              )}
-            </label>
-            {branches.length > 0 ? (
-              <select
-                value={selectedBranch}
-                onChange={(e) => setSelectedBranch(e.target.value)}
-                style={{ width: '100%' }}
-                disabled={isLoading}
-              >
-                {branches.map((branch) => (
-                  <option key={branch} value={branch}>
-                    {branch}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input
-                type="text"
-                value={selectedBranch}
-                onChange={(e) => setSelectedBranch(e.target.value)}
-                placeholder={branchError ? 'Enter branch name' : 'main'}
-                disabled={isLoading}
-              />
-            )}
-            {branchError && (
-              <small
-                style={{
-                  color: 'var(--color-error)',
-                  fontSize: '0.85em',
-                  display: 'block',
-                  marginTop: '0.25rem',
-                }}
-              >
-                {branchError}
-              </small>
-            )}
-          </div>
-          <ReindexIntervalSelect
-            value={reindexIntervalHours}
-            onChange={(nextInterval) => {
-              setReindexIntervalHours(nextInterval);
-              setConfigureWebhookAfterCreate(false);
-            }}
-            webhookDeliveryEnabled={
-              currentWebhookIndexName
-                ? Boolean(webhookConfig?.enabled)
-                : configureWebhookAfterCreate
+        <GitSourceFields
+          idPrefix="git-index-create"
+          gitUrl={gitUrl}
+          onGitUrlChange={setGitUrl}
+          urlPlaceholder="https://github.com/user/repo.git or https://your-git-server.com/user/repo.git"
+          urlRequired={true}
+          isPrivateRepo={isPrivateRepo}
+          onPrivateRepoChange={(checked) => {
+            setIsPrivateRepo(checked);
+            if (!checked) {
+              handleTokenChange('');
+              if (gitUrl) {
+                fetchBranches(gitUrl);
+              }
             }
-            onWebhookDeliveryChange={handleWebhookDeliveryChange}
-            startMinute={reindexStartMinute}
-            timezone={reindexTimezone}
-            onStartMinuteChange={setReindexStartMinute}
-            onTimezoneChange={setReindexTimezone}
-            disabled={isLoading || webhookRequestState === 'mutating'}
-            style={{ flex: '1 1 300px' }}
-          />
-        </div>
+          }}
+          checkingVisibility={checkingVisibility}
+          privateCheckboxBeforeBranch={false}
+          credentialsSlot={credentialsSection('git-index-create-credentials')}
+          branches={branches}
+          selectedBranch={selectedBranch}
+          onBranchChange={setSelectedBranch}
+          loadingBranches={loadingBranches}
+          branchError={branchError}
+          branchCompanionSlot={
+            <ReindexIntervalSelect
+              value={reindexIntervalHours}
+              onChange={(nextInterval) => {
+                setReindexIntervalHours(nextInterval);
+                setConfigureWebhookAfterCreate(false);
+              }}
+              webhookDeliveryEnabled={
+                currentWebhookIndexName
+                  ? Boolean(webhookConfig?.enabled)
+                  : configureWebhookAfterCreate
+              }
+              onWebhookDeliveryChange={handleWebhookDeliveryChange}
+              startMinute={reindexStartMinute}
+              timezone={reindexTimezone}
+              onStartMinuteChange={setReindexStartMinute}
+              onTimezoneChange={setReindexTimezone}
+              disabled={isLoading || webhookRequestState === 'mutating'}
+              style={{ flex: '1 1 300px' }}
+            />
+          }
+          disabled={isLoading}
+        />
 
         <p className="field-help" style={{ marginBottom: '16px' }}>
           Index name will be derived from the repository name. Click "Analyze" to preview the index
           before creating.
         </p>
-
-        <div className="form-group" style={{ marginBottom: isPrivateRepo ? '0.5rem' : undefined }}>
-          <label
-            style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}
-          >
-            <input
-              type="checkbox"
-              checked={isPrivateRepo}
-              onChange={(e) => {
-                setIsPrivateRepo(e.target.checked);
-                if (!e.target.checked) {
-                  handleTokenChange('');
-                  if (gitUrl) {
-                    fetchBranches(gitUrl);
-                  }
-                }
-              }}
-              style={{ width: 'auto', margin: 0 }}
-              disabled={isLoading || checkingVisibility}
-            />
-            Private repository (requires authentication)
-            {checkingVisibility && (
-              <span style={{ color: 'var(--color-text-muted)', fontSize: '0.85em' }}>
-                (checking...)
-              </span>
-            )}
-          </label>
-        </div>
-
         <SearchModeField
           id="git-search-mode"
           defaults={defaults}
@@ -2152,155 +2442,143 @@ function WebGitIndexWizard({
 
   if (wizardStep === 'review' && analysisResult) {
     return (
-      <div>
-        <h4 style={{ marginBottom: '16px' }}>
-          Analysis Results for: {gitUrl.split('/').pop()?.replace('.git', '')}
-        </h4>
-
-        <WarningsBanner warnings={analysisResult.warnings} />
-
-        <AnalysisStats result={analysisResult} onNavigateToSettings={onNavigateToSettings} />
-
-        {analysisResult.file_type_stats.length > 0 && (
-          <div style={{ marginBottom: '16px' }}>
-            <h5 style={{ marginBottom: '8px' }}>File Types (by estimated chunks)</h5>
-            <div
-              style={{
-                maxHeight: '200px',
-                overflowY: 'auto',
-                background: 'var(--color-bg-tertiary)',
-                borderRadius: '8px',
-                padding: '8px',
+      <IndexReviewAndConfig
+        idPrefix="git-index-review"
+        heading={`Analysis Results for: ${gitUrl.split('/').pop()?.replace('.git', '')}`}
+        analysisResult={analysisResult}
+        onNavigateToSettings={onNavigateToSettings}
+        exclusionsApplied={exclusionsApplied}
+        onApplySuggestedExclusions={applySuggestedExclusions}
+        searchModeSlot={
+          <SearchModeField
+            id="git-search-mode"
+            defaults={defaults}
+            mode={mode}
+            provider={provider}
+            onChange={setChoice}
+            disabled={isLoading}
+          />
+        }
+        platformFieldsSlot={
+          <>
+            <OcrVectorStoreFields
+              showVectorStore={mode === 'hybrid'}
+              isLoading={isLoading}
+              ocrMode={ocrMode}
+              setOcrMode={setOcrMode}
+              ocrProvider={ocrProvider}
+              setOcrProvider={setOcrProvider}
+              ocrVisionModel={ocrVisionModel}
+              setOcrVisionModel={setOcrVisionModel}
+              visionOcrAvailable={visionOcrAvailable}
+              defaultOcrProviderLabel={defaultOcrProviderLabel}
+              defaultOcrProvider={defaultOcrProvider}
+              defaultOcrVisionModelLabel={defaultOcrVisionModelLabel}
+              vectorStoreType={vectorStoreType}
+              setVectorStoreType={setVectorStoreType}
+              vectorStoreDisabled={!!existingVectorStoreType}
+            />
+            {/* Auto Re-index Interval - visible outside Advanced Options */}
+            <ReindexIntervalSelect
+              value={reindexIntervalHours}
+              onChange={(nextInterval) => {
+                setReindexIntervalHours(nextInterval);
+                setConfigureWebhookAfterCreate(false);
               }}
-            >
-              <FileTypeStatsTable stats={analysisResult.file_type_stats} maxRows={15} />
-            </div>
-          </div>
-        )}
-
-        <SuggestedExclusionsBanner
-          exclusions={analysisResult.suggested_exclusions}
-          applied={exclusionsApplied}
-          onApply={applySuggestedExclusions}
-        />
-
-        <SearchModeField
-          id="git-search-mode"
-          defaults={defaults}
-          mode={mode}
-          provider={provider}
-          onChange={setChoice}
-          disabled={isLoading}
-        />
-        <OcrVectorStoreFields
-          showVectorStore={mode === 'hybrid'}
-          isLoading={isLoading}
-          ocrMode={ocrMode}
-          setOcrMode={setOcrMode}
-          ocrProvider={ocrProvider}
-          setOcrProvider={setOcrProvider}
-          ocrVisionModel={ocrVisionModel}
-          setOcrVisionModel={setOcrVisionModel}
-          visionOcrAvailable={visionOcrAvailable}
-          defaultOcrProviderLabel={defaultOcrProviderLabel}
-          defaultOcrProvider={defaultOcrProvider}
-          defaultOcrVisionModelLabel={defaultOcrVisionModelLabel}
-          vectorStoreType={vectorStoreType}
-          setVectorStoreType={setVectorStoreType}
-          vectorStoreDisabled={!!existingVectorStoreType}
-        />
-
-        {/* Auto Re-index Interval - visible outside Advanced Options */}
-        <ReindexIntervalSelect
-          value={reindexIntervalHours}
-          onChange={(nextInterval) => {
-            setReindexIntervalHours(nextInterval);
-            setConfigureWebhookAfterCreate(false);
-          }}
-          webhookDeliveryEnabled={
-            currentWebhookIndexName ? Boolean(webhookConfig?.enabled) : configureWebhookAfterCreate
-          }
-          onWebhookDeliveryChange={handleWebhookDeliveryChange}
-          startMinute={reindexStartMinute}
-          timezone={reindexTimezone}
-          onStartMinuteChange={setReindexStartMinute}
-          onTimezoneChange={setReindexTimezone}
-          disabled={isLoading || webhookRequestState === 'mutating'}
-          style={{ marginBottom: '16px', maxWidth: '300px' }}
-        />
-
-        <GitHistoryDepthAndAdvancedOptions
-          gitHistoryDepth={gitHistoryDepth}
-          onGitHistoryDepthChange={setGitHistoryDepth}
-          gitCloneTimeoutMinutes={gitCloneTimeoutMinutes}
-          onGitCloneTimeoutMinutesChange={setGitCloneTimeoutMinutes}
-          filePatterns={filePatterns}
-          onFilePattersChange={setFilePatterns}
-          excludePatterns={excludePatterns}
-          onExcludePattersChange={setExcludePatterns}
-          chunkSize={chunkSize}
-          onChunkSizeChange={setChunkSize}
-          chunkOverlap={chunkOverlap}
-          onChunkOverlapChange={setChunkOverlap}
-          maxFileSizeKb={maxFileSizeKb}
-          onMaxFileSizeKbChange={setMaxFileSizeKb}
-          isLoading={isLoading}
-          onTimeoutManuallySet={setTimeoutManuallySet}
-          commitHistory={analysisResult.commit_history}
-          patternsExpanded={patternsExpanded}
-          onPatternsExpandedChange={setPatternsExpanded}
-          advancedOptionsFooterButton={
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={handleReanalyze}
-              disabled={isLoading}
-              style={{ marginTop: '8px' }}
-            >
-              {isLoading ? 'Re-analyzing...' : 'Re-analyze'}
-            </button>
-          }
-        />
-
-        <div className="wizard-actions">
+              webhookDeliveryEnabled={
+                currentWebhookIndexName
+                  ? Boolean(webhookConfig?.enabled)
+                  : configureWebhookAfterCreate
+              }
+              onWebhookDeliveryChange={handleWebhookDeliveryChange}
+              startMinute={reindexStartMinute}
+              timezone={reindexTimezone}
+              onStartMinuteChange={setReindexStartMinute}
+              onTimezoneChange={setReindexTimezone}
+              disabled={isLoading || webhookRequestState === 'mutating'}
+              style={{ marginBottom: '16px', maxWidth: '300px' }}
+            />
+          </>
+        }
+        beforeAdvancedSlot={
+          <GitHistoryDepthField
+            gitHistoryDepth={gitHistoryDepth}
+            onGitHistoryDepthChange={setGitHistoryDepth}
+            isLoading={isLoading}
+            commitHistory={analysisResult.commit_history}
+          />
+        }
+        filePatterns={filePatterns}
+        onFilePatternsChange={setFilePatterns}
+        excludePatterns={excludePatterns}
+        onExcludePatternsChange={setExcludePatterns}
+        chunkSize={chunkSize}
+        onChunkSizeChange={setChunkSize}
+        chunkOverlap={chunkOverlap}
+        onChunkOverlapChange={setChunkOverlap}
+        maxFileSizeKb={maxFileSizeKb}
+        onMaxFileSizeKbChange={setMaxFileSizeKb}
+        gitCloneTimeoutMinutes={gitCloneTimeoutMinutes}
+        onGitCloneTimeoutMinutesChange={setGitCloneTimeoutMinutes}
+        onTimeoutManuallySet={setTimeoutManuallySet}
+        patternsExpanded={patternsExpanded}
+        onPatternsExpandedChange={setPatternsExpanded}
+        reanalyzeFooter={
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={handleBack}
+            onClick={handleReanalyze}
             disabled={isLoading}
+            style={{ marginTop: '8px' }}
           >
-            Back
+            {isLoading ? 'Re-analyzing...' : 'Re-analyze'}
           </button>
-          {onCancel && (
+        }
+        alertsSlot={
+          status.type ? (
+            <div className={`status-message ${status.type}`}>{status.message}</div>
+          ) : null
+        }
+        actionsSlot={
+          <>
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={handleCancel}
+              onClick={handleBack}
               disabled={isLoading}
             >
-              Cancel
+              Back
             </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={handleClearFields}
-            disabled={isLoading}
-          >
-            Clear Fields
-          </button>
-          <button
-            type="button"
-            className="btn"
-            onClick={handleStartIndexing}
-            disabled={isLoading || tokenActionBlocked || !ready}
-          >
-            {isLoading ? 'Starting...' : 'Start Indexing'}
-          </button>
-        </div>
-
-        {status.type && <div className={`status-message ${status.type}`}>{status.message}</div>}
-      </div>
+            {onCancel && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={handleCancel}
+                disabled={isLoading}
+              >
+                Cancel
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleClearFields}
+              disabled={isLoading}
+            >
+              Clear Fields
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={handleStartIndexing}
+              disabled={isLoading || tokenActionBlocked || !ready}
+            >
+              {isLoading ? 'Starting...' : 'Start Indexing'}
+            </button>
+          </>
+        }
+        disabled={isLoading}
+      />
     );
   }
 

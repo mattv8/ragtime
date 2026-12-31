@@ -1,8 +1,9 @@
+import { useRef, type ReactNode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { previewDesktopFile, searchDesktopSources } from '@/api/desktopIndexer';
 import type { DesktopIndexSource, DesktopSearchMatch } from '@/api/desktopIndexer';
-import { DesktopSourceSearch } from './DesktopSourceSearch';
+import { DesktopSourceSearch, DesktopSourceSearchDialog } from './DesktopSourceSearch';
 
 vi.mock('@/api/desktopIndexer', () => ({
   searchDesktopSources: vi.fn(),
@@ -136,5 +137,91 @@ describe('DesktopSourceSearch', () => {
     search();
     fireEvent.click(await screen.findByRole('button', { name: 'Notes / notes.txt' }));
     expect(await screen.findByRole('alert')).toBeTruthy();
+  });
+});
+
+describe('DesktopSourceSearchDialog', () => {
+  function DialogHarness({
+    isOpen,
+    initialScope,
+    onClose = () => {},
+  }: {
+    isOpen: boolean;
+    initialScope?: string;
+    onClose?: () => void;
+  }): ReactNode {
+    const triggerRef = useRef<HTMLButtonElement>(null);
+    return (
+      <>
+        <button ref={triggerRef} type="button">
+          Open search
+        </button>
+        <DesktopSourceSearchDialog
+          isOpen={isOpen}
+          sources={[folder, git]}
+          initialScope={initialScope}
+          resetKey="a"
+          onClose={onClose}
+          returnFocusRef={triggerRef}
+        />
+      </>
+    );
+  }
+
+  it('renders nothing while closed', () => {
+    render(<DialogHarness isOpen={false} />);
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('presets the source scope to initialScope', async () => {
+    render(<DialogHarness isOpen initialScope="git:two" />);
+    expect((screen.getByLabelText('Source') as HTMLSelectElement).value).toBe('git:two');
+    search();
+    await waitFor(() =>
+      expect(searchDesktopSources).toHaveBeenCalledWith('query', { source_id: 'git:two' }),
+    );
+  });
+
+  it('closes on Escape', () => {
+    const onClose = vi.fn();
+    render(<DialogHarness isOpen onClose={onClose} />);
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes on backdrop click but not on dialog click', () => {
+    const onClose = vi.fn();
+    render(<DialogHarness isOpen onClose={onClose} />);
+    fireEvent.click(screen.getByRole('dialog'));
+    expect(onClose).not.toHaveBeenCalled();
+    const overlay = document.querySelector('.modal-overlay') as HTMLElement;
+    fireEvent.mouseDown(overlay);
+    fireEvent.click(overlay);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not close when a text selection drag starts inside the dialog', () => {
+    const onClose = vi.fn();
+    render(<DialogHarness isOpen onClose={onClose} />);
+    const dialog = screen.getByRole('dialog');
+    fireEvent.mouseDown(screen.getByRole('searchbox'));
+    fireEvent.click(document.querySelector('.modal-overlay') as HTMLElement);
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.mouseDown(dialog);
+    fireEvent.click(document.querySelector('.modal-overlay') as HTMLElement);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('closes from the Close button', () => {
+    const onClose = vi.fn();
+    render(<DialogHarness isOpen onClose={onClose} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Close search' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores focus to the trigger when closed', () => {
+    const { rerender } = render(<DialogHarness isOpen />);
+    rerender(<DialogHarness isOpen={false} />);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Open search' }));
   });
 });

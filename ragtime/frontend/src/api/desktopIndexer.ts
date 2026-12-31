@@ -91,6 +91,13 @@ export interface DesktopGitWizardAdapter {
     options: DesktopSourceOptions,
   ) => Promise<{ id: string }>;
   discardDraft?: (id: string) => Promise<unknown>;
+  editSource?: DesktopIndexSource | null;
+  analyzeSource?: (id: string, options: DesktopSourceOptions) => Promise<DesktopAnalysisResult>;
+  saveSource?: (
+    id: string,
+    params: Partial<DesktopSourceOptions> & { git_token?: string; branch?: string },
+  ) => Promise<{ id: string }>;
+  onBusyChange?: (busy: boolean) => void;
 }
 
 export class DesktopRequestError extends Error {

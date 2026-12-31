@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { bindDesktopLaunch } from '@/api/desktopTransport';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { StrictMode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DesktopFolders } from './DesktopFolders';
 
@@ -22,6 +23,19 @@ const folder = {
   state: 'ready',
   processed: 2,
   skipped: 1,
+};
+const repository = {
+  id: 'repo',
+  label: 'Repository',
+  state: 'ready',
+  processed: 1,
+  skipped: 0,
+  source_kind: 'git',
+  branch: 'main',
+  search_mode: 'text',
+  include_code: true,
+  file_patterns: [],
+  exclude_patterns: [],
 };
 const hit = {
   grant_id: 'abc',
@@ -49,18 +63,59 @@ const draftReview = {
   file_type_stats: [],
 };
 
+beforeEach(() => {
+  bindDesktopLaunch('active');
+  gitRequest.mockImplementation(() => Response.json({ git_available: false, sources: [] }));
+});
+afterEach(() => {
+  bindDesktopLaunch(undefined);
+  cleanup();
+  vi.useRealTimers();
+  vi.resetAllMocks();
+});
+
+it('renders Git and local folder cards directly under the route with per-card search', async () => {
+  request.mockImplementation(() => Response.json([folder]));
+  const onOpenTools = vi.fn();
+  const { container } = render(
+    <div id="workbench-indexer-route">
+      <DesktopFolders onOpenTools={onOpenTools} />
+    </div>,
+  );
+  await screen.findByRole('button', { name: 'Re-Index Notes' });
+  expect(
+    container.querySelector('#workbench-indexer-route > #desktop-git-sources.card'),
+  ).toBeTruthy();
+  expect(
+    container.querySelector(
+      '#workbench-indexer-route > #desktop-local-folders.card.filesystem-index-panel',
+    ),
+  ).toBeTruthy();
+  expect(container.querySelector('#desktop-folder-search')).toBeNull();
+  expect(screen.queryByRole('searchbox')).toBeNull();
+  expect(screen.getByRole('heading', { name: 'Git Repositories' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'Local Folders' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Search Notes' }));
+  expect(screen.getByRole('dialog').id).toBe('desktop-source-search-dialog');
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  expect(onOpenTools).toHaveBeenCalledOnce();
+});
+
+it('toggles each section create button between open and close', async () => {
+  const user = userEvent.setup();
+  request.mockImplementation(() => Response.json([]));
+  gitRequest.mockImplementation(() => Response.json({ git_available: true, sources: [] }));
+  render(<DesktopFolders />);
+  await screen.findByText('No local folders configured yet.');
+  await screen.findByText('No Git repositories configured yet.');
+  await user.click(screen.getByRole('button', { name: 'Add Git Repository' }));
+  expect(screen.getByLabelText('Git URL')).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: 'Close Add Git Repository' }));
+  expect(screen.queryByLabelText('Git URL')).toBeNull();
+  expect(screen.getByText('No Git repositories configured yet.')).toBeTruthy();
+});
+
 it('lists git sources and retries authentication with an in-memory token', async () => {
-  const repository = {
-    ...folder,
-    id: 'repo',
-    source_kind: 'git',
-    label: 'Repository',
-    branch: 'main',
-    search_mode: 'text',
-    include_code: true,
-    file_patterns: [],
-    exclude_patterns: [],
-  };
   let refreshes = 0;
   request.mockImplementation(async (url) => {
     if (url === '/desktop/folders') return Response.json([]);
@@ -76,7 +131,7 @@ it('lists git sources and retries authentication with an in-memory token', async
     Response.json({ git_available: true, sources: [repository] }),
   );
   render(<DesktopFolders />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Fetch and re-index Repository' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Pull and re-index Repository' }));
   fireEvent.change(await screen.findByLabelText('Personal access token'), {
     target: { value: 'secret' },
   });
@@ -90,16 +145,6 @@ it('lists git sources and retries authentication with an in-memory token', async
 });
 
 it('keeps known Git sources when refresh fails and retries without claiming Git is missing', async () => {
-  const repository = {
-    ...folder,
-    id: 'repo',
-    source_kind: 'git',
-    label: 'Repository',
-    search_mode: 'text',
-    include_code: true,
-    file_patterns: [],
-    exclude_patterns: [],
-  };
   request.mockImplementation(async (url) => {
     if (url === '/desktop/folders') return Response.json([]);
     if (url === '/desktop/git/repo/refresh') return Response.json({ id: 'repo' });
@@ -110,12 +155,34 @@ it('keeps known Git sources when refresh fails and retries without claiming Git 
     .mockRejectedValueOnce(new Error('offline'))
     .mockImplementation(() => Response.json({ git_available: true, sources: [repository] }));
   render(<DesktopFolders />);
-  fireEvent.click(await screen.findByRole('button', { name: 'Fetch and re-index Repository' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Pull and re-index Repository' }));
   expect(await screen.findByText('Could not refresh Git repositories.')).toBeTruthy();
-  expect(screen.getByRole('button', { name: 'Fetch and re-index Repository' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Pull and re-index Repository' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Add Git Repository' })).toBeTruthy();
+  expect(
+    (screen.getByRole('button', { name: 'Add Git Repository' }) as HTMLButtonElement).disabled,
+  ).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
   await vi.waitFor(() =>
     expect(screen.queryByText('Could not refresh Git repositories.')).toBeNull(),
+  );
+});
+
+it('disables Add Git Repository when Git is missing while keeping existing repositories', async () => {
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    throw new Error(`Unexpected request ${url}`);
+  });
+  gitRequest.mockImplementation(() =>
+    Response.json({ git_available: false, sources: [repository] }),
+  );
+  render(<DesktopFolders />);
+  expect(await screen.findByRole('button', { name: 'Pull and re-index Repository' })).toBeTruthy();
+  const add = screen.getByRole('button', { name: 'Add Git Repository' }) as HTMLButtonElement;
+  expect(add.disabled).toBe(true);
+  expect(add.getAttribute('aria-describedby')).toBe('desktop-git-missing-notice');
+  expect(document.getElementById('desktop-git-missing-notice')?.textContent).toContain(
+    'Git 2.31 or later is not installed',
   );
 });
 
@@ -123,7 +190,7 @@ it('allows the Git wizard while availability is still unknown', async () => {
   request.mockImplementation(() => Response.json([]));
   gitRequest.mockReturnValue(new Promise(() => {}));
   render(<DesktopFolders />);
-  fireEvent.click(screen.getByRole('button', { name: 'Add Git repository' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Add Git Repository' }));
   expect(screen.getByLabelText('Git URL')).toBeTruthy();
   expect(screen.queryByText(/Git is not installed/)).toBeNull();
 });
@@ -137,15 +204,10 @@ it('discards an open folder draft on unmount and focuses its heading', async () 
   });
   vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
   const { unmount } = render(<DesktopFolders />);
-  fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Add Local Folder' }));
   const heading = await screen.findByRole('heading', { name: 'Checking Notes…' });
   expect(document.activeElement).toBe(heading);
-  expect((screen.getByRole('button', { name: 'Add a folder' }) as HTMLButtonElement).disabled).toBe(
-    true,
-  );
-  expect(
-    (screen.getByRole('button', { name: 'Add Git repository' }) as HTMLButtonElement).disabled,
-  ).toBe(true);
+  expect(screen.getByRole('button', { name: 'Close Add Local Folder' })).toBeTruthy();
   unmount();
   await vi.waitFor(() =>
     expect(request).toHaveBeenCalledWith(
@@ -155,50 +217,8 @@ it('discards an open folder draft on unmount and focuses its heading', async () 
   );
 });
 
-beforeEach(() => {
-  bindDesktopLaunch('active');
-  gitRequest.mockImplementation(() => Response.json({ git_available: false, sources: [] }));
-});
-afterEach(() => {
-  bindDesktopLaunch(undefined);
-  cleanup();
-  vi.useRealTimers();
-  vi.resetAllMocks();
-});
-
-it('renders indexer panels directly under the route and opens Tools on request', async () => {
-  request.mockResolvedValue(Response.json([folder]));
-  const onOpenTools = vi.fn();
-  const { container } = render(
-    <div id="workbench-indexer-route">
-      <DesktopFolders onOpenTools={onOpenTools} />
-    </div>,
-  );
-  await screen.findByRole('button', { name: 'Add a folder' });
-  expect(
-    container.querySelector('#workbench-indexer-route > #desktop-indexer-sources.card'),
-  ).toBeTruthy();
-  expect(
-    container.querySelector('#workbench-indexer-route > #desktop-folder-search.card'),
-  ).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
-  expect(onOpenTools).toHaveBeenCalledOnce();
-});
-
 it('reviews a folder draft before starting indexing', async () => {
-  const result = {
-    review_token: 'review',
-    label: 'Notes',
-    chunk_limit: 8192,
-    over_limit: false,
-    total_files: 2,
-    total_size_mb: 1,
-    estimated_chunks: 2,
-    estimated_index_size_mb: 1,
-    warnings: ['Network folder'],
-    suggested_exclusions: [],
-    file_type_stats: [],
-  };
+  const result = { ...draftReview, warnings: ['Network folder'] };
   request.mockImplementation(async (url) => {
     if (url === '/desktop/folders') return Response.json([]);
     if (url === '/desktop/indexer/drafts/draft/analyze') return Response.json(result);
@@ -207,13 +227,13 @@ it('reviews a folder draft before starting indexing', async () => {
   });
   vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
   render(<DesktopFolders />);
-  fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
-  expect(await screen.findByText('Review Notes')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Add Local Folder' }));
+  expect(await screen.findByRole('heading', { name: 'Analysis Results for: Notes' })).toBeTruthy();
   expect(screen.getByText('Network folder')).toBeTruthy();
   fireEvent.click(screen.getByLabelText('Include code files'));
-  const start = screen.getByRole('button', { name: 'Start indexing' }) as HTMLButtonElement;
+  const start = screen.getByRole('button', { name: 'Start Indexing' }) as HTMLButtonElement;
   expect(start.disabled).toBe(true);
-  fireEvent.click(screen.getByRole('button', { name: 'Re-analyze' }));
+  fireEvent.click(screen.getAllByRole('button', { name: 'Re-analyze' })[0]);
   await vi.waitFor(() => expect(start.disabled).toBe(false));
   fireEvent.click(start);
   await vi.waitFor(() =>
@@ -221,6 +241,11 @@ it('reviews a folder draft before starting indexing', async () => {
       '/desktop/indexer/drafts/draft/start',
       expect.objectContaining({ method: 'POST' }),
     ),
+  );
+  await vi.waitFor(() =>
+    expect(
+      (screen.getByRole('button', { name: 'Add Local Folder' }) as HTMLButtonElement).disabled,
+    ).toBe(false),
   );
 });
 
@@ -237,11 +262,12 @@ it('discards a draft while analysis is pending and ignores the late response', a
   });
   vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
   render(<DesktopFolders />);
-  fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Add Local Folder' }));
   await screen.findByText('Checking Notes…');
   fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
   await act(async () => finish(Response.json(draftReview)));
-  expect(screen.queryByText('Review Notes')).toBeNull();
+  expect(screen.queryByText('Analysis Results for: Notes')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Add Local Folder' })).toBeTruthy();
   expect(request).toHaveBeenCalledWith(
     '/desktop/indexer/drafts/draft',
     expect.objectContaining({ method: 'DELETE' }),
@@ -262,14 +288,14 @@ it('applies suggested exclusions and requires a new review while blocking over-l
   });
   vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
   render(<DesktopFolders />);
-  fireEvent.click(screen.getByRole('button', { name: 'Add a folder' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Add Local Folder' }));
   expect(await screen.findByText('Network folder')).toBeTruthy();
   expect(screen.getByText('Large folder')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: /Apply All/i }));
   expect(
-    (screen.getByRole('button', { name: 'Start indexing' }) as HTMLButtonElement).disabled,
+    (screen.getByRole('button', { name: 'Start Indexing' }) as HTMLButtonElement).disabled,
   ).toBe(true);
-  fireEvent.click(screen.getByRole('button', { name: 'Re-analyze' }));
+  fireEvent.click(screen.getAllByRole('button', { name: 'Re-analyze' })[0]);
   await vi.waitFor(() =>
     expect(request).toHaveBeenLastCalledWith(
       '/desktop/indexer/drafts/draft/analyze',
@@ -279,7 +305,7 @@ it('applies suggested exclusions and requires a new review while blocking over-l
     ),
   );
   expect(
-    (screen.getByRole('button', { name: 'Start indexing' }) as HTMLButtonElement).disabled,
+    (screen.getByRole('button', { name: 'Start Indexing' }) as HTMLButtonElement).disabled,
   ).toBe(true);
 });
 
@@ -296,8 +322,8 @@ it('starts a git wizard and announces the changed selection', async () => {
   window.addEventListener('ragtime-desktop-tools-changed', changed);
   try {
     render(<DesktopFolders />);
-    await screen.findByText('Add a folder or Git repository to start searching your files.');
-    fireEvent.click(screen.getByRole('button', { name: 'Add Git repository' }));
+    await screen.findByText('No Git repositories configured yet.');
+    fireEvent.click(screen.getByRole('button', { name: 'Add Git Repository' }));
     fireEvent.change(screen.getByLabelText('Git URL'), {
       target: { value: 'https://example.com/repo.git' },
     });
@@ -308,6 +334,45 @@ it('starts a git wizard and announces the changed selection', async () => {
   } finally {
     window.removeEventListener('ragtime-desktop-tools-changed', changed);
   }
+});
+
+it('edits a Git repository from its card and returns on cancel', async () => {
+  const user = userEvent.setup();
+  gitRequest.mockImplementation(() =>
+    Response.json({ git_available: true, sources: [repository] }),
+  );
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    throw new Error(`Unexpected request ${url}`);
+  });
+  render(<DesktopFolders />);
+  await user.click(await screen.findByRole('button', { name: 'Edit Repository' }));
+  expect(screen.getByRole('heading', { name: 'Edit Repository' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Close Edit Repository' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Pull and re-index Repository' })).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(await screen.findByRole('button', { name: 'Pull and re-index Repository' })).toBeTruthy();
+});
+
+it('removes a Git repository after the inline confirmation', async () => {
+  const user = userEvent.setup();
+  gitRequest
+    .mockImplementationOnce(() => Response.json({ git_available: true, sources: [repository] }))
+    .mockImplementation(() => Response.json({ git_available: true, sources: [] }));
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    if (url === '/desktop/git/repo') return new Response();
+    throw new Error(`Unexpected request ${url}`);
+  });
+  render(<DesktopFolders />);
+  await user.click(await screen.findByRole('button', { name: 'Remove Repository' }));
+  expect(screen.getByText(/not the remote repository/i)).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: 'Remove repository' }));
+  expect(request).toHaveBeenCalledWith(
+    '/desktop/git/repo',
+    expect.objectContaining({ method: 'DELETE' }),
+  );
+  await screen.findByText('No Git repositories configured yet.');
 });
 
 it('reviews a selected draft and does not reload on picker cancellation', async () => {
@@ -321,16 +386,16 @@ it('reviews a selected draft and does not reload on picker cancellation', async 
     .mockResolvedValueOnce(null)
     .mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
   render(<DesktopFolders />);
-  const add = await screen.findByRole('button', { name: 'Add a folder' });
+  const add = await screen.findByRole('button', { name: 'Add Local Folder' });
   await user.click(add);
   expect(invoke).toHaveBeenCalledWith('desktop_pick_folder_draft', { launchId: 'active' });
   expect(request).toHaveBeenCalledTimes(1);
   await user.click(add);
-  await user.click(await screen.findByRole('button', { name: 'Start indexing' }));
-  await screen.findByRole('button', { name: /Remove Notes/ });
+  await user.click(await screen.findByRole('button', { name: 'Start Indexing' }));
+  await screen.findByRole('button', { name: 'Remove Notes' });
 });
 
-it('changes a local folder to text only on explicit scan', async () => {
+it('edits a local folder from its card and saves with an explicit rescan', async () => {
   const user = userEvent.setup();
   request
     .mockResolvedValueOnce(
@@ -339,8 +404,8 @@ it('changes a local folder to text only on explicit scan', async () => {
     .mockResolvedValueOnce(new Response())
     .mockResolvedValueOnce(Response.json([{ ...folder, search_mode: 'text' }]));
   render(<DesktopFolders />);
-  await screen.findByRole('button', { name: 'Scan Notes' });
-  await user.click(screen.getByRole('button', { name: 'Edit Notes' }));
+  await user.click(await screen.findByRole('button', { name: 'Edit Notes' }));
+  expect(screen.getByRole('heading', { name: 'Edit Notes' })).toBeTruthy();
   const mode = screen.getByLabelText('Search mode') as HTMLSelectElement;
   expect(mode.value).toBe('hybrid');
   await user.selectOptions(mode, 'text');
@@ -359,6 +424,7 @@ it('changes a local folder to text only on explicit scan', async () => {
       }),
     }),
   );
+  await screen.findByRole('button', { name: 'Re-Index Notes' });
 });
 
 it('polls once per second during a scan and stops after cancellation', async () => {
@@ -375,7 +441,7 @@ it('polls once per second during a scan and stops after cancellation', async () 
     render(<DesktopFolders />);
   });
   await act(async () => {
-    click(/Scan Notes/);
+    click(/Re-Index Notes/);
   });
   expect(request).toHaveBeenCalledWith('/desktop/folders/abc/scan', {
     method: 'POST',
@@ -394,23 +460,21 @@ it('polls once per second during a scan and stops after cancellation', async () 
   expect(request).toHaveBeenCalledTimes(6);
 });
 
-it('scopes keyboard search, renders plain text and discards stale previews on confirmed removal', async () => {
+it('searches one source from its card and previews a match, closing with Escape', async () => {
   const user = userEvent.setup();
-  let finish!: (response: Response) => void;
-  const pending = new Promise<Response>((resolve) => {
-    finish = resolve;
-  });
-  const remaining = { ...folder, id: 'xyz', label: 'Other' };
   request
-    .mockResolvedValueOnce(Response.json([folder, remaining]))
+    .mockResolvedValueOnce(Response.json([folder]))
     .mockResolvedValueOnce(Response.json([hit]))
-    .mockResolvedValueOnce(Response.json({ content: '<img src=x>' }))
-    .mockReturnValueOnce(pending)
-    .mockResolvedValueOnce(new Response())
-    .mockResolvedValueOnce(Response.json([remaining]));
+    .mockResolvedValueOnce(Response.json({ content: '<img src=x>' }));
   render(<DesktopFolders />);
-  await user.selectOptions(await screen.findByRole('combobox', { name: 'Source' }), 'folder:abc');
-  await user.type(screen.getByRole('searchbox'), 'draft{Enter}');
+  const trigger = await screen.findByRole('button', { name: 'Search Notes' });
+  await user.click(trigger);
+  const dialog = await screen.findByRole('dialog');
+  expect(dialog.id).toBe('desktop-source-search-dialog');
+  expect(
+    (within(dialog).getByRole('combobox', { name: 'Source' }) as HTMLSelectElement).value,
+  ).toBe('folder:abc');
+  await user.type(within(dialog).getByRole('searchbox', { name: 'Search files' }), 'draft{Enter}');
   expect(request).toHaveBeenCalledWith(
     '/desktop/folders/search',
     expect.objectContaining({
@@ -418,8 +482,8 @@ it('scopes keyboard search, renders plain text and discards stale previews on co
       body: JSON.stringify({ query: 'draft', grant_id: 'abc' }),
     }),
   );
-  click(/draft.txt/);
-  await screen.findByText('<img src=x>');
+  await user.click(await within(dialog).findByRole('button', { name: /draft.txt/ }));
+  expect(await within(dialog).findByText('<img src=x>')).toBeTruthy();
   expect(request).toHaveBeenCalledWith(
     '/desktop/folders/preview',
     expect.objectContaining({
@@ -427,19 +491,119 @@ it('scopes keyboard search, renders plain text and discards stale previews on co
       body: JSON.stringify({ path: 'draft.txt', grant_id: 'abc' }),
     }),
   );
-  click(/Remove Notes/);
+  await user.keyboard('{Escape}');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
+});
+
+it('ignores a late preview after the search dialog closes', async () => {
+  const user = userEvent.setup();
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  request
+    .mockResolvedValueOnce(Response.json([folder]))
+    .mockResolvedValueOnce(Response.json([hit]))
+    .mockReturnValueOnce(pending)
+    .mockResolvedValueOnce(Response.json(draftReview))
+    .mockResolvedValueOnce(Response.json({ id: 'abc' }))
+    .mockResolvedValueOnce(Response.json([folder]));
+  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
+  render(<DesktopFolders />);
+  await user.click(await screen.findByRole('button', { name: 'Search Notes' }));
+  const dialog = await screen.findByRole('dialog');
+  await user.type(within(dialog).getByRole('searchbox'), 'draft{Enter}');
+  await user.click(await within(dialog).findByRole('button', { name: /draft.txt/ }));
+  await user.keyboard('{Escape}');
+  await user.click(screen.getByRole('button', { name: 'Add Local Folder' }));
+  await user.click(await screen.findByRole('button', { name: 'Start Indexing' }));
+  await act(async () => finish(Response.json({ content: 'late preview' })));
+  expect(screen.queryByText('late preview')).toBeNull();
+  expect(screen.queryByText('excerpt')).toBeNull();
+});
+
+it('ignores a late search after the dialog closes and a draft starts', async () => {
+  const user = userEvent.setup();
+  let finish!: (response: Response) => void;
+  const pending = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  request
+    .mockResolvedValueOnce(Response.json([folder]))
+    .mockReturnValueOnce(pending)
+    .mockResolvedValueOnce(Response.json(draftReview))
+    .mockResolvedValueOnce(Response.json({ id: 'abc' }))
+    .mockResolvedValueOnce(Response.json([folder]));
+  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
+  render(<DesktopFolders />);
+  await user.click(await screen.findByRole('button', { name: 'Search Notes' }));
+  const dialog = await screen.findByRole('dialog');
+  await user.type(within(dialog).getByRole('searchbox'), 'draft{Enter}');
+  await user.keyboard('{Escape}');
+  await user.click(screen.getByRole('button', { name: 'Add Local Folder' }));
+  await user.click(await screen.findByRole('button', { name: 'Start Indexing' }));
+  await act(async () => finish(Response.json([hit])));
+  expect(screen.queryByText('excerpt')).toBeNull();
+});
+
+it('clears search results and preview when polling discovers a source must be selected again', async () => {
+  vi.useFakeTimers();
+  const scanning = { ...folder, state: 'scanning' };
+  request
+    .mockResolvedValueOnce(Response.json([scanning]))
+    .mockResolvedValueOnce(Response.json([hit]))
+    .mockResolvedValueOnce(Response.json({ content: 'preview content' }))
+    .mockResolvedValueOnce(Response.json([reselect]));
+  await act(async () => {
+    render(<DesktopFolders />);
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Search Notes' }));
+  const dialog = screen.getByRole('dialog');
+  fireEvent.change(within(dialog).getByRole('searchbox'), { target: { value: 'draft' } });
+  await act(async () => {
+    fireEvent.submit(within(dialog).getByRole('search'));
+  });
+  await act(async () => {
+    fireEvent.click(within(dialog).getByRole('button', { name: /draft.txt/ }));
+  });
+  expect(within(dialog).getByText('preview content')).toBeTruthy();
+  await act(() => vi.advanceTimersByTimeAsync(1000));
+  expect(screen.queryByText('excerpt')).toBeNull();
+  expect(screen.queryByText('preview content')).toBeNull();
+});
+
+it('lists a source that must be selected again as unavailable in the search scope', async () => {
+  const user = userEvent.setup();
+  const stale = { ...folder, id: 'old', label: 'Old', state: 'reselect', error: reselectError };
+  request.mockResolvedValueOnce(Response.json([folder, stale]));
+  render(<DesktopFolders />);
+  await user.click(await screen.findByRole('button', { name: 'Search Notes' }));
+  const dialog = await screen.findByRole('dialog');
+  const option = within(dialog).getByRole('option', { name: 'Old (select again)' });
+  expect((option as HTMLOptionElement).disabled).toBe(true);
+  expect(
+    (within(dialog).getByRole('combobox', { name: 'Source' }) as HTMLSelectElement).value,
+  ).toBe('folder:abc');
+});
+
+it('removes a local folder after inline confirmation and keeps it when cancelled', async () => {
+  const user = userEvent.setup();
+  request
+    .mockResolvedValueOnce(Response.json([folder]))
+    .mockResolvedValueOnce(new Response())
+    .mockResolvedValueOnce(Response.json([]));
+  render(<DesktopFolders />);
+  await user.click(await screen.findByRole('button', { name: 'Remove Notes' }));
   expect(screen.getByText(/past messages.*backups/i)).toBeTruthy();
-  click(/Keep folder/);
-  expect(request).toHaveBeenCalledTimes(3);
-  click(/draft.txt/);
-  click(/Remove Notes/);
-  await user.click(screen.getByRole('button', { name: /Confirm removal/ }));
+  await user.click(screen.getByRole('button', { name: 'Keep folder' }));
+  expect(request).toHaveBeenCalledTimes(1);
+  await user.click(screen.getByRole('button', { name: 'Remove Notes' }));
+  await user.click(screen.getByRole('button', { name: 'Remove folder' }));
   expect(request).toHaveBeenCalledWith('/desktop/folders/abc', {
     method: 'DELETE',
   });
-  await act(async () => finish(Response.json({ content: 'late preview' })));
-  expect(screen.queryByText(/excerpt|late preview|draft.txt/)).toBeNull();
-  expect((screen.getByRole('searchbox') as HTMLInputElement).value).toBe('');
+  await screen.findByText('No local folders configured yet.');
 });
 
 it('lets keyboard users dismiss removal from the trigger without revoking access', async () => {
@@ -449,26 +613,31 @@ it('lets keyboard users dismiss removal from the trigger without revoking access
   const remove = await screen.findByRole('button', { name: 'Remove Notes' });
   remove.focus();
   await user.keyboard('{Enter}');
-  expect(screen.getByRole('button', { name: 'Confirm removal' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Remove folder' })).toBeTruthy();
   await user.keyboard('{Escape}');
-  expect(screen.queryByRole('button', { name: 'Confirm removal' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Remove folder' })).toBeNull();
   expect(document.activeElement).toBe(remove);
   await user.keyboard('{Enter}{Enter}');
-  expect(screen.queryByRole('button', { name: 'Confirm removal' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Remove folder' })).toBeNull();
   expect(request).toHaveBeenCalledTimes(1);
 });
 
 it('offers recovery for a failed folder list and reports unsuccessful searches', async () => {
+  const user = userEvent.setup();
   request
     .mockResolvedValueOnce(new Response(null, { status: 503 }))
     .mockResolvedValueOnce(Response.json([folder]))
     .mockResolvedValueOnce(new Response(null, { status: 403 }));
   render(<DesktopFolders />);
-  await screen.findByRole('alert');
+  expect(await screen.findByText('Could not refresh local folders.')).toBeTruthy();
   click(/Retry/);
-  await userEvent.setup().type(await screen.findByRole('searchbox'), 'query{Enter}');
-  expect(request.mock.calls[2][1]?.body).toBe('{"query":"query"}');
-  await screen.findByRole('alert');
+  await user.click(await screen.findByRole('button', { name: 'Search Notes' }));
+  const dialog = await screen.findByRole('dialog');
+  await user.type(within(dialog).getByRole('searchbox'), 'query{Enter}');
+  expect(request.mock.calls[2][1]?.body).toBe(JSON.stringify({ query: 'query', grant_id: 'abc' }));
+  expect((await within(dialog).findByRole('alert')).textContent).toBe(
+    'Search failed. Check the source status and try again.',
+  );
 });
 
 it('keeps a folder that must be selected again and links its button to the server error', async () => {
@@ -480,7 +649,9 @@ it('keeps a folder that must be selected again and links its button to the serve
   const describedBy = select.getAttribute('aria-describedby') ?? '';
   expect(document.getElementById(describedBy)?.textContent).toBe(reselectError);
   expect(screen.queryByText(/processed/)).toBeNull();
-  expect(screen.queryByRole('button', { name: 'Scan Notes' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Re-Index Notes' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Search Notes' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Edit Notes' })).toBeNull();
   expect(screen.getByRole('button', { name: 'Remove Notes' })).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
 });
@@ -496,9 +667,10 @@ it('selects a folder again through the native picker and reloads without startin
   expect(invoke).toHaveBeenCalledWith('desktop_pick_folder', {
     launchId: 'active',
   });
-  await screen.findByRole('button', { name: 'Scan Notes' });
+  const rescan = await screen.findByRole('button', { name: 'Re-Index Notes' });
   expect((await screen.findByText('Folder list updated.')).getAttribute('role')).toBe('status');
   expect(request.mock.calls.map(([url]) => url)).toEqual(['/desktop/folders', '/desktop/folders']);
+  expect(document.activeElement).toBe(rescan);
 });
 
 it('leaves a folder unchanged when the picker is cancelled or selection fails', async () => {
@@ -543,23 +715,6 @@ it.each([
   expect(document.activeElement?.id).toBe('desktop-folder-action-abc');
 });
 
-it('disables unavailable search scopes and falls back when a selected folder needs reselecting', async () => {
-  const user = userEvent.setup();
-  request
-    .mockResolvedValueOnce(Response.json([folder]))
-    .mockResolvedValueOnce(new Response())
-    .mockResolvedValueOnce(Response.json([reselect]));
-  render(<DesktopFolders />);
-  const scope = await screen.findByRole('combobox', { name: 'Source' });
-  await user.selectOptions(scope, 'folder:abc');
-  await user.click(screen.getByRole('button', { name: 'Scan Notes' }));
-  const option = await screen.findByRole('option', {
-    name: 'Notes (select again)',
-  });
-  expect((option as HTMLOptionElement).disabled).toBe(true);
-  expect((scope as HTMLSelectElement).value).toBe('');
-});
-
 it('uses the fallback reason and retains removal and other state errors', async () => {
   const user = userEvent.setup();
   const unavailable = { ...reselect, error: '' };
@@ -579,10 +734,10 @@ it('uses the fallback reason and retains removal and other state errors', async 
     reselectError,
   );
   expect(screen.getByRole('alert').textContent).toBe('Scan failed');
-  expect(screen.getByRole('button', { name: 'Scan Bad' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Re-Index Bad' })).toBeTruthy();
   await user.click(screen.getByRole('button', { name: 'Remove Notes' }));
   request.mockResolvedValueOnce(new Response()).mockResolvedValueOnce(Response.json([failed]));
-  await user.click(screen.getByRole('button', { name: 'Confirm removal' }));
+  await user.click(screen.getByRole('button', { name: 'Remove folder' }));
   expect(request).toHaveBeenCalledWith('/desktop/folders/abc', {
     method: 'DELETE',
   });
@@ -616,7 +771,7 @@ it('offers list retry when the picker succeeds but refreshing fails', async () =
   );
   expect(screen.queryByText(/Could not select/)).toBeNull();
   await user.click(screen.getByRole('button', { name: 'Retry' }));
-  await screen.findByRole('button', { name: 'Scan Notes' });
+  await screen.findByRole('button', { name: 'Re-Index Notes' });
 });
 
 it('ignores an older in-flight poll after a successful selection', async () => {
@@ -643,82 +798,11 @@ it('ignores an older in-flight poll after a successful selection', async () => {
   await act(async () => {
     click(/Select again: Notes/);
   });
-  expect(screen.getByRole('button', { name: 'Scan Notes' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Re-Index Notes' })).toBeTruthy();
   await act(async () => {
     finish(Response.json([reselect, scanning]));
   });
-  expect(screen.getByRole('button', { name: 'Scan Notes' })).toBeTruthy();
-});
-
-it('clears all-folder results and ignores a late preview after starting a draft', async () => {
-  const user = userEvent.setup();
-  let finish!: (response: Response) => void;
-  const pending = new Promise<Response>((resolve) => {
-    finish = resolve;
-  });
-  request
-    .mockResolvedValueOnce(Response.json([folder]))
-    .mockResolvedValueOnce(Response.json([hit]))
-    .mockReturnValueOnce(pending)
-    .mockResolvedValueOnce(Response.json(draftReview))
-    .mockResolvedValueOnce(Response.json({ id: 'abc' }))
-    .mockResolvedValueOnce(Response.json([folder]));
-  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
-  render(<DesktopFolders />);
-  await user.type(await screen.findByRole('searchbox'), 'draft{Enter}');
-  await user.click(await screen.findByRole('button', { name: /draft.txt/ }));
-  await user.click(screen.getByRole('button', { name: 'Add a folder' }));
-  await user.click(await screen.findByRole('button', { name: 'Start indexing' }));
-  await act(async () => finish(Response.json({ content: 'late preview' })));
-  expect(screen.queryByText('excerpt')).toBeNull();
-  expect(screen.queryByText('late preview')).toBeNull();
-});
-
-it('ignores a late all-folder search after starting a draft even without a state change', async () => {
-  const user = userEvent.setup();
-  let finish!: (response: Response) => void;
-  const pending = new Promise<Response>((resolve) => {
-    finish = resolve;
-  });
-  request
-    .mockResolvedValueOnce(Response.json([folder]))
-    .mockReturnValueOnce(pending)
-    .mockResolvedValueOnce(Response.json(draftReview))
-    .mockResolvedValueOnce(Response.json({ id: 'abc' }))
-    .mockResolvedValueOnce(Response.json([folder]));
-  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
-  render(<DesktopFolders />);
-  await user.type(await screen.findByRole('searchbox'), 'draft{Enter}');
-  await user.click(screen.getByRole('button', { name: 'Add a folder' }));
-  await user.click(await screen.findByRole('button', { name: 'Start indexing' }));
-  await act(async () => finish(Response.json([hit])));
-  expect(screen.queryByText('excerpt')).toBeNull();
-});
-
-it('clears all-folder results and preview when polling discovers reselect', async () => {
-  vi.useFakeTimers();
-  const scanning = { ...folder, state: 'scanning' };
-  request
-    .mockResolvedValueOnce(Response.json([scanning]))
-    .mockResolvedValueOnce(Response.json([hit]))
-    .mockResolvedValueOnce(Response.json({ content: 'preview content' }))
-    .mockResolvedValueOnce(Response.json([reselect]));
-  await act(async () => {
-    render(<DesktopFolders />);
-  });
-  fireEvent.change(screen.getByRole('searchbox'), {
-    target: { value: 'draft' },
-  });
-  await act(async () => {
-    fireEvent.submit(screen.getByRole('search'));
-  });
-  await act(async () => {
-    click(/draft.txt/);
-  });
-  expect(screen.getByText('preview content')).toBeTruthy();
-  await act(() => vi.advanceTimersByTimeAsync(1000));
-  expect(screen.queryByText('excerpt')).toBeNull();
-  expect(screen.queryByText('preview content')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Re-Index Notes' })).toBeTruthy();
 });
 
 it('does not steal focus when the user moves it while the picker is open', async () => {
@@ -732,23 +816,25 @@ it('does not steal focus when the user moves it while the picker is open', async
     .mockResolvedValueOnce(Response.json([reselect]))
     .mockResolvedValueOnce(Response.json([folder]));
   const user = userEvent.setup();
-  render(<DesktopFolders />);
+  render(<DesktopFolders onOpenTools={vi.fn()} />);
   await user.click(await screen.findByRole('button', { name: 'Select again: Notes' }));
-  const search = screen.getByRole('searchbox');
-  search.focus();
+  const tools = screen.getByRole('button', { name: 'Tools' });
+  tools.focus();
   await act(async () => finish(true));
-  expect(document.activeElement).toBe(search);
+  expect(document.activeElement).toBe(tools);
 });
 
-it('focuses Add a folder when the picker row disappears and focus was lost', async () => {
+it('focuses Add Local Folder when the picker row disappears and focus was lost', async () => {
   request.mockResolvedValueOnce(Response.json([reselect])).mockResolvedValueOnce(Response.json([]));
   vi.mocked(invoke).mockResolvedValueOnce(true);
   render(<DesktopFolders />);
   await userEvent.setup().click(await screen.findByRole('button', { name: 'Select again: Notes' }));
-  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Add a folder' }));
+  await vi.waitFor(() =>
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Add Local Folder' })),
+  );
 });
 
-it('restores Add a folder after picker cancellation when focus is lost', async () => {
+it('restores Add Local Folder after picker cancellation when focus is lost', async () => {
   let finish!: (chosen: boolean) => void;
   vi.mocked(invoke).mockReturnValueOnce(
     new Promise((resolve) => {
@@ -758,7 +844,7 @@ it('restores Add a folder after picker cancellation when focus is lost', async (
   request.mockResolvedValueOnce(Response.json([folder]));
   const user = userEvent.setup();
   render(<DesktopFolders />);
-  const add = await screen.findByRole('button', { name: 'Add a folder' });
+  const add = await screen.findByRole('button', { name: 'Add Local Folder' });
   await user.click(add);
   add.blur();
   await act(async () => finish(false));
@@ -770,7 +856,7 @@ it('says when the file window could not open while adding a folder', async () =>
   request.mockResolvedValueOnce(Response.json([folder]));
   vi.mocked(invoke).mockRejectedValueOnce('Could not open the file picker');
   render(<DesktopFolders />);
-  await user.click(await screen.findByRole('button', { name: 'Add a folder' }));
+  await user.click(await screen.findByRole('button', { name: 'Add Local Folder' }));
   expect((await screen.findByRole('alert')).textContent).toBe(pickerUnavailable);
 });
 
@@ -778,7 +864,7 @@ it('surfaces a specific folder draft picker error', async () => {
   request.mockResolvedValue(Response.json([folder]));
   vi.mocked(invoke).mockRejectedValueOnce(new Error('Network drives cannot be pinned safely.'));
   render(<DesktopFolders />);
-  await userEvent.setup().click(await screen.findByRole('button', { name: 'Add a folder' }));
+  await userEvent.setup().click(await screen.findByRole('button', { name: 'Add Local Folder' }));
   expect((await screen.findByRole('alert')).textContent).toBe(
     'Network drives cannot be pinned safely.',
   );
@@ -789,7 +875,7 @@ it('shows a plain string picker rejection as the message and stays quiet on canc
   request.mockResolvedValueOnce(Response.json([folder]));
   vi.mocked(invoke).mockResolvedValueOnce(false).mockRejectedValueOnce('Some other native error');
   render(<DesktopFolders />);
-  const add = await screen.findByRole('button', { name: 'Add a folder' });
+  const add = await screen.findByRole('button', { name: 'Add Local Folder' });
   await user.click(add);
   expect(screen.queryByRole('alert')).toBeNull();
   await user.click(add);
@@ -802,7 +888,7 @@ it('renders a plain string rejection from Tauri as the exact alert message', asy
   request.mockResolvedValueOnce(Response.json([folder]));
   vi.mocked(invoke).mockRejectedValueOnce(message);
   render(<DesktopFolders />);
-  await userEvent.setup().click(await screen.findByRole('button', { name: 'Add a folder' }));
+  await userEvent.setup().click(await screen.findByRole('button', { name: 'Add Local Folder' }));
   expect((await screen.findByRole('alert')).textContent).toBe(message);
 });
 
@@ -811,7 +897,7 @@ it('uses the generic add message for an empty or multiline string rejection', as
   request.mockResolvedValueOnce(Response.json([folder]));
   vi.mocked(invoke).mockRejectedValueOnce('line one\nstack trace here');
   render(<DesktopFolders />);
-  await user.click(await screen.findByRole('button', { name: 'Add a folder' }));
+  await user.click(await screen.findByRole('button', { name: 'Add Local Folder' }));
   expect((await screen.findByRole('alert')).textContent).toBe(
     'Could not add the folder. Check access and try again.',
   );
@@ -841,9 +927,9 @@ it('keeps a newer Retry result when an older refresh after selecting arrives lat
   const retry = await screen.findByRole('button', { name: 'Retry' });
   await user.click(screen.getByRole('button', { name: 'Select again: Notes' }));
   await user.click(retry);
-  await screen.findByRole('button', { name: 'Scan Notes' });
+  await screen.findByRole('button', { name: 'Re-Index Notes' });
   await act(async () => finishRefresh(Response.json([reselect])));
-  expect(screen.getByRole('button', { name: 'Scan Notes' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Re-Index Notes' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Select again: Notes' })).toBeNull();
   expect(screen.queryByRole('alert')).toBeNull();
 });
@@ -862,8 +948,140 @@ it('keeps a newer Retry result when an older refresh after selecting fails late'
   const retry = await screen.findByRole('button', { name: 'Retry' });
   await user.click(screen.getByRole('button', { name: 'Select again: Notes' }));
   await user.click(retry);
-  await screen.findByRole('button', { name: 'Scan Notes' });
+  await screen.findByRole('button', { name: 'Re-Index Notes' });
   await act(async () => failRefresh(new Error('late')));
   expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+});
+
+it('keeps focus on the saved folder card while Save & rescan runs', async () => {
+  const user = userEvent.setup();
+  let scanning = false;
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') {
+      return Response.json([scanning ? { ...folder, state: 'scanning', total: 5 } : folder]);
+    }
+    if (url === '/desktop/folders/abc/scan') {
+      scanning = true;
+      return new Response();
+    }
+    throw new Error(`Unexpected request ${url}`);
+  });
+  render(<DesktopFolders />);
+  await user.click(await screen.findByRole('button', { name: 'Edit Notes' }));
+  await user.click(screen.getByRole('button', { name: 'Save & rescan' }));
+  const card = document.getElementById('desktop-source-folder-abc');
+  await vi.waitFor(() => expect(card?.contains(document.activeElement)).toBe(true));
+  expect(document.activeElement).not.toBe(document.body);
+  expect(
+    (screen.getByRole('button', { name: 'Add Local Folder' }) as HTMLButtonElement).disabled,
+  ).toBe(false);
+});
+
+it('shows a failed Git removal inside the Git section only', async () => {
+  const user = userEvent.setup();
+  gitRequest.mockImplementation(() =>
+    Response.json({ git_available: true, sources: [repository] }),
+  );
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([folder]);
+    if (url === '/desktop/git/repo') return new Response(null, { status: 500 });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  render(<DesktopFolders />);
+  await user.click(await screen.findByRole('button', { name: 'Remove Repository' }));
+  await user.click(screen.getByRole('button', { name: 'Remove repository' }));
+  const gitSection = document.getElementById('desktop-git-sources') as HTMLElement;
+  const folderSection = document.getElementById('desktop-local-folders') as HTMLElement;
+  expect((await within(gitSection).findByRole('alert')).textContent).toBe(
+    'Could not remove Repository. Try again.',
+  );
+  expect(within(folderSection).queryByRole('alert')).toBeNull();
+});
+
+it('closes the Git wizard with Escape pressed on its header toggle', async () => {
+  gitRequest.mockImplementation(() => Response.json({ git_available: true, sources: [] }));
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    throw new Error(`Unexpected request ${url}`);
+  });
+  render(<DesktopFolders />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Add Git Repository' }));
+  expect(screen.getByLabelText('Git URL')).toBeTruthy();
+  fireEvent.keyDown(screen.getByRole('button', { name: 'Close Add Git Repository' }), {
+    key: 'Escape',
+  });
+  expect(screen.queryByLabelText('Git URL')).toBeNull();
+});
+
+it('discards a picked folder draft once under StrictMode when the panel unmounts', async () => {
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    if (url === '/desktop/indexer/drafts/draft/analyze') return Response.json(draftReview);
+    if (url === '/desktop/indexer/drafts/draft') return Response.json({ ok: true });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
+  const user = userEvent.setup();
+  const { unmount } = render(
+    <StrictMode>
+      <DesktopFolders />
+    </StrictMode>,
+  );
+  await user.click(await screen.findByRole('button', { name: 'Add Local Folder' }));
+  await screen.findByRole('heading', { name: 'Analysis Results for: Notes' });
+  const discards = () =>
+    request.mock.calls.filter(
+      ([url, options]) => url === '/desktop/indexer/drafts/draft' && options?.method === 'DELETE',
+    );
+  expect(discards()).toHaveLength(0);
+  unmount();
+  await vi.waitFor(() => expect(discards()).toHaveLength(1));
+});
+
+it('disables the header close control while a folder start request is pending', async () => {
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    if (url === '/desktop/indexer/drafts/draft/analyze') return Response.json(draftReview);
+    if (url === '/desktop/indexer/drafts/draft/start') return new Promise<Response>(() => {});
+    throw new Error(`Unexpected request ${url}`);
+  });
+  vi.mocked(invoke).mockResolvedValueOnce({ draft_id: 'draft', label: 'Notes' });
+  render(
+    <StrictMode>
+      <DesktopFolders />
+    </StrictMode>,
+  );
+  fireEvent.click(await screen.findByRole('button', { name: 'Add Local Folder' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Start Indexing' }));
+  await vi.waitFor(() =>
+    expect(
+      (screen.getByRole('button', { name: 'Close Add Local Folder' }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true),
+  );
+});
+
+it('discards a folder draft whose picker resolves after the panel unmounts', async () => {
+  let resolvePick!: (value: unknown) => void;
+  vi.mocked(invoke).mockReturnValueOnce(
+    new Promise((resolve) => {
+      resolvePick = resolve;
+    }),
+  );
+  request.mockImplementation(async (url) => {
+    if (url === '/desktop/folders') return Response.json([]);
+    if (url === '/desktop/indexer/drafts/draft') return Response.json({ ok: true });
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const { unmount } = render(<DesktopFolders />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Add Local Folder' }));
+  unmount();
+  await act(async () => resolvePick({ draft_id: 'draft', label: 'Notes' }));
+  await vi.waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      '/desktop/indexer/drafts/draft',
+      expect.objectContaining({ method: 'DELETE' }),
+    ),
+  );
 });
