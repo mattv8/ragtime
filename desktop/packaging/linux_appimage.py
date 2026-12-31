@@ -24,13 +24,13 @@ _TOOLS = {
         "36a2d7e274d12e1050d0e9ecfe11d339ed54720b2bec464c286d53f8b07f5c62",
     ),
     _PLUGIN: (
-        # linuxdeploy-plugin-appimage 536b0687, release 335652184.
-        "https://api.github.com/repos/linuxdeploy/linuxdeploy-plugin-appimage/releases/assets/817812036",
+        # linuxdeploy-plugin-appimage 536b0687. `continuous` moves: review and bump the pin if it stops matching.
+        "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage",
         "31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098",
     ),
     "runtime-x86_64": (
-        # Type 2 runtime fedfad51, release 417724209.
-        "https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657374641",
+        # Type 2 runtime fedfad51. `continuous` moves here too; also check _RUNTIME_SIZE when bumping.
+        "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64",
         "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46",
     ),
 }
