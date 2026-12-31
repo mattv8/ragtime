@@ -539,6 +539,25 @@ class DesktopReleaseInputTests(unittest.TestCase):
         suite.write_text("import unittest\nclass Fixture(unittest.TestCase):\n    def test_model(self): self.assertTrue(True)\n", encoding="utf-8")
         desktop_ci.run_packaged_test(Path(sys.executable), suite, {})
 
+    def test_check_service_reports_every_failed_suite_but_stops_after_a_timeout(self) -> None:
+        suites = [self.root / name for name in ("first.py", "second.py", "third.py")]
+        launch = subprocess.CompletedProcess([], 1, stdout=b'{"event":"error","code":"launch_context"}')
+        failed, stuck = subprocess.CalledProcessError(1, "suite"), subprocess.TimeoutExpired("suite", 1)
+        for outcomes, expected, ran in (
+            ([failed, None, failed], r"first\.py, third\.py$", 3),
+            ([failed, stuck, None], r"first\.py, second\.py timed out, later suites did not run$", 2),
+        ):
+            with (
+                self.subTest(expected=expected),
+                patch.object(desktop_ci, "required_suites", return_value=suites),
+                patch.object(desktop_ci, "verify_schema"),
+                patch.object(subprocess, "run", side_effect=[None, launch]),
+                patch.object(desktop_ci, "run_packaged_test", side_effect=outcomes) as run,
+            ):
+                with self.assertRaisesRegex(ValueError, expected):
+                    desktop_ci.check_service(self.root, "macos-arm64")
+                self.assertEqual([call.args[1] for call in run.call_args_list], suites[:ran])
+
     def test_the_long_suites_get_more_time_than_the_others(self) -> None:
         limits = {}
         with patch.object(subprocess, "run") as run:

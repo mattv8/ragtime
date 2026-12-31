@@ -79,7 +79,7 @@ AGENT_FILES = AGENT_DEPENDENCIES | {
     "Ragtime.SolidWorks.Scripting.dll",
 }
 REQUIRED_CASES = {
-    "ci_startup": 2,
+    "ci_startup": 5,
     "activation": 2,
     "db_queue": 7,
     "dispatch": 1,
@@ -591,9 +591,19 @@ def check_service(payload: Path, target: str) -> None:
         env.pop(name, None)
     if target == "windows-x64":
         env["RAGTIME_DESKTOP_CAD_TEST_PAYLOAD"] = str(payload)
+    failures = []
     for suite in suites:
         print(f"Required packaged suite: {suite.name}", flush=True)
-        run_packaged_test(python, suite, env)
+        try:
+            run_packaged_test(python, suite, env)
+        except subprocess.CalledProcessError:
+            failures.append(suite.name)
+        except subprocess.TimeoutExpired:
+            # Its database may still be running, which would make later results misleading.
+            failures.append(f"{suite.name} timed out, later suites did not run")
+            break
+    if failures:
+        raise ValueError(f"packaged suites failed: {', '.join(failures)}")
 
 
 def audit_build(output: Path, target: str, revision: str) -> Path:
