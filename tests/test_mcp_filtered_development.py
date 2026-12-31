@@ -4,6 +4,7 @@ from unittest import mock
 from mcp.server import Server
 from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, ListToolsRequest, ListToolsResult, TextContent
 
+from ragtime.core.tool_access import AccessSubject
 from ragtime.mcp import server
 from ragtime.mcp.tools import McpRouteFilter, MCPToolAdapter, MCPToolDefinition
 from ragtime.userspace.development_access import DevelopmentPrincipal
@@ -72,6 +73,8 @@ class McpFilteredDevelopmentTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             mock.patch.object(adapter, "get_available_tools", new=mock.AsyncMock(return_value=[tool])) as get_available_tools,
+            mock.patch.object(adapter, "resolve_effective_route_filter", new=mock.AsyncMock(return_value=(route_filter, None))),
+            mock.patch("ragtime.mcp.tools.get_enabled_tool_configs", new=mock.AsyncMock(return_value=[])),
             mock.patch.object(adapter, "resolve_canonical_tool_id", new=mock.AsyncMock(return_value="denied-tool")),
             mock.patch.object(adapter, "is_tool_allowed_by_route_filter", new=mock.AsyncMock(return_value=False)),
             mock.patch.object(adapter, "execute_tool", new=mock.AsyncMock()) as execute_tool,
@@ -85,8 +88,9 @@ class McpFilteredDevelopmentTests(unittest.IsolatedAsyncioTestCase):
         assert isinstance(denied.root, CallToolResult)
         self.assertEqual([item.name for item in listed.root.tools][:1], ["allowed"])
         self.assertEqual(denied.root.content, [TextContent(type="text", text="Error: Tool 'denied' is not available")])
-        self.assertGreaterEqual(get_available_tools.await_count, 1)
-        self.assertTrue(all(call == mock.call(route_filter=route_filter) for call in get_available_tools.await_args_list))
+        # Only tools/list builds the catalog; the denied tools/call must not.
+        self.assertEqual(get_available_tools.await_count, 1)
+        get_available_tools.assert_awaited_once_with(route_filter=route_filter, subject=AccessSubject.authenticated_user("user-1"))
         execute_tool.assert_not_awaited()
 
     async def test_default_and_custom_factories_set_development_purpose(self) -> None:

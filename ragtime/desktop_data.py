@@ -305,7 +305,7 @@ def _insert_tools(db: psycopg.Connection[DictRow], body: dict[str, Any]) -> None
             db.execute(query, values)
             if name == "tools":
                 db.execute(
-                    "INSERT INTO tool_access_policies (id, tool_config_id, default_chat_access, default_workspace_access, updated_at) VALUES (%s, %s, 'read_write', 'deny', CURRENT_TIMESTAMP)",
+                    "INSERT INTO tool_access_policies (id, tool_config_id, default_chat_access, default_workspace_access, default_mcp_access, updated_at) VALUES (%s, %s, 'read_write', 'deny', 'deny', CURRENT_TIMESTAMP)",
                     (str(uuid.uuid4()), row["id"]),
                 )
 

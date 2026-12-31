@@ -507,6 +507,16 @@ class ToolAccessPolicy(Record):
     toolConfigId: str
     defaultChatAccess: ToolAccessLevel
     defaultWorkspaceAccess: ToolAccessLevel
+    defaultMcpAccess: ToolAccessLevel = ToolAccessLevel.deny
+    createdAt: datetime
+    updatedAt: datetime
+
+
+class IndexAccessPolicy(Record):
+    indexMetadataId: str
+    defaultChatAccess: ToolAccessLevel = ToolAccessLevel.deny
+    defaultWorkspaceAccess: ToolAccessLevel = ToolAccessLevel.deny
+    defaultMcpAccess: ToolAccessLevel = ToolAccessLevel.deny
     createdAt: datetime
     updatedAt: datetime
 

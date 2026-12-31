@@ -25,6 +25,7 @@ from ragtime.core.app_settings import get_app_settings, get_enabled_tool_configs
 from ragtime.core.faiss_concurrency import FaissSearchBusyError, faiss_search_coordinator
 from ragtime.core.http_timeouts import get_http_proxy_safe_timeout_seconds
 from ragtime.core.logging import get_logger
+from ragtime.core.tool_access import AccessSubject, ToolAccessLevel, filter_index_names_by_access, resolve_tool_access
 from ragtime.core.tool_timeouts import resolve_effective_tool_timeout, resolve_http_tool_timeout
 from ragtime.http_api.guidance import build_http_api_headers_description, build_http_api_request_guidance
 from ragtime.http_api.models import HttpApiConnectionConfig
@@ -485,6 +486,10 @@ class McpRouteFilter:
         return not self.search_revoked and tool_id in self.tool_config_ids and (selected is None or tool_id in selected)
 
 
+# A route narrowed to one caller's grants, plus that caller's per-tool levels.
+EffectiveAccess = tuple[McpRouteFilter | None, dict[str, ToolAccessLevel] | None]
+
+
 class MCPToolAdapter:
     """
     Adapter that converts Ragtime tools to MCP format.
@@ -510,6 +515,8 @@ class MCPToolAdapter:
         self._heartbeat_refresh_task: asyncio.Task[None] | None = None
         self._tool_executors: dict[str, Callable[..., Awaitable[str]]] = {}
         self._tool_definitions: dict[str, MCPToolDefinition] = {}
+        # Per-caller ToolConfig definitions, keyed by the capabilities that shaped them.
+        self._scoped_tool_definitions: dict[tuple[Any, ...], MCPToolDefinition] = {}
         self._route_filter = route_filter
         self.http_call_limit_enabled: bool = True
 
@@ -554,10 +561,119 @@ class MCPToolAdapter:
             )
         return schema
 
+    async def resolve_effective_route_filter(
+        self,
+        route_filter: McpRouteFilter | None = None,
+        *,
+        subject: AccessSubject | None = None,
+    ) -> tuple[McpRouteFilter | None, dict[str, ToolAccessLevel] | None]:
+        """Intersect the route with the caller's MCP grants, returning a fresh filter.
+
+        The shared route filter is never mutated, so concurrent callers cannot
+        widen or narrow one another's view.
+        """
+        base_filter = route_filter if route_filter is not None else self._route_filter
+        if subject is None:
+            return base_filter, None
+
+        candidate_ids = [str(config.get("id")) for config in await get_tool_configs() if config.get("id")]
+        if base_filter is not None:
+            candidate_ids = [tool_id for tool_id in candidate_ids if tool_id in base_filter.tool_config_ids]
+        tool_levels = await resolve_tool_access(subject=subject, surface="mcp", tool_config_ids=candidate_ids)
+        allowed_tool_ids = [tool_id for tool_id in candidate_ids if tool_levels.get(tool_id, "deny") != "deny"]
+
+        # Git history reads the same repositories as knowledge search, so the
+        # document grant follows the selection, not whether knowledge is enabled.
+        if base_filter is not None and (base_filter.search_revoked or not (base_filter.include_knowledge_search or base_filter.include_git_history)):
+            allowed_documents: list[str] = []
+        else:
+            candidate_documents = list(rag.document_indexes(base_filter.selected_document_indexes if base_filter is not None else None))
+            allowed_documents = await filter_index_names_by_access(subject=subject, surface="mcp", index_names=candidate_documents)
+        has_documents = bool(allowed_documents)
+
+        def narrow_to_allowed(selected: list[str] | None) -> list[str] | None:
+            if selected is None:
+                return None
+            return [tool_id for tool_id in allowed_tool_ids if tool_id in selected]
+
+        effective = McpRouteFilter(
+            tool_config_ids=allowed_tool_ids,
+            include_knowledge_search=(base_filter.include_knowledge_search if base_filter is not None else True) and has_documents,
+            include_git_history=(base_filter.include_git_history if base_filter is not None else True) and has_documents,
+            selected_document_indexes=list(allowed_documents),
+            selected_filesystem_indexes=narrow_to_allowed(base_filter.selected_filesystem_indexes if base_filter is not None else None),
+            selected_schema_indexes=narrow_to_allowed(base_filter.selected_schema_indexes if base_filter is not None else None),
+        )
+        effective.search_revoked = base_filter.search_revoked if base_filter is not None else False
+        return effective, tool_levels
+
+    def _scope_tool_config(self, config: dict[str, Any], tool_levels: dict[str, ToolAccessLevel]) -> tuple[dict[str, Any], tuple[Any, ...]]:
+        """Clamp a ToolConfig to one caller's grants and return it with its cache key."""
+        tool_id = str(config.get("id", ""))
+        caller_level = tool_levels.get(tool_id, "deny")
+        caller_read_only = caller_level != "read_write"
+        allow_write = bool(config.get("allow_write", False)) and not caller_read_only
+        scoped: dict[str, Any] = {**config, "allow_write": allow_write, "_caller_read_only": caller_read_only}
+        pdm_signature: tuple[Any, ...] = ()
+        if config.get("tool_type") == "solidworks":
+            authorized_links: list[dict[str, Any]] = []
+            for link in links_of(config):
+                linked_level = tool_levels.get(str(link["pdm_tool_id"]), "deny")
+                if linked_level == "deny":
+                    continue
+                link_write = link["allow_write"] and not caller_read_only and linked_level == "read_write"
+                authorized_links.append({**link, "allow_write": link_write})
+            authorized_ids = frozenset(str(link["pdm_tool_id"]) for link in authorized_links)
+            writable_ids = frozenset(str(link["pdm_tool_id"]) for link in authorized_links if link["allow_write"])
+            connection: dict[str, Any] = {**(config.get("connection_config") or {}), "pdm_links": authorized_links}
+            if caller_read_only:
+                connection["allow_scripts"] = False
+            scoped["connection_config"] = connection
+            scoped["_authorized_pdm_tool_ids"] = authorized_ids
+            scoped["_writable_pdm_tool_ids"] = writable_ids
+            pdm_signature = (tuple(sorted(authorized_ids)), tuple(sorted(writable_ids)))
+        return scoped, (tool_id, allow_write, caller_read_only, pdm_signature)
+
+    async def _scoped_tool_definition(self, config: dict[str, Any], tool_levels: dict[str, ToolAccessLevel]) -> MCPToolDefinition | None:
+        scoped_config, cache_key = self._scope_tool_config(config, tool_levels)
+        cached = self._scoped_tool_definitions.get(cache_key)
+        if cached is None:
+            cached = await self._create_tool_definition(scoped_config)
+            if cached is None:
+                return None
+            self._scoped_tool_definitions[cache_key] = cached
+        return cached
+
+    async def _execute_scoped_tool(self, tool_name: str, arguments: dict[str, Any], route: McpRouteFilter, tool_levels: dict[str, ToolAccessLevel]) -> str:
+        """Run a ToolConfig tool built for one caller, bypassing the unscoped caches."""
+        for config in await self._get_configs_for_name_resolution():
+            if str(config.get("id") or "") not in route.tool_config_ids or self._build_tool_name(config) != tool_name:
+                continue
+            tool_def = await self._scoped_tool_definition(config, tool_levels)
+            if tool_def is not None:
+                return await self._execute_tool_definition(tool_def, arguments)
+        return f"Error: Unknown tool '{tool_name}'"
+
+    async def is_solidworks_tool(self, tool_name: str) -> bool:
+        """Return whether an exposed MCP name belongs to a SolidWorks ToolConfig."""
+        # Already-built definitions carry their ToolConfig, so use them before the database.
+        definition = self._tool_definitions.get(tool_name) or next(
+            (scoped for scoped in self._scoped_tool_definitions.values() if scoped.name == tool_name),
+            None,
+        )
+        if definition is not None:
+            return definition.tool_config.get("tool_type") == "solidworks"
+        for config in await self._get_configs_for_name_resolution():
+            if self._build_tool_name(config) == tool_name:
+                return config.get("tool_type") == "solidworks"
+        return False
+
     async def get_available_tools(
         self,
         include_unhealthy: bool = False,
         route_filter: McpRouteFilter | None = None,
+        *,
+        subject: AccessSubject | None = None,
     ) -> list[MCPToolDefinition]:
         """
         Get all available tools as MCP definitions.
@@ -565,11 +681,15 @@ class MCPToolAdapter:
         Args:
             include_unhealthy: If True, include tools that failed heartbeat
             route_filter: Optional filter for custom MCP routes
+            subject: Optional caller whose grants scope the listing
 
         Returns:
             List of MCP tool definitions ready for registration
         """
         tools: list[MCPToolDefinition] = []
+        tool_levels: dict[str, ToolAccessLevel] | None = None
+        if subject is not None:
+            route_filter, tool_levels = await self.resolve_effective_route_filter(route_filter, subject=subject)
 
         # Get tool configs from database
         tool_configs = await get_tool_configs()
@@ -582,27 +702,10 @@ class MCPToolAdapter:
         health_status = await self._check_heartbeats(tool_configs)
 
         for config in tool_configs:
+            if tool_levels is not None:
+                config, _ = self._scope_tool_config(config, tool_levels)
             if config.get("tool_type") == "solidworks":
-                from ragtime.indexer.repository import repository
-
-                resolved_pdm_links = []
-                for link in links_of(config):
-                    linked_id = link["pdm_tool_id"]
-                    linked = await repository.get_tool_config(linked_id)
-                    if not linked or linked.tool_type != "solidworks_pdm" or not linked.enabled:
-                        continue
-                    linked_config = configs_by_id.get(str(linked_id)) or {}
-                    resolved_pdm_links.append(
-                        {
-                            "id": linked_id,
-                            "name": linked.name,
-                            "vault": (getattr(linked, "connection_config", None) or {}).get("database"),
-                            "description": linked_config.get("description"),
-                            "skills": linked_config.get("skills") or [],
-                        }
-                    )
-                single = resolved_pdm_links[0] if len(resolved_pdm_links) == 1 else None
-                config = {**config, "pdm_links": resolved_pdm_links, "pdm_link_name": single["name"] if single else None, "pdm_link": single}
+                config = await self._with_resolved_pdm_links(config, configs_by_id)
             tool_id = config.get("id", "")
             tool_type = config.get("tool_type", "")
             enabled = config.get("enabled", True)
@@ -685,23 +788,122 @@ class MCPToolAdapter:
             git_history_tools = await self._create_git_history_tools(aggregate_search, route_filter)
             tools.extend(git_history_tools)
 
-        transfer = await self.get_ssh_transfer_definition(route_filter, configs=tool_configs)
+        transfer = await self.get_ssh_transfer_definition(route_filter, configs=tool_configs, subject=subject)
         if transfer is not None:
             tools.append(transfer)
 
         return tools
+
+    @staticmethod
+    async def _with_resolved_pdm_links(config: dict[str, Any], configs_by_id: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """Attach the enabled PDM vaults a SolidWorks ToolConfig links to, for its skills and prompt text."""
+        from ragtime.indexer.repository import repository
+
+        resolved_pdm_links: list[dict[str, Any]] = []
+        for link in links_of(config):
+            linked_id = link["pdm_tool_id"]
+            linked = await repository.get_tool_config(linked_id)
+            if not linked or linked.tool_type != "solidworks_pdm" or not linked.enabled:
+                continue
+            linked_config = configs_by_id.get(str(linked_id)) or {}
+            resolved_pdm_links.append(
+                {
+                    "id": linked_id,
+                    "name": linked.name,
+                    "vault": (getattr(linked, "connection_config", None) or {}).get("database"),
+                    "description": linked_config.get("description"),
+                    "skills": linked_config.get("skills") or [],
+                }
+            )
+        single = resolved_pdm_links[0] if len(resolved_pdm_links) == 1 else None
+        return {**config, "pdm_links": resolved_pdm_links, "pdm_link_name": single["name"] if single else None, "pdm_link": single}
+
+    async def get_available_skill_sources(
+        self,
+        route_filter: McpRouteFilter | None = None,
+        *,
+        subject: AccessSubject | None = None,
+    ) -> list[MCPToolDefinition]:
+        """Route- and ACL-visible definitions for skill lookup, without building executors.
+
+        Skills live on ToolConfig rows, so this reads configs and heartbeats only.
+        """
+        route, tool_levels = await self.resolve_effective_route_filter(route_filter, subject=subject)
+        tool_configs = await get_tool_configs()
+        if route is not None:
+            tool_configs = [config for config in tool_configs if config.get("id") in route.tool_config_ids]
+        configs_by_id = {str(config.get("id")): config for config in tool_configs if config.get("enabled", True)}
+        health_status = await self._check_heartbeats(tool_configs)
+
+        sources: list[MCPToolDefinition] = []
+        for config in tool_configs:
+            if tool_levels is not None:
+                config, _ = self._scope_tool_config(config, tool_levels)
+            if not config.get("enabled", True):
+                continue
+            status = health_status.get(config.get("id", ""))
+            if status and not status.alive:
+                continue
+            if config.get("tool_type") == "filesystem_indexer" and route is not None and route.selected_filesystem_indexes is not None:
+                if config.get("id") not in route.selected_filesystem_indexes:
+                    continue
+            if config.get("tool_type") == "solidworks":
+                config = await self._with_resolved_pdm_links(config, configs_by_id)
+            sources.append(self._skill_source(config))
+
+        from ragtime.solidworks.linking import hidden_pdm_config_ids
+
+        hidden_ids = hidden_pdm_config_ids([source.tool_config for source in sources])
+        return [
+            source for source in sources if not (source.tool_config.get("tool_type") == "solidworks_pdm" and str(source.tool_config.get("id")) in hidden_ids)
+        ]
+
+    def _skill_source(self, config: dict[str, Any]) -> MCPToolDefinition:
+        """Definition stub that carries a ToolConfig for skill lookup; it has no executor."""
+
+        async def no_executor(**_: Any) -> str:
+            raise RuntimeError("Skill source definitions cannot execute tools")
+
+        return MCPToolDefinition(name=self._build_tool_name(config), description="", input_schema={}, tool_config=config, execute_fn=no_executor)
+
+    async def _authorized_ssh_configs(
+        self,
+        configs: list[dict[str, Any]],
+        route_filter: McpRouteFilter | None,
+        *,
+        subject: AccessSubject | None,
+        access: EffectiveAccess | None = None,
+    ) -> list[dict[str, Any]]:
+        """Route-visible enabled SSH rows, with write access clamped to the caller when a subject is given."""
+        tool_levels: dict[str, ToolAccessLevel] | None = None
+        if access is not None:
+            route_filter, tool_levels = access
+        elif subject is not None:
+            route_filter, tool_levels = await self.resolve_effective_route_filter(route_filter, subject=subject)
+        if route_filter is not None:
+            configs = [config for config in configs if config.get("id") in route_filter.tool_config_ids]
+        ssh_configs = [config for config in configs if config.get("tool_type") == "ssh_shell" and config.get("enabled", True)]
+        if tool_levels is None:
+            return ssh_configs
+        return [
+            {
+                **config,
+                "allow_write": bool(config.get("allow_write", False)) and tool_levels.get(str(config.get("id")), "deny") == "read_write",
+            }
+            for config in ssh_configs
+        ]
 
     async def get_ssh_transfer_definition(
         self,
         route_filter: McpRouteFilter | None = None,
         *,
         configs: list[dict[str, Any]] | None = None,
+        subject: AccessSubject | None = None,
+        access: EffectiveAccess | None = None,
     ) -> MCPToolDefinition | None:
         """Build the synthetic tool from this request's route-visible SSH rows."""
         configs = configs if configs is not None else await self._get_configs_for_name_resolution()
-        if route_filter is not None:
-            configs = [config for config in configs if config.get("id") in route_filter.tool_config_ids]
-        ssh_configs = [config for config in configs if config.get("tool_type") == "ssh_shell" and config.get("enabled", True)]
+        ssh_configs = await self._authorized_ssh_configs(configs, route_filter, subject=subject, access=access)
         if not ssh_configs or any(self._build_tool_name(config) == "ssh_transfer" for config in ssh_configs):
             if ssh_configs:
                 logger.warning("MCP: omitting synthetic ssh_transfer because a visible legacy SSH tool uses that name")
@@ -712,7 +914,7 @@ class MCPToolAdapter:
             name="ssh_transfer",
             description=describe_transfer_endpoints(ssh_configs),
             input_schema=SSHTransferInput.model_json_schema(),
-            tool_config={"id": "__ssh_transfer_synthetic__", "timeout_max_seconds": 300},
+            tool_config={"id": "__ssh_transfer_synthetic__", "timeout_max_seconds": 300, "ssh_configs": ssh_configs},
             execute_fn=build_ssh_transfer_tool(ssh_configs),
             is_synthetic=True,
         )
@@ -722,14 +924,19 @@ class MCPToolAdapter:
         arguments: dict[str, Any],
         route_filter: McpRouteFilter | None = None,
         *,
+        subject: AccessSubject | None = None,
         workspace_read: Callable[[str, str], Awaitable[str]] | None = None,
         workspace_write: Callable[[str, str, str, bool], Awaitable[None]] | None = None,
+        access: EffectiveAccess | None = None,
+        resolved_definition: MCPToolDefinition | None = None,
     ) -> str:
-        fresh_configs = await self._get_configs_for_name_resolution()
-        if route_filter is not None:
-            fresh_configs = [config for config in fresh_configs if config.get("id") in route_filter.tool_config_ids]
-        fresh_configs = [config for config in fresh_configs if config.get("tool_type") == "ssh_shell" and config.get("enabled", True)]
-        definition = await self.get_ssh_transfer_definition(route_filter, configs=fresh_configs)
+        if resolved_definition is not None:
+            # The definition already carries this call's authorized SSH rows; reuse them without re-reading configs.
+            definition: MCPToolDefinition | None = resolved_definition
+            fresh_configs: list[dict[str, Any]] = resolved_definition.tool_config["ssh_configs"]
+        else:
+            fresh_configs = await self._authorized_ssh_configs(await self._get_configs_for_name_resolution(), route_filter, subject=subject, access=access)
+            definition = await self.get_ssh_transfer_definition(configs=fresh_configs)
         if definition is None:
             return _result("rejected", "SSH transfer is not available", code="transfer_unavailable")
         definition.execute_fn = build_ssh_transfer_tool(
@@ -760,18 +967,39 @@ class MCPToolAdapter:
         caps = [int(config.get("timeout_max_seconds", 0) or 0) for config in endpoint_configs]
         return min([300] + [cap for cap in caps if cap > 0])
 
-    async def execute_tool(self, tool_name: str, arguments: dict[str, Any], *, route_filter: McpRouteFilter | None = None) -> str:
+    async def execute_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        route_filter: McpRouteFilter | None = None,
+        subject: AccessSubject | None = None,
+        access: EffectiveAccess | None = None,
+        resolved_definition: MCPToolDefinition | None = None,
+    ) -> str:
         """
         Execute a tool by name with the given arguments.
 
         Args:
             tool_name: The MCP tool name (e.g., "query_production_db")
             arguments: Tool arguments from MCP client
+            route_filter: Per-request route narrowing
+            subject: Caller whose grants limit the tool and its write access
+            access: Caller's already-resolved grants, reused to avoid resolving twice
+            resolved_definition: Definition already selected by the route for this call; run as-is
 
         Returns:
             Tool execution result as string
         """
-        route = self._route_filter or route_filter
+        route = route_filter if route_filter is not None else self._route_filter
+        tool_levels: dict[str, ToolAccessLevel] | None = None
+        if subject is not None:
+            route, tool_levels = access if access is not None else await self.resolve_effective_route_filter(route_filter, subject=subject)
+            # A pre-resolved definition was already selected by this route, so the check is not repeated.
+            if resolved_definition is None and (route is None or not await self.is_tool_allowed_by_route_filter(tool_name, route)):
+                return f"Error: Tool '{tool_name}' is not available"
+        if resolved_definition is not None:
+            return await self._execute_tool_definition(resolved_definition, arguments)
         if route and tool_name.startswith("search_"):
             # The transport checks the route separately from execution. Never
             # resolve a filtered alias through the unrestricted executor cache.
@@ -779,6 +1007,9 @@ class MCPToolAdapter:
             if definition is None:
                 return "Error: Search tool is not available."
             return await self._execute_tool_definition(definition, arguments)
+
+        if tool_levels is not None and route is not None:
+            return await self._execute_scoped_tool(tool_name, arguments, route, tool_levels)
 
         # Check if we have a cached executor. Cache entries are dropped by
         # invalidate_cache() whenever tools change (e.g. an admin toggles
@@ -855,7 +1086,74 @@ class MCPToolAdapter:
 
         return f"Error: Unknown tool '{tool_name}'"
 
-    async def resolve_canonical_tool_id(self, tool_name: str, route_filter: McpRouteFilter | None = None) -> str:
+    async def get_tool_input_schema_for_call(
+        self,
+        tool_name: str,
+        *,
+        route_filter: McpRouteFilter | None = None,
+        subject: AccessSubject | None = None,
+        effective_access: EffectiveAccess | None = None,
+    ) -> dict[str, Any] | None:
+        """Input schema of the one definition a call may use, or None when the route does not select it."""
+        definition = await self.resolve_tool_definition_for_call(tool_name, route_filter=route_filter, subject=subject, access=effective_access)
+        return None if definition is None else self.tool_input_schema(definition)
+
+    async def resolve_tool_definition_for_call(
+        self,
+        tool_name: str,
+        *,
+        route_filter: McpRouteFilter | None = None,
+        subject: AccessSubject | None = None,
+        access: EffectiveAccess | None = None,
+    ) -> MCPToolDefinition | None:
+        """The one definition a tools/call may use, or None when the route does not select it.
+
+        Route selection, including filesystem and schema exclusions, is decided before
+        anything is built, so an excluded tool never exposes its schema. Build it once
+        per call and use it for both validation and execution.
+        """
+        effective_filter, tool_levels = access if access is not None else await self.resolve_effective_route_filter(route_filter, subject=subject)
+        if effective_filter is None:
+            return None
+        # ssh_transfer is decided by _call_definition, which checks each row once; is_tool_allowed would rebuild it.
+        if tool_name != "ssh_transfer" and not await self.is_tool_allowed_by_route_filter(tool_name, effective_filter):
+            return None
+        return await self._call_definition(tool_name, effective_filter, tool_levels)
+
+    @staticmethod
+    def _route_selects_config(config: dict[str, Any], route: McpRouteFilter) -> bool:
+        """Whether the route selects this exact ToolConfig row, including its filesystem exclusion."""
+        config_id = str(config.get("id") or "")
+        if config_id not in route.tool_config_ids:
+            return False
+        if config.get("tool_type") == "filesystem_indexer" and route.selected_filesystem_indexes is not None:
+            return config_id in route.selected_filesystem_indexes
+        return True
+
+    async def _call_definition(self, tool_name: str, route: McpRouteFilter, tool_levels: dict[str, ToolAccessLevel] | None) -> MCPToolDefinition | None:
+        # Unscoped calls run the cached definition, so its schema must validate them too.
+        cached = self._tool_definitions.get(tool_name)
+        if tool_levels is None and cached is not None and not tool_name.startswith("search_"):
+            return cached
+        for config in await self._get_configs_for_name_resolution():
+            if self._build_tool_name(config) == tool_name and self._route_selects_config(config, route):
+                if tool_levels is None:
+                    return await self._create_tool_definition(config)
+                return await self._scoped_tool_definition(config, tool_levels)
+        if tool_name == "ssh_transfer":
+            return await self.get_ssh_transfer_definition(route, access=(route, tool_levels))
+        if tool_name.startswith("search_"):
+            return await self._route_search(tool_name, route)
+        return None
+
+    async def resolve_canonical_tool_id(
+        self,
+        tool_name: str,
+        route_filter: McpRouteFilter | None = None,
+        *,
+        subject: AccessSubject | None = None,
+        access: EffectiveAccess | None = None,
+    ) -> str:
         """Return the durable ToolConfig ID for an exposed MCP name.
 
         Names are presentation aliases and can change.  Coverage requirements
@@ -872,7 +1170,7 @@ class MCPToolAdapter:
         cached = self._tool_definitions.get(tool_name)
         if cached is not None:
             return str(cached.tool_config.get("id") or tool_name)
-        if tool_name == "ssh_transfer" and await self.get_ssh_transfer_definition(route_filter) is not None:
+        if tool_name == "ssh_transfer" and await self.get_ssh_transfer_definition(route_filter, subject=subject, access=access) is not None:
             return "__ssh_transfer_synthetic__"
         # Static/index-backed tools have no ToolConfig row. Their stable MCP
         # name remains the canonical ID.
@@ -971,12 +1269,8 @@ class MCPToolAdapter:
             if config.get("id") not in route.tool_config_ids or not config.get("enabled", True):
                 continue
             if self._build_tool_name(config) == name:
-                if (
-                    config.get("tool_type") == "filesystem_indexer"
-                    and route.selected_filesystem_indexes is not None
-                    and config["id"] not in route.selected_filesystem_indexes
-                ):
-                    return None
+                if not self._route_selects_config(config, route):
+                    continue  # an excluded row must not shadow a same-named allowed search
                 return await self._create_tool_definition(config, route_filter=route)
             if self._build_http_api_catalog_search_tool_name(config) == name:
                 return await self._create_http_api_catalog_search_tool_definition(config)
@@ -2144,6 +2438,7 @@ class MCPToolAdapter:
         self._heartbeat_refresh_task = None
         self._tool_executors = {}
         self._tool_definitions = {}
+        self._scoped_tool_definitions = {}
 
 
 # Global adapter instance

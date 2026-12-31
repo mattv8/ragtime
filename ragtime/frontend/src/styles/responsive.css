@@ -906,7 +906,7 @@
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 720px) {
   .tool-access-table-row-header {
     display: none;
   }
@@ -922,7 +922,7 @@
   }
 
   .tool-access-table-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) var(--tool-access-actions-column-width);
     gap: var(--space-sm);
     align-items: start;
   }
@@ -947,8 +947,41 @@
     display: block;
   }
 
-  .tool-access-select {
+  .tool-access-select,
+  .tool-access-select-wrap {
     min-width: 0;
+  }
+}
+
+@media (max-width: 560px) {
+  .tool-access-table-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (pointer: coarse) {
+  .tool-access-select,
+  [data-theme-pack='modern']
+    .tool-access-editor
+    .tool-access-table
+    .tool-access-select:not(.is-locked),
+  .tool-access-select-option,
+  .tool-access-row-menu-item,
+  .tool-access-browse-hint .btn-link,
+  .tool-access-search-option,
+  .tool-access-admin-toggle,
+  .tool-access-check-controls select {
+    height: auto;
+    min-height: 44px;
+  }
+
+  .tool-access-table {
+    --tool-access-actions-column-width: 96px;
+  }
+
+  .tool-access-table .btn-icon {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 

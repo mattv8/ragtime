@@ -170,6 +170,7 @@ model IndexMetadata {
   createdAt         DateTime             @default(now()) @map("created_at")
   lastModified      DateTime             @default(now()) @map("last_modified")
   webhookDeliveries GitWebhookDelivery[]
+  accessPolicy      IndexAccessPolicy?
 
   @@map("index_metadata")
 }
@@ -697,6 +698,7 @@ model ToolAccessPolicy {
   toolConfigId           String          @unique @map("tool_config_id")
   defaultChatAccess      ToolAccessLevel @default(deny) @map("default_chat_access")
   defaultWorkspaceAccess ToolAccessLevel @default(deny) @map("default_workspace_access")
+  defaultMcpAccess       ToolAccessLevel @default(deny) @map("default_mcp_access")
   createdAt              DateTime        @default(now()) @map("created_at")
   updatedAt              DateTime        @default(now()) @updatedAt @map("updated_at")
 
@@ -713,6 +715,7 @@ model ToolUserAccess {
   userId          String           @map("user_id")
   chatAccess      ToolAccessLevel? @map("chat_access")
   workspaceAccess ToolAccessLevel? @map("workspace_access")
+  mcpAccess       ToolAccessLevel? @map("mcp_access")
   createdAt       DateTime         @default(now()) @map("created_at")
   updatedAt       DateTime         @default(now()) @updatedAt @map("updated_at")
 
@@ -730,6 +733,7 @@ model ToolAuthGroupAccess {
   authGroupId     String           @map("auth_group_id")
   chatAccess      ToolAccessLevel? @map("chat_access")
   workspaceAccess ToolAccessLevel? @map("workspace_access")
+  mcpAccess       ToolAccessLevel? @map("mcp_access")
   createdAt       DateTime         @default(now()) @map("created_at")
   updatedAt       DateTime         @default(now()) @updatedAt @map("updated_at")
 
@@ -739,6 +743,60 @@ model ToolAuthGroupAccess {
   @@unique([policyId, authGroupId])
   @@index([authGroupId])
   @@map("tool_auth_group_access")
+}
+
+/// Document index (IndexMetadata) ACL policy. Index ACLs are read-only: the
+/// database forbids read_write on every level.
+model IndexAccessPolicy {
+  id                     String          @id @default(uuid())
+  indexMetadataId        String          @unique @map("index_metadata_id")
+  defaultChatAccess      ToolAccessLevel @default(deny) @map("default_chat_access")
+  defaultWorkspaceAccess ToolAccessLevel @default(deny) @map("default_workspace_access")
+  defaultMcpAccess       ToolAccessLevel @default(deny) @map("default_mcp_access")
+  createdAt              DateTime        @default(now()) @map("created_at")
+  updatedAt              DateTime        @default(now()) @updatedAt @map("updated_at")
+
+  indexMetadata IndexMetadata         @relation(fields: [indexMetadataId], references: [id], onDelete: Cascade)
+  userAccess    IndexUserAccess[]
+  groupAccess   IndexAuthGroupAccess[]
+
+  @@map("index_access_policies")
+}
+
+model IndexUserAccess {
+  id              String           @id @default(uuid())
+  policyId        String           @map("policy_id")
+  userId          String           @map("user_id")
+  chatAccess      ToolAccessLevel? @map("chat_access")
+  workspaceAccess ToolAccessLevel? @map("workspace_access")
+  mcpAccess       ToolAccessLevel? @map("mcp_access")
+  createdAt       DateTime         @default(now()) @map("created_at")
+  updatedAt       DateTime         @default(now()) @updatedAt @map("updated_at")
+
+  policy IndexAccessPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  user   User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([policyId, userId])
+  @@index([userId])
+  @@map("index_user_access")
+}
+
+model IndexAuthGroupAccess {
+  id              String           @id @default(uuid())
+  policyId        String           @map("policy_id")
+  authGroupId     String           @map("auth_group_id")
+  chatAccess      ToolAccessLevel? @map("chat_access")
+  workspaceAccess ToolAccessLevel? @map("workspace_access")
+  mcpAccess       ToolAccessLevel? @map("mcp_access")
+  createdAt       DateTime         @default(now()) @map("created_at")
+  updatedAt       DateTime         @default(now()) @updatedAt @map("updated_at")
+
+  policy    IndexAccessPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  authGroup AuthGroup         @relation(fields: [authGroupId], references: [id], onDelete: Cascade)
+
+  @@unique([policyId, authGroupId])
+  @@index([authGroupId])
+  @@map("index_auth_group_access")
 }
 
 // -----------------------------------------------------------------------------
@@ -1287,6 +1345,7 @@ model User {
   mfaTrustedDevices                    UserMfaTrustedDevice[]
   webauthnCredentials                  UserWebauthnCredential[]
   toolUserAccess                       ToolUserAccess[]
+  indexUserAccess                      IndexUserAccess[]
   workspacePreferences                 WorkspaceUserPreference[]
   approvedWorkspacePublishedEndpoints  WorkspacePublishedEndpoint[]          @relation("PublishedEndpointApprover")
   createdWorkspaceServiceCredentials   WorkspaceServiceCredential[]          @relation("WorkspaceServiceCredentialCreator")
@@ -1456,6 +1515,7 @@ model AuthGroup {
 
   memberships         AuthGroupMembership[]
   toolAuthGroupAccess ToolAuthGroupAccess[]
+  indexGroupAccess IndexAuthGroupAccess[]
   workspaceIdentityEntitlementRules WorkspaceIdentityEntitlementRule[]
 
   @@index([provider])

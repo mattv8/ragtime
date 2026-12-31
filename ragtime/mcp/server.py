@@ -22,12 +22,14 @@ import sys
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass
 from typing import Any, cast
 
+import jsonschema
 from mcp.server import NotificationOptions, Server
 from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.session import ServerSession
-from mcp.types import CallToolResult, ListToolsRequest, ListToolsResult, Resource, ServerResult, TextContent, Tool, ToolAnnotations
+from mcp.types import CallToolRequest, CallToolResult, ListToolsRequest, ListToolsResult, Resource, ServerResult, TextContent, Tool, ToolAnnotations
 from pydantic import AnyUrl
 
 from ragtime.content_protection import classification_required
@@ -39,11 +41,12 @@ from ragtime.content_protection.external import (
 from ragtime.core.app_settings import get_app_settings, invalidate_settings_cache
 from ragtime.core.database import connect_db, disconnect_db, get_db
 from ragtime.core.logging import get_logger
+from ragtime.core.tool_access import AccessSubject
 from ragtime.indexer.utils import safe_tool_name
 from ragtime.mcp.artifact_content import build_artifact_content
 from ragtime.mcp.guide import default_route_instructions
 from ragtime.mcp.skills import RouteSkillSet, proposal_catalog, read_skill_description, route_instructions, visible_skills
-from ragtime.mcp.tools import McpRouteFilter, MCPToolAdapter, mcp_tool_adapter
+from ragtime.mcp.tools import EffectiveAccess, McpRouteFilter, MCPToolAdapter, MCPToolDefinition, mcp_tool_adapter
 from ragtime.rag import rag
 from ragtime.skills.contract import (
     DEFAULT_ROUTE_OWNER_ID,
@@ -112,6 +115,24 @@ _READER_TOOL_NAMES = frozenset(
 )
 _DEVELOPMENT_TOOL_NAMES = frozenset({"workspace_development", "workspace_development_context", *_READER_TOOL_NAMES, *_ACCOUNT_TOOL_NAMES})
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+_READ_SKILL_INPUT_SCHEMA = {"type": "object", "properties": {"uri": {"type": "string"}}, "required": ["uri"]}
+# Built-in skill tools authorize through the skill catalog, not route grants.
+_SKILL_TOOL_NAMES = frozenset({READ_SKILL_TOOL_NAME, PROPOSE_SKILL_TOOL_NAME})
+
+SkillCatalogResult = tuple[list[Any], dict[str, tuple[SkillRecord, str]]]
+
+
+@dataclass
+class _ToolCallPlan:
+    """Everything one tools/call needs, resolved once before dispatch."""
+
+    input_schema: dict[str, Any] | None = None
+    access: EffectiveAccess | None = None
+    definition: MCPToolDefinition | None = None
+    catalog: SkillCatalogResult | None = None
+    resolved: bool = False
+
+
 _SAFE_ACCOUNT_ERROR_CODES = frozenset(
     {
         "account_tools_unavailable",
@@ -154,13 +175,32 @@ def _general_tools_allowed(principal: Any | None) -> bool:
     return principal is None or bool(getattr(principal, "general_tools_allowed", False))
 
 
+def _request_mcp_acl_subject(principal: Any | None) -> AccessSubject | None:
+    """Return the MCP ACL subject for the bound request.
+
+    None means no transport bound a request context (in-process calls), so the
+    adapter keeps its unscoped behavior. Every bound request, including open
+    `/mcp` and `stdio` with no principal, resolves to an explicit subject.
+    """
+    if not _request_context_bound.get():
+        return None
+    acl_subject = getattr(principal, "acl_subject", None)
+    if principal is not None and isinstance(acl_subject, AccessSubject):
+        return acl_subject
+    user_id = str(getattr(principal, "user_id", "") or "").strip() if principal is not None else ""
+    if user_id:
+        return AccessSubject.authenticated_user(user_id, bool(getattr(principal, "is_admin", False)))
+    return AccessSubject.shared_credential()
+
+
 def _bind_session_request_context(server: Server) -> None:
     """Recover the authenticated request context for stateful MCP callbacks.
 
     Streamable-HTTP may invoke a later tool callback from the session task,
     after the ASGI request's ContextVars have been reset.  The server is shared
     but its session is not, so retain only the verified principal and route on
-    that session and rebind them at callback entry.
+    that session and rebind them at callback entry. A transport callback is
+    always a bound request, so the restored context is marked bound as well.
     """
     try:
         session = server.request_context.session
@@ -174,6 +214,7 @@ def _bind_session_request_context(server: Server) -> None:
     saved = _session_request_contexts.get(session)
     _development_principal.set(saved[0] if saved is not None else None)
     _mcp_route_id.set(saved[1] if saved is not None else "default")
+    _request_context_bound.set(True)
 
 
 @contextmanager
@@ -873,10 +914,11 @@ def _register_handlers(
     # Use provided adapter or default
     tool_adapter = adapter if adapter else mcp_tool_adapter
 
-    async def skill_catalog() -> tuple[list[Any], dict[str, tuple[SkillRecord, str]]]:
-        if not _general_tools_allowed(get_request_development_principal()):
+    async def skill_catalog() -> SkillCatalogResult:
+        principal = get_request_development_principal()
+        if not _general_tools_allowed(principal):
             return [], {}
-        definitions = await tool_adapter.get_available_tools(route_filter=route_filter)
+        definitions = await tool_adapter.get_available_skill_sources(route_filter=route_filter, subject=_request_mcp_acl_subject(principal))
         route_skills = await route_skills_loader() if route_skills_loader else RouteSkillSet([], False)
         return definitions, visible_skills(definitions, route_id, route_skills.records)
 
@@ -902,7 +944,8 @@ def _register_handlers(
             # MCP route credential. It can see only its workspace development
             # tools, never the legacy global tool catalog.
             if _general_tools_allowed(principal):
-                tool_definitions = await tool_adapter.get_available_tools(route_filter=route_filter)
+                subject = _request_mcp_acl_subject(principal)
+                tool_definitions = await tool_adapter.get_available_tools(route_filter=route_filter, subject=subject)
                 route_skills = await route_skills_loader() if route_skills_loader else RouteSkillSet([], False)
                 skills = visible_skills(tool_definitions, route_id, route_skills.records)
                 collision = any(definition.name == READ_SKILL_TOOL_NAME for definition in tool_definitions)
@@ -948,7 +991,7 @@ def _register_handlers(
                         Tool(
                             name=READ_SKILL_TOOL_NAME,
                             description=read_skill_description(skills, inline_route_always=route_skills.inline_always),
-                            inputSchema={"type": "object", "properties": {"uri": {"type": "string"}}, "required": ["uri"]},
+                            inputSchema=_READ_SKILL_INPUT_SCHEMA,
                         )
                     )
 
@@ -990,13 +1033,25 @@ def _register_handlers(
     server.request_handlers[ListToolsRequest] = list_for_transport
 
     @server.call_tool()
-    async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent] | CallToolResult:
+    async def call_tool(
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        access: EffectiveAccess | None = None,
+        resolved_definition: MCPToolDefinition | None = None,
+        catalog: SkillCatalogResult | None = None,
+        resolved: bool = False,
+    ) -> list[TextContent] | CallToolResult:
         """
         Execute a tool and return the result.
 
         Args:
             name: Tool name (e.g., "query_production_db")
             arguments: Tool arguments from MCP client
+            access: This call's resolved grants, shared so the caller is resolved once
+            resolved_definition: The definition this call was validated against, reused for execution
+            catalog: This call's skill catalog, shared so skill tools read it once
+            resolved: True when call_tool_for_caller already resolved resolved_definition for this call
 
         Returns:
             List containing a single TextContent with the result
@@ -1007,7 +1062,14 @@ def _register_handlers(
         # Arguments are untrusted content and must not enter ordinary logs.
 
         try:
-            canonical_tool_id = await tool_adapter.resolve_canonical_tool_id(name, route_filter)
+            principal = get_request_development_principal()
+            subject = _request_mcp_acl_subject(principal)
+            if resolved:
+                # The resolved row already names its canonical ID; no lookup is needed.
+                resolved_id = str(resolved_definition.tool_config.get("id") or "") if resolved_definition is not None else ""
+                canonical_tool_id = resolved_id or name
+            else:
+                canonical_tool_id = await tool_adapter.resolve_canonical_tool_id(name, route_filter, subject=subject, access=access)
             await authorize_external_content(
                 arguments,
                 direction="inbound",
@@ -1022,14 +1084,13 @@ def _register_handlers(
                     return _development_error("tool_not_available", "Workspace development tools are available only on the default MCP route.")
                 return await _execute_development_tool(name, arguments)
 
-            principal = get_request_development_principal()
             if name == PROPOSE_SKILL_TOOL_NAME and not _general_tools_allowed(principal):
                 return _development_error("tool_not_available", "propose_skill is not available to this identity.")
             if not _general_tools_allowed(principal):
                 return _development_error("tool_not_available", "This identity cannot call legacy MCP tools.")
 
             if name == READ_SKILL_TOOL_NAME:
-                definitions, skills = await skill_catalog()
+                definitions, skills = catalog if catalog is not None else await skill_catalog()
                 if not any(definition.name == READ_SKILL_TOOL_NAME for definition in definitions):
                     uri = str(arguments.get("uri", ""))
                     skill = skills.get(uri)
@@ -1049,7 +1110,7 @@ def _register_handlers(
                     return [TextContent(type="text", text=result)]
 
             if name == PROPOSE_SKILL_TOOL_NAME:
-                definitions, _ = await skill_catalog()
+                definitions, _ = catalog if catalog is not None else await skill_catalog()
                 proposals = proposal_catalog(definitions)
                 if not any(definition.name == PROPOSE_SKILL_TOOL_NAME for definition in definitions):
                     user_id = str(getattr(principal, "user_id", "") or "")
@@ -1061,9 +1122,20 @@ def _register_handlers(
                         return _development_error(error.code, error.message)
                     return [TextContent(type="text", text=json.dumps(proposal_payload))]
 
-            # If a route filter is active, validate the tool is allowed
-            if route_filter is not None:
-                if not await tool_adapter.is_tool_allowed_by_route_filter(name, route_filter):
+            # Scoped callers and filtered routes are both checked at call time, so a
+            # denied tool never reaches an executor. The effective filter already
+            # carries the caller's grants. A skill-named tool that is not a built-in
+            # reaches here without grants, so resolve them once, here.
+            if route_filter is not None or subject is not None:
+                if resolved:
+                    # resolve_tool_definition_for_call already proved this exact definition is selected and granted.
+                    authorized = resolved_definition is not None
+                else:
+                    if access is None:
+                        access = await tool_adapter.resolve_effective_route_filter(route_filter, subject=subject)
+                    effective_filter, _ = access
+                    authorized = effective_filter is not None and await tool_adapter.is_tool_allowed_by_route_filter(name, effective_filter)
+                if not authorized:
                     logger.warning(f"Tool '{name}' not allowed by route filter")
                     return [
                         TextContent(
@@ -1072,7 +1144,11 @@ def _register_handlers(
                         )
                     ]
 
-            synthetic_transfer = name == "ssh_transfer" and await tool_adapter.get_ssh_transfer_definition(route_filter) is not None
+            synthetic_transfer = name == "ssh_transfer" and (
+                resolved_definition.is_synthetic
+                if resolved_definition is not None
+                else not resolved and await tool_adapter.get_ssh_transfer_definition(route_filter, subject=subject, access=access) is not None
+            )
             if synthetic_transfer:
                 # The synthetic tool must be resolved against the route again at
                 # call time; never use a global adapter cache for its endpoints.
@@ -1092,13 +1168,21 @@ def _register_handlers(
                     result = await tool_adapter.execute_ssh_transfer(
                         arguments,
                         route_filter,
+                        subject=subject,
                         workspace_read=workspace_read,
                         workspace_write=workspace_write,
+                        access=access,
+                        resolved_definition=resolved_definition,
                     )
-            elif route_filter is not None and name.startswith("search_"):
-                result = await tool_adapter.execute_tool(name, arguments, route_filter=route_filter)
             else:
-                result = await tool_adapter.execute_tool(name, arguments)
+                result = await tool_adapter.execute_tool(
+                    name,
+                    arguments,
+                    route_filter=route_filter,
+                    subject=subject,
+                    access=access,
+                    resolved_definition=resolved_definition,
+                )
             await authorize_external_content(
                 result,
                 direction="outbound",
@@ -1111,8 +1195,7 @@ def _register_handlers(
             )
 
             content = [TextContent(type="text", text=result)]
-            tool_def = tool_adapter._tool_definitions.get(name)
-            if not synthetic_transfer and tool_def and tool_def.tool_config.get("tool_type") == "solidworks":
+            if not synthetic_transfer and await tool_adapter.is_solidworks_tool(name):
                 try:
                     extras = await build_artifact_content(result)
                     return CallToolResult(content=[*content, *extras])
@@ -1126,6 +1209,69 @@ def _register_handlers(
                 content=[TextContent(type="text", text=json.dumps({"error": detail}, sort_keys=True))],
                 isError=True,
             )
+
+    async def plan_tool_call(name: str) -> _ToolCallPlan:
+        """Resolve one tools/call's schema, grants and definition, each at most once.
+
+        A tool the route does not select gets no plan entries, so its schema never
+        leaks through a validation error and the call reports it as unavailable.
+        """
+        principal = get_request_development_principal()
+        if name in _DEVELOPMENT_TOOL_NAMES:
+            if principal is None or not development_tools:
+                return _ToolCallPlan()
+            schema = next((tool.inputSchema for tool in await _development_tools_for_principal(principal) if tool.name == name), None)
+            return _ToolCallPlan(input_schema=schema)
+        if not _general_tools_allowed(principal):
+            return _ToolCallPlan()
+        plan = _ToolCallPlan()
+        if name in _SKILL_TOOL_NAMES:
+            # The catalog is read once: it serves the collision check and the skill dispatch.
+            plan.catalog = await skill_catalog()
+            if not any(definition.name == name for definition in plan.catalog[0]):
+                plan.input_schema = _READ_SKILL_INPUT_SCHEMA if name == READ_SKILL_TOOL_NAME else PROPOSE_SKILL_INPUT_SCHEMA
+                return plan
+        subject = _request_mcp_acl_subject(principal)
+        plan.access = await tool_adapter.resolve_effective_route_filter(route_filter, subject=subject)
+        plan.definition = await tool_adapter.resolve_tool_definition_for_call(name, route_filter=route_filter, subject=subject, access=plan.access)
+        # Without a route or subject nothing is checked, so the call keeps the direct-call fallback.
+        plan.resolved = route_filter is not None or subject is not None
+        if plan.definition is not None:
+            plan.input_schema = tool_adapter.tool_input_schema(plan.definition)
+        return plan
+
+    async def call_tool_for_caller(request: CallToolRequest) -> ServerResult:
+        """Validate and run a call against this caller's own schema.
+
+        The SDK validates against `server._tool_cache`, which every caller on this
+        shared Server writes. One caller's listing could then hide or reshape a tool
+        for another. This handler resolves the schema per request and never reads
+        that cache.
+        """
+        name = request.params.name
+        arguments = request.params.arguments or {}
+        try:
+            plan = await plan_tool_call(name)
+            if plan.input_schema is not None:
+                try:
+                    jsonschema.validate(instance=arguments, schema=plan.input_schema)
+                except jsonschema.ValidationError as error:
+                    return server._make_error_result(f"Input validation error: {error.message}")
+            results = await call_tool(
+                name,
+                arguments,
+                access=plan.access,
+                resolved_definition=plan.definition,
+                catalog=plan.catalog,
+                resolved=plan.resolved,
+            )
+        except Exception as error:
+            return server._make_error_result(str(error))
+        if isinstance(results, CallToolResult):
+            return ServerResult(results)
+        return ServerResult(CallToolResult(content=list(results), isError=False))
+
+    server.request_handlers[CallToolRequest] = call_tool_for_caller
 
     @server.list_resources()
     async def list_resources() -> list[Resource]:
@@ -1331,11 +1477,14 @@ async def run_mcp_server(transport: str = "stdio") -> None:
             async with stdio_server() as (read_stream, write_stream):
                 # Advertise listChanged: true so clients know to poll for tool updates
                 notification_options = NotificationOptions(tools_changed=True)
-                await default_server.run(
-                    read_stream,
-                    write_stream,
-                    default_server.create_initialization_options(notification_options=notification_options),
-                )
+                # stdio has no HTTP wrapper; bind it as the shared (no-user) caller so
+                # every request resolves against default_mcp_access, not unscoped.
+                with mcp_request_context(None, "default"):
+                    await default_server.run(
+                        read_stream,
+                        write_stream,
+                        default_server.create_initialization_options(notification_options=notification_options),
+                    )
         else:
             raise ValueError(f"Unsupported transport: {transport}")
     finally:

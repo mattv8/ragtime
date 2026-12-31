@@ -297,6 +297,8 @@ from ragtime.indexer.live_visualizations import (
     render_refreshed_visualization,
 )
 from ragtime.indexer.models import (
+    AccessPolicyPreviewRequest,
+    AccessPolicyPreviewResponse,
     AnalyzeIndexRequest,
     AppSettings,
     ChatAttachmentUploadResponse,
@@ -339,6 +341,8 @@ from ragtime.indexer.models import (
     FilesystemAnalysisJobResponse,
     FilesystemConnectionConfig,
     FilesystemIndexJobResponse,
+    IndexAccessPolicyResponse,
+    IndexAccessPolicyUpdateRequest,
     IndexAnalysisResult,
     IndexConfig,
     IndexInfo,
@@ -887,9 +891,11 @@ async def list_indexes(_user: User = Depends(require_admin)):
     indexes = await indexer.list_indexes()
     if indexes:
         store = SearchStore(await get_db())
+        access_summaries = await repository.get_index_access_summaries([index.name for index in indexes])
         for index in indexes:
             active = await store.active(SearchScope(index.source_type, index.name))
             index.search_mode = cast(SearchMode, active.policy.mode) if active else None
+            index.access_summary = access_summaries.get(index.name, "admins_only")
     return indexes
 
 
@@ -2813,6 +2819,9 @@ async def _preserve_tool_search_settings(tool: ToolConfig, updates: dict[str, An
 async def list_tool_configs(enabled_only: bool = False, _user: User = Depends(require_admin)):
     """List all tool configurations. Admin only."""
     tools = await repository.list_tool_configs()
+    access_summaries = await repository.get_tool_access_summaries([tool.id for tool in tools if tool.id])
+    for tool in tools:
+        tool.access_summary = access_summaries.get(tool.id or "", "admins_only")
     return [with_runtime_fields(_with_pdm_link(await _with_published_search_mode(tool), tools)) for tool in tools if not enabled_only or tool.enabled]
 
 
@@ -4040,6 +4049,43 @@ async def update_tool_access_policy(
 ) -> ToolAccessPolicyResponse:
     """Replace all admin ACL rows and defaults for one tool."""
     return await repository.replace_tool_access_policy(tool_id, request)
+
+
+@router.post("/tools/{tool_id}/access/preview", response_model=AccessPolicyPreviewResponse, tags=["Tools"])
+async def preview_tool_access_policy(
+    tool_id: str,
+    request: AccessPolicyPreviewRequest,
+    _user: User = Depends(require_admin),
+) -> AccessPolicyPreviewResponse:
+    """Evaluate an unsaved tool ACL draft for one subject without saving it."""
+    return await repository.preview_tool_access_policy(tool_id, request)
+
+
+@router.get("/{name}/access", response_model=IndexAccessPolicyResponse)
+async def get_index_access_policy(name: str, _user: User = Depends(require_admin)) -> IndexAccessPolicyResponse:
+    """Return the admin-facing ACL policy for one document index."""
+    return await repository.get_index_access_policy(name)
+
+
+@router.put("/{name}/access", response_model=IndexAccessPolicyResponse)
+@_fence_desktop_mutation
+async def update_index_access_policy(
+    name: str,
+    request: IndexAccessPolicyUpdateRequest,
+    _user: User = Depends(require_admin),
+) -> IndexAccessPolicyResponse:
+    """Replace all admin ACL rows and defaults for one document index."""
+    return await repository.replace_index_access_policy(name, request)
+
+
+@router.post("/{name}/access/preview", response_model=AccessPolicyPreviewResponse)
+async def preview_index_access_policy(
+    name: str,
+    request: AccessPolicyPreviewRequest,
+    _user: User = Depends(require_admin),
+) -> AccessPolicyPreviewResponse:
+    """Evaluate an unsaved document index ACL draft for one subject without saving it."""
+    return await repository.preview_index_access_policy(name, request)
 
 
 @router.post("/tools/{tool_id}/export")

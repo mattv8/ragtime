@@ -10,7 +10,7 @@ from starlette.requests import Request
 
 from ragtime.mcp import artifact_content
 from ragtime.mcp import server as mcp_server
-from ragtime.mcp.tools import MCPToolAdapter, MCPToolDefinition
+from ragtime.mcp.tools import McpRouteFilter, MCPToolAdapter, MCPToolDefinition
 from ragtime.solidworks.artifacts import ArtifactNotFound
 
 PRIMARY = "a" * 32
@@ -32,6 +32,14 @@ def result(operation="model.export", *, ok=True):
     return json.dumps({"ok": ok, "operation": operation, "result": {"artifact": artifact}})
 
 
+def grant_seeded_tools():
+    """Grant the seeded test tool to the open /mcp caller without a database."""
+    return (
+        mock.patch.object(MCPToolAdapter, "resolve_effective_route_filter", new=mock.AsyncMock(return_value=(McpRouteFilter(tool_config_ids=[]), None))),
+        mock.patch.object(MCPToolAdapter, "is_tool_allowed_by_route_filter", new=mock.AsyncMock(return_value=True)),
+    )
+
+
 async def invoke(text, *, tool_type="solidworks", deny=False):
     server = Server("artifact-test")
     adapter = MCPToolAdapter()
@@ -49,7 +57,10 @@ async def invoke(text, *, tool_type="solidworks", deny=False):
         if deny and kwargs["direction"] == "outbound":
             raise ValueError("denied")
 
+    route_grant, tool_grant = grant_seeded_tools()
     with (
+        route_grant,
+        tool_grant,
         mock.patch.object(adapter, "resolve_canonical_tool_id", new=mock.AsyncMock(return_value="id")),
         mock.patch.object(adapter, "execute_tool", new=mock.AsyncMock(return_value=text)),
         mock.patch("ragtime.mcp.server.authorize_external_content", side_effect=authorize),
@@ -207,7 +218,10 @@ class SolidworksMcpArtifactTests(unittest.IsolatedAsyncioTestCase):
             name="solidworks_test", description="test", input_schema={}, tool_config={"tool_type": "solidworks"}, execute_fn=mock.AsyncMock()
         )
         mcp_server._register_handlers(server, adapter)
+        route_grant, tool_grant = grant_seeded_tools()
         with (
+            route_grant,
+            tool_grant,
             mock.patch.object(artifact_content.settings, "external_base_url", ""),
             mock.patch.object(adapter, "resolve_canonical_tool_id", new=mock.AsyncMock(return_value="id")),
             mock.patch.object(adapter, "execute_tool", new=mock.AsyncMock(return_value=result())),

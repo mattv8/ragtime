@@ -1385,11 +1385,13 @@ describe('HTTP API OAuth client request shapes', () => {
         body: JSON.stringify({
           default_chat_access: 'read',
           default_workspace_access: 'deny',
+          default_mcp_access: 'deny',
           users: [
             {
               principal_id: 'user-1',
               chat_access: 'read',
               workspace_access: null,
+              mcp_access: null,
             },
           ],
           groups: [
@@ -1397,11 +1399,208 @@ describe('HTTP API OAuth client request shapes', () => {
               principal_id: 'group-1',
               chat_access: null,
               workspace_access: 'read_write',
+              mcp_access: null,
             },
           ],
         }),
       }),
     );
+  });
+
+  it('drops rows with no rule and sends MCP access when updating a tool policy', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        tool_id: 'tool-1',
+        default_chat_access: 'deny',
+        default_workspace_access: 'deny',
+        default_mcp_access: 'read',
+        users: [],
+        groups: [],
+      }),
+    );
+
+    await api.updateToolAccessPolicy('tool-1', {
+      tool_id: 'tool-1',
+      default_chat_access: 'deny',
+      default_workspace_access: 'deny',
+      default_mcp_access: 'read',
+      users: [
+        { principal_id: 'user-empty', chat_access: null, workspace_access: null, mcp_access: null },
+        { principal_id: 'user-mcp', chat_access: null, workspace_access: null, mcp_access: 'read' },
+      ],
+      groups: [],
+    });
+
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(body).toEqual({
+      default_chat_access: 'deny',
+      default_workspace_access: 'deny',
+      default_mcp_access: 'read',
+      users: [
+        { principal_id: 'user-mcp', chat_access: null, workspace_access: null, mcp_access: 'read' },
+      ],
+      groups: [],
+    });
+  });
+
+  it('defaults MCP access to deny when a tool policy omits it', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        tool_id: 'tool-1',
+        default_chat_access: 'read',
+        default_workspace_access: 'deny',
+        users: [],
+        groups: [],
+      }),
+    );
+
+    await api.updateToolAccessPolicy('tool-1', {
+      tool_id: 'tool-1',
+      default_chat_access: 'read',
+      default_workspace_access: 'deny',
+      users: [],
+      groups: [],
+    });
+
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(body.default_mcp_access).toBe('deny');
+  });
+
+  it('posts a tool access preview to the encoded preview endpoint', async () => {
+    const request = {
+      subject_kind: 'user' as const,
+      user_id: 'user-1',
+      policy: {
+        default_chat_access: 'read' as const,
+        default_workspace_access: 'deny' as const,
+        default_mcp_access: 'deny' as const,
+        users: [],
+        groups: [],
+      },
+    };
+    fetchMock.mockResolvedValueOnce(jsonResponse({ subject_kind: 'user', user_id: 'user-1' }));
+
+    const response = await api.previewToolAccessPolicy('tool/http api', request);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/indexes/tools/tool%2Fhttp%20api/access/preview',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify(request),
+      }),
+    );
+    expect(response).toEqual({ subject_kind: 'user', user_id: 'user-1' });
+  });
+
+  it('gets an index access policy as a tool-shaped draft keyed by index name', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        index_id: 'idx-uuid-1',
+        index_name: 'handbook',
+        default_chat_access: 'read',
+        default_workspace_access: 'deny',
+        default_mcp_access: 'deny',
+        users: [
+          { principal_id: 'user-1', chat_access: 'deny', workspace_access: null, mcp_access: null },
+        ],
+        groups: [],
+      }),
+    );
+
+    const policy = await api.getIndexAccessPolicy('hand book');
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/indexes/hand%20book/access',
+      expect.objectContaining({ credentials: 'include' }),
+    );
+    expect(policy).toEqual({
+      tool_id: 'handbook',
+      default_chat_access: 'read',
+      default_workspace_access: 'deny',
+      default_mcp_access: 'deny',
+      users: [
+        { principal_id: 'user-1', chat_access: 'deny', workspace_access: null, mcp_access: null },
+      ],
+      groups: [],
+    });
+  });
+
+  it('puts an index access update with read_write clamped and empty rows stripped', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        index_id: 'idx-uuid-1',
+        index_name: 'handbook',
+        default_chat_access: 'read',
+        default_workspace_access: 'deny',
+        default_mcp_access: 'deny',
+        users: [],
+        groups: [],
+      }),
+    );
+
+    const policy = await api.updateIndexAccessPolicy('handbook', {
+      tool_id: 'handbook',
+      default_chat_access: 'read_write',
+      default_workspace_access: 'deny',
+      default_mcp_access: 'deny',
+      users: [
+        { principal_id: 'user-empty', chat_access: null, workspace_access: null, mcp_access: null },
+        {
+          principal_id: 'user-write',
+          chat_access: 'read_write',
+          workspace_access: null,
+          mcp_access: null,
+        },
+      ],
+      groups: [],
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/indexes/handbook/access',
+      expect.objectContaining({ method: 'PUT' }),
+    );
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(body).toEqual({
+      default_chat_access: 'read',
+      default_workspace_access: 'deny',
+      default_mcp_access: 'deny',
+      users: [
+        {
+          principal_id: 'user-write',
+          chat_access: 'read',
+          workspace_access: null,
+          mcp_access: null,
+        },
+      ],
+      groups: [],
+    });
+    expect(policy.tool_id).toBe('handbook');
+  });
+
+  it('clamps read_write in an index preview draft before posting', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ subject_kind: 'shared_credential' }));
+
+    await api.previewIndexAccessPolicy('handbook', {
+      subject_kind: 'shared_credential',
+      user_id: null,
+      policy: {
+        default_chat_access: 'read_write',
+        default_workspace_access: 'deny',
+        default_mcp_access: 'read_write',
+        users: [],
+        groups: [],
+      },
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/indexes/handbook/access/preview',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(body.subject_kind).toBe('shared_credential');
+    expect(body.user_id).toBeNull();
+    expect(body.policy.default_chat_access).toBe('read');
+    expect(body.policy.default_mcp_access).toBe('read');
   });
 });
 

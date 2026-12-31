@@ -1,9 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { IndexesList } from './IndexesList';
-import type { ImportFaissIndexResponse, IndexInfo, IndexJob } from '@/types';
+import type { ImportFaissIndexResponse, IndexInfo, IndexJob, ToolAccessPolicy } from '@/types';
 import { deferred } from '@/testHelpers/deferred';
 
 const apiMock = vi.hoisted(() => ({
@@ -12,6 +12,11 @@ const apiMock = vi.hoisted(() => ({
   checkRepoVisibility: vi.fn(),
   fetchBranches: vi.fn(),
   reindexFromGit: vi.fn(),
+  getIndexAccessPolicy: vi.fn(),
+  updateIndexAccessPolicy: vi.fn(),
+  previewIndexAccessPolicy: vi.fn(),
+  listUsers: vi.fn(),
+  listAuthGroups: vi.fn(),
 }));
 
 const gitWizardPropsMock = vi.hoisted(() => ({
@@ -80,7 +85,11 @@ vi.mock('./ImportFaissForm', () => ({
 
 vi.mock('./IndexCard', () => ({
   IndexCard: (props: Record<string, unknown>) => (
-    <div data-testid={`index-card-${String(props.title)}`}>
+    <div
+      data-testid={`index-card-${String(props.title)}`}
+      id={props.id as string | undefined}
+      {...(props.dataAttributes as Record<string, string> | undefined)}
+    >
       <div>{String(props.title)}</div>
       <input
         type="checkbox"
@@ -163,6 +172,18 @@ function makeJob(overrides: Partial<IndexJob> = {}): IndexJob {
   };
 }
 
+function makeAccessPolicy(overrides: Partial<ToolAccessPolicy> = {}): ToolAccessPolicy {
+  return {
+    tool_id: 'repo',
+    default_chat_access: 'deny',
+    default_workspace_access: 'deny',
+    default_mcp_access: 'deny',
+    users: [],
+    groups: [],
+    ...overrides,
+  };
+}
+
 beforeEach(() => {
   apiMock.getSettings.mockResolvedValue({
     settings: {
@@ -179,6 +200,13 @@ beforeEach(() => {
   });
   apiMock.fetchBranches.mockResolvedValue({ branches: ['main'], error: null, needs_token: false });
   apiMock.reindexFromGit.mockResolvedValue(makeJob());
+  apiMock.getIndexAccessPolicy.mockResolvedValue(makeAccessPolicy());
+  apiMock.updateIndexAccessPolicy.mockImplementation(
+    async (_name: string, policy: ToolAccessPolicy) => policy,
+  );
+  apiMock.previewIndexAccessPolicy.mockResolvedValue({ surfaces: [] });
+  apiMock.listUsers.mockResolvedValue([]);
+  apiMock.listAuthGroups.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -421,6 +449,237 @@ describe('IndexesList broken index recovery controls', () => {
     await screen.findByTestId('index-card-Repo');
     expect(screen.getByRole('button', { name: 'Pull & Re-index' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Download' })).toBeNull();
+  });
+});
+
+const completedJob = makeJob({
+  status: 'completed',
+  phase: 'completed',
+  progress_percent: 100,
+  processed_chunks: 24,
+  completed_at: '2026-07-15T00:01:00Z',
+});
+
+describe('IndexesList document index access controls', () => {
+  it('stamps document index cards with a stable id and kind hook', () => {
+    const { container } = render(
+      <IndexesList
+        indexes={[makeIndex()]}
+        jobs={[]}
+        loading={false}
+        error={null}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    const card = container.querySelector('#document-index-repo');
+    expect(card?.getAttribute('data-index-kind')).toBe('document');
+  });
+
+  it('shows a neutral access summary pill and an Access button before Download', () => {
+    render(
+      <IndexesList
+        indexes={[makeIndex({ access_summary: 'custom' })]}
+        jobs={[completedJob]}
+        loading={false}
+        error={null}
+        onDelete={vi.fn()}
+        aggregateSearch={false}
+      />,
+    );
+
+    const pill = screen.getByText('Access: Custom');
+    expect(pill.tagName).toBe('SPAN');
+    expect(pill.closest('button')).toBeNull();
+
+    const access = screen.getByRole('button', { name: 'Access for Repo' });
+    expect(access.getAttribute('data-access-resource')).toBe('repo');
+    expect(access.className).toContain('btn-secondary');
+    const download = screen.getByRole('button', { name: 'Download' });
+    expect(
+      access.compareDocumentPosition(download) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('defaults the summary pill to Admins only when no summary is provided', () => {
+    render(
+      <IndexesList
+        indexes={[makeIndex()]}
+        jobs={[]}
+        loading={false}
+        error={null}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('Access: Admins only')).toBeTruthy();
+  });
+
+  it('keeps Access enabled while git indexing is active', () => {
+    render(
+      <IndexesList
+        indexes={[makeIndex()]}
+        jobs={[makeJob()]}
+        loading={false}
+        error={null}
+        onDelete={vi.fn()}
+        aggregateSearch={false}
+      />,
+    );
+
+    expect(
+      (screen.getByRole('button', { name: 'Access for Repo' }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+  });
+
+  it('hides access pills and buttons when user access control is disabled', () => {
+    render(
+      <IndexesList
+        indexes={[makeIndex({ access_summary: 'everyone' })]}
+        jobs={[completedJob]}
+        loading={false}
+        error={null}
+        onDelete={vi.fn()}
+        aggregateSearch={false}
+        allowUserAccessControl={false}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: 'Access for Repo' })).toBeNull();
+    expect(screen.queryByText(/^Access:/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Download' })).toBeTruthy();
+  });
+
+  it('opens a read-only access modal, loads the policy, and saves it', async () => {
+    const user = userEvent.setup();
+    apiMock.updateIndexAccessPolicy.mockResolvedValueOnce(
+      makeAccessPolicy({
+        default_chat_access: 'read',
+        default_workspace_access: 'read',
+        default_mcp_access: 'read',
+      }),
+    );
+
+    render(
+      <IndexesList
+        indexes={[makeIndex()]}
+        jobs={[completedJob]}
+        loading={false}
+        error={null}
+        onDelete={vi.fn()}
+        aggregateSearch={false}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Access for Repo' }));
+
+    expect(await screen.findByText('Index Access - Repo')).toBeTruthy();
+    expect(apiMock.getIndexAccessPolicy).toHaveBeenCalledWith('repo');
+    expect(apiMock.listUsers).toHaveBeenCalled();
+    expect(apiMock.listAuthGroups).toHaveBeenCalled();
+    expect(screen.queryByText('Read+Write')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Save Access' }));
+
+    await waitFor(() =>
+      expect(apiMock.updateIndexAccessPolicy).toHaveBeenCalledWith(
+        'repo',
+        expect.objectContaining({ tool_id: 'repo', default_chat_access: 'deny' }),
+      ),
+    );
+    await waitFor(() => expect(screen.queryByText('Index Access - Repo')).toBeNull());
+    expect(screen.getByText('Access: Everyone')).toBeTruthy();
+    expect(screen.queryByText('Access: Admins only')).toBeNull();
+  });
+
+  it('keeps the modal open with an inline retry when loading the policy fails', async () => {
+    const user = userEvent.setup();
+    apiMock.getIndexAccessPolicy.mockRejectedValueOnce(new Error('Policy unavailable'));
+
+    render(
+      <IndexesList
+        indexes={[makeIndex()]}
+        jobs={[completedJob]}
+        loading={false}
+        error={null}
+        onDelete={vi.fn()}
+        aggregateSearch={false}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Access for Repo' }));
+    expect(await screen.findByText('Policy unavailable')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+
+    expect(await screen.findByText('Index Access - Repo')).toBeTruthy();
+    expect(apiMock.getIndexAccessPolicy).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the modal open and shows the save error when saving fails', async () => {
+    const user = userEvent.setup();
+    apiMock.updateIndexAccessPolicy.mockRejectedValueOnce(new Error('Save exploded'));
+
+    render(
+      <IndexesList
+        indexes={[makeIndex()]}
+        jobs={[completedJob]}
+        loading={false}
+        error={null}
+        onDelete={vi.fn()}
+        aggregateSearch={false}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Access for Repo' }));
+    await screen.findByText('Index Access - Repo');
+    await user.click(screen.getByRole('button', { name: 'Save Access' }));
+
+    expect(await screen.findByText('Save exploded')).toBeTruthy();
+    expect(screen.getByText('Index Access - Repo')).toBeTruthy();
+    expect(screen.getByText('Access: Admins only')).toBeTruthy();
+  });
+
+  it('ignores a stale policy response from a previously closed index', async () => {
+    const user = userEvent.setup();
+    const stalePolicy = deferred<ToolAccessPolicy>();
+    apiMock.getIndexAccessPolicy
+      .mockImplementationOnce(() => stalePolicy.promise)
+      .mockResolvedValueOnce(makeAccessPolicy({ tool_id: 'other', default_chat_access: 'read' }));
+
+    render(
+      <IndexesList
+        indexes={[makeIndex(), makeIndex({ name: 'other', display_name: 'Other' })]}
+        jobs={[completedJob]}
+        loading={false}
+        error={null}
+        onDelete={vi.fn()}
+        aggregateSearch={false}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Access for Repo' }));
+    const repoDialog = await screen.findByRole('dialog', { name: 'Index Access - Repo' });
+    await user.click(within(repoDialog).getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    await user.click(screen.getByRole('button', { name: 'Access for Other' }));
+    const otherDialog = await screen.findByRole('dialog', { name: 'Index Access - Other' });
+    await waitFor(() => expect(apiMock.getIndexAccessPolicy).toHaveBeenCalledTimes(2));
+
+    await act(async () => {
+      stalePolicy.resolve(makeAccessPolicy({ default_chat_access: 'deny' }));
+    });
+
+    await user.click(within(otherDialog).getByRole('button', { name: 'Save Access' }));
+
+    await waitFor(() =>
+      expect(apiMock.updateIndexAccessPolicy).toHaveBeenCalledWith(
+        'other',
+        expect.objectContaining({ tool_id: 'other', default_chat_access: 'read' }),
+      ),
+    );
+    expect(apiMock.updateIndexAccessPolicy).not.toHaveBeenCalledWith('repo', expect.anything());
   });
 });
 

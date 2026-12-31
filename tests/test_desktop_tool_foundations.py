@@ -2,9 +2,12 @@ import asyncio
 import base64
 import hashlib
 import io
+import re
 import subprocess
 import sys
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,8 +18,35 @@ from ragtime import desktop_db_models as models
 from ragtime.core import app_settings, postgres_probe, tool_access
 from ragtime.core.ssh_keygen import compute_openssh_sha256_fingerprint, generate_ed25519_keypair
 from ragtime.core.tool_access import validate_desktop_tool_config
+from ragtime.desktop_db import DesktopQueries
 from ragtime.desktop_db_repository import _OPERATIONS, Repository
 from ragtime.skills import routes
+
+INDEX_ACL_MIGRATION = Path(__file__).resolve().parents[1] / "prisma" / "migrations" / "20261231120000_add_mcp_and_index_acls"
+
+
+def test_desktop_queries_expose_index_access_policy():
+    repository = DesktopQueries(MagicMock()).indexaccesspolicy
+    assert isinstance(repository, Repository)
+    assert repository._model is models.IndexAccessPolicy
+    assert repository._table == "index_access_policies"
+
+
+def test_tool_access_policy_mirror_defaults_mcp_access_to_deny():
+    policy = models.ToolAccessPolicy(
+        id="policy-1",
+        toolConfigId="tool-1",
+        defaultChatAccess=models.ToolAccessLevel.read,
+        defaultWorkspaceAccess=models.ToolAccessLevel.deny,
+        createdAt=datetime(2026, 1, 1, tzinfo=UTC),
+        updatedAt=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    assert policy.defaultMcpAccess == models.ToolAccessLevel.deny
+
+
+def test_index_acl_down_migration_has_no_transaction_or_do_blocks():
+    sql = (INDEX_ACL_MIGRATION / "down.sql").read_text()
+    assert not re.search(r"\b(BEGIN|COMMIT|ROLLBACK|DO)\b", sql, re.IGNORECASE)
 
 
 def test_desktop_tool_validation():

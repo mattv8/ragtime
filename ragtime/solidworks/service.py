@@ -198,6 +198,34 @@ async def _still_available(connection: dict, contract: dict | None) -> list[str]
     return available
 
 
+def _caller_allows_write(config: dict) -> bool:
+    """A missing key keeps the stored behavior; an explicit false is the caller's ACL write cap."""
+    return bool(config.get("allow_write", True))
+
+
+def _cap_for_caller(config: dict, settings: dict) -> dict:
+    """Intersect reloaded PDM settings with the caller's write cap and authorized vault ids."""
+    caller_write = _caller_allows_write(config)
+    authorized = config.get("_authorized_pdm_tool_ids")
+    writable = config.get("_writable_pdm_tool_ids")
+    links = settings["pdm_links"]
+    if authorized is not None:
+        authorized_ids = {str(tool_id) for tool_id in authorized}
+        links = [link for link in links if str(link.get("pdm_tool_id")) in authorized_ids]
+    writable_ids = None if writable is None else {str(tool_id) for tool_id in writable}
+
+    def capped(link: dict) -> dict:
+        allowed = caller_write and bool(link.get("allow_write", False))
+        if writable_ids is not None:
+            allowed = allowed and str(link.get("pdm_tool_id")) in writable_ids
+        return {**link, "allow_write": allowed}
+
+    return {
+        "allow_write": bool(settings["allow_write"]) and caller_write,
+        "pdm_links": [capped(link) for link in links],
+    }
+
+
 class SolidworksService:
     """Execute operations and delegate host lifecycle operations."""
 
@@ -267,6 +295,8 @@ class SolidworksService:
         safe_operation = operation if isinstance(operation, str) else ""
         if safe_operation in pdm_link.PDM_ADMIN_OPERATIONS:
             return self._error(safe_operation, "unknown_operation", f"There is no operation named '{safe_operation}'. Call describe for the list.")
+        if not _caller_allows_write(config) and (config.get("connection_config") or {}).get("allow_scripts"):
+            config = {**config, "connection_config": {**config["connection_config"], "allow_scripts": False}}
         if operation == "script.run":
             connection = config.get("connection_config") or {}
             if not connection.get("allow_scripts", False):
@@ -320,12 +350,13 @@ class SolidworksService:
                     if settings is not None:
                         if not settings["enabled"] and operation.startswith("pdm."):
                             raise pdm_link.PdmLinkError("no_link")
+                        capped = _cap_for_caller(config, settings)
                         config = {
                             **config,
-                            "allow_write": settings["allow_write"],
+                            "allow_write": capped["allow_write"],
                             "connection_config": {
                                 **(config.get("connection_config") or {}),
-                                "pdm_links": settings["pdm_links"] if settings["enabled"] else [],
+                                "pdm_links": capped["pdm_links"] if settings["enabled"] else [],
                             },
                         }
                 except pdm_link.PdmLinkError as exc:

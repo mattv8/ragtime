@@ -2,8 +2,22 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { MemoryStick, HardDrive } from 'lucide-react';
 import { api } from '@/api';
 import { formatSizeMB } from '@/utils';
-import type { ToolConfig, FilesystemIndexJob, FilesystemIndexStats } from '@/types';
+import type {
+  ToolConfig,
+  FilesystemIndexJob,
+  FilesystemIndexStats,
+  ToolAccessPolicy,
+} from '@/types';
+import {
+  formatAccessSummaryPill,
+  normalizePolicyForCapability,
+  summarizeDraftAccessPolicy,
+  toToolAccessGroupOptions,
+  toToolAccessUserOptions,
+} from '@/utils/toolAccessOptions';
 import { ToolWizard } from './ToolWizard';
+import { ToolAccessModal } from './ToolAccessModal';
+import type { ToolAccessGroupOption, ToolAccessUserOption } from './ToolAccessEditor';
 import { IndexCard } from './IndexCard';
 import { DeleteConfirmButton } from './DeleteConfirmButton';
 import { IndexSectionHeader } from './IndexSectionHeader';
@@ -13,11 +27,15 @@ import { OCR_PROVIDER_LABELS } from './OcrVectorStoreFields';
 // Polling interval for active jobs (2 seconds)
 const ACTIVE_JOB_POLL_INTERVAL = 2000;
 
+const FILESYSTEM_INDEX_DATA_ATTRIBUTES = { 'data-index-kind': 'filesystem' } as const;
+
 interface FilesystemIndexPanelProps {
   onToolsChanged?: () => void;
   onJobsChanged?: () => void;
   /** Embedding dimensions for memory calculation (from app settings) */
   embeddingDimensions?: number | null;
+  /** Shows the Access button and summary pill; disable for Desktop. */
+  allowUserAccessControl?: boolean;
 }
 
 interface FilesystemIndexCardProps {
@@ -31,6 +49,8 @@ interface FilesystemIndexCardProps {
   onToggle: (toolId: string, enabled: boolean) => void;
   onRename: (toolName: string, newName: string) => Promise<void>;
   onDescriptionUpdate: (toolId: string, newDesc: string) => Promise<void>;
+  onOpenAccess: (tool: ToolConfig) => void;
+  allowUserAccessControl: boolean;
   indexing: boolean;
   embeddingDimensions?: number | null;
 }
@@ -46,6 +66,8 @@ function FilesystemIndexCard({
   onToggle,
   onRename,
   onDescriptionUpdate,
+  onOpenAccess,
+  allowUserAccessControl,
   indexing,
   embeddingDimensions,
 }: FilesystemIndexCardProps) {
@@ -79,6 +101,11 @@ function FilesystemIndexCard({
 
   const metaPills = (
     <>
+      {allowUserAccessControl && (
+        <span className="meta-pill">
+          {formatAccessSummaryPill(tool.access_summary ?? 'admins_only')}
+        </span>
+      )}
       <span className="meta-pill path" title={config.base_path}>
         {config.base_path || 'Path not configured'}
       </span>
@@ -168,6 +195,20 @@ function FilesystemIndexCard({
         Edit
       </button>
 
+      {/* Access control: stays enabled while indexing so rules can still be reviewed */}
+      {allowUserAccessControl && (
+        <button
+          type="button"
+          className="btn btn-sm btn-secondary"
+          onClick={() => onOpenAccess(tool)}
+          data-access-resource={tool.id}
+          aria-label={`Access for ${tool.name}`}
+          title="Manage who can use this index"
+        >
+          Access
+        </button>
+      )}
+
       {/* Download FAISS index */}
       {isFaiss && stats && stats.embedding_count > 0 && (
         <button
@@ -212,6 +253,8 @@ function FilesystemIndexCard({
 
   return (
     <IndexCard
+      id={`filesystem-index-${tool.id}`}
+      dataAttributes={FILESYSTEM_INDEX_DATA_ATTRIBUTES}
       title={tool.name}
       description={tool.description}
       enabled={tool.enabled ?? false}
@@ -236,6 +279,7 @@ export function FilesystemIndexPanel({
   onToolsChanged,
   onJobsChanged,
   embeddingDimensions,
+  allowUserAccessControl = true,
 }: FilesystemIndexPanelProps) {
   const [tools, setTools] = useState<ToolConfig[]>([]);
   const [loading, setLoading] = useState(true);
@@ -245,6 +289,17 @@ export function FilesystemIndexPanel({
   // Wizard state
   const [showWizard, setShowWizard] = useState(false);
   const [editingTool, setEditingTool] = useState<ToolConfig | null>(null);
+
+  // Access control state
+  const [accessTool, setAccessTool] = useState<ToolConfig | null>(null);
+  const [accessPolicy, setAccessPolicy] = useState<ToolAccessPolicy | null>(null);
+  const [accessUserOptions, setAccessUserOptions] = useState<ToolAccessUserOption[]>([]);
+  const [accessGroupOptions, setAccessGroupOptions] = useState<ToolAccessGroupOption[]>([]);
+  const [accessLoading, setAccessLoading] = useState(false);
+  const [accessLoadError, setAccessLoadError] = useState<string | null>(null);
+  const [accessSaving, setAccessSaving] = useState(false);
+  // Invalidates in-flight policy loads when the modal is closed, saved, or reopened.
+  const accessLoadSeqRef = useRef(0);
 
   // Job state
   const [filesystemJobs, setFilesystemJobs] = useState<Record<string, FilesystemIndexJob | null>>(
@@ -506,6 +561,69 @@ export function FilesystemIndexPanel({
     setTimeout(() => setSuccess(null), 3000);
   };
 
+  const closeAccessModal = () => {
+    if (accessSaving) return;
+    accessLoadSeqRef.current += 1;
+    setAccessTool(null);
+    setAccessPolicy(null);
+    setAccessLoadError(null);
+  };
+
+  // Filesystem indexes are ToolConfig rows, so they use the tool access endpoints.
+  const loadAccess = async (tool: ToolConfig) => {
+    const seq = ++accessLoadSeqRef.current;
+    setAccessLoading(true);
+    setAccessLoadError(null);
+    setAccessPolicy(null);
+    try {
+      const [policy, users, groups] = await Promise.all([
+        api.getToolAccessPolicy(tool.id),
+        api.listUsers(),
+        api.listAuthGroups(),
+      ]);
+      if (accessLoadSeqRef.current !== seq) return;
+      setAccessPolicy(normalizePolicyForCapability(policy, { supportsWrite: false }));
+      setAccessUserOptions(toToolAccessUserOptions(users));
+      setAccessGroupOptions(toToolAccessGroupOptions(groups));
+    } catch (err) {
+      if (accessLoadSeqRef.current !== seq) return;
+      setAccessLoadError(err instanceof Error ? err.message : 'Failed to load index access');
+    } finally {
+      if (accessLoadSeqRef.current === seq) setAccessLoading(false);
+    }
+  };
+
+  const handleOpenAccess = (tool: ToolConfig) => {
+    setAccessTool(tool);
+    void loadAccess(tool);
+  };
+
+  const handleSaveAccess = async (policy: ToolAccessPolicy) => {
+    if (!accessTool) return;
+    setAccessSaving(true);
+    try {
+      const savedPolicy = await api.updateToolAccessPolicy(
+        accessTool.id,
+        normalizePolicyForCapability(policy, { supportsWrite: false }),
+      );
+      const savedToolId = accessTool.id;
+      setTools((previous) =>
+        previous.map((tool) =>
+          tool.id === savedToolId
+            ? { ...tool, access_summary: summarizeDraftAccessPolicy(savedPolicy) }
+            : tool,
+        ),
+      );
+      accessLoadSeqRef.current += 1;
+      setAccessTool(null);
+      setAccessPolicy(null);
+      setSuccess('Index access saved');
+      setTimeout(() => setSuccess(null), 3000);
+    } finally {
+      setAccessSaving(false);
+    }
+  };
+
   return (
     <div className="card filesystem-index-panel">
       {/* Confirmation Modal */}
@@ -603,11 +721,36 @@ export function FilesystemIndexPanel({
               onToggle={handleToggleTool}
               onRename={handleRename}
               onDescriptionUpdate={handleDescriptionUpdate}
+              onOpenAccess={handleOpenAccess}
+              allowUserAccessControl={allowUserAccessControl}
               indexing={indexingToolId === tool.id}
               embeddingDimensions={embeddingDimensions}
             />
           ))}
         </>
+      )}
+
+      {allowUserAccessControl && (
+        <ToolAccessModal
+          open={accessTool != null}
+          toolName={accessTool?.name ?? ''}
+          policy={accessPolicy}
+          userOptions={accessUserOptions}
+          groupOptions={accessGroupOptions}
+          loading={accessLoading}
+          saving={accessSaving}
+          resourceKind="index"
+          supportsWrite={false}
+          showContentProtection
+          loadError={accessLoadError}
+          onRetryLoad={() => {
+            if (accessTool) void loadAccess(accessTool);
+          }}
+          onPreview={(request) => api.previewToolAccessPolicy(accessTool?.id ?? '', request)}
+          onChange={setAccessPolicy}
+          onSave={handleSaveAccess}
+          onClose={closeAccessModal}
+        />
       )}
     </div>
   );

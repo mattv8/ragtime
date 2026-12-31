@@ -46,6 +46,7 @@ from ragtime.core.encryption import decrypt_secret
 from ragtime.core.logging import get_logger
 from ragtime.core.mcp_accounting import log_mcp_request
 from ragtime.core.security import extract_bearer_token, require_admin
+from ragtime.core.tool_access import AccessSubject
 from ragtime.core.tool_timeouts import http_tool_call
 from ragtime.mcp.oauth import (
     _resource_base,
@@ -72,16 +73,42 @@ from ragtime.userspace.development_access import DevelopmentPrincipal, resolve_d
 logger = get_logger(__name__)
 
 
-def _protection_principal(scope: Scope, development_principal: Any | None = None) -> Any | None:
-    """Use only server-verified request identity, never a cached MCP server."""
+def _protection_principal(scope: Scope, development_principal: Any | None = None, *, custom_route: bool = False) -> Any | None:
+    """Use only server-verified request identity, never a cached MCP server.
+
+    A development principal is returned unchanged so its type stays intact.
+    A shared credential gets a principal only on custom routes, which never
+    expose workspace-development tools; on ``/mcp`` a non-None principal would.
+    """
     if development_principal is not None:
         return development_principal
     general_tools_allowed = bool(scope.get("_mcp_general_tools_allowed"))
     user = scope.get("_mcp_oauth_user")
     if user is not None:
-        return SimpleNamespace(user_id=getattr(user, "id", None), general_tools_allowed=general_tools_allowed)
-    user_id = scope.get("_mcp_user_id")
-    return SimpleNamespace(user_id=user_id, general_tools_allowed=general_tools_allowed) if user_id else None
+        user_id = str(getattr(user, "id", ""))
+        is_admin = str(getattr(user, "role", "")) == "admin"
+        return SimpleNamespace(
+            user_id=user_id,
+            is_admin=is_admin,
+            general_tools_allowed=general_tools_allowed,
+            acl_subject=AccessSubject.authenticated_user(user_id, is_admin),
+        )
+    scoped_user_id = scope.get("_mcp_user_id")
+    if scoped_user_id:
+        return SimpleNamespace(
+            user_id=str(scoped_user_id),
+            is_admin=False,
+            general_tools_allowed=general_tools_allowed,
+            acl_subject=AccessSubject.authenticated_user(str(scoped_user_id), False),
+        )
+    if custom_route:
+        return SimpleNamespace(
+            user_id=None,
+            is_admin=False,
+            general_tools_allowed=general_tools_allowed,
+            acl_subject=AccessSubject.shared_credential(),
+        )
+    return None
 
 
 router = APIRouter(prefix="/mcp-debug", tags=["MCP Debug"])
@@ -1136,12 +1163,13 @@ class MCPCustomRouteEndpoint:
                 )
                 return
 
-            scope["_mcp_general_tools_allowed"] = True
+        # Authorized or open: custom routes always grant their selected general tools.
+        scope["_mcp_general_tools_allowed"] = True
 
         # Handle request directly with the server (bypasses session manager)
         send_with_status, response_state = _wrap_send_for_status(send)
         try:
-            with mcp_request_context(_protection_principal(scope), route_path):
+            with mcp_request_context(_protection_principal(scope, custom_route=True), route_path):
                 await _serve_http(scope, receive, send_with_status, server)
         except Exception:
             await _log_mcp(

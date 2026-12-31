@@ -45,6 +45,7 @@ class DesktopQueries:
         self.conversationtoolgroupselection = Repository(db, models.ConversationToolGroupSelection, "conversation_tool_group_selections")
         self.conversationtooloption = Repository(db, models.ConversationToolOption, "conversation_tool_options")
         self.indexmetadata = Repository(db, models.IndexMetadata, "index_metadata")
+        self.indexaccesspolicy = Repository(db, models.IndexAccessPolicy, "index_access_policies")
 
     async def _execute(self, sql: str, parameters: tuple[Any, ...]) -> tuple[list[dict[str, Any]], int]:
         async with session(self._db) as connection:

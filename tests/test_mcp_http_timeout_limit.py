@@ -15,7 +15,7 @@ from starlette.applications import Starlette
 from ragtime.mcp import routes
 from ragtime.mcp import server as server_module
 from ragtime.mcp.server import _register_handlers, mcp_tool_adapter, run_mcp_server
-from ragtime.mcp.tools import MCPToolAdapter, MCPToolDefinition
+from ragtime.mcp.tools import McpRouteFilter, MCPToolAdapter, MCPToolDefinition
 from ragtime.tools.ssh_transfer import SSHTransferInput
 
 
@@ -233,6 +233,11 @@ class McpStreamableHttpTests(unittest.IsolatedAsyncioTestCase):
         adapter._tool_definitions.update(self.definitions)
         stack.enter_context(mock.patch.object(adapter, "get_available_tools", mock.AsyncMock(return_value=definitions)))
         stack.enter_context(mock.patch.object(adapter, "_get_configs_for_name_resolution", mock.AsyncMock(return_value=[])))
+        # Seeded tools are not ToolConfig rows, so grant them to the open /mcp caller without a database.
+        stack.enter_context(
+            mock.patch.object(MCPToolAdapter, "resolve_effective_route_filter", mock.AsyncMock(return_value=(McpRouteFilter(tool_config_ids=[]), None)))
+        )
+        stack.enter_context(mock.patch.object(MCPToolAdapter, "is_tool_allowed_by_route_filter", mock.AsyncMock(return_value=True)))
         stack.enter_context(mock.patch("ragtime.mcp.tools.get_http_proxy_safe_timeout_seconds", mock.AsyncMock(return_value=90)))
         stack.enter_context(mock.patch("ragtime.mcp.server.authorize_external_content", mock.AsyncMock()))
         stack.enter_context(mock.patch("ragtime.mcp.server.get_default_route_skills", mock.AsyncMock(return_value=[])))
