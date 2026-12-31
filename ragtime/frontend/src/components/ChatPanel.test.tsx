@@ -32,7 +32,7 @@ import * as clientModule from '@/api/client';
 import { useDesktopChatTools } from '@/hooks/useDesktopChatTools';
 import { invoke } from '@tauri-apps/api/core';
 import { desktopEventSource, desktopFetch, isDesktop } from '@/api/desktopTransport';
-import { AvailableModelsProvider } from '@/contexts/AvailableModelsContext';
+import { AvailableModelsProvider, useAvailableModels } from '@/contexts/AvailableModelsContext';
 import {
   ChatPanel,
   ReasoningDisplay,
@@ -4032,7 +4032,7 @@ describe('ChatPanel standalone first-paint loading', () => {
 
   it('continues an older desktop chat with the saved model and its context size', async () => {
     const current = makeConversation('older-provider', 'Earlier reply', {
-      model: 'openai_compatible::gone',
+      model: 'saved',
       total_tokens: 4_000,
     });
     vi.mocked(globalThis.fetch).mockResolvedValueOnce({
@@ -4094,6 +4094,577 @@ describe('ChatPanel standalone first-paint loading', () => {
     await waitFor(() => expect(apiMock.updateConversationModel).toHaveBeenCalledTimes(1));
     expect(await screen.findByTitle('Sol')).toBeDefined();
     expect(apiMock.getConversation).not.toHaveBeenCalled();
+  });
+
+  it('renders ModelSelector with friendly label on Desktop when verified models exist', async () => {
+    const emptyChat = makeConversation('desktop-codex-chat', '', {
+      model: 'openai_codex::gpt-6.2-sol',
+      messages: [],
+    });
+    apiMock.getConversation.mockResolvedValue(emptyChat);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(emptyChat));
+    apiMock.listConversationSummaries.mockResolvedValue([makeSummary(emptyChat.id, 'Untitled Chat')]);
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        models: [
+          {
+            id: 'gpt-6.2-sol',
+            name: 'GPT 6.2 Sol',
+            display_name: '6.2 Sol',
+            selector_label: 'OpenAI Codex GPT 6.2 Sol',
+            model_provider_label: 'OpenAI Codex',
+            host_provider_label: 'OpenAI Codex',
+            provider: 'openai_codex',
+            context_limit: 272_000,
+          },
+        ],
+        default_model: 'gpt-6.2-sol',
+        automatic_default_model: 'openai_codex::gpt-6.2-sol',
+        current_model: 'gpt-6.2-sol',
+        allowed_models: ['openai_codex::gpt-6.2-sol'],
+        allowed_openapi_models: [],
+      }),
+    } as Response);
+
+    renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        personalOnly
+        activeProviderModel="GPT 6.2 Sol"
+        initialConversationId={emptyChat.id}
+      />,
+    );
+
+    expect(await screen.findByTitle('OpenAI Codex GPT 6.2 Sol')).toBeDefined();
+  });
+
+  it('shows unavailable status, blocks sending, and keeps draft editable for unadmitted non-empty Desktop chats', async () => {
+    const historyChat = makeConversation('desktop-unavailable-history', 'Old reply', {
+      model: 'ollama::old',
+    });
+    apiMock.getConversation.mockResolvedValue(historyChat);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(historyChat));
+    apiMock.listConversationSummaries.mockResolvedValue([makeSummary(historyChat.id, 'Old chat')]);
+    apiMock.updateConversationModel.mockResolvedValue({
+      ...historyChat,
+      model: 'openai_codex::gpt-6.2-sol',
+      updated_at: '2026-12-30T22:05:00.000Z',
+    });
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        models: [
+          {
+            id: 'gpt-6.2-sol',
+            name: 'GPT 6.2 Sol',
+            selector_label: 'OpenAI Codex GPT 6.2 Sol',
+            provider: 'openai_codex',
+            context_limit: 272_000,
+          },
+        ],
+        default_model: 'gpt-6.2-sol',
+        automatic_default_model: 'openai_codex::gpt-6.2-sol',
+        current_model: 'gpt-6.2-sol',
+        allowed_models: ['openai_codex::gpt-6.2-sol'],
+        allowed_openapi_models: [],
+      }),
+    } as Response);
+
+    const onDesktopActiveModelChange = vi.fn();
+    renderChatPanel(
+      <ChatPanel
+        desktop
+        currentUser={currentUser}
+        personalOnly
+        desktopRecipient="OpenAI Codex"
+        activeProviderModel="GPT 6.2 Sol"
+        initialConversationId={historyChat.id}
+        onDesktopActiveModelChange={onDesktopActiveModelChange}
+      />,
+    );
+
+    const notice = await screen.findByText(
+      "This chat's model is no longer available. Choose another model to continue.",
+    );
+    expect(notice.closest('#desktop-chat-model-unavailable')?.getAttribute('role')).toBe('status');
+    expect(screen.getByText('Context unknown')).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Model: Unavailable: old' })).toBeTruthy();
+
+    const input = screen.getByLabelText('Message');
+    await userEvent.setup().type(input, 'Keep this draft');
+    const sendButton = screen.getByRole('button', { name: 'Choose another model to continue' });
+    expect(sendButton.hasAttribute('disabled')).toBe(true);
+    expect(sendButton.getAttribute('aria-describedby')).toBe('desktop-chat-model-unavailable');
+    expect(onDesktopActiveModelChange).toHaveBeenCalledWith({
+      status: 'unavailable',
+      modelId: 'old',
+      provider: 'ollama',
+    });
+
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Model: Unavailable: old' }));
+    const menuItem = document.querySelector<HTMLButtonElement>(
+      '.model-selector-dropdown-inner button.model-selector-item',
+    );
+    expect(menuItem).toBeTruthy();
+    await userEvent.setup().click(menuItem as HTMLButtonElement);
+    await waitFor(() =>
+      expect(apiMock.updateConversationModel).toHaveBeenCalledWith(
+        historyChat.id,
+        'gpt-6.2-sol',
+        undefined,
+        'openai_codex',
+      ),
+    );
+    await waitFor(() =>
+      expect(document.getElementById('desktop-chat-model-unavailable')).toBeNull(),
+    );
+    expect(input.textContent).toBe('Keep this draft');
+    expect(screen.getByRole('button', { name: 'Send message' }).hasAttribute('disabled')).toBe(
+      false,
+    );
+  });
+
+  it('uses the active chat provider for the tool menu recipient and provider errors', async () => {
+    const claudeChat = makeConversation('desktop-claude-chat', 'Earlier answer', {
+      model: 'claude_code::claude-opus-4-6',
+    });
+    apiMock.getConversation.mockResolvedValue(claudeChat);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(claudeChat));
+    apiMock.listConversationSummaries.mockResolvedValue([makeSummary(claudeChat.id, 'Claude chat')]);
+    apiMock.streamChatTask.mockImplementationOnce(async function* () {
+      yield {
+        type: 'completion',
+        status: 'failed',
+        error: { code: 'model_unavailable', message: 'Model removed' },
+      };
+    });
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        models: [
+          {
+            id: 'gpt-6.2-sol',
+            name: 'GPT 6.2 Sol',
+            selector_label: 'OpenAI Codex GPT 6.2 Sol',
+            provider: 'openai_codex',
+            context_limit: 272_000,
+          },
+          {
+            id: 'claude-opus-4-6',
+            name: 'Claude Opus 4.6',
+            selector_label: 'Claude Code Claude Opus 4.6',
+            provider: 'claude_code',
+            context_limit: 200_000,
+          },
+        ],
+        default_model: 'gpt-6.2-sol',
+        automatic_default_model: 'openai_codex::gpt-6.2-sol',
+        current_model: 'gpt-6.2-sol',
+        allowed_models: ['openai_codex::gpt-6.2-sol', 'claude_code::claude-opus-4-6'],
+        allowed_openapi_models: [],
+      }),
+    } as Response);
+
+    const onDesktopProviderError = vi.fn();
+    const onDesktopActiveModelChange = vi.fn();
+    renderChatPanel(
+      <ChatPanel
+        desktop
+        currentUser={currentUser}
+        personalOnly
+        desktopRecipient="OpenAI Codex"
+        activeProviderModel="GPT 6.2 Sol"
+        initialConversationId={claudeChat.id}
+        onDesktopProviderError={onDesktopProviderError}
+        onDesktopActiveModelChange={onDesktopActiveModelChange}
+      />,
+    );
+
+    expect(await screen.findByTitle('Claude Code Claude Opus 4.6')).toBeDefined();
+    expect(onDesktopActiveModelChange).toHaveBeenCalledWith({
+      status: 'ready',
+      modelId: 'claude-opus-4-6',
+      modelName: 'Claude Opus 4.6',
+      provider: 'claude_code',
+    });
+
+    await userEvent.setup().click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
+    expect(await screen.findByText(/Inputs & results go to/)).toBeTruthy();
+    expect(document.body.textContent).toContain('Inputs & results go to Claude Code.');
+
+    const input = screen.getByLabelText('Message');
+    await userEvent.setup().type(input, 'Check error provider');
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    await waitFor(() =>
+      expect(onDesktopProviderError).toHaveBeenCalledWith('model_unavailable', 'claude_code'),
+    );
+    expect(document.querySelector('.chat-error')).toBeNull();
+  });
+
+  it('shows Loading models while Desktop models are loading instead of flashing the default', async () => {
+    const historyChat = makeConversation('desktop-loading-chat', 'Earlier answer', {
+      model: 'claude_code::claude-opus-4-6',
+    });
+    apiMock.getConversation.mockResolvedValue(historyChat);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(historyChat));
+    let resolveModels!: (response: Response) => void;
+    vi.mocked(globalThis.fetch).mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        resolveModels = resolve;
+      }),
+    );
+
+    const onDesktopActiveModelChange = vi.fn();
+    renderChatPanel(
+      <ChatPanel
+        desktop
+        currentUser={currentUser}
+        personalOnly
+        desktopRecipient="OpenAI Codex"
+        activeProviderModel="GPT 6.2 Sol"
+        initialConversationId={historyChat.id}
+        onDesktopActiveModelChange={onDesktopActiveModelChange}
+      />,
+    );
+
+    await screen.findByText('Earlier answer');
+    const modelTrigger = document.querySelector(
+      '[data-chat-composer-model] button.model-selector-trigger[disabled]',
+    );
+    expect(modelTrigger).not.toBeNull();
+    expect(modelTrigger?.getAttribute('title')).toBe('Loading models...');
+    expect(modelTrigger?.textContent).toContain('Loading...');
+    expect(modelTrigger?.textContent).not.toContain('GPT 6.2 Sol');
+    await userEvent.setup().click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
+    expect(document.body.textContent).toContain('Inputs & results go to the chosen model.');
+    expect(onDesktopActiveModelChange).toHaveBeenCalledWith({
+      status: 'checking', modelId: 'claude-opus-4-6', provider: 'claude_code',
+    });
+    const input = screen.getByLabelText('Message');
+    await userEvent.setup().type(input, 'Hello');
+    expect(screen.getByRole('button', { name: 'Checking available models…' }).hasAttribute('disabled')).toBe(true);
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    expect(apiMock.sendMessageBackground).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveModels({
+        ok: true,
+        json: async () => ({
+          models: [
+            {
+              id: 'claude-opus-4-6',
+              name: 'Claude Opus 4.6',
+              selector_label: 'Claude Code Claude Opus 4.6',
+              provider: 'claude_code',
+              context_limit: 200_000,
+            },
+          ],
+          default_model: 'claude-opus-4-6',
+          allowed_models: ['claude_code::claude-opus-4-6'],
+          allowed_openapi_models: [],
+        }),
+      } as Response);
+    });
+    expect(await screen.findByTitle('Claude Code Claude Opus 4.6')).toBeDefined();
+    await userEvent.setup().click(document.getElementById('chat-composer-tools-trigger') as HTMLElement);
+    expect(document.body.textContent).toContain('Inputs & results go to Claude Code.');
+    expect(onDesktopActiveModelChange).toHaveBeenCalledWith({
+      status: 'ready', modelId: 'claude-opus-4-6', modelName: 'Claude Opus 4.6', provider: 'claude_code',
+    });
+    expect(screen.getByRole('button', { name: 'Send message' }).hasAttribute('disabled')).toBe(false);
+  });
+
+  it('reports checking before restored history and catalog settle, then ready', async () => {
+    const chat = makeConversation('desktop-pending-restore', 'Earlier answer', {
+      model: 'claude_code::claude-opus-4-6',
+    });
+    let resolveHistory!: (value: ReturnType<typeof makeLatestExchange>) => void;
+    let resolveModels!: (value: Response) => void;
+    apiMock.getConversationLatestExchange.mockReturnValue(new Promise((resolve) => { resolveHistory = resolve; }));
+    vi.mocked(globalThis.fetch).mockReturnValueOnce(new Promise((resolve) => { resolveModels = resolve; }));
+    const onDesktopActiveModelChange = vi.fn();
+    renderChatPanel(<ChatPanel desktop currentUser={currentUser} personalOnly
+      initialConversationId={chat.id} onDesktopActiveModelChange={onDesktopActiveModelChange} />);
+    await waitFor(() => expect(apiMock.getConversationLatestExchange).toHaveBeenCalled());
+    expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({ status: 'checking' });
+    await act(async () => {
+      resolveHistory(makeLatestExchange(chat));
+      resolveModels(Response.json({
+        models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6', provider: 'claude_code' }],
+        default_model: 'claude-opus-4-6', allowed_models: ['claude_code::claude-opus-4-6'],
+        allowed_openapi_models: [],
+      }));
+    });
+    await waitFor(() => expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({
+      status: 'ready', modelId: 'claude-opus-4-6', modelName: 'Claude Opus 4.6', provider: 'claude_code',
+    }));
+  });
+
+  it('reports a restored chat as unverified when the catalog fails', async () => {
+    const chat = makeConversation('desktop-offline-restore', 'Earlier answer', {
+      model: 'claude_code::claude-opus-4-6',
+    });
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(chat));
+    vi.mocked(globalThis.fetch).mockRejectedValueOnce(new TypeError('offline'));
+    const onDesktopActiveModelChange = vi.fn();
+    renderChatPanel(<ChatPanel desktop currentUser={currentUser} personalOnly
+      desktopRecipient="Compatible server" initialConversationId={chat.id}
+      onDesktopActiveModelChange={onDesktopActiveModelChange} />);
+    await waitFor(() => expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({
+      status: 'unverified', modelId: 'claude-opus-4-6', provider: 'claude_code',
+    }));
+    expect(onDesktopActiveModelChange).not.toHaveBeenCalledWith(null);
+  });
+
+  it('keeps an unavailable chat blocked until a refresh admits its model', async () => {
+    const chat = makeConversation('desktop-refresh-unavailable', 'Old reply', { model: 'ollama::old' });
+    apiMock.getConversation.mockResolvedValue(chat);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(chat));
+    let resolveRefresh!: (response: Response) => void;
+    const response = (models: Array<{ id: string; name: string; provider: string }>) => ({
+      ok: true,
+      json: async () => ({
+        models, default_model: 'gpt-6.2-sol', allowed_models: models.map((model) => `${model.provider}::${model.id}`),
+        allowed_openapi_models: [],
+      }),
+    }) as Response;
+    let modelRequests = 0;
+    const previousFetch = vi.mocked(globalThis.fetch).getMockImplementation();
+    vi.mocked(globalThis.fetch).mockImplementation((input) => {
+      if (!String(input).includes('/indexes/chat/available-models')) {
+        return Promise.resolve(Response.json({ options: {}, selected: [] }));
+      }
+      modelRequests += 1;
+      return modelRequests === 1
+        ? Promise.resolve(response([{ id: 'gpt-6.2-sol', name: 'Sol', provider: 'openai_codex' }]))
+        : new Promise<Response>((resolve) => { resolveRefresh = resolve; });
+    });
+    function RefreshButton() {
+      const { refresh } = useAvailableModels();
+      return <button onClick={() => refresh(true)}>Refresh catalog</button>;
+    }
+    const onDesktopActiveModelChange = vi.fn();
+    renderChatPanel(<><RefreshButton /><ChatPanel desktop currentUser={currentUser} personalOnly
+      initialConversationId={chat.id} onDesktopActiveModelChange={onDesktopActiveModelChange} /></>);
+    await screen.findByRole('button', { name: 'Choose another model to continue' });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh catalog' }));
+    await waitFor(() => expect(modelRequests).toBe(2));
+    expect(document.getElementById('desktop-chat-model-unavailable')).not.toBeNull();
+    expect(screen.getByRole('button', { name: 'Choose another model to continue' }).hasAttribute('disabled')).toBe(true);
+    expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({ status: 'unavailable', modelId: 'old', provider: 'ollama' });
+    await act(async () => resolveRefresh(response([{ id: 'old', name: 'Old', provider: 'ollama' }])));
+    await waitFor(() => expect(document.getElementById('desktop-chat-model-unavailable')).toBeNull());
+    expect(onDesktopActiveModelChange).toHaveBeenLastCalledWith({ status: 'ready', modelId: 'old', modelName: 'Old', provider: 'ollama' });
+    if (previousFetch) vi.mocked(globalThis.fetch).mockImplementation(previousFetch);
+  });
+
+  it('reconciles an empty Desktop chat with a stale model reactively without touching non-empty chats', async () => {
+    const emptyStale = makeConversation('desktop-stale-empty', '', {
+      model: 'gpt-4-turbo',
+      messages: [],
+    });
+    const nonEmptyStale = makeConversation('desktop-stale-history', 'Old reply', {
+      model: 'ollama::old',
+    });
+    const modelsPayload = {
+      models: [
+        {
+          id: 'gpt-6.2-sol',
+          name: 'GPT 6.2 Sol',
+          selector_label: 'OpenAI Codex GPT 6.2 Sol',
+          provider: 'openai_codex',
+          context_limit: 272_000,
+        },
+      ],
+      default_model: 'gpt-6.2-sol',
+      automatic_default_model: 'openai_codex::gpt-6.2-sol',
+      current_model: 'gpt-6.2-sol',
+      allowed_models: ['openai_codex::gpt-6.2-sol'],
+      allowed_openapi_models: [],
+    };
+    apiMock.getConversation.mockImplementation(async (id: string) =>
+      id === emptyStale.id ? emptyStale : nonEmptyStale,
+    );
+    apiMock.getConversationLatestExchange.mockImplementation(async (id: string) =>
+      makeLatestExchange(id === emptyStale.id ? emptyStale : nonEmptyStale),
+    );
+    apiMock.updateConversationModel.mockResolvedValue({
+      ...emptyStale,
+      model: 'openai_codex::gpt-6.2-sol',
+      updated_at: '2026-12-30T22:01:00.000Z',
+    });
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => modelsPayload,
+    } as Response);
+
+    const view = renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        personalOnly
+        activeProviderModel="GPT 6.2 Sol"
+        initialConversationId={emptyStale.id}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(apiMock.updateConversationModel).toHaveBeenCalledWith(
+        emptyStale.id,
+        'gpt-6.2-sol',
+        undefined,
+        'openai_codex',
+        { onlyIfEmpty: true, expectedModel: 'gpt-4-turbo' },
+      ),
+    );
+
+    view.unmount();
+    apiMock.updateConversationModel.mockClear();
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => modelsPayload,
+    } as Response);
+
+    renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        personalOnly
+        activeProviderModel="GPT 6.2 Sol"
+        initialConversationId={nonEmptyStale.id}
+      />,
+    );
+
+    await screen.findByText('Old reply');
+    await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledTimes(2));
+    expect(apiMock.updateConversationModel).not.toHaveBeenCalled();
+  });
+
+  it('reconciles an empty Desktop chat before sending when models finish loading on send', async () => {
+    const emptyStale = makeConversation('desktop-race-empty', '', {
+      model: 'gpt-4-turbo',
+      messages: [],
+    });
+    let resolveModels!: (response: Response) => void;
+    const modelsPromise = new Promise<Response>((resolve) => {
+      resolveModels = resolve;
+    });
+    apiMock.getConversation.mockResolvedValue(emptyStale);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(emptyStale));
+    apiMock.updateConversationModel.mockResolvedValue({
+      ...emptyStale,
+      model: 'openai_codex::gpt-6.2-sol',
+      updated_at: '2026-12-30T22:02:00.000Z',
+    });
+    vi.mocked(globalThis.fetch).mockReturnValueOnce(modelsPromise);
+
+    renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        personalOnly
+        activeProviderModel="GPT 6.2 Sol"
+        initialConversationId={emptyStale.id}
+      />,
+    );
+
+    const input = await screen.findByLabelText('Message');
+    await userEvent.setup().type(input, 'Hello!');
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+
+    await act(async () => {
+      resolveModels({
+        ok: true,
+        json: async () => ({
+          models: [
+            {
+              id: 'gpt-6.2-sol',
+              name: 'GPT 6.2 Sol',
+              selector_label: 'OpenAI Codex GPT 6.2 Sol',
+              provider: 'openai_codex',
+              context_limit: 272_000,
+            },
+          ],
+          default_model: 'gpt-6.2-sol',
+          automatic_default_model: 'openai_codex::gpt-6.2-sol',
+          current_model: 'gpt-6.2-sol',
+          allowed_models: ['openai_codex::gpt-6.2-sol'],
+          allowed_openapi_models: [],
+        }),
+      } as Response);
+    });
+
+    await waitFor(() =>
+      expect(apiMock.updateConversationModel).toHaveBeenCalledWith(
+        emptyStale.id,
+        'gpt-6.2-sol',
+        undefined,
+        'openai_codex',
+        { onlyIfEmpty: true, expectedModel: 'gpt-4-turbo' },
+      ),
+    );
+    await waitFor(() =>
+      expect(apiMock.sendMessageBackground).toHaveBeenCalledWith(
+        emptyStale.id,
+        'Hello!',
+        undefined,
+      ),
+    );
+  });
+
+  it('applies an in-flight empty-chat reconciliation response even after a rerender', async () => {
+    const emptyStale = makeConversation('desktop-rerender-empty', '', {
+      model: 'gpt-4-turbo',
+      messages: [],
+    });
+    let resolvePatch!: (conversation: Conversation) => void;
+    apiMock.getConversation.mockResolvedValue(emptyStale);
+    apiMock.getConversationLatestExchange.mockResolvedValue(makeLatestExchange(emptyStale));
+    apiMock.updateConversationModel.mockReturnValueOnce(
+      new Promise<Conversation>((resolve) => {
+        resolvePatch = resolve;
+      }),
+    );
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        models: [
+          {
+            id: 'gpt-6.2-sol',
+            name: 'GPT 6.2 Sol',
+            selector_label: 'OpenAI Codex GPT 6.2 Sol',
+            provider: 'openai_codex',
+            context_limit: 272_000,
+          },
+        ],
+        default_model: 'gpt-6.2-sol',
+        automatic_default_model: 'openai_codex::gpt-6.2-sol',
+        current_model: 'gpt-6.2-sol',
+        allowed_models: ['openai_codex::gpt-6.2-sol'],
+        allowed_openapi_models: [],
+      }),
+    } as Response);
+
+    renderChatPanel(
+      <ChatPanel
+        currentUser={currentUser}
+        personalOnly
+        activeProviderModel="GPT 6.2 Sol"
+        initialConversationId={emptyStale.id}
+      />,
+    );
+
+    await waitFor(() => expect(apiMock.updateConversationModel).toHaveBeenCalledTimes(1));
+    const input = await screen.findByLabelText('Message');
+    await userEvent.setup().type(input, 'Draft');
+
+    await act(async () => {
+      resolvePatch({
+        ...emptyStale,
+        model: 'openai_codex::gpt-6.2-sol',
+        updated_at: '2026-12-30T22:03:00.000Z',
+      });
+    });
+
+    expect(await screen.findByTitle('OpenAI Codex GPT 6.2 Sol')).toBeDefined();
   });
 
   it('defers workspace new-chat model selection to the server', async () => {

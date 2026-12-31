@@ -22,6 +22,7 @@ from ragtime import desktop_device_auth, desktop_models, desktop_provider_catalo
 from ragtime.core.app_settings import invalidate_settings_cache
 from ragtime.core.database import get_db
 from ragtime.core.encryption import encryption_key_mismatch_detected
+from ragtime.core.model_limits import resolve_model_presentation
 from ragtime.core.model_providers import LLM_PROVIDER_NAMES, MODEL_PROVIDERS
 from ragtime.desktop_models import HOSTED, ProviderModels, discover, failure_code, openai_address
 from ragtime.indexer.repository import IndexerRepository, repository
@@ -245,6 +246,18 @@ async def current_provider() -> ProviderSelection:
         return await _read_selection()
 
 
+def _safe_endpoint_url(settings: Any, provider: str) -> str | None:
+    descriptor = MODEL_PROVIDERS.get(provider)
+    if not descriptor or not descriptor.llm_connection:
+        return None
+    endpoint = str(getattr(settings, descriptor.llm_connection.base_url_field, "") or "").strip()
+    try:
+        parsed = urlsplit(endpoint)
+        return endpoint.rstrip("/") if parsed.hostname and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment else None
+    except ValueError:
+        return None
+
+
 async def _read_selection() -> ProviderSelection:
     settings = await repository.get_settings()
     provider = settings.llm_provider
@@ -255,17 +268,11 @@ async def _read_selection() -> ProviderSelection:
     disabled = getattr(settings, "default_chat_model", "") is None and not getattr(settings, "allowed_chat_models", [])
     if disabled:
         descriptor = MODEL_PROVIDERS[provider]
-        endpoint = getattr(settings, descriptor.llm_connection.base_url_field, "") if descriptor.llm_connection else ""
-        try:
-            parsed = urlsplit(endpoint or "")
-            safe_endpoint = endpoint if parsed.hostname and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment else None
-        except ValueError:
-            safe_endpoint = None
         key_field = "lmstudio_api_key" if provider == "lmstudio" else descriptor.llm_api_key_field
         return ProviderSelection(
             provider=provider,
             model=model,
-            base_url=safe_endpoint,
+            base_url=_safe_endpoint_url(settings, provider),
             has_key=bool(key_field and provider not in _SUBSCRIPTION_PROVIDERS and getattr(settings, key_field, "")),
         )
     if not disabled and provider == "openai_compatible" and openai_address(settings.openai_compatible_base_url):
@@ -628,8 +635,30 @@ async def _save_checked(app: FastAPI, config: SaveProviderRequest, checked: _Che
     )
 
 
+def _desktop_available_model(provider: str, model_id: str, context: int | None, settings: Any = None) -> Any:
+    from ragtime.indexer.routes import AvailableModel  # inline-import: keep
+
+    host_provider_name = getattr(settings, "openai_compatible_provider_name", "") if provider == "openai_compatible" else None
+    presentation = resolve_model_presentation(provider, model_id, host_provider_name=host_provider_name)
+    return AvailableModel(
+        id=model_id,
+        name=presentation.friendly_name,
+        provider=provider,
+        context_limit=context,
+        group=presentation.group,
+        model_provider=presentation.model_provider,
+        model_provider_label=presentation.model_provider_label,
+        model_family=presentation.model_family,
+        display_name=presentation.display_name,
+        selector_label=presentation.selector_label,
+        host_provider_label=presentation.host_provider_label,
+        model_variant=presentation.model_variant,
+        freshness_rank=presentation.freshness_rank,
+    )
+
+
 async def _catalog_response(settings: Any, verified: dict[str, int], *, allowed_only: bool) -> AvailableModelsResponse:
-    from ragtime.indexer.routes import AvailableModel, AvailableModelsResponse, ProviderModelState  # inline-import: keep
+    from ragtime.indexer.routes import AvailableModelsResponse, ProviderModelState  # inline-import: keep
 
     allowed = [model for model in (getattr(settings, "allowed_chat_models", None) or []) if model in verified]
     default = getattr(settings, "default_chat_model", None)
@@ -640,7 +669,7 @@ async def _catalog_response(settings: Any, verified: dict[str, int], *, allowed_
     models = []
     for scoped, context in selected.items():
         provider, _, model = scoped.partition("::")
-        models.append(AvailableModel(id=model, name=model, provider=provider, context_limit=context))
+        models.append(_desktop_available_model(provider, model, context, settings))
     return AvailableModelsResponse(
         models=models,
         default_model=default,
@@ -649,7 +678,8 @@ async def _catalog_response(settings: Any, verified: dict[str, int], *, allowed_
         discovered_model_identifiers=list(verified),
         allowed_models=allowed,
         provider_states=[
-            ProviderModelState(provider=provider, configured=True, connected=True, available=True) for provider in dict.fromkeys(row.provider for row in models)
+            ProviderModelState(provider=provider, base_url=_safe_endpoint_url(settings, provider), configured=True, connected=True, available=True)
+            for provider in dict.fromkeys(row.provider for row in models)
         ],
     )
 
@@ -813,7 +843,7 @@ async def disconnect_provider(provider: str, request: Request) -> AvailableModel
 
 
 async def desktop_available_models() -> AvailableModelsResponse:
-    from ragtime.indexer.routes import AvailableModel, AvailableModelsResponse, ProviderModelState  # inline-import: keep
+    from ragtime.indexer.routes import AvailableModelsResponse, ProviderModelState  # inline-import: keep
 
     async with desktop_models.selection_lock:
         db = await get_db()
@@ -835,11 +865,11 @@ async def desktop_available_models() -> AvailableModelsResponse:
     scoped = f"{provider}::{model}"
     context = (verified[1] if verified and verified[0] == scoped else None) or selection.context_limit
     return AvailableModelsResponse(
-        models=[AvailableModel(id=model, name=model, provider=provider, context_limit=context)],
+        models=[_desktop_available_model(provider, model, context, settings)],
         default_model=model,
         automatic_default_model=scoped,
         current_model=model,
         discovered_model_identifiers=[scoped],
         allowed_models=[scoped],
-        provider_states=[ProviderModelState(provider=provider, configured=True, available=True)],
+        provider_states=[ProviderModelState(provider=provider, base_url=_safe_endpoint_url(settings, provider), configured=True, connected=True, available=True)],
     )

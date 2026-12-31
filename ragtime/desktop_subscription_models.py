@@ -10,7 +10,7 @@ from typing import Any, Mapping
 import httpx
 
 from ragtime import desktop_claude_executable
-from ragtime.core import claude_code
+from ragtime.core import claude_code, model_limits
 from ragtime.core.copilot_api import COPILOT_DEFAULT_BASE_URL
 from ragtime.core.openai_codex_auth import (
     OPENAI_CODEX_DEFAULT_BASE_URL,
@@ -115,7 +115,12 @@ async def _claude_fetch(token: str) -> list[ProviderModel]:
         safe_rows.append({**row, "display_name": model_id})
     built = await _build_anthropic_models_from_payload({"data": safe_rows}, "claude_code")
     return [
-        ProviderModel(id=row.id, name=row.id, context_limit=row.context_limit, max_output_tokens=row.max_output_tokens)
+        ProviderModel(
+            id=row.id,
+            name=model_limits.resolve_model_presentation("claude_code", row.id).friendly_name,
+            context_limit=row.context_limit,
+            max_output_tokens=row.max_output_tokens,
+        )
         for row in built
         if isinstance(row.id, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,256}", row.id) and token not in row.id
     ]
@@ -175,14 +180,21 @@ async def _codex_fetch(token: str, account: str) -> list[ProviderModel]:
         raise ValueError("Invalid Codex model response")
     models = []
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("slug"), str) or not row["slug"].strip():
+        if not isinstance(row, dict):
             continue
+        raw_slug = row.get("slug")
+        if not isinstance(raw_slug, str):
+            continue
+        slug = raw_slug.strip()
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", slug) or token in slug:
+            continue
+        presentation = model_limits.resolve_model_presentation("openai_codex", slug)
         context = row.get("max_context_window") or row.get("context_window")
         output = row.get("max_output_tokens")
         models.append(
             ProviderModel(
-                id=row["slug"].strip(),
-                name=row["slug"].strip(),
+                id=slug,
+                name=presentation.friendly_name,
                 context_limit=context if type(context) is int and context > 0 else None,
                 max_output_tokens=output if type(output) is int and output > 0 else None,
             )
@@ -201,7 +213,7 @@ async def discover(provider: str, settings: Mapping[str, Any]) -> VerifiedModels
             response = await _copilot_fetch(token, endpoint)
             if not response.success:
                 raise ValueError("Subscription model discovery failed")
-            models = [model for row in response.models if (model := _provider_model(row)) is not None]
+            models = [model for row in response.models if (model := _provider_model(row, provider="github_copilot")) is not None]
         else:
             models = await _codex_fetch(token, account)
     except Exception:

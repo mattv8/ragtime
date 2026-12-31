@@ -4584,6 +4584,36 @@ class IndexerRepository:
             logger.warning(f"Failed to update conversation model: {e}")
             return None
 
+    async def reconcile_empty_conversation_model(
+        self,
+        conversation_id: str,
+        *,
+        expected_model: str,
+        new_model: str,
+    ) -> tuple[Optional[Conversation], bool]:
+        """Atomically update a conversation's model only while it remains empty, idle, and on ``expected_model``."""
+        db = await self._get_db()
+
+        async with db.tx() as tx:
+            locked = await tx.query_raw("SELECT id FROM conversations WHERE id = $1 FOR UPDATE", conversation_id)
+            if not locked:
+                return None, False
+            prisma_conv = await tx.conversation.find_unique(
+                where={"id": conversation_id},
+                include={"user": True},
+            )
+            if prisma_conv is None:
+                return None, False
+            conv = self._prisma_conversation_to_model(prisma_conv)
+            if conv.model != expected_model or conv.messages or conv.active_task_id:
+                return conv, False
+            updated = await tx.conversation.update(
+                where={"id": conversation_id},
+                data={"model": new_model, "updatedAt": utc_now()},
+                include={"user": True},
+            )
+            return self._prisma_conversation_to_model(updated), True
+
     async def update_conversation_tool_output_mode(self, conversation_id: str, tool_output_mode: str) -> Optional[Conversation]:
         """Update a conversation's tool output mode."""
         db = await self._get_db()

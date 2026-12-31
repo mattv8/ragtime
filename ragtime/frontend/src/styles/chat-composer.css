@@ -104,6 +104,30 @@
   max-width: min(14rem, 36vw);
 }
 
+.chat-composer-card [data-chat-composer-model] > .model-selector {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.chat-composer-card .model-selector.is-disabled {
+  pointer-events: auto;
+}
+
+.chat-composer-card .model-selector.is-disabled .chat-composer-model-trigger {
+  cursor: default;
+}
+
+.chat-composer-card .chat-composer-model-trigger.model-selector-trigger {
+  max-width: 100%;
+  font-size: var(--text-xs);
+}
+
+.chat-composer-card .chat-composer-model-trigger.is-unavailable .model-selector-icon {
+  display: inline-flex;
+  color: var(--color-warning);
+}
+
 .chat-composer-card .chat-composer-send-mode-select {
   box-sizing: border-box;
   width: auto;
@@ -251,15 +275,16 @@
   .chat-composer-card [data-chat-composer-model] {
     flex: 0 1 auto;
     max-width: 3.75rem;
-    overflow: hidden;
   }
 
   .chat-composer-card .chat-composer-model-trigger {
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    display: inline-flex;
+    gap: 2px;
     padding-inline: 2px;
+  }
+
+  .chat-composer-card .chat-composer-model-trigger:focus-visible {
+    outline-offset: 0;
   }
 }
 

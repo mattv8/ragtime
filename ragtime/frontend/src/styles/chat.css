@@ -1055,6 +1055,29 @@ textarea.chat-header-title-input {
 }
 .model-selector-group {
   position: relative;
+  display: flex;
+  align-items: stretch;
+}
+.model-selector-group.has-left-submenu {
+  flex-direction: row-reverse;
+}
+.model-selector-group > .model-selector-item {
+  flex: 1;
+  min-width: 0;
+}
+.model-selector-expand-btn {
+  padding: 0 10px;
+  border: 0;
+  background: transparent;
+  color: var(--color-text-primary);
+  cursor: pointer;
+}
+.model-selector-expand-btn:hover,
+.model-selector-expand-btn:focus-visible {
+  background: var(--color-surface-hover);
+}
+.model-selector-dropdown .model-selector-expand-btn span.model-selector-expand-indicator {
+  margin: 0;
 }
 .model-selector-item {
   display: flex;
@@ -1100,14 +1123,6 @@ textarea.chat-header-title-input {
 }
 .model-selector-item.has-left-submenu .model-selector-item-name {
   text-align: right;
-}
-.model-selector-item.has-left-submenu .model-selector-expand-indicator {
-  margin-left: 0;
-  margin-right: var(--space-sm);
-}
-.model-selector-item.has-right-submenu .model-selector-expand-indicator {
-  margin-left: var(--space-sm);
-  margin-right: 0;
 }
 .model-selector-submenu {
   position: fixed;

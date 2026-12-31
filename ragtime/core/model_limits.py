@@ -6,13 +6,19 @@ Source: https://models.dev/api.json
 
 import asyncio
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import httpx
 
 from ragtime.core._provider_metadata_coercion import coerce_int as _coerce_provider_metadata_int
 from ragtime.core.logging import get_logger
-from ragtime.core.model_providers import get_provider, normalize_provider_name
+from ragtime.core.model_providers import (
+    LOCAL_LLM_PROVIDER_NAMES,
+    get_provider,
+    get_provider_label,
+    normalize_provider_name,
+)
 
 logger = get_logger(__name__)
 
@@ -201,20 +207,23 @@ TEXT_TAXONOMY_RULES: tuple[tuple[re.Pattern[str], str | None, str | None], ...] 
 # Format: {provider: [(regex_pattern, group_name_or_None)]}
 # If group_name is None, it uses the first capture group of the regex
 # IMPORTANT: Patterns are matched in order, so more specific patterns must come first
+_OPENAI_FAMILY_PATTERNS: list[tuple[str, str | None]] = [
+    # O-series models (reasoning models) - must come before gpt patterns
+    (r"^o\d+-", "O-Series"),
+    (r"^o\d+$", "O-Series"),
+    # GPT-4o/turbo aliases should stay explicit before numeric captures.
+    (r"^gpt-4o", "GPT-4o"),
+    (r"^gpt-4-turbo", "GPT-4 Turbo"),
+    # Codex family must come before generic numeric captures.
+    (r"^gpt-\d+(?:\.\d+)?-codex", "Codex"),
+    # Numeric GPT families are captured dynamically (e.g. 5.4 -> GPT-5.4).
+    (r"^gpt-(\d+\.\d+)(?:$|[-_])", None),
+    (r"^gpt-(\d+)(?:$|[-_])", None),
+]
+
 MODEL_FAMILY_PATTERNS: dict[str, list[tuple[str, str | None]]] = {
-    "openai": [
-        # O-series models (reasoning models) - must come before gpt patterns
-        (r"^o\d+-", "O-Series"),
-        (r"^o\d+$", "O-Series"),
-        # GPT-4o/turbo aliases should stay explicit before numeric captures.
-        (r"^gpt-4o", "GPT-4o"),
-        (r"^gpt-4-turbo", "GPT-4 Turbo"),
-        # Codex family must come before generic numeric captures.
-        (r"^gpt-\d+(?:\.\d+)?-codex", "Codex"),
-        # Numeric GPT families are captured dynamically (e.g. 5.4 -> GPT-5.4).
-        (r"^gpt-(\d+\.\d+)(?:$|[-_])", None),
-        (r"^gpt-(\d+)(?:$|[-_])", None),
-    ],
+    "openai": _OPENAI_FAMILY_PATTERNS,
+    "openai_codex": _OPENAI_FAMILY_PATTERNS,
     "anthropic": [
         # Haiku models grouped together (all versions) - must be BEFORE general claude-3.5/3 patterns
         (r"claude-haiku-4-5", "Haiku"),
@@ -237,6 +246,7 @@ MODEL_FAMILY_PATTERNS: dict[str, list[tuple[str, str | None]]] = {
     "ollama": [(r"^([a-z0-9]+)", None)],
     "llama_cpp": [(r"^([a-z0-9]+)", None)],
     "lmstudio": [(r"^([a-z0-9]+)", None)],
+    "omlx": [(r"^([a-z0-9]+)", None)],
     "github_copilot": [
         # GitHub-hosted OpenAI families
         (r"^(openai/)?gpt-4o", "GPT-4o"),
@@ -984,13 +994,14 @@ def resolve_model_family_label(
     *,
     provider: str | None = None,
     metadata: dict[str, object] | None = None,
+    allow_fuzzy: bool = True,
 ) -> str | None:
     """Resolve a stable model-family label for UI grouping."""
     high_confidence = _infer_high_confidence_taxonomy_from_text(model_id, name, metadata)[1]
     if high_confidence:
         return high_confidence
 
-    cached = _lookup_metadata_value(_model_family_labels_cache, model_id, name, metadata)
+    cached = _lookup_metadata_value(_model_family_labels_cache, model_id, name, metadata, allow_fuzzy=allow_fuzzy)
     if isinstance(cached, str) and cached:
         formatted = _format_family_label(cached, model_id, name, metadata)
         if formatted:
@@ -1018,9 +1029,10 @@ def get_model_freshness_rank(
     *,
     name: str | None = None,
     metadata: dict[str, object] | None = None,
+    allow_fuzzy: bool = True,
 ) -> int | None:
     """Return a comparable freshness rank from models.dev or provider metadata."""
-    cached = _lookup_metadata_value(_model_freshness_cache, model_id, name, metadata)
+    cached = _lookup_metadata_value(_model_freshness_cache, model_id, name, metadata, allow_fuzzy=allow_fuzzy)
     if isinstance(cached, int):
         return cached
     if metadata:
@@ -1156,6 +1168,8 @@ def compose_model_display_label(
     if family:
         display = clean_model_display_name(display, model_id=model_id, family_label=family)
     display = format_model_display_label(display, model_id=model_id)
+    if family and _compact_label_key(display).startswith(_compact_label_key(family)):
+        family = ""
 
     parts: list[str] = []
     _append_distinct_model_label(parts, provider)
@@ -1203,12 +1217,20 @@ def _format_model_display_text(value: str) -> str:
         if not token:
             continue
         if token in dates:
-            tokens.append(dates[token])
+            tokens.append(token)
             continue
         pieces = [piece for piece in re.split(r"[-/]+", token) if piece]
-        tokens.extend(dates.get(piece, piece) for piece in (pieces or [token]))
+        tokens.extend(pieces or [token])
 
-    return " ".join(_format_model_variant_part(token) for token in tokens if token)
+    formatted_tokens: list[str] = []
+    for token in tokens:
+        if "DATEPLACEHOLDER" in token:
+            formatted_tokens.append(
+                re.sub(r"DATEPLACEHOLDER\d+", lambda match: dates.get(match.group(0), match.group(0)), token)
+            )
+        else:
+            formatted_tokens.append(_format_model_variant_part(token))
+    return " ".join(formatted_tokens)
 
 
 def clean_model_variant_label(
@@ -1270,6 +1292,204 @@ def _format_model_variant_part(value: str) -> str:
     if re.match(r"^(?:\d|o\d)", value, flags=re.IGNORECASE):
         return value
     return lower[:1].upper() + lower[1:]
+
+
+_DIRECT_SINGLE_PUBLISHER_PROVIDERS = frozenset({"openai", "openai_codex", "anthropic", "claude_code"})
+_PROVIDER_SNAPSHOT_SLUGS: dict[str, tuple[str, ...]] = {
+    "openai": ("openai",),
+    "openai_codex": ("openai",),
+    "anthropic": ("anthropic",),
+    "claude_code": ("anthropic",),
+    "github_copilot": ("github-copilot",),
+    "openrouter": ("openrouter",),
+}
+
+
+def _lookup_provider_snapshot_display_name(provider: str, model_id: str) -> str | None:
+    target = str(model_id or "").strip()
+    if not target:
+        return None
+    target_lower = target.lower()
+    for slug in _PROVIDER_SNAPSHOT_SLUGS.get(provider, ()):
+        snapshot = _models_dev_provider_snapshots.get(slug)
+        models_obj = snapshot.get("models") if isinstance(snapshot, dict) else None
+        if not isinstance(models_obj, dict):
+            continue
+        row = models_obj.get(target)
+        if not isinstance(row, dict):
+            row = next(
+                (
+                    candidate
+                    for key, candidate in models_obj.items()
+                    if isinstance(key, str) and key.lower() == target_lower and isinstance(candidate, dict)
+                ),
+                None,
+            )
+        if isinstance(row, dict):
+            name = str(row.get("name") or "").strip()
+            if name:
+                return name
+    return None
+
+
+@dataclass(frozen=True)
+class ResolvedModelPresentation:
+    """Resolved display and grouping metadata derived without network I/O."""
+
+    model_provider: str | None
+    model_provider_label: str | None
+    model_family: str | None
+    group: str | None
+    display_name: str
+    friendly_name: str
+    selector_label: str
+    host_provider_label: str
+    model_variant: str
+    freshness_rank: int | None
+
+
+def _model_publisher_key(model_id: str) -> str | None:
+    raw = str(model_id or "").strip().lstrip("~")
+    if "/" not in raw:
+        return None
+    publisher, _, _short_id = raw.partition("/")
+    normalized = publisher.strip().lower().replace("-", "_")
+    return normalized or None
+
+
+def _derive_pattern_group_label(provider: str, model_id: str, match: re.Match[str]) -> str:
+    capture = match.group(1)
+
+    if provider in {"openai", "openai_codex", "github_copilot", "github_models", "openrouter"} and "gpt-" in model_id:
+        return f"GPT-{capture}"
+
+    if "claude-" in model_id and (match.lastindex or 0) >= 2:
+        family = match.group(1)
+        major = match.group(2)
+        return f"Claude {family.title()} {major}"
+
+    if "gemini-" in model_id:
+        return f"Gemini {capture}"
+
+    if provider in LOCAL_LLM_PROVIDER_NAMES:
+        return capture.title()
+
+    return capture
+
+
+def _resolve_pattern_family_label(provider: str, model_id: str) -> str | None:
+    """Return a fallback family/group label using ``MODEL_FAMILY_PATTERNS``."""
+    lowered_id = str(model_id or "").lower()
+    patterns = MODEL_FAMILY_PATTERNS.get(provider, ())
+    for pattern, group_name in patterns:
+        match = re.search(pattern, lowered_id)
+        if not match:
+            continue
+        if group_name:
+            return group_name
+        if match.lastindex:
+            return _derive_pattern_group_label(provider, lowered_id, match)
+        return None
+    return None
+
+
+def resolve_model_presentation(
+    provider: str,
+    model_id: str,
+    name: str | None = None,
+    *,
+    host_provider_name: str | None = None,
+) -> ResolvedModelPresentation:
+    """Resolve model presentation labels synchronously using only local metadata and warm caches."""
+    normalized_provider = normalize_provider_name(provider)
+    if normalized_provider == "openai_compatible":
+        host_label = str(host_provider_name or "").strip() or get_provider_label("openai_compatible")
+        clean_name = str(name or model_id).strip() or model_id
+        return ResolvedModelPresentation(
+            model_provider=None,
+            model_provider_label=None,
+            model_family=None,
+            group=host_label,
+            display_name=clean_name,
+            friendly_name=clean_name,
+            selector_label=f"{clean_name} ({host_label})",
+            host_provider_label=host_label,
+            model_variant=clean_name,
+            freshness_rank=None,
+        )
+
+    raw_name = str(name or "").strip()
+    if not raw_name or raw_name == model_id:
+        cached_name = _lookup_provider_snapshot_display_name(normalized_provider, model_id)
+        effective_name = cached_name if cached_name else model_id
+    else:
+        effective_name = raw_name
+
+    provider_label = resolve_model_provider_label(
+        model_id,
+        effective_name,
+        provider=normalized_provider,
+    )
+    family_label = resolve_model_family_label(
+        model_id,
+        effective_name,
+        provider=normalized_provider,
+        allow_fuzzy=False,
+    )
+    if not provider_label and normalized_provider in LOCAL_LLM_PROVIDER_NAMES and family_label:
+        provider_label = family_label
+
+    pattern_group = None if family_label else _resolve_pattern_family_label(normalized_provider, model_id)
+    group = family_label or pattern_group or f"Other {normalized_provider.title()}"
+    effective_family = family_label or group
+    model_provider = _model_publisher_key(model_id) or (provider_label.lower().replace(" ", "_") if provider_label else None)
+    host_provider_label = get_provider_label(normalized_provider)
+    freshness_rank = get_model_freshness_rank(model_id, name=effective_name, allow_fuzzy=False)
+    display_name = format_model_display_label(
+        effective_name,
+        model_id=model_id,
+        provider_label=provider_label,
+        family_label=family_label,
+    )
+    model_variant = clean_model_variant_label(
+        effective_name,
+        model_id=model_id,
+        provider_label=provider_label,
+        family_label=family_label,
+    )
+    if normalized_provider in _DIRECT_SINGLE_PUBLISHER_PROVIDERS:
+        friendly_name = format_model_display_label(
+            effective_name,
+            model_id=model_id,
+            provider_label=host_provider_label,
+        )
+    else:
+        friendly_name = ""
+    if normalized_provider == "openai_codex":
+        selector_label = host_provider_label if friendly_name.casefold() == "codex" else f"{host_provider_label} {friendly_name}"
+    else:
+        selector_label = compose_model_display_label(
+            model_id=model_id,
+            provider_label=provider_label,
+            family_label=effective_family,
+            display_name=display_name,
+            fallback_name=effective_name,
+        )
+    if not friendly_name:
+        friendly_name = selector_label or format_model_display_label(effective_name, model_id=model_id)
+
+    return ResolvedModelPresentation(
+        model_provider=model_provider,
+        model_provider_label=provider_label,
+        model_family=effective_family,
+        group=group,
+        display_name=display_name,
+        friendly_name=friendly_name,
+        selector_label=selector_label,
+        host_provider_label=host_provider_label,
+        model_variant=model_variant,
+        freshness_rank=freshness_rank,
+    )
 
 
 async def get_context_limit(model_id: str) -> int:

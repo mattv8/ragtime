@@ -31,9 +31,11 @@ vi.mock('@/api/client', () => ({ api: { getCurrentUser: vi.fn() }, apiFetch: vi.
 vi.mock('@/auth/sessionLifecycle', () => ({
   sessionLifecycle: { adoptSession: vi.fn(), capture: vi.fn() },
 }));
+const mockAvailableModels = vi.hoisted(() => ({ current: [] as Array<Record<string, unknown>> }));
+const mockAvailableReadiness = vi.hoisted(() => ({ current: undefined as { provider_states: Array<{ provider: string; base_url: string }> } | undefined }));
 vi.mock('@/contexts/AvailableModelsContext', () => ({
   AvailableModelsProvider: ({ children }: { children: React.ReactNode }) => children,
-  useAvailableModels: () => ({ refresh: vi.fn() }),
+  useAvailableModels: () => ({ models: mockAvailableModels.current, readiness: mockAvailableReadiness.current, refresh: vi.fn() }),
 }));
 vi.mock('@/components/settings/DesktopMcpServers', () => ({
   DesktopMcpServers: () => <div id="desktop-mcp-test" />,
@@ -93,6 +95,7 @@ vi.mock('@/components/ChatPanel', () => ({
     onHasPersistedChatsChange,
     focusComposerRequest,
     onDesktopProviderError,
+    onDesktopActiveModelChange,
   }: {
     desktopReconnecting: boolean;
     desktopRouteActive?: boolean;
@@ -101,7 +104,15 @@ vi.mock('@/components/ChatPanel', () => ({
     onActiveConversationChange?: (id: string | null) => void;
     onHasPersistedChatsChange?: (hasChats: boolean) => void;
     focusComposerRequest?: number;
-    onDesktopProviderError: (kind: string) => void;
+    onDesktopProviderError: (kind: string, provider?: string) => void;
+    onDesktopActiveModelChange?: (
+      selection:
+        | { status: 'ready'; modelId: string; modelName: string; provider: string }
+        | { status: 'unavailable'; modelId: string; provider?: string }
+        | { status: 'checking'; modelId: string; provider?: string }
+        | { status: 'unverified'; modelId: string; provider?: string }
+        | null,
+    ) => void;
   }) => {
     const input = useRef<HTMLInputElement>(null);
     useEffect(() => {
@@ -119,8 +130,37 @@ vi.mock('@/components/ChatPanel', () => ({
       <a href="https://manual.example/help">Help</a>
       {needsModel && onOpenModelSetup && <button type="button" onClick={onOpenModelSetup}>Connect a model</button>}
       <button onClick={() => onDesktopProviderError('credentials')}>Reject key</button>
+      <button onClick={() => onDesktopActiveModelChange?.({ status: 'ready', modelId: 'custom-chat', modelName: 'Custom Chat', provider: 'openai_compatible' })}>Switch chat to compatible</button>
+      <button onClick={() => onDesktopActiveModelChange?.({ status: 'checking', modelId: 'claude-opus-4-6', provider: 'claude_code' })}>Check chat model</button>
+      <button onClick={() => onDesktopActiveModelChange?.({ status: 'unverified', modelId: 'claude-opus-4-6', provider: 'claude_code' })}>Mark chat unverified</button>
       <button onClick={() => onDesktopProviderError('rate_limited')}>Throttle</button>
       <button onClick={() => onDesktopProviderError('quota')}>Out of credit</button>
+      <button
+        onClick={() =>
+          onDesktopActiveModelChange?.({
+            status: 'ready',
+            modelId: 'claude-opus-4-6',
+            modelName: 'Claude Opus 4.6',
+            provider: 'claude_code',
+          })
+        }
+      >
+        Switch chat to Claude Code
+      </button>
+      <button
+        onClick={() =>
+          onDesktopActiveModelChange?.({
+            status: 'unavailable',
+            modelId: 'old',
+            provider: 'ollama',
+          })
+        }
+      >
+        Mark chat model unavailable
+      </button>
+      <button onClick={() => onDesktopProviderError('model_unavailable', 'claude_code')}>
+        Report Claude unavailable
+      </button>
     </section>
     );
   },
@@ -846,6 +886,7 @@ it('ignores an older selection read that finishes after a newer save', async () 
 
 afterEach(() => {
   cleanup();
+  mockAvailableReadiness.current = undefined;
   localStorage.clear();
   vi.restoreAllMocks();
   vi.resetAllMocks();
@@ -1626,4 +1667,160 @@ it('shows the tray notice on macOS when the shell cannot provide a tray', async 
   expect(await screen.findByText('The system tray is unavailable.')).toBeTruthy();
   expect(tray.checked).toBe(false);
   expect(localStorage.removeItem).toHaveBeenCalledWith('desktop-tray');
+});
+
+it('shows the resolved friendly model name in status popover and settings summary', async () => {
+  mockAvailableModels.current = [
+    { id: 'gpt-6.2-sol', name: 'GPT 6.2 Sol', provider: 'openai_codex', context_limit: 272000 },
+  ];
+  try {
+    fixture(null, ['chat'], ['chat', 'settings'], {
+      configured: true,
+      provider: 'openai_codex',
+      model: 'gpt-6.2-sol',
+      base_url: null,
+      has_key: false,
+    });
+    native.mockResolvedValue(status);
+    render(<DesktopApp />);
+    const ready = await screen.findByRole('button', { name: 'Ready' });
+    fireEvent.click(ready);
+    expect(await screen.findByText('Model: GPT 6.2 Sol')).toBeTruthy();
+    fireEvent.click(document.querySelector('[data-desktop-view="settings"]') as HTMLElement);
+    fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
+    expect(
+      screen.getByText('Default model: GPT 6.2 Sol', { selector: '.desktop-provider-summary span' }),
+    ).toBeTruthy();
+    expect(
+      screen.getByText('Default provider: OpenAI Codex', {
+        selector: '.desktop-provider-summary span',
+      }),
+    ).toBeTruthy();
+  } finally {
+    mockAvailableModels.current = [];
+  }
+});
+
+it('updates status popover recipient for per-chat provider switches and hides stale custom addresses', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], {
+    configured: true,
+    provider: 'openai_compatible',
+    model: 'local-model',
+    base_url: 'http://localhost:9999/v1',
+    has_key: false,
+  });
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Switch chat to Claude Code' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Ready' }));
+  const popover = document.getElementById('desktop-status-popover');
+  expect(popover?.textContent).toContain('Model: Claude Opus 4.6');
+  expect(popover?.textContent).toContain('Messages go to: Claude Code');
+  expect(popover?.textContent).not.toContain('Address:');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Mark chat model unavailable' }));
+  expect(popover?.textContent).toContain("This chat's model is unavailable.");
+  expect(popover?.textContent).toContain('Default model: local-model');
+  expect(popover?.textContent).not.toContain('Messages go to:');
+  expect(popover?.textContent).not.toContain('Address:');
+});
+
+it('does not claim the default recipient while checking a chat model', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Check chat model' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Ready' }));
+  const popover = document.getElementById('desktop-status-popover');
+  expect(popover?.textContent).toContain("Checking this chat's model…");
+  expect(popover?.textContent).toContain('Default model: gpt-4.1');
+  expect(popover?.textContent).not.toContain('Messages go to:');
+});
+
+it('hides the default destination while restoring a saved chat', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], {
+    configured: true, provider: 'openai_compatible', model: 'local-model',
+    base_url: 'http://localhost:9999/v1', has_key: false,
+  });
+  vi.mocked(localStorage.getItem).mockImplementation((key) => key === 'desktop-chat:owner' ? 'saved-chat' : null);
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Ready' }));
+  const popover = document.getElementById('desktop-status-popover');
+  expect(popover?.textContent).toContain("Checking this chat's model…");
+  expect(popover?.textContent).not.toContain('Messages go to:');
+  expect(popover?.textContent).not.toContain('Address:');
+});
+
+it('hides the default destination for an unverified chat', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], {
+    configured: true, provider: 'openai_compatible', model: 'local-model',
+    base_url: 'http://localhost:9999/v1', has_key: false,
+  });
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Mark chat unverified' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Ready' }));
+  const popover = document.getElementById('desktop-status-popover');
+  expect(popover?.textContent).toContain("Could not verify this chat's model.");
+  expect(popover?.textContent).toContain('Default model: local-model');
+  expect(popover?.textContent).not.toContain('Messages go to:');
+  expect(popover?.textContent).not.toContain('Address:');
+});
+
+it('shows the non-default compatible server address for its active chat', async () => {
+  mockAvailableReadiness.current = { provider_states: [{ provider: 'openai_compatible', base_url: 'http://localhost:8088/v1' }] };
+  try {
+    fixture(null, ['chat'], ['chat', 'settings'], configuredProvider);
+    native.mockResolvedValue(status);
+    render(<DesktopApp />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Switch chat to compatible' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Ready' }));
+    const popover = document.getElementById('desktop-status-popover');
+    expect(popover?.textContent).toContain('Messages go to: Compatible server');
+    expect(popover?.textContent).toContain('Address: http://localhost:8088/v1');
+  } finally {
+    mockAvailableReadiness.current = undefined;
+  }
+});
+
+it('blames the reported provider for model_unavailable errors', async () => {
+  fixture(null, ['chat'], ['chat', 'settings'], {
+    configured: true,
+    provider: 'openai_codex',
+    model: 'gpt-6.2-sol',
+    base_url: null,
+    has_key: false,
+  });
+  native.mockResolvedValue(status);
+  render(<DesktopApp />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Report Claude unavailable' }));
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain(
+    "This chat's model is no longer available on Claude Code.",
+  );
+  expect(alert.textContent).not.toContain('OpenAI Codex');
+});
+
+it('does not fall back to a different provider with the same model ID for the default label', async () => {
+  mockAvailableModels.current = [
+    { id: 'shared-model', name: 'Wrong OpenAI Label', provider: 'openai', context_limit: 128000 },
+  ];
+  try {
+    fixture(null, ['chat'], ['chat', 'settings'], {
+      configured: true,
+      provider: 'openai_codex',
+      model: 'shared-model',
+      base_url: null,
+      has_key: false,
+    });
+    native.mockResolvedValue(status);
+    render(<DesktopApp />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Ready' }));
+    const popover = document.getElementById('desktop-status-popover');
+    expect(popover?.textContent).toContain('Model: shared-model');
+    expect(popover?.textContent).not.toContain('Wrong OpenAI Label');
+  } finally {
+    mockAvailableModels.current = [];
+  }
 });

@@ -114,7 +114,7 @@ class HostedModelTests(unittest.IsolatedAsyncioTestCase):
             request = {"provider": provider, "api_key": KEY}
             tested = (await self.client.post(ROOT + "/test", json=request)).json()
             if provider == "anthropic":
-                self.assertEqual(tested, {"needs_context_size": False, "models": [{"id": CLAUDE, "name": CLAUDE.title(), "context_limit": 32000}]})
+                self.assertEqual(tested, {"needs_context_size": False, "models": [{"id": CLAUDE, "name": "Claude Fixture", "context_limit": 32000}]})
                 self.assertEqual(self.server.requests[-1][1], "/v1/models?after_id=retired")
             else:
                 self.assertEqual([row["id"] for row in tested["models"]], [CLASSIC, REASONING, "ft:gpt-audio:fixture"])

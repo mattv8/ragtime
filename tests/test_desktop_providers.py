@@ -128,6 +128,26 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
         writer.close()
         await writer.wait_closed()
 
+    async def test_catalog_exposes_only_safe_nondefault_compatible_endpoint(self):
+        self.saved.llm_provider = "lmstudio"
+        self.saved.llm_model = "local"
+        self.saved.default_chat_model = "lmstudio::local"
+        self.saved.allowed_chat_models = ["lmstudio::local", "openai_compatible::chat"]
+        verified = {"lmstudio::local": 8192, "openai_compatible::chat": 8192}
+        for endpoint, expected in [
+            (" http://localhost:8088/v1/ ", "http://localhost:8088/v1"),
+            ("http://user:secret@localhost:8088/v1", None),
+            ("http://localhost:8088/v1?key=secret", None),
+            ("http://localhost:8088/v1#secret", None),
+        ]:
+            with self.subTest(endpoint=endpoint), patch.object(providers, "read_verified_models", return_value=verified):
+                self.saved.openai_compatible_base_url = endpoint
+                catalog = (await self.client.get(ROOT + "/catalog")).json()
+                available = (await providers.desktop_available_models()).model_dump()
+                for response in (catalog, available):
+                    state = next(row for row in response["provider_states"] if row["provider"] == "openai_compatible")
+                    self.assertEqual(state["base_url"], expected)
+
     async def test_save_retests_exact_model_and_reads_only_saved_selection(self):
         self.assertFalse((await self.client.get(ROOT)).json()["configured"])
         self.assertEqual((await providers.desktop_available_models()).models, [])
@@ -932,3 +952,52 @@ class DesktopProvidersTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(SECRET, result.text)
         self.assertEqual(len(self.requests), len(cases))
         self.update.assert_not_awaited()
+
+    async def test_catalog_and_available_models_resolve_friendly_names_without_network(self):
+        from ragtime.core import model_limits
+
+        codex_model = providers.ProviderModels(models=[providers.desktop_models.ProviderModel(id="gpt-6.2-sol", name="GPT 6.2 Sol", context_limit=272000)])
+        claude_model = providers.ProviderModels(
+            models=[providers.desktop_models.ProviderModel(id="claude-opus-4-6", name="Claude Opus 4 6", context_limit=200000)]
+        )
+        ollama_model = providers.ProviderModels(
+            models=[providers.desktop_models.ProviderModel(id="llama3.2:latest", name="Llama3.2 Latest", context_limit=128000)]
+        )
+        staged = SimpleNamespace(llm=object(), desktop_context=None)
+        self.saved.openai_codex_access_token = "codex-token"
+        self.saved.openai_codex_account_id = "acct_1"
+        model_limits.invalidate_cache()
+        try:
+            with (
+                patch.object(providers.desktop_subscription_models, "identity_for_snapshot", return_value="a" * 64),
+                patch.object(
+                    providers.desktop_subscription_models,
+                    "discover",
+                    side_effect=[
+                        SimpleNamespace(identity="a" * 64, models=codex_model),
+                        SimpleNamespace(identity="a" * 64, models=claude_model),
+                    ],
+                ),
+                patch.object(providers, "discover", return_value=ollama_model),
+                patch.object(providers, "_prepare_client", return_value=staged),
+                patch("ragtime.core.model_limits._fetch_models_dev_data", side_effect=AssertionError("unexpected models.dev fetch")),
+            ):
+                self.assertEqual((await self.client.put(ROOT, json={"provider": "openai_codex", "model": "gpt-6.2-sol"})).status_code, 200)
+                self.assertEqual((await self.client.put(ROOT, json={"provider": "claude_code", "model": "claude-opus-4-6"})).status_code, 200)
+                self.assertEqual((await self.client.put(ROOT, json={"provider": "ollama", "base_url": self.url, "model": "llama3.2:latest"})).status_code, 200)
+                catalog = (await self.client.get(ROOT + "/catalog")).json()
+                available = await providers.desktop_available_models()
+            by_key = {(row["provider"], row["id"]): row for row in catalog["models"]}
+            self.assertEqual(by_key[("openai_codex", "gpt-6.2-sol")]["name"], "GPT 6.2 Sol")
+            self.assertEqual(by_key[("openai_codex", "gpt-6.2-sol")]["display_name"], "6.2 Sol")
+            self.assertEqual(by_key[("openai_codex", "gpt-6.2-sol")]["selector_label"], "OpenAI Codex GPT 6.2 Sol")
+            self.assertEqual(by_key[("openai_codex", "gpt-6.2-sol")]["model_provider_label"], "OpenAI Codex")
+            self.assertEqual(by_key[("openai_codex", "gpt-6.2-sol")]["host_provider_label"], "OpenAI Codex")
+            self.assertEqual(by_key[("claude_code", "claude-opus-4-6")]["name"], "Claude Opus 4 6")
+            self.assertEqual(by_key[("claude_code", "claude-opus-4-6")]["selector_label"], "Claude Code Claude Opus 4 6")
+            self.assertEqual(by_key[("ollama", "llama3.2:latest")]["name"], "Llama3.2 Latest")
+            self.assertEqual(by_key[("ollama", "llama3.2:latest")]["selector_label"], "Llama3.2 Latest")
+            self.assertEqual(len(available.models), 3)
+            self.assertTrue(all(row.selector_label for row in available.models))
+        finally:
+            model_limits.invalidate_cache()

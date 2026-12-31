@@ -18690,7 +18690,15 @@ class RAGComponents:
         effective_model_id = model_id or ((self._app_settings or {}).get("llm_model", "gpt-4-turbo") if self._app_settings else "gpt-4-turbo")
         try:
             effective_provider = normalize_provider_name(provider or (self._app_settings or {}).get("llm_provider", "openai"))
-            if desktop_launch() is not None and effective_provider in {"llama_cpp", "lmstudio", "omlx", "openrouter"}:
+            if desktop_launch() is not None and effective_provider in {
+                "llama_cpp",
+                "lmstudio",
+                "omlx",
+                "openrouter",
+                "github_copilot",
+                "openai_codex",
+                "claude_code",
+            }:
                 context_limit = await self._resolve_chat_context_limit(effective_provider, effective_model_id)
             elif effective_provider == "openai_compatible":
                 metadata = (

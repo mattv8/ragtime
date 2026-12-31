@@ -1105,7 +1105,7 @@
   }
 
   .model-selector-trigger:not(.model-selector-trigger-full) {
-    max-width: 120px;
+    max-width: min(120px, 100%);
     font-size: 0.65rem;
   }
 

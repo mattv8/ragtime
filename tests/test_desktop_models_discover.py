@@ -37,8 +37,8 @@ class DiscoverNewFamilyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             result.models,
             [
-                desktop_models.ProviderModel(id="vendor/alpha", name="Alpha", context_limit=32000, max_output_tokens=4096),
-                desktop_models.ProviderModel(id="vendor/beta", name="vendor/beta"),
+                desktop_models.ProviderModel(id="vendor/alpha", name="Vendor Alpha", context_limit=32000, max_output_tokens=4096),
+                desktop_models.ProviderModel(id="vendor/beta", name="Vendor Beta"),
             ],
         )
         self.assertTrue(result.needs_context_size)
@@ -87,7 +87,7 @@ class DiscoverNewFamilyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             result.models,
             [
-                desktop_models.ProviderModel(id="ok", name="ok"),
+                desktop_models.ProviderModel(id="ok", name="Ok"),
                 desktop_models.ProviderModel(id="spaced", name="Spaced", max_output_tokens=2048),
             ],
         )

@@ -9221,6 +9221,7 @@ class ProviderModelState(BaseModel):
     """Readiness details for a specific model provider."""
 
     provider: str
+    base_url: Optional[str] = None
     configured: bool = False
     connected: bool = False
     loading: bool = False
@@ -13127,7 +13128,11 @@ async def _find_compaction_split_index_for_context(
         view = desktop_view or await desktop_models.snapshot(rag)
         settings = view._app_settings or {}
         provider = provider or settings.get("llm_provider")
-        if not provider or settings.get("default_chat_model") != f"{provider}::{model_id}":
+        if (
+            not provider
+            or ("::" not in model and model_id != str(settings.get("llm_model") or "").strip())
+            or not view._desktop_model_admitted(provider, model_id)
+        ):
             raise HTTPException(400, {"code": "model_unavailable", "message": "Select a model in Settings > AI Models."})
         try:
             context_limit = await view._resolve_chat_context_limit(provider, model_id)
@@ -14584,6 +14589,22 @@ async def create_conversation(
     explicit_model = request.model if request else None
     if explicit_model:
         model = explicit_model
+    elif desktop_launch() is not None:
+        from ragtime import desktop_models  # inline-import: keep
+
+        app_settings = await repository.get_settings()
+        model_preferences = _get_model_preferences_module()
+        user_model = await model_preferences.get_user_default_model(user.id)
+        if user_model:
+            user_provider, user_model_id = _parse_model_identifier(user_model)
+            snapshot = await desktop_models.snapshot(rag)
+            if user_provider is not None and bool(user_model_id) and snapshot._desktop_model_admitted(user_provider, user_model_id):
+                model = user_model
+            else:
+                await model_preferences.clear_matching_personal_defaults(user.id, None, user_model)
+                model = _resolve_default_conversation_model(app_settings)
+        else:
+            model = _resolve_default_conversation_model(app_settings)
     else:
         app_settings = await repository.get_settings()
         model_preferences = _get_model_preferences_module()
@@ -15455,8 +15476,18 @@ async def update_conversation_model(
         raise HTTPException(status_code=400, detail="Model is required")
 
     provider = _normalize_conversation_model_provider(body.get("provider"))
+    only_if_empty = body.get("only_if_empty", False)
+    if not isinstance(only_if_empty, bool):
+        raise HTTPException(status_code=400, detail="only_if_empty must be a boolean")
+    if desktop_launch() is not None and not provider:
+        raise HTTPException(status_code=400, detail="Provider is required")
 
     stored_model = f"{provider}::{model}" if provider else model
+
+    if only_if_empty:
+        if "expected_model" not in body or not isinstance(body["expected_model"], str):
+            raise HTTPException(status_code=400, detail="expected_model is required for empty-conversation reconciliation")
+        expected_model = body["expected_model"]
 
     if provider:
         await _validate_conversation_model_selection(
@@ -15465,6 +15496,21 @@ async def update_conversation_model(
             include_directory_models=False,
             force_refresh=(provider == "github_copilot"),
         )
+
+    if only_if_empty:
+        conv, updated = await repository.reconcile_empty_conversation_model(
+            conversation_id,
+            expected_model=expected_model,
+            new_model=stored_model,
+        )
+        if conv is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        if not updated:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "reconciliation_conflict", "message": "Conversation changed before model reconciliation."},
+            )
+        return _to_conversation_response(conv)
 
     conv = await repository.update_conversation_model(conversation_id, stored_model)
     if not conv:
@@ -15577,10 +15623,7 @@ async def compact_conversation(
     if desktop_launch() is not None:
         from ragtime import desktop_models  # inline-import: keep
 
-        view = desktop_options["desktop_view"] = await desktop_models.snapshot(rag)
-        # Like sending, compaction of an older chat uses the saved model.
-        if saved_model := (view._app_settings or {}).get("default_chat_model"):
-            conv = conv.model_copy(update={"model": saved_model})
+        desktop_options["desktop_view"] = await desktop_models.snapshot(rag)
         if request.replace_message_id or request.replace_message_index is not None:
             await _find_compaction_split_index_for_context([], 0, model=conv.model, **desktop_options)
 

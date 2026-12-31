@@ -14,7 +14,11 @@ import { api, apiFetch } from '@/api/client';
 import { beginDesktopActivation, bindDesktopLaunch } from '@/api/desktopTransport';
 import { parseProfile, type DesktopView, type ProfileView } from '@/api/profile';
 import { sessionLifecycle } from '@/auth/sessionLifecycle';
-import { ChatPanel, type DesktopProviderError } from '@/components/ChatPanel';
+import {
+  ChatPanel,
+  type DesktopActiveChatModel,
+  type DesktopProviderError,
+} from '@/components/ChatPanel';
 import {
   desktopProviderGroups,
   hostedProvider,
@@ -45,6 +49,7 @@ import {
 import { DesktopStartup, useDesktopStartup } from '@/components/settings/DesktopStartup';
 import { desktopPlatform } from '@/desktopWindow';
 import { AvailableModelsProvider, useAvailableModels } from '@/contexts/AvailableModelsContext';
+import { providersSame } from '@/utils/modelProviders';
 import { getStoredColorMode, resolveThemePackId, setColorMode, setThemePack } from '@/theme';
 import type { User } from '@/types';
 import '@/styles/global.css';
@@ -98,6 +103,8 @@ function providerFailureMessage(failure: DesktopProviderError, provider: Provide
         : 'Your account with this server has no credit left. Add credit with that service, then send again.';
     case 'rate_limited':
       return `${name} is limiting requests. Wait a minute, then send again.`;
+    case 'model_unavailable':
+      return `This chat's model is no longer available on ${name}. Choose another model, or reconnect in Settings > AI Models.`;
     case 'other':
       return `${name} could not reply. Send again, or choose another model in Settings > AI Models.`;
   }
@@ -185,7 +192,21 @@ function Workbench({
 }) {
   const { owner, profile } = session;
   const { activity } = lifecycle;
-  const [providerFailure, setProviderFailure] = useState<DesktopProviderError | null>(null);
+  const historyKey = `desktop-chat:${owner.id}`;
+  const initial = localStorage.getItem(historyKey);
+  const [providerFailure, setProviderFailure] = useState<{
+    kind: DesktopProviderError;
+    provider?: Provider;
+  } | null>(null);
+  const [activeChatModel, setActiveChatModel] = useState<DesktopActiveChatModel>(
+    () => (initial ? { status: 'checking' } : null),
+  );
+  const handleDesktopProviderError = useCallback(
+    (kind: DesktopProviderError | null, provider?: Provider) => {
+      setProviderFailure(kind ? { kind, provider } : null);
+    },
+    [],
+  );
   const [active, setActive] = useState<DesktopView>('chat');
   const [configured, setConfigured] = useState<{
     session: Session;
@@ -306,13 +327,28 @@ function Workbench({
       unlisten?.();
     };
   }, [lifecycle.state, reconnecting]);
+  const lastSessionOwnerRef = useRef(session.owner.id);
   useEffect(() => {
     setTheme(resolveThemePackId(session.owner.theme_pack, session.profile.defaults.themePack));
     setProviderFailure(null);
+    if (lastSessionOwnerRef.current !== session.owner.id) {
+      lastSessionOwnerRef.current = session.owner.id;
+      setActiveChatModel(
+        localStorage.getItem(`desktop-chat:${session.owner.id}`) ? { status: 'checking' } : null,
+      );
+    }
   }, [session]);
-  const { refresh } = useAvailableModels();
-  const historyKey = `desktop-chat:${owner.id}`;
-  const initial = localStorage.getItem(historyKey);
+  const { models: availableModels = [], refresh, readiness: modelsReadiness } = useAvailableModels();
+  const modelDisplayName = useMemo(() => {
+    if (!model) return model;
+    const targetId = destination?.model || model;
+    const matched = destination?.provider
+      ? availableModels.find(
+          (entry) => providersSame(entry.provider, destination.provider) && entry.id === targetId,
+        )
+      : availableModels.find((entry) => entry.id === targetId);
+    return matched?.name || model;
+  }, [availableModels, destination?.model, destination?.provider, model]);
   const remember = useCallback(
     (id: string | null) => {
       if (id) localStorage.setItem(historyKey, id);
@@ -492,7 +528,34 @@ function Workbench({
       document.removeEventListener('focusin', dismiss);
     };
   }, [fullscreen, activity?.pending, reconnecting, changeZoom, model, openChatView]);
-  const failureProvider = destination?.provider ?? 'openai_compatible';
+  const failureProvider =
+    providerFailure?.provider ??
+    activeChatModel?.provider ??
+    destination?.provider ??
+    'openai_compatible';
+  const chatModelUnavailable = active === 'chat' && activeChatModel?.status === 'unavailable';
+  const chatModelChecking = active === 'chat' && activeChatModel?.status === 'checking';
+  const chatModelUnverified = active === 'chat' && activeChatModel?.status === 'unverified';
+  const popoverModelName =
+    active === 'chat' && activeChatModel?.status === 'ready'
+      ? activeChatModel.modelName
+      : modelDisplayName;
+  const popoverProvider =
+    active === 'chat' && activeChatModel?.status === 'ready'
+      ? activeChatModel.provider
+      : destination?.provider;
+  const popoverCompatibleBaseUrl = useMemo(() => {
+    if (popoverProvider !== 'openai_compatible') return undefined;
+    const stateUrl = modelsReadiness?.provider_states?.find(
+      (entry) => providersSame(entry.provider, 'openai_compatible'),
+    )?.base_url;
+    if (stateUrl) return stateUrl;
+    return destination?.provider === 'openai_compatible'
+      ? (destination.base_url ?? undefined)
+      : undefined;
+  }, [destination?.base_url, destination?.provider, modelsReadiness?.provider_states, popoverProvider]);
+  const popoverRecipient =
+    popoverProvider && popoverModelName ? providerNames[popoverProvider] : undefined;
   const onboardingMounted = onboardingLatched && !model && !reconnecting;
   const onboardingActive = onboardingMounted && !browsingChatsWithoutModel;
   const hasExistingProfile =
@@ -507,7 +570,7 @@ function Workbench({
           ? 'Indexing'
           : destination?.needs === 'openai_key'
             ? 'Needs key'
-            : providerFailure === 'offline'
+            : providerFailure?.kind === 'offline'
               ? 'Offline'
               : providerFailure
                 ? 'Check model'
@@ -633,12 +696,34 @@ function Workbench({
                   : 'Local service ready.'}
               </span>
               {!reconnecting && activity?.chat && <span>Chat in progress</span>}
-              <span>{model ? `Model: ${model}` : 'Choose a model to start chatting.'}</span>
-              {recipient && <span>Messages go to: {recipient}</span>}
-              {destination?.provider === 'openai_compatible' && (
-                <span>Address: {destination.base_url}</span>
+              {chatModelUnavailable ? (
+                <>
+                  <span>This chat&apos;s model is unavailable.</span>
+                  {modelDisplayName && <span>Default model: {modelDisplayName}</span>}
+                </>
+              ) : chatModelChecking ? (
+                <>
+                  <span>Checking this chat&apos;s model…</span>
+                  {modelDisplayName && <span>Default model: {modelDisplayName}</span>}
+                </>
+              ) : chatModelUnverified ? (
+                <>
+                  <span>Could not verify this chat&apos;s model.</span>
+                  {modelDisplayName && <span>Default model: {modelDisplayName}</span>}
+                </>
+              ) : (
+                <>
+                  <span>
+                    {popoverModelName
+                      ? `Model: ${popoverModelName}`
+                      : 'Choose a model to start chatting.'}
+                  </span>
+                  {popoverRecipient && <span>Messages go to: {popoverRecipient}</span>}
+                  {popoverProvider === 'openai_compatible' &&
+                    popoverCompatibleBaseUrl && <span>Address: {popoverCompatibleBaseUrl}</span>}
+                  {popoverRecipient && <span>Model availability is checked when you send.</span>}
+                </>
               )}
-              {recipient && <span>Model availability is checked when you send.</span>}
               <span>History is stored on this computer.</span>
               <button
                 type="button"
@@ -665,7 +750,9 @@ function Workbench({
         {(notice || providerFailure) && (
           <div id="desktop-notice-slot" role={providerFailure ? 'alert' : 'status'}>
             <span>
-              {providerFailure ? providerFailureMessage(providerFailure, failureProvider) : notice}
+              {providerFailure
+                ? providerFailureMessage(providerFailure.kind, failureProvider)
+                : notice}
             </span>
             {providerFailure && (
               <button
@@ -679,7 +766,7 @@ function Workbench({
                   }));
                   requestAnimationFrame(() =>
                     requestAnimationFrame(() =>
-                      focusProviderSetting(providerFailure, failureProvider),
+                      focusProviderSetting(providerFailure.kind, failureProvider),
                     ),
                   );
                 }}
@@ -751,8 +838,9 @@ function Workbench({
               desktopReconnecting={reconnecting}
               desktopLaunchId={activity?.launch_id}
               pasteShortcut={profile.platform === 'darwin' ? '⌘V' : 'Ctrl+V'}
-              onDesktopProviderError={setProviderFailure}
-              activeProviderModel={model}
+              onDesktopProviderError={handleDesktopProviderError}
+              onDesktopActiveModelChange={setActiveChatModel}
+              activeProviderModel={modelDisplayName}
               initialConversationId={initial}
               onActiveConversationChange={remember}
               onFullscreenChange={setFullscreen}
@@ -834,8 +922,8 @@ function Workbench({
                       <div id="desktop-provider-settings">
                         {model && (
                           <p className="desktop-provider-summary">
-                            <span>Model: {model}</span>
-                            <span>Messages go to: {recipient}</span>
+                            <span>Default model: {modelDisplayName}</span>
+                            <span>Default provider: {recipient}</span>
                           </p>
                         )}
                         {settingsActive && (

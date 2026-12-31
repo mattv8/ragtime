@@ -549,9 +549,6 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
 
   #desktop-workbench [data-chat-composer-model] {
     max-width: 34vw;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
 
   #desktop-workbench #chat-workbench-main {
@@ -608,7 +605,7 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
   }
 }
 
-#desktop-workbench #chat-workbench-composer #desktop-chat-needs-model {
+#desktop-workbench #chat-workbench-composer :is(#desktop-chat-needs-model, #desktop-chat-model-unavailable) {
   display: flex;
   flex: 0 0 auto;
   flex-wrap: wrap;

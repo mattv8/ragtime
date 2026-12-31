@@ -182,10 +182,35 @@ async def test_claude_fixed_http_and_no_untrusted_title(claude_profile, monkeypa
     result = await discovery.discover("claude_code", {})
     assert requests[0].url == discovery.CLAUDE_MODELS_ENDPOINT
     assert requests[0].headers["authorization"] == "Bearer STUB-token"
-    assert result.models.models[0].name == "claude-model"
+    assert result.models.models[0].name == "Claude Model"
     assert "STUB-token" not in repr(result)
     assert builder.await_args is not None
     assert builder.await_args.args[0]["data"][0]["display_name"] == "claude-model"
+
+
+@pytest.mark.anyio
+async def test_codex_fetch_resolves_friendly_name_and_blocks_token_leak(monkeypatch):
+    def respond(request):
+        return httpx.Response(
+            200,
+            json={
+                "models": [
+                    {"slug": "gpt-6.2-sol", "display_name": "Arbitrary Untrusted Title", "context_window": 272000},
+                    {"slug": "gpt-5.3-codex", "display_name": "secret-token title", "context_window": 272000},
+                    {"slug": "bad/slug", "context_window": 272000},
+                ]
+            },
+        )
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(discovery.httpx, "AsyncClient", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs))
+    models = await discovery._codex_fetch("secret-token", "account_1")
+    assert [(model.id, model.name) for model in models] == [
+        ("gpt-6.2-sol", "GPT 6.2 Sol"),
+        ("gpt-5.3-codex", "GPT 5.3 Codex"),
+    ]
+    assert "secret-token" not in repr(models)
+    assert "Arbitrary Untrusted Title" not in repr(models)
 
 
 @pytest.mark.anyio

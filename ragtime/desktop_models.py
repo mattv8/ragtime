@@ -534,9 +534,8 @@ async def supports_images(model: str) -> bool:
 
 def _openai_model(model: str, row: dict[str, Any]) -> ProviderModel:
     limits = row.get("limit") or {}
-    return ProviderModel(
-        id=model, name=row.get("name") or model, context_limit=_positive(limits.get("context")), max_output_tokens=_positive(limits.get("output"))
-    )
+    name = model_limits.resolve_model_presentation("openai", model, row.get("name")).friendly_name
+    return ProviderModel(id=model, name=name, context_limit=_positive(limits.get("context")), max_output_tokens=_positive(limits.get("output")))
 
 
 def _chat_model(model: str, row: dict[str, Any]) -> bool:
@@ -600,7 +599,15 @@ async def _compatible_models(url: str, key: str, *, refresh: bool = False) -> li
         return _compatible_cache[2]
     if use_proxy(url):
         live = await openai_compatible.list_models(url, api_key=key, force_refresh=True)
-        rows = [ProviderModel(id=row.id, name=row.name, context_limit=row.context_limit, max_output_tokens=row.max_output_tokens) for row in live]
+        rows = [
+            ProviderModel(
+                id=row.id,
+                name=model_limits.resolve_model_presentation("openai_compatible", row.id, row.name).friendly_name,
+                context_limit=row.context_limit,
+                max_output_tokens=row.max_output_tokens,
+            )
+            for row in live
+        ]
     else:
         # Shared discovery inherits HTTP(S)_PROXY; local requests must never do so.
         rows = []
@@ -616,8 +623,14 @@ async def _compatible_models(url: str, key: str, *, refresh: bool = False) -> li
                 continue
             context, output = openai_compatible._live_limits(item)
             context = context or openai_compatible._positive_int(openai_compatible._nested(item, "meta").get("n_ctx"))
+            raw_name = item.get("display_name") or item.get("name")
             rows.append(
-                ProviderModel(id=item["id"], name=item.get("display_name") or item.get("name") or item["id"], context_limit=context, max_output_tokens=output)
+                ProviderModel(
+                    id=item["id"],
+                    name=model_limits.resolve_model_presentation("openai_compatible", item["id"], raw_name).friendly_name,
+                    context_limit=context,
+                    max_output_tokens=output,
+                )
             )
     _compatible_cache = identity, time.monotonic() + 300, rows
     return rows
@@ -652,7 +665,7 @@ async def _anthropic_models(key: str, *, refresh: bool = False) -> list[Provider
     models = [
         ProviderModel(
             id=row["id"],
-            name=row.get("display_name") or row["id"],
+            name=model_limits.resolve_model_presentation("anthropic", row["id"], row.get("display_name")).friendly_name,
             context_limit=_positive(row.get("max_input_tokens")),
             max_output_tokens=_positive(row.get("max_tokens")),
         )
@@ -672,11 +685,12 @@ class _UnconfiguredSettings:
         return ""
 
 
-def _provider_model(row: Any) -> ProviderModel | None:
+def _provider_model(row: Any, provider: str | None = None) -> ProviderModel | None:
     model_id = str(getattr(row, "id", "") or "").strip()
     if not model_id:
         return None
-    name = str(getattr(row, "name", "") or "").strip() or model_id
+    raw_name = str(getattr(row, "name", "") or "").strip() or model_id
+    name = model_limits.resolve_model_presentation(provider, model_id, raw_name).friendly_name if provider else raw_name
     return ProviderModel(
         id=model_id,
         name=name,
@@ -697,7 +711,7 @@ async def _family_models(provider: str, url: str, key: str, *, settings: Any) ->
     )
     if response is None or not response.success:
         raise openai_compatible.CompatibleProviderError("unavailable", "Could not load models for this provider. Check the connection and settings.")
-    models = [model for model in (_provider_model(row) for row in response.models) if model is not None]
+    models = [model for model in (_provider_model(row, provider=provider) for row in response.models) if model is not None]
     return ProviderModels(models=models, needs_context_size=any(not model.context_limit for model in models))
 
 
@@ -707,7 +721,13 @@ async def discover(provider: str, url: str, key: str, *, settings: Any = None) -
             response = await client.get(f"{url}/api/tags")
             response.raise_for_status()
             local = response.json()["models"]
-        return ProviderModels(models=[ProviderModel(id=row["name"], name=row["name"]) for row in local if row.get("name")])
+        return ProviderModels(
+            models=[
+                ProviderModel(id=row["name"], name=model_limits.resolve_model_presentation("ollama", row["name"]).friendly_name)
+                for row in local
+                if row.get("name")
+            ]
+        )
     if provider == "openai_compatible":
         return ProviderModels(models=await _compatible_models(url, key, refresh=True), needs_context_size=True)
     if provider == "anthropic":

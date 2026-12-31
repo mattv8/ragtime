@@ -32,7 +32,11 @@ interface AvailableModelsContextValue {
   /** Metadata returned alongside models (default/current model, allowed list). */
   meta: Pick<
     AvailableModelsResponse,
-    'default_model' | 'current_model' | 'discovered_model_identifiers' | 'allowed_models'
+    | 'default_model'
+    | 'automatic_default_model'
+    | 'current_model'
+    | 'discovered_model_identifiers'
+    | 'allowed_models'
   > | null;
   /**
    * Trigger a (re)fetch. Safe to call multiple times; concurrent calls are coalesced.
@@ -164,6 +168,7 @@ export function AvailableModelsProvider({ children }: { children: ReactNode }) {
         });
         setMeta({
           default_model: data.default_model,
+          automatic_default_model: data.automatic_default_model,
           current_model: data.current_model,
           discovered_model_identifiers: data.discovered_model_identifiers ?? [],
           allowed_models: data.allowed_models,

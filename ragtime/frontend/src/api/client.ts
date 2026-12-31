@@ -3750,13 +3750,22 @@ export const api = {
     model: string,
     workspaceId?: string,
     provider?: LlmProviderWire,
+    options?: { onlyIfEmpty?: boolean; expectedModel?: string },
   ): Promise<Conversation> {
+    const body = options?.onlyIfEmpty
+      ? {
+          model,
+          provider,
+          only_if_empty: true,
+          expected_model: options.expectedModel ?? '',
+        }
+      : { model, provider };
     const response = await apiFetch(
       withWorkspaceQuery(`${API_BASE}/conversations/${conversationId}/model`, workspaceId),
       {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model, provider }),
+        body: JSON.stringify(body),
       },
     );
     return handleResponse<Conversation>(response);
