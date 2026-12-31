@@ -1,5 +1,6 @@
 """A process or blank window is not evidence of a working embedded renderer."""
 
+import json
 import os
 import plistlib
 import subprocess
@@ -10,6 +11,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from ragtime import desktop_storage
 from scripts import desktop_ci_window
 
 
@@ -118,18 +120,52 @@ class MacRunnerProfileTests(unittest.TestCase):
 
 
 class WindowReadinessTests(unittest.TestCase):
-    def test_mac_failure_reports_only_a_fixed_category_and_never_accepts_retry(self) -> None:
+    def test_failure_reports_only_a_fixed_category_and_never_accepts_retry(self) -> None:
         for label, expected in (
             ("The local service is unavailable", "unavailable"),
             ("Ragtime can’t access Keychain. Unlock it and allow access, then select Try again.", "keychain"),
+            ("Ragtime can’t access Credential Manager. Start or unlock it, then select Try again.", "keychain"),
             ("Could not open local storage.", "storage"),
             ("The local service is unavailable: private text", "unknown"),
         ):
             names = {"Try again", "Chat", "Settings", "No model", "Connect a model", "private text", label}
-            with self.subTest(category=expected), patch.object(desktop_ci_window.sys, "platform", "darwin"):
+            with self.subTest(label=label):
                 with self.assertRaises(RuntimeError) as failure:
                     desktop_ci_window.wait_for_workbench(Mock(poll=Mock(return_value=None)), lambda: names)
                 self.assertEqual(str(failure.exception), f"Desktop displayed a startup error ({expected})")
+
+    def test_recorded_failure_prints_only_known_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            self.assertEqual(desktop_ci_window.recorded_failure(folder), "none")
+            (folder / "logs").mkdir()
+            postgres = "Could not start the private PostgreSQL service - no_stderr, exit 1"
+            for phase, error, expected in (
+                ("storage", "Could not initialize desktop storage", "storage: Could not initialize desktop storage"),
+                ("storage", postgres, f"storage: {postgres}"),
+                ("service", "PermissionError", "service: PermissionError"),
+                ("storage", "synthetic_private_token", "unknown"),
+                ("storage", f"{postgres} synthetic_private_token", "unknown"),
+                ("storage", postgres.replace("no_stderr", "synthetic_private_token"), "unknown"),
+                ("synthetic_private_token", "OSError", "unknown"),
+                ("storage", ["OSError"], "unknown"),
+                ("storage", "x" * 2000, "none"),
+            ):
+                (folder / "logs/last-service-failure.json").write_text(json.dumps({"phase": phase, "error": error}), encoding="utf-8")
+                with self.subTest(phase=phase, error=error):
+                    self.assertEqual(desktop_ci_window.recorded_failure(folder), expected)
+            (folder / "logs/last-service-failure.json").write_text('["storage"]', encoding="utf-8")
+            self.assertEqual(desktop_ci_window.recorded_failure(folder), "none")
+
+    def test_postgres_failure_names_match_the_service(self) -> None:
+        names = {name for name, _ in desktop_storage._POSTGRES_FAILURE_PATTERNS} | {"no_stderr", "unclassified_stderr"}
+        self.assertEqual(set(desktop_ci_window.POSTGRES_FAILURES), names)
+
+    def test_timeout_names_only_the_missing_fixed_labels(self) -> None:
+        with patch.object(desktop_ci_window.time, "monotonic", side_effect=[0, 1, 200]), patch.object(desktop_ci_window.time, "sleep"):
+            with self.assertRaises(TimeoutError) as failure:
+                desktop_ci_window.wait_for_workbench(Mock(poll=Mock(return_value=None)), lambda: {"Chat", "Settings", "private text"})
+        self.assertEqual(str(failure.exception), "No usable desktop workbench appeared (missing: Connect a model, No model)")
 
     def test_mac_launch_uses_the_physical_mount_without_resolving_bundle_links(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import plistlib
+import re
 import secrets
 import signal
 import subprocess
@@ -59,37 +60,94 @@ while let node = pending.popLast(), remaining > 0 {
 """
 
 
-def mac_startup_category(names: set[str]) -> str:
-    # The AX tree can contain private content. Only return a constant, never the matching text.
+READY_LABELS = {"Chat", "Settings", "No model", "Connect a model"}
+SERVICE_ERRORS = {
+    "Could not initialize desktop storage",
+    "The database did not become ready",
+    "The installed database failed migration verification",
+    "Desktop storage verification failed",
+    "Missing private storage configuration",
+    "Unrecognized desktop database directory",
+    "Ragtime's database is still closing. Wait a moment, then select Try again.",
+    "ConnectionTimeout",
+    "FileNotFoundError",
+    "ModuleNotFoundError",
+    "NotADirectoryError",
+    "OperationalError",
+    "OSError",
+    "PermissionError",
+    "RuntimeError",
+    "TimeoutError",
+    "ValueError",
+}
+POSTGRES_FAILURES = (
+    "admin_refused",
+    "config",
+    "data_dir",
+    "exec_lookup",
+    "hba",
+    "listen_socket",
+    "locale",
+    "lock_file",
+    "no_stderr",
+    "pkglib_missing",
+    "shared_memory",
+    "timezone",
+    "tls",
+    "unclassified_stderr",
+)
+POSTGRES_START_ERROR = re.compile(rf"Could not start the private PostgreSQL service - (?:{'|'.join(POSTGRES_FAILURES)}), exit (?:-?[0-9]{{1,10}}|unknown)")
+
+
+def startup_category(names: set[str]) -> str:
+    # The accessibility tree can contain private content. Only return a constant, never the matching text.
     categories = {
         "Ragtime could not start": "native",
         "The local service is unavailable": "unavailable",
         "The selected local profile cannot be verified": "profile",
         "The Ragtime installation is incomplete or damaged": "integrity",
         "Ragtime can’t access Keychain. Unlock it and allow access, then select Try again.": "keychain",
+        "Ragtime can’t access Credential Manager. Start or unlock it, then select Try again.": "keychain",
+        "Cannot verify desktop profile": "profile",
+        "Run Ragtime without administrator privileges": "elevated",
+        "Cannot isolate desktop service": "isolation",
         "Cannot secure desktop connection": "tls",
         "Could not open local storage.": "storage",
+        "Preparing local storage timed out.": "storage timeout",
+        "Desktop service failed to start": "service",
+        "The local service closed before it was ready.": "service exit",
         "The local service could not start.": "service",
         "Ragtime could not verify the local service.": "bootstrap",
     }
     return next((category for message, category in categories.items() if message in names), "unknown")
 
 
+def recorded_failure(folder: Path) -> str:
+    """Return the service's failure record only when it is one of these known fixed messages."""
+    try:
+        with (folder / "logs/last-service-failure.json").open("rb") as stream:
+            record = json.loads(stream.read(1025))
+        phase, error = record["phase"], record["error"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return "none"
+    known = phase in ("storage", "service") and isinstance(error, str) and (error in SERVICE_ERRORS or POSTGRES_START_ERROR.fullmatch(error))
+    return f"{phase}: {error}" if known else "unknown"
+
+
 def wait_for_workbench(process: subprocess.Popen, controls: Callable[[], set[str]]) -> None:
     deadline = time.monotonic() + 180
+    names: set[str] = set()
     while time.monotonic() < deadline:
         code = process.poll()
         if code is not None:
             raise RuntimeError(f"Desktop exited before its workbench was ready (exit {code})")
         names = controls()
         if "Try again" in names:
-            if sys.platform == "darwin":
-                raise RuntimeError(f"Desktop displayed a startup error ({mac_startup_category(names)})")
-            raise RuntimeError("Desktop displayed a startup error")
-        if {"Chat", "Settings", "No model", "Connect a model"} <= names:
+            raise RuntimeError(f"Desktop displayed a startup error ({startup_category(names)})")
+        if READY_LABELS <= names:
             return
         time.sleep(0.5)
-    raise TimeoutError("No usable desktop workbench appeared")
+    raise TimeoutError(f"No usable desktop workbench appeared (missing: {', '.join(sorted(READY_LABELS - names))})")
 
 
 def cleanup(process: subprocess.Popen, close: Callable[[], object]) -> None:
@@ -307,7 +365,13 @@ def native_window(target: str, executable: Path) -> None:
                 command = [str(helper), str(process.pid), action]
             else:
                 script = WINDOWS_CONTROLS.format(pid=process.pid) if action == "read" else f"if (!(Get-Process -Id {process.pid}).CloseMainWindow()) {{exit 1}}"
-                command = [str(helper), "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop';" + script]
+                command = [
+                    str(helper),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script,
+                ]
             return set(subprocess.check_output(command, encoding="utf-8", errors="replace", timeout=15).splitlines())
 
         try:
@@ -367,6 +431,10 @@ def main(target: str, output: Path, revision: str) -> None:
                 os.environ[key] = str(scratch / key)
         try:
             run_window(target, application)
+        except Exception:
+            if target == "windows-x64":
+                print(f"Recorded service failure: {recorded_failure(Path(os.environ['LOCALAPPDATA']) / 'com.ragtime.desktop')}", flush=True)
+            raise
         finally:
             check_profile_closed(target, scratch)
 
