@@ -1,10 +1,10 @@
-use crate::{local_request, profiles, update_policy, Shared};
+use crate::{local_request, profiles, resources, update_policy, Shared};
 use reqwest::{Method, Url};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::process::{Child, Command};
 use tokio::sync::OwnedMutexGuard;
@@ -201,11 +201,7 @@ pub async fn desktop_install_update(
     if activity["pending"] != false || activity["restart"] != false {
         return Err("Complete startup or restart before installing an update".into());
     }
-    let payload = app
-        .path()
-        .resource_dir()
-        .map_err(|_| STORAGE)?
-        .join("payload");
+    let payload = resources::payload_dir(&app).map_err(|_| STORAGE)?;
     let size = pending.manifest["size"].as_u64().ok_or(INVALID)?;
     let previous = &pending.manifest["previous"];
     if fs2::available_space(&root).map_err(|_| STORAGE)?

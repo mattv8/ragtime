@@ -3,7 +3,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use tauri::Manager;
 
 const FAILURE: &str = "The Ragtime installation is incomplete or damaged";
 const MANIFEST: &str = "resources.json";
@@ -21,6 +22,15 @@ struct Resource {
     path: String,
     sha256: String,
     size: u64,
+}
+
+pub fn payload_dir(app: &tauri::AppHandle) -> tauri::Result<PathBuf> {
+    Ok(payload_in(&app.path().resource_dir()?))
+}
+
+/// Tauri returns a `\\?\` path on Windows, which PostgreSQL's tools cannot use.
+fn payload_in(resources: &Path) -> PathBuf {
+    dunce::simplified(resources).join("payload")
 }
 
 pub fn verify_payload(payload: &Path) -> Result<(), String> {
@@ -178,8 +188,17 @@ fn check_directory(
 mod tests {
     use super::*;
     use serde_json::{json, Value};
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(windows)]
+    #[test]
+    fn payload_path_is_plain_for_a_canonical_folder() {
+        let resources = std::env::temp_dir().canonicalize().unwrap();
+        assert!(resources.to_str().unwrap().starts_with(r"\\?\"));
+        let payload = payload_in(&resources);
+        assert!(!payload.to_str().unwrap().starts_with(r"\\"));
+        assert_eq!(payload.parent().unwrap().canonicalize().unwrap(), resources);
+    }
 
     struct Fixture {
         root: PathBuf,

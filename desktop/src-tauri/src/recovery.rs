@@ -9,7 +9,9 @@ use std::{
     sync::atomic::Ordering,
     time::Duration,
 };
-use tauri::{AppHandle, Manager, State};
+#[cfg(windows)]
+use tauri::Manager;
+use tauri::{AppHandle, State};
 use tokio::process::Command;
 
 pub(crate) const BUSY: &str = "Finish the current operation and try again.";
@@ -52,11 +54,7 @@ fn record_diagnostic(directory: PathBuf, step: &'static str) -> Result<(), Strin
 /// lifecycle mutex with no running service. Signed bytes alone are insufficient.
 async fn eligible(app: &AppHandle, root: PathBuf) -> Result<String, String> {
     profiles::guard_target(&root)?;
-    let payload = app
-        .path()
-        .resource_dir()
-        .map_err(|_| INVALID)?
-        .join("payload");
+    let payload = resources::payload_dir(app).map_err(|_| INVALID)?;
     let (payload, root, previous) = tauri::async_runtime::spawn_blocking(move || {
         let previous = updates::verified_previous(&root)?;
         resources::verify_payload(&payload)?;

@@ -657,11 +657,7 @@ fn open_profile(base: &std::path::Path, runtime: &mut Runtime) -> Result<(), Str
 }
 
 async fn start(app: &AppHandle, state: &Shared) -> Result<(), String> {
-    let payload = app
-        .path()
-        .resource_dir()
-        .map_err(|_| UNAVAILABLE)?
-        .join("payload");
+    let payload = resources::payload_dir(app).map_err(|_| UNAVAILABLE)?;
     let root = {
         let mut runtime = state.runtime.lock().await;
         if runtime.profile_lock.is_none() {

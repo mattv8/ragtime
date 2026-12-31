@@ -11,6 +11,7 @@ serde_json = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 tokio = { version = "1", features = ["macros", "process", "io-util", "rt-multi-thread", "sync", "time", "net"] }
 dirs = "7"
+dunce = "1"
 base64 = "0.22"
 rcgen = "0.13"
 fs2 = "0.4"
