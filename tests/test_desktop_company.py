@@ -410,9 +410,11 @@ class PairedServersManagerTests(unittest.IsolatedAsyncioTestCase):
             record = manager._servers[server_id]
             record.access = ""
             original = (record.access, record.refresh, record.expires)
+
             async def fail_persist(*args, **kwargs):
                 raise OSError("disk full")
-            manager._persist = fail_persist
+
+            setattr(manager, "_persist", fail_persist)
             with self.assertRaises(OSError):
                 await manager._ensure_access_token(record)
             self.assertEqual((record.access, record.refresh, record.expires), original)
@@ -431,7 +433,9 @@ class PairedServersManagerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(error.exception.code, "access_denied")
             self.assertEqual((record.access, record.refresh, record.state), (*credentials, "online"))
             server.call_status = 200
-            self.assertEqual(await manager.call_item(server_id, kind="tool_config", item_id="other", arguments={}, allow_write=False, call_id="allowed"), "fixture result")
+            self.assertEqual(
+                await manager.call_item(server_id, kind="tool_config", item_id="other", arguments={}, allow_write=False, call_id="allowed"), "fixture result"
+            )
 
     async def test_revoked_consent_prevents_dispatch(self) -> None:
         internet = FakeInternet("ragtime-a.example")
@@ -440,18 +444,22 @@ class PairedServersManagerTests(unittest.IsolatedAsyncioTestCase):
             manager = PairedServersManager(client)
             server_id = (await _pair(manager, ORIGIN_A, "op"))["id"]
             with self.assertRaises(PairingError) as error:
-                await manager.call_item(server_id, kind="tool_config", item_id=ITEM_ID, arguments={}, allow_write=True, call_id="blocked", admitted=lambda: False)
+                await manager.call_item(
+                    server_id, kind="tool_config", item_id=ITEM_ID, arguments={}, allow_write=True, call_id="blocked", admitted=lambda: False
+                )
             self.assertEqual(error.exception.code, "access_revoked")
             self.assertEqual(server.calls, [])
 
     async def test_cancel_during_token_exchange_revokes_new_grant(self) -> None:
         internet = FakeInternet("ragtime-a.example")
         entered, resume = asyncio.Event(), asyncio.Event()
+
         async def handle(request):
             if request.url.path == "/token":
                 entered.set()
                 await resume.wait()
             return internet.handle(request)
+
         async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
             manager = PairedServersManager(client)
             begun = await manager.begin(ORIGIN_A, CALLBACK, operation_id="op")
@@ -617,9 +625,7 @@ class PairedServersManagerTests(unittest.IsolatedAsyncioTestCase):
         async with internet.client() as client:
             manager = PairedServersManager(client)
             server_id = (await _pair(manager, ORIGIN_A, "op-a"))["id"]
-            content = await manager.call_item(
-                server_id, kind="tool_config", item_id=ITEM_ID, arguments={"query": "x"}, allow_write=True, call_id="call-1"
-            )
+            content = await manager.call_item(server_id, kind="tool_config", item_id=ITEM_ID, arguments={"query": "x"}, allow_write=True, call_id="call-1")
             skill = await manager.read_skill(server_id, tool_id=ITEM_ID, skill_id="builtin")
             server.call_status = 500
             with self.assertRaises(PairingError) as failure:

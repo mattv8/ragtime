@@ -54,9 +54,15 @@ async def _strict_user_matches_group(user: Any, group_identifier: str) -> bool:
         if normalized_identifier.lower() in {str(group).lower() for group in cached_groups}:
             return True
     db = await get_db()
-    groups = await db.authgroup.find_many(where={"OR": [
-        {"key": normalized_identifier}, {"sourceDn": normalized_identifier}, {"sourceId": normalized_identifier},
-    ]})
+    groups = await db.authgroup.find_many(
+        where={
+            "OR": [
+                {"key": normalized_identifier},
+                {"sourceDn": normalized_identifier},
+                {"sourceId": normalized_identifier},
+            ]
+        }
+    )
     for group in groups:
         membership = await db.authgroupmembership.find_unique(where={"userId_groupId": {"userId": user.id, "groupId": group.id}})
         if membership and _expires_at_is_active(getattr(membership, "expiresAt", None)):
@@ -73,9 +79,7 @@ def _policy_unavailable() -> HTTPException:
 async def resolve_default_route_filter(user: Any) -> DefaultRouteFilterConstraint | None:
     try:
         db = await get_db()
-        rows = await db.mcpdefaultroutefilter.find_many(
-            where={"enabled": True}, include={"toolSelections": True}, order={"priority": "asc"}
-        )
+        rows = await db.mcpdefaultroutefilter.find_many(where={"enabled": True}, include={"toolSelections": True}, order={"priority": "asc"})
         for row in rows:
             if await _strict_user_matches_group(user, row.ldapGroupDn):
                 settings = await get_app_settings()
@@ -105,11 +109,7 @@ async def authenticate_paired_desktop(request: Request) -> PairedPrincipal:
 
     settings = await get_app_settings()
     method = settings.get("mcp_default_route_auth_method", "oauth2")
-    if (
-        settings.get("mcp_enabled") is not True
-        or settings.get("mcp_default_route_auth") is not True
-        or str(getattr(method, "value", method)) != "oauth2"
-    ):
+    if settings.get("mcp_enabled") is not True or settings.get("mcp_default_route_auth") is not True or str(getattr(method, "value", method)) != "oauth2":
         raise HTTPException(status_code=403, detail={"code": "pairing_admission_denied", "message": "Interactive MCP pairing is disabled on this server"})
     is_admin = user.role == "admin"
     allowed_group = str(settings.get("mcp_default_route_allowed_group") or "").strip()
@@ -119,7 +119,9 @@ async def authenticate_paired_desktop(request: Request) -> PairedPrincipal:
         except Exception as exc:
             raise _policy_unavailable() from exc
         if not matches_group:
-            raise HTTPException(status_code=403, detail={"code": "pairing_admission_denied", "message": "General server tools are not enabled for this account"})
+            raise HTTPException(
+                status_code=403, detail={"code": "pairing_admission_denied", "message": "General server tools are not enabled for this account"}
+            )
     route_filter = await resolve_default_route_filter(user)
     user_id = str(user.id)
     return PairedPrincipal(
@@ -128,7 +130,7 @@ async def authenticate_paired_desktop(request: Request) -> PairedPrincipal:
         username=user.username,
         display_name=getattr(user, "displayName", None),
         is_admin=is_admin,
-        grant_id=str(token_data.grant_id),
+        grant_id=str(getattr(token_data, "grant_id", "")),
         exp=token_data.exp,
         server_origin=origin,
         access_subject=AccessSubject.authenticated_user(user_id, is_admin),

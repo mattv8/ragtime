@@ -4,14 +4,15 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
+import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from ragtime.core.tool_access import AccessSubject
-from ragtime.desktop_pairing import catalog
-from ragtime.desktop_pairing.auth import DefaultRouteFilterConstraint, PairedPrincipal
+from ragtime.desktop_pairing import catalog, routes
+from ragtime.desktop_pairing.auth import DefaultRouteFilterConstraint, PairedPrincipal, authenticate_paired_desktop
 from ragtime.indexer.tool_health import ToolHealthCheckResult, ToolHeartbeatStatus
 
 PG_ID = "11111111-1111-4111-8111-111111111111"
@@ -305,9 +306,9 @@ def test_expired_principal_emits_token_expired(env):
     principal = _principal(exp=datetime.now(timezone.utc) - timedelta(seconds=1))
 
     async def collect() -> list[str]:
-        return [chunk async for chunk in catalog.stream_paired_events(FakeRequest(), principal)]
+        return [chunk async for chunk in catalog.stream_paired_events(cast(Request, FakeRequest()), principal)]
 
-    assert asyncio.run(collect()) == ['event: token_expired\ndata: {}\n\n']
+    assert asyncio.run(collect()) == ["event: token_expired\ndata: {}\n\n"]
 
 
 def test_stream_emits_heartbeat_only_for_authorized_items(env, monkeypatch):
@@ -327,7 +328,7 @@ def test_stream_emits_heartbeat_only_for_authorized_items(env, monkeypatch):
     env.monitor.unsubscribe = unsubscribe
 
     async def first_heartbeat() -> str:
-        stream = catalog.stream_paired_events(FakeRequest(), _principal())
+        stream = catalog.stream_paired_events(cast(Request, FakeRequest()), _principal())
         try:
             async for chunk in stream:
                 return chunk
@@ -352,7 +353,7 @@ def test_stream_emits_access_revoked_when_grant_fails(env, monkeypatch):
     monkeypatch.setattr(catalog, "authenticate_paired_desktop", revoked)
 
     async def collect() -> list[str]:
-        return [chunk async for chunk in catalog.stream_paired_events(FakeRequest(), _principal())]
+        return [chunk async for chunk in catalog.stream_paired_events(cast(Request, FakeRequest()), _principal())]
 
     assert asyncio.run(collect()) == ['event: access_revoked\ndata: {"reason":"grant_revoked"}\n\n']
 
@@ -379,10 +380,16 @@ def test_long_description_is_capped_and_skill_lines_removed():
 
 
 def test_http_api_connection_secrets_never_leak(env):
-    env.configs = [_postgres(tool_type="http_api", connection_config={
-        "base_url": "https://example.test", "bearer_token": "secret-bearer-123",
-        "request_headers": [{"name": "X-Secret", "value": "secret-header-456"}],
-    })]
+    env.configs = [
+        _postgres(
+            tool_type="http_api",
+            connection_config={
+                "base_url": "https://example.test",
+                "bearer_token": "secret-bearer-123",
+                "request_headers": [{"name": "X-Secret", "value": "secret-header-456"}],
+            },
+        )
+    ]
     payload = json.dumps(_build().model_dump(mode="json"))
     assert "secret-bearer-123" not in payload
     assert "secret-header-456" not in payload
@@ -390,16 +397,9 @@ def test_http_api_connection_secrets_never_leak(env):
 
 @pytest.mark.anyio
 async def test_mounted_events_stream(env):
-    import httpx
-    from fastapi import FastAPI
-    from ragtime.desktop_pairing import routes
-    from ragtime.desktop_pairing.auth import authenticate_paired_desktop
-
     app = FastAPI()
     app.include_router(routes.router)
-    app.dependency_overrides[authenticate_paired_desktop] = lambda: _principal(
-        exp=datetime.now(timezone.utc) - timedelta(seconds=1)
-    )
+    app.dependency_overrides[authenticate_paired_desktop] = lambda: _principal(exp=datetime.now(timezone.utc) - timedelta(seconds=1))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         async with client.stream("GET", "/desktop-pairing/v1/events") as response:
             assert response.status_code == 200

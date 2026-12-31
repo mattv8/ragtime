@@ -14,7 +14,12 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
         schema = {
             "type": "object",
             "properties": {
-                "nested": {"type": "object", "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 3}}, "required": ["count"], "additionalProperties": False},
+                "nested": {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 3}},
+                    "required": ["count"],
+                    "additionalProperties": False,
+                },
                 "tags": {"type": "array", "items": {"type": "string", "minLength": 2}},
             },
             "required": ["nested", "tags"],
@@ -28,14 +33,15 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
         await tools.select("chat", ["hosted:server:tool:one"])
         (tool,) = await tools.for_chat("owner", "chat")
         self.assertEqual(tool.args_schema, schema)
-        for invalid in [
+        invalid_cases: list[dict[str, Any]] = [
             {"nested": {"count": 0}, "tags": ["ok"]},
             {"nested": {"count": 4}, "tags": ["ok"]},
             {"nested": {"count": 2, "extra": True}, "tags": ["ok"]},
             {"nested": {"count": 2}, "tags": [42]},
             {"nested": {"count": 2}, "tags": ["x"]},
             {"nested": {"count": 2}, "tags": [], "extra": True},
-        ]:
+        ]
+        for invalid in invalid_cases:
             self.assertTrue((await tool.ainvoke(invalid)).startswith("Invalid arguments:"))
         manager.call_item.assert_not_awaited()
         self.assertEqual(await tool.ainvoke({"nested": {"count": 2}, "tags": ["ok"]}), "ok")
@@ -60,13 +66,22 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
     async def test_hosted_write_returns_completed_output_after_revocation(self) -> None:
         from ragtime.desktop_tools import DesktopTools
 
-        item = {"kind": "tool_config", "item_id": "one", "name": "Remote", "slug": "remote", "group_id": None, "effective_allow_write": True,
-                "write_input_schema": {"properties": {"query": {"type": "string"}}, "required": ["query"]}}
+        item = {
+            "kind": "tool_config",
+            "item_id": "one",
+            "name": "Remote",
+            "slug": "remote",
+            "group_id": None,
+            "effective_allow_write": True,
+            "write_input_schema": {"properties": {"query": {"type": "string"}}, "required": ["query"]},
+        }
         server = {"id": "server", "host": "example.com", "state": "online", "items": [item]}
         tools = DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))), cast(Any, SimpleNamespace(list=lambda: [])))
+
         async def call_item(*args, **kwargs):
             tools.revoke_server_writes("server")
             return "completed"
+
         manager = SimpleNamespace(list_views=lambda: [server], call_item=AsyncMock(side_effect=call_item))
         tools.paired_servers = manager
         choice = "hosted:server:tool:one"

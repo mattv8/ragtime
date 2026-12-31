@@ -69,7 +69,9 @@ async def test_invalid_token_rejected(dependencies):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("key,value", [("mcp_enabled", False), ("mcp_default_route_auth", False), ("mcp_default_route_auth_method", "password"), ("mcp_enabled", 1)])
+@pytest.mark.parametrize(
+    "key,value", [("mcp_enabled", False), ("mcp_default_route_auth", False), ("mcp_default_route_auth_method", "password"), ("mcp_enabled", 1)]
+)
 async def test_disabled_admission_rejected(key, value, dependencies):
     dependencies.settings[key] = value
     with pytest.raises(HTTPException) as exc:
@@ -102,9 +104,13 @@ async def test_allowed_group_requires_membership(dependencies):
 
 def filter_row(group, documents=()):
     return SimpleNamespace(
-        ldapGroupDn=group, toolSelections=[SimpleNamespace(toolConfigId="tool-1")],
-        includeKnowledgeSearch=True, includeGitHistory=False,
-        selectedDocumentIndexes=list(documents), selectedFilesystemIndexes=["fs"], selectedSchemaIndexes=[],
+        ldapGroupDn=group,
+        toolSelections=[SimpleNamespace(toolConfigId="tool-1")],
+        includeKnowledgeSearch=True,
+        includeGitHistory=False,
+        selectedDocumentIndexes=list(documents),
+        selectedFilesystemIndexes=["fs"],
+        selectedSchemaIndexes=[],
     )
 
 
@@ -153,10 +159,13 @@ async def test_disabled_knowledge_search_does_not_grant_all_documents(dependenci
     assert principal.route_filter.selected_document_indexes == frozenset()
 
 
-@pytest.mark.parametrize("model,values", [
-    (HostedToolCallRequest, {"call_id": "1", "kind": "tool_config", "item_id": "id", "arguments": {}, "unknown": 1}),
-    (HostedSkillReadRequest, {"tool_id": "id", "skill_id": "skill", "unknown": 1}),
-])
+@pytest.mark.parametrize(
+    "model,values",
+    [
+        (HostedToolCallRequest, {"call_id": "1", "kind": "tool_config", "item_id": "id", "arguments": {}, "unknown": 1}),
+        (HostedSkillReadRequest, {"tool_id": "id", "skill_id": "skill", "unknown": 1}),
+    ],
+)
 def test_request_models_forbid_extra_fields(model, values):
     with pytest.raises(ValidationError):
         model(**values)

@@ -12,7 +12,7 @@ import re
 import secrets
 import tempfile
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -388,9 +388,7 @@ _NOT_RAGTIME_MESSAGE = "This address is not a Ragtime server with MCP enabled."
 _OAUTH_DISABLED_MESSAGE = "Interactive user sign-in is not enabled on this server."
 _SIGN_IN_EXPIRED_MESSAGE = "Sign-in expired."
 _VERIFICATION_FAILED_MESSAGE = "Sign-in could not be verified."
-_PARTIAL_UNPAIR_MESSAGE = (
-    "Unpaired on this computer. The server couldn't be reached to end the sign-in. Revoke it from your account there."
-)
+_PARTIAL_UNPAIR_MESSAGE = "Unpaired on this computer. The server couldn't be reached to end the sign-in. Revoke it from your account there."
 
 
 @dataclass(frozen=True)
@@ -762,7 +760,9 @@ class PairedServersManager:
             return {"removed": True, "partial_unpair": False, "message": None}
         return {"removed": True, "partial_unpair": True, "message": _PARTIAL_UNPAIR_MESSAGE}
 
-    async def call_item(self, server_id: str, *, kind: str, item_id: str, arguments: dict[str, Any], allow_write: bool, call_id: str, admitted: Callable[[], bool] | None = None) -> str:
+    async def call_item(
+        self, server_id: str, *, kind: str, item_id: str, arguments: dict[str, Any], allow_write: bool, call_id: str, admitted: Callable[[], bool] | None = None
+    ) -> str:
         server = self._servers[server_id]
         generation = server.generation
         payload = await self._post_authorized(
@@ -806,7 +806,7 @@ class PairedServersManager:
                     pass
             await asyncio.sleep(30)
 
-    async def subscribe_local_events(self) -> AsyncIterator[str]:
+    async def subscribe_local_events(self) -> AsyncGenerator[str, None]:
         queue: asyncio.Queue[str] = asyncio.Queue(maxsize=_SUBSCRIBER_QUEUE_LIMIT)
         self._subscribers.add(queue)
         try:
@@ -837,8 +837,7 @@ class PairedServersManager:
         stored = json.loads(decrypt_secret(envelope))
         self._servers = {server.id: server for server in (_server_from_store(entry) for entry in stored.get("servers", []))}
         self._pending_revocations = [
-            _Revocation(origin=entry["origin"], client_id=entry["client_id"], token=entry["token"])
-            for entry in stored.get("pending_revocations", [])
+            _Revocation(origin=entry["origin"], client_id=entry["client_id"], token=entry["token"]) for entry in stored.get("pending_revocations", [])
         ]
 
     def _write_store(self, staged_refresh: tuple[str, str] | None = None) -> None:
@@ -1106,7 +1105,9 @@ class PairedServersManager:
             server.expires = token_set.expires_at
             return server.access
 
-    async def _post_authorized(self, server: PairedServerRecord, path: str, body: dict[str, Any], *, admitted: Callable[[], bool] | None = None) -> dict[str, Any]:
+    async def _post_authorized(
+        self, server: PairedServerRecord, path: str, body: dict[str, Any], *, admitted: Callable[[], bool] | None = None
+    ) -> dict[str, Any]:
         access = await self._ensure_access_token(server)
         if admitted is not None and not admitted():
             raise PairingError("access_revoked", "Tool consent changed before execution.")
@@ -1115,11 +1116,12 @@ class PairedServersManager:
         except httpx.HTTPError:
             self._mark_offline(server)
             raise PairingError("unreachable", _UNREACHABLE_MESSAGE) from None
-        detail = {}
+        detail: dict[str, Any] = {}
         if response.status_code == 403:
             try:
                 body = response.json()
-                detail = body.get("detail") if isinstance(body, dict) and isinstance(body.get("detail"), dict) else {}
+                raw_detail = body.get("detail") if isinstance(body, dict) else None
+                detail = raw_detail if isinstance(raw_detail, dict) else {}
             except ValueError:
                 pass
         if response.status_code == 401 or (response.status_code == 403 and detail.get("code") == "pairing_admission_denied"):

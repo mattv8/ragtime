@@ -57,7 +57,6 @@ from ragtime.api.auth import router as auth_router
 from ragtime.config import settings
 from ragtime.content_protection.routes import router as content_protection_router
 from ragtime.content_protection.service import ContentProtectionError
-from ragtime.desktop_pairing.routes import router as desktop_pairing_router
 from ragtime.core.app_settings import get_app_settings, invalidate_settings_cache
 from ragtime.core.auth import (
     AuthenticationInvalidatedError,
@@ -88,6 +87,7 @@ from ragtime.core.performance import SlowRequestMiddleware
 from ragtime.core.rate_limit import LOGIN_RATE_LIMIT, SHARE_AUTH_RATE_LIMIT, OAuthTokenRateLimitMiddleware, limiter
 from ragtime.core.runtime_manager_client import close_runtime_manager_client
 from ragtime.core.ssl import setup_ssl
+from ragtime.desktop_pairing.routes import router as desktop_pairing_router
 from ragtime.git_webhooks.routes import router as git_webhook_router
 from ragtime.git_webhooks.service import git_webhook_service
 from ragtime.indexer.background_tasks import background_task_service

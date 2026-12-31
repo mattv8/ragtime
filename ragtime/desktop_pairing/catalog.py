@@ -6,10 +6,10 @@ import hashlib
 import json
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import HTTPException, Request
 
@@ -17,6 +17,7 @@ from ragtime.core.app_settings import get_enabled_tool_configs
 from ragtime.core.tool_access import resolve_index_access, resolve_tool_access, tool_type_supports_write
 from ragtime.desktop_pairing.auth import DefaultRouteFilterConstraint, PairedPrincipal, authenticate_paired_desktop
 from ragtime.desktop_pairing.models import (
+    CompanionKind,
     HostedCatalogItem,
     HostedCompanionDef,
     HostedGroupItem,
@@ -50,7 +51,7 @@ _stream_wakeups: set[asyncio.Event] = set()
 class _ToolScope:
     adapter: MCPToolAdapter
     route_filter: DefaultRouteFilterConstraint | None
-    levels: dict[str, str]
+    levels: Mapping[str, str]
     configs_by_id: dict[str, dict[str, Any]]
     group_ids: dict[str, str | None]
     groups_by_id: dict[str, Any]
@@ -99,7 +100,7 @@ async def build_paired_catalog(principal: PairedPrincipal) -> PairedServerCatalo
     )
 
 
-async def stream_paired_events(request: Request, principal: PairedPrincipal) -> AsyncIterator[str]:
+async def stream_paired_events(request: Request, principal: PairedPrincipal) -> AsyncGenerator[str, None]:
     superseded = _supersede_grant_stream(principal.grant_id)
     wakeup = asyncio.Event()
     _stream_wakeups.add(wakeup)
@@ -122,7 +123,7 @@ async def _stream_messages(
     superseded: asyncio.Event,
     wakeup: asyncio.Event,
     health_queue: asyncio.Queue[ToolHealthCheckResult],
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str, None]:
     catalog = await build_paired_catalog(principal)
     state = _StreamState(principal, _item_ids(catalog), catalog.catalog_hash, time.monotonic())
     last_emit = time.monotonic()
@@ -200,7 +201,7 @@ def _availability(tool_id: str) -> tuple[bool, UnavailableCode | None]:
 
 
 async def _load_group_index() -> tuple[dict[str, Any], dict[str, str | None]]:
-    groups_by_id = {group.id: group for group in await repository.list_tool_groups()}
+    groups_by_id = {group.id: group for group in await repository.list_tool_groups() if group.id}
     group_ids = {tool.id: tool.group_id for tool in await repository.list_tool_configs(enabled_only=True) if tool.id}
     return groups_by_id, group_ids
 
@@ -305,7 +306,7 @@ def _schema_companion_visible(route_filter: DefaultRouteFilterConstraint | None,
     return route_filter is None or route_filter.selected_schema_indexes is None or tool_id in route_filter.selected_schema_indexes
 
 
-def _companion(definition: Any, companion_kind: str, slug_suffix: str) -> HostedCompanionDef:
+def _companion(definition: Any, companion_kind: CompanionKind, slug_suffix: Literal["schema", "api"]) -> HostedCompanionDef:
     return HostedCompanionDef(
         companion_kind=companion_kind,
         slug_suffix=slug_suffix,

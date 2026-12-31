@@ -43,7 +43,9 @@ async def paired_server_events(request: Request) -> StreamingResponse:
 @paired_servers_router.post("/begin")
 async def begin_pairing(request: Request, body: PairingStart) -> dict:
     try:
-        return await request.app.state.desktop_tools.paired_servers.begin(body.resource, body.redirect, operation_id=body.operation_id, server_id=body.server_id)
+        return await request.app.state.desktop_tools.paired_servers.begin(
+            body.resource, body.redirect, operation_id=body.operation_id, server_id=body.server_id
+        )
     except PairingError as exc:
         raise HTTPException(422, detail=exc.to_detail()) from exc
 

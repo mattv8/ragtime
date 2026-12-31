@@ -39,11 +39,13 @@ _DESCRIPTIONS = {
 
 
 def _reject_external_schema_ref(uri: str) -> Any:
-    raise referencing.exceptions.NoSuchResource(ref=uri)
+    raise referencing.exceptions.NoSuchResource(uri)
 
 
 # Hosted schemas come from a remote server: no $ref may fetch over the network or disk.
-_OFFLINE_SCHEMA_REGISTRY = referencing.Registry(retrieve=_reject_external_schema_ref)
+# referencing exposes its retrieve field through an attrs alias that type checkers do not map to the keyword.
+_REGISTRY_FACTORY: Any = referencing.Registry
+_OFFLINE_SCHEMA_REGISTRY = _REGISTRY_FACTORY(retrieve=_reject_external_schema_ref)
 
 
 class _Closed(BaseModel):
@@ -116,12 +118,13 @@ class DesktopTools:
         self._scope_file = profile_root / "chat-scopes.json" if profile_root else None
         self._scopes: dict[str, str] = json.loads(self._scope_file.read_bytes()) if self._scope_file and self._scope_file.is_file() else {}
         retained = {chat: scope for chat, scope in self._scopes.items() if not scope.startswith("company:")}
-        if retained != self._scopes:
-            with tempfile.NamedTemporaryFile(dir=self._scope_file.parent, delete=False) as temporary:
+        scope_file = self._scope_file
+        if scope_file is not None and retained != self._scopes:
+            with tempfile.NamedTemporaryFile(dir=scope_file.parent, delete=False) as temporary:
                 temporary.write(json.dumps(retained).encode())
                 temporary.flush()
                 os.fsync(temporary.fileno())
-            os.replace(temporary.name, self._scope_file)
+            os.replace(temporary.name, scope_file)
             self._scopes = retained
 
     @staticmethod
@@ -217,9 +220,8 @@ class DesktopTools:
         return f"hosted:{server['id']}:{kind}:{item['item_id']}"
 
     def _hosted_items(self, views: list[dict] | None = None) -> Iterator[tuple[dict, dict]]:
-        if views is None:
-            views = self.paired_servers.list_views() if self.paired_servers else []
-        for server in views:
+        server_views = views if views is not None else (self.paired_servers.list_views() if self.paired_servers else [])
+        for server in server_views:
             for item in server["items"]:
                 yield server, item
 
@@ -395,7 +397,9 @@ class DesktopTools:
         options = await self.choices()
         if not self.can_dispatch(conversation_id, stamp):
             return []
-        result = [self._tool(conversation_id, item, options[item]) for item in sorted(selected) if item in options and not item.startswith(("toolconfig:", "hosted:"))]
+        result = [
+            self._tool(conversation_id, item, options[item]) for item in sorted(selected) if item in options and not item.startswith(("toolconfig:", "hosted:"))
+        ]
         skill_servers: dict[str, set[str]] = {}
         for server, item in self._hosted_items():
             choice = self._hosted_id(server, item)
@@ -409,17 +413,31 @@ class DesktopTools:
             if item.get("skills"):
                 skill_servers.setdefault(server["id"], set()).add(item["item_id"])
         for server_id, tool_ids in skill_servers.items():
+
             async def read_skill(tool_id: str, skill_id: str, *, _server_id: str = server_id, _tool_ids: set[str] = tool_ids) -> str:
                 choice = f"hosted:{_server_id}:tool:{tool_id}"
-                if tool_id not in _tool_ids or choice not in await self.choices() or not self.can_dispatch(conversation_id, stamp) or choice not in self._selected.get(conversation_id, ()):
+                if (
+                    tool_id not in _tool_ids
+                    or choice not in await self.choices()
+                    or not self.can_dispatch(conversation_id, stamp)
+                    or choice not in self._selected.get(conversation_id, ())
+                ):
                     return "Access was revoked."
                 try:
                     output = await self.paired_servers.read_skill(_server_id, tool_id=tool_id, skill_id=skill_id)
                     return json.dumps(output, ensure_ascii=False) if self.can_dispatch(conversation_id, stamp) else "Access was revoked."
                 except Exception:
                     return "This read failed. Check access in Tools."
+
             schema = create_model("HostedSkillArguments", tool_id=(str, ...), skill_id=(str, ...))
-            result.append(StructuredTool.from_function(name=f"desktop_hosted_skill_{server_id[:8]}", description="Read an on-demand skill for a selected hosted tool.", coroutine=read_skill, args_schema=schema))
+            result.append(
+                StructuredTool.from_function(
+                    name=f"desktop_hosted_skill_{server_id[:8]}",
+                    description="Read an on-demand skill for a selected hosted tool.",
+                    coroutine=read_skill,
+                    args_schema=schema,
+                )
+            )
         return result
 
     def _hosted_tool(self, chat: str, grant: str, server: dict, item: dict, write_enabled: bool, companion: dict | None = None) -> StructuredTool:
@@ -435,7 +453,9 @@ class DesktopTools:
             description = item.get("write_description" if write_enabled else "read_description") or item.get("description") or item["name"]
             schema = item.get("write_input_schema" if write_enabled else "read_input_schema") or {}
             if item.get("skills"):
-                description += f" On-demand skills (call desktop_hosted_skill_{server['id'][:8]} with tool_id='{item['item_id']}'): " + ", ".join(f"{skill['name']} (skill_id='{skill['skill_id']}')" for skill in item["skills"])
+                description += f" On-demand skills (call desktop_hosted_skill_{server['id'][:8]} with tool_id='{item['item_id']}'): " + ", ".join(
+                    f"{skill['name']} (skill_id='{skill['skill_id']}')" for skill in item["skills"]
+                )
         description = f"[Server: {server['host']}] " + description
 
         async def invoke(**kwargs: Any) -> str:
@@ -446,9 +466,26 @@ class DesktopTools:
                     return f"Invalid arguments: {exc.validator} constraint failed."
                 except referencing.exceptions.Unresolvable:
                     return "Invalid arguments: schema reference could not be resolved."
-                if choice not in await self.choices() or not self.can_dispatch(chat, grant) or choice not in self._selected.get(chat, ()) or (write_enabled and choice not in self._write_selected.get(chat, ())):
+                if (
+                    choice not in await self.choices()
+                    or not self.can_dispatch(chat, grant)
+                    or choice not in self._selected.get(chat, ())
+                    or (write_enabled and choice not in self._write_selected.get(chat, ()))
+                ):
                     return "Access was revoked."
-                output = await self.paired_servers.call_item(server["id"], kind=kind, item_id=item["item_id"], arguments=kwargs, allow_write=write_enabled, call_id=uuid.uuid4().hex, admitted=lambda: self.can_dispatch(chat, grant) and choice in self._selected.get(chat, ()) and (not write_enabled or choice in self._write_selected.get(chat, ())))
+                output = await self.paired_servers.call_item(
+                    server["id"],
+                    kind=kind,
+                    item_id=item["item_id"],
+                    arguments=kwargs,
+                    allow_write=write_enabled,
+                    call_id=uuid.uuid4().hex,
+                    admitted=lambda: (
+                        self.can_dispatch(chat, grant)
+                        and choice in self._selected.get(chat, ())
+                        and (not write_enabled or choice in self._write_selected.get(chat, ()))
+                    ),
+                )
                 return output if write_enabled or self.can_dispatch(chat, grant) else "Access was revoked."
             except PairingError as exc:
                 if exc.code == "access_revoked":
@@ -460,6 +497,7 @@ class DesktopTools:
                 if write_enabled:
                     return "The server tool call failed or could not be confirmed. Do not automatically retry write operations without checking state."
                 return "This read failed. Check access in Tools."
+
         return StructuredTool(name=name, description=description, coroutine=invoke, args_schema=schema)
 
     async def selected_tool_configs_for_chat(self, owner: str, conversation_id: str, expected: str | None = None) -> tuple[list[str], frozenset[str]]:
@@ -565,8 +603,20 @@ class DesktopTools:
                 gid = f"hosted-group:{server['id']}:{item.get('group_id') or 'ungrouped'}"
                 gname = item.get("group_name") or "Ungrouped"
                 available = server["state"] == "online" and bool(item.get("available", True))
-                code = None if available else {"auth_expired": "auth_expired", "offline": "server_offline", "checking": "checking"}.get(server["state"], item.get("unavailable_code") or "heartbeat_missing")
-                reason = {"auth_expired": "Sign-in expired", "server_offline": "Server offline", "checking": "Checking server", "heartbeat_failed": "Heartbeat failed", "heartbeat_missing": "No recent heartbeat"}.get(code)
+                code = (
+                    None
+                    if available
+                    else {"auth_expired": "auth_expired", "offline": "server_offline", "checking": "checking"}.get(
+                        server["state"], item.get("unavailable_code") or "heartbeat_missing"
+                    )
+                )
+                reason = {
+                    "auth_expired": "Sign-in expired",
+                    "server_offline": "Server offline",
+                    "checking": "Checking server",
+                    "heartbeat_failed": "Heartbeat failed",
+                    "heartbeat_missing": "No recent heartbeat",
+                }.get(code or "")
                 add(
                     choice,
                     item["name"],
@@ -581,7 +631,18 @@ class DesktopTools:
                     source_label=server["host"],
                     server_id=server["id"],
                 )
-                group = hosted_groups.setdefault(gid, {"id": gid, "name": gname, "source_label": server["host"], "server_id": server["id"], "available_count": 0, "total_count": 0, "server_state": server["state"]})
+                group = hosted_groups.setdefault(
+                    gid,
+                    {
+                        "id": gid,
+                        "name": gname,
+                        "source_label": server["host"],
+                        "server_id": server["id"],
+                        "available_count": 0,
+                        "total_count": 0,
+                        "server_state": server["state"],
+                    },
+                )
                 group["total_count"] += 1
                 group["available_count"] += int(available)
         group_ids = {entry["group_id"] for entry in catalog}

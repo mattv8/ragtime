@@ -5,7 +5,7 @@ import pytest
 from fastapi import HTTPException
 
 from ragtime.desktop_pairing import execution
-from ragtime.desktop_pairing.models import HostedToolCallRequest, HostedSkillReadRequest
+from ragtime.desktop_pairing.models import HostedSkillReadRequest, HostedToolCallRequest
 from ragtime.search.contracts import SearchScope
 from ragtime.solidworks import pdm_link
 from ragtime.solidworks.pdm_link import PdmLink
@@ -76,9 +76,7 @@ async def test_linked_skills_require_linked_tool_access(monkeypatch, principal, 
 
 @pytest.mark.anyio
 async def test_document_search_respects_route_filter(monkeypatch, principal):
-    principal.route_filter = SimpleNamespace(
-        include_knowledge_search=False, include_git_history=False, selected_document_indexes=None
-    )
+    principal.route_filter = SimpleNamespace(include_knowledge_search=False, include_git_history=False, selected_document_indexes=None)
     index = SimpleNamespace(name="docs", enabled=True, sourceType="file")
     db = SimpleNamespace(indexmetadata=SimpleNamespace(find_unique=AsyncMock(return_value=index)))
     monkeypatch.setattr(execution, "get_db", AsyncMock(return_value=db))
@@ -101,9 +99,7 @@ async def test_document_search_is_bound_to_authorized_index(monkeypatch, princip
     monkeypatch.setattr(execution, "resolve_index_access", AsyncMock(return_value={"docs": "read"}))
     monkeypatch.setattr(execution, "authorize_external_content", AsyncMock())
     monkeypatch.setattr(execution, "MCPToolAdapter", lambda: adapter)
-    request = HostedToolCallRequest(
-        call_id="c1", kind="document_index", item_id="i1", arguments={"query": "hello"}
-    )
+    request = HostedToolCallRequest(call_id="c1", kind="document_index", item_id="i1", arguments={"query": "hello"})
     response = await execution.execute_paired_tool(principal, request)
     assert response.content == "matches"
     assert execute.await_args.kwargs["index_name"] == "docs"
@@ -130,8 +126,10 @@ async def test_solidworks_linked_pdm_acl(monkeypatch, principal, tool_setup, lev
     monkeypatch.setattr(execution, "get_tool_configs", AsyncMock(return_value=[tool_setup, pdm]))
     monkeypatch.setattr(execution, "resolve_tool_access", AsyncMock(side_effect=[{"t1": "read_write"}, {"pdm": level}]))
     monkeypatch.setattr(execution, "tool_type_supports_write", lambda _: True)
-    adapter = SimpleNamespace(_create_tool_definition=AsyncMock(return_value=SimpleNamespace(execute_fn=AsyncMock(return_value="ok"), input_schema={})),
-                              get_http_call_timeout_limit=AsyncMock(return_value=5))
+    adapter = SimpleNamespace(
+        _create_tool_definition=AsyncMock(return_value=SimpleNamespace(execute_fn=AsyncMock(return_value="ok"), input_schema={})),
+        get_http_call_timeout_limit=AsyncMock(return_value=5),
+    )
     monkeypatch.setattr(execution, "MCPToolAdapter", lambda: adapter)
     await execution.execute_paired_tool(principal, HostedToolCallRequest(call_id="c", kind="tool_config", item_id="t1", arguments={}, allow_write=True))
     cfg = adapter._create_tool_definition.await_args.args[0]
@@ -144,8 +142,10 @@ async def test_solidworks_linked_pdm_acl(monkeypatch, principal, tool_setup, lev
 async def test_search_revocation_before_release(monkeypatch, principal):
     index = SimpleNamespace(name="docs", enabled=True)
     db = SimpleNamespace(indexmetadata=SimpleNamespace(find_unique=AsyncMock(return_value=index)))
-    adapter = SimpleNamespace(_create_knowledge_search_tool=AsyncMock(return_value=SimpleNamespace(execute_fn=AsyncMock(return_value="private"))),
-                              get_http_call_timeout_limit=AsyncMock(return_value=5))
+    adapter = SimpleNamespace(
+        _create_knowledge_search_tool=AsyncMock(return_value=SimpleNamespace(execute_fn=AsyncMock(return_value="private"))),
+        get_http_call_timeout_limit=AsyncMock(return_value=5),
+    )
     monkeypatch.setattr(execution, "get_db", AsyncMock(return_value=db))
     monkeypatch.setattr(execution, "resolve_index_access", AsyncMock(side_effect=[{"docs": "read"}, {"docs": "deny"}]))
     monkeypatch.setattr(execution, "authorize_external_content", AsyncMock())
@@ -159,11 +159,20 @@ async def test_search_revocation_before_release(monkeypatch, principal):
 
 @pytest.mark.anyio
 async def test_search_rejects_replaced_index_before_release(monkeypatch, principal):
-    db = SimpleNamespace(indexmetadata=SimpleNamespace(find_unique=AsyncMock(side_effect=[
-        SimpleNamespace(name="docs", enabled=True), SimpleNamespace(name="replacement", enabled=True),
-    ])))
-    adapter = SimpleNamespace(_create_knowledge_search_tool=AsyncMock(return_value=SimpleNamespace(execute_fn=AsyncMock(return_value="private"))),
-                              get_http_call_timeout_limit=AsyncMock(return_value=5))
+    db = SimpleNamespace(
+        indexmetadata=SimpleNamespace(
+            find_unique=AsyncMock(
+                side_effect=[
+                    SimpleNamespace(name="docs", enabled=True),
+                    SimpleNamespace(name="replacement", enabled=True),
+                ]
+            )
+        )
+    )
+    adapter = SimpleNamespace(
+        _create_knowledge_search_tool=AsyncMock(return_value=SimpleNamespace(execute_fn=AsyncMock(return_value="private"))),
+        get_http_call_timeout_limit=AsyncMock(return_value=5),
+    )
     monkeypatch.setattr(execution, "get_db", AsyncMock(return_value=db))
     monkeypatch.setattr(execution, "resolve_index_access", AsyncMock(return_value={"docs": "read"}))
     monkeypatch.setattr(execution, "authorize_external_content", AsyncMock())
@@ -177,8 +186,9 @@ async def test_search_rejects_replaced_index_before_release(monkeypatch, princip
 @pytest.mark.anyio
 async def test_invalid_tool_arguments_are_rejected(monkeypatch, principal, tool_setup):
     run = AsyncMock()
-    adapter = SimpleNamespace(_create_tool_definition=AsyncMock(return_value=SimpleNamespace(
-        execute_fn=run, input_schema={"type": "object", "required": ["query"]})))
+    adapter = SimpleNamespace(
+        _create_tool_definition=AsyncMock(return_value=SimpleNamespace(execute_fn=run, input_schema={"type": "object", "required": ["query"]}))
+    )
     monkeypatch.setattr(execution, "MCPToolAdapter", lambda: adapter)
     req = HostedToolCallRequest(call_id="c", kind="tool_config", item_id="t1", arguments={})
     with pytest.raises(HTTPException) as exc:

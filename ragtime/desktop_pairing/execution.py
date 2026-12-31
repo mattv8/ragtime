@@ -53,8 +53,9 @@ async def execute_paired_tool(principal: PairedPrincipal, req: HostedToolCallReq
             if route is not None:
                 if not route.include_knowledge_search or (route.selected_document_indexes is not None and idx.name not in route.selected_document_indexes):
                     raise HTTPException(status_code=403, detail="Access denied")
-            access = await resolve_index_access(subject=principal.access_subject, surface="mcp", index_names=[idx.name])
-            if access.get(idx.name, "deny") == "deny":
+            index_name = idx.name
+            index_levels = await resolve_index_access(subject=principal.access_subject, surface="mcp", index_names=[index_name])
+            if index_levels.get(index_name, "deny") == "deny":
                 raise HTTPException(status_code=403, detail="Access denied")
             adapter = MCPToolAdapter()
             tool_def = await adapter._create_knowledge_search_tool(selected_indexes=[idx.name])
@@ -73,51 +74,61 @@ async def execute_paired_tool(principal: PairedPrincipal, req: HostedToolCallReq
             route = principal.route_filter
             if route is not None and (
                 req.item_id not in route.tool_config_ids
-                or (cfg.get("tool_type") == "filesystem_indexer" and route.selected_filesystem_indexes is not None
-                    and req.item_id not in route.selected_filesystem_indexes)
-                or (req.kind == "companion_schema" and route.selected_schema_indexes is not None
-                    and req.item_id not in route.selected_schema_indexes)
+                or (
+                    cfg.get("tool_type") == "filesystem_indexer"
+                    and route.selected_filesystem_indexes is not None
+                    and req.item_id not in route.selected_filesystem_indexes
+                )
+                or (req.kind == "companion_schema" and route.selected_schema_indexes is not None and req.item_id not in route.selected_schema_indexes)
             ):
                 raise HTTPException(status_code=403, detail="Access denied")
-            access = await _tool_access(principal, req.item_id)
-            if access == "deny":
+            tool_level = await _tool_access(principal, req.item_id)
+            if tool_level == "deny":
                 raise HTTPException(status_code=403, detail="Access denied")
             if not tool_health_monitor.is_tool_healthy(req.item_id):
                 raise HTTPException(status_code=409, detail="Hosted tool has no recent healthy heartbeat")
             effective_write = bool(
-                req.kind == "tool_config" and req.allow_write and cfg.get("allow_write")
-                and tool_type_supports_write(cfg.get("tool_type")) and access == "read_write"
+                req.kind == "tool_config"
+                and req.allow_write
+                and cfg.get("allow_write")
+                and tool_type_supports_write(cfg.get("tool_type"))
+                and tool_level == "read_write"
             )
             adapter = MCPToolAdapter()
             scoped_cfg = {**cfg, "allow_write": effective_write}
             if cfg.get("tool_type") == "solidworks":
                 pdm_by_id = {
-                    str(c["id"]): c for c in configs
-                    if c.get("id") and c.get("enabled", True) and c.get("tool_type") == "solidworks_pdm"
-                    and _route_allows_tool(principal, str(c["id"]))
+                    str(c["id"]): c
+                    for c in configs
+                    if c.get("id") and c.get("enabled", True) and c.get("tool_type") == "solidworks_pdm" and _route_allows_tool(principal, str(c["id"]))
                 }
-                candidate_pdm_ids = list(dict.fromkeys(
-                    link["pdm_tool_id"] for link in links_of(cfg) if link["pdm_tool_id"] in pdm_by_id
-                ))
+                candidate_pdm_ids = list(dict.fromkeys(link["pdm_tool_id"] for link in links_of(cfg) if link["pdm_tool_id"] in pdm_by_id))
                 pdm_acl = await resolve_tool_access(
-                    subject=principal.access_subject, surface="mcp", tool_config_ids=candidate_pdm_ids,
+                    subject=principal.access_subject,
+                    surface="mcp",
+                    tool_config_ids=candidate_pdm_ids,
                 )
                 authorized_ids = [pid for pid in candidate_pdm_ids if pdm_acl.get(pid, "deny") != "deny"]
                 scoped_cfg["_authorized_pdm_tool_ids"] = authorized_ids
                 scoped_cfg["_writable_pdm_tool_ids"] = [
-                    pid for pid in authorized_ids
-                    if effective_write and pdm_acl.get(pid) == "read_write" and bool(pdm_by_id[pid].get("allow_write"))
+                    pid for pid in authorized_ids if effective_write and pdm_acl.get(pid) == "read_write" and bool(pdm_by_id[pid].get("allow_write"))
                 ]
                 scoped_cfg["connection_config"] = {
                     **(cfg.get("connection_config") or {}),
                     "pdm_links": [
                         {**link, "allow_write": link["allow_write"] and link["pdm_tool_id"] in scoped_cfg["_writable_pdm_tool_ids"]}
-                        for link in links_of(cfg) if link["pdm_tool_id"] in authorized_ids
+                        for link in links_of(cfg)
+                        if link["pdm_tool_id"] in authorized_ids
                     ],
                 }
                 resolved_links = [
-                    {"id": pid, "name": pdm_by_id[pid].get("name"), "vault": (pdm_by_id[pid].get("connection_config") or {}).get("database"),
-                     "description": pdm_by_id[pid].get("description"), "skills": pdm_by_id[pid].get("skills") or []}
+                    {
+                        "id": pid,
+                        "name": pdm_by_id[pid].get("name"),
+                        "vault": (pdm_by_id[pid].get("connection_config") or {}).get("database"),
+                        "description": pdm_by_id[pid].get("description"),
+                        "skills": pdm_by_id[pid].get("skills") or [],
+                    }
                     for pid in authorized_ids
                 ]
                 single = resolved_links[0] if len(resolved_links) == 1 else None
@@ -137,8 +148,13 @@ async def execute_paired_tool(principal: PairedPrincipal, req: HostedToolCallReq
             arguments = req.arguments
 
         await authorize_external_content(
-            req.arguments, direction="inbound", principal=cp_principal, surface="mcp",
-            mcp_route="default", tool_id=req.item_id, operation=req.kind,
+            req.arguments,
+            direction="inbound",
+            principal=cp_principal,
+            surface="mcp",
+            mcp_route="default",
+            tool_id=req.item_id,
+            operation=req.kind,
         )
 
         async def grant_check(tool_id: str) -> bool:
@@ -152,15 +168,21 @@ async def execute_paired_tool(principal: PairedPrincipal, req: HostedToolCallReq
             _search_grant.reset(token)
         if req.kind == "document_index":
             current_idx = await db.indexmetadata.find_unique(where={"id": req.item_id})
-            if not current_idx or not getattr(current_idx, "enabled", True) or current_idx.name != idx.name:
+            if not current_idx or not getattr(current_idx, "enabled", True) or current_idx.name != index_name:
                 raise HTTPException(status_code=403, detail="Access denied")
-            access = await resolve_index_access(subject=principal.access_subject, surface="mcp", index_names=[current_idx.name])
-            if access.get(current_idx.name, "deny") == "deny":
+            current_levels = await resolve_index_access(subject=principal.access_subject, surface="mcp", index_names=[current_idx.name])
+            if current_levels.get(current_idx.name, "deny") == "deny":
                 raise HTTPException(status_code=403, detail="Access denied")
         result_text = str(result)
         await authorize_external_content(
-            result_text, direction="outbound", principal=cp_principal, surface="mcp",
-            mcp_route="default", tool_id=req.item_id, operation=req.kind, execution_completed=True,
+            result_text,
+            direction="outbound",
+            principal=cp_principal,
+            surface="mcp",
+            mcp_route="default",
+            tool_id=req.item_id,
+            operation=req.kind,
+            execution_completed=True,
         )
         return HostedToolCallResponse(call_id=req.call_id, content=result_text)
     except ContentProtectionError as exc:
@@ -187,8 +209,14 @@ async def read_paired_skill(principal: PairedPrincipal, req: HostedSkillReadRequ
     skill_id = str(skill.get("id") or skill["name"])
     try:
         await authorize_external_content(
-            skill["content"], direction="outbound", principal=_protection_principal(principal),
-            surface="mcp", mcp_route="default", tool_id=req.tool_id, resource_id=skill_id, operation="read_skill",
+            skill["content"],
+            direction="outbound",
+            principal=_protection_principal(principal),
+            surface="mcp",
+            mcp_route="default",
+            tool_id=req.tool_id,
+            resource_id=skill_id,
+            operation="read_skill",
         )
     except ContentProtectionError as exc:
         raise HTTPException(status_code=403, detail=public_error_detail(exc)) from exc
