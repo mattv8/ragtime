@@ -1,6 +1,7 @@
 import {
   Component,
   type ReactNode,
+  type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
   useMemo,
@@ -67,6 +68,9 @@ import '@/styles/global.css';
 import '@/styles/desktop.css';
 import '@/styles/desktop-chat.css';
 import '@/styles/desktop-pages.css';
+
+const STATUS_HOVER_DELAY_MS = 150;
+type StatusOpen = false | 'hover' | 'pinned';
 
 type Activity = {
   mode: 'first' | 'ordinary' | 'upgrade';
@@ -265,7 +269,45 @@ function Workbench({
     () => createDesktopToolsCapabilities({ recipient }),
     [recipient],
   );
-  const [statusOpen, setStatusOpen] = useState(false);
+  const [statusOpen, setStatusOpen] = useState<StatusOpen>(false);
+  const statusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (statusTimer.current !== null) clearTimeout(statusTimer.current);
+    },
+    [],
+  );
+  const clearStatusTimer = () => {
+    if (statusTimer.current !== null) clearTimeout(statusTimer.current);
+    statusTimer.current = null;
+  };
+  const enterStatus = (event: ReactPointerEvent) => {
+    if (event.pointerType === 'touch') return;
+    clearStatusTimer();
+    statusTimer.current = setTimeout(
+      () => setStatusOpen((current) => current || 'hover'),
+      STATUS_HOVER_DELAY_MS,
+    );
+  };
+  const enterStatusPopover = (event: ReactPointerEvent) => {
+    if (event.pointerType !== 'touch') clearStatusTimer();
+  };
+  const leaveStatus = (event: ReactPointerEvent) => {
+    if (event.pointerType === 'touch') return;
+    clearStatusTimer();
+    statusTimer.current = setTimeout(
+      () => setStatusOpen((current) => (current === 'hover' ? false : current)),
+      STATUS_HOVER_DELAY_MS,
+    );
+  };
+  const toggleStatus = () => {
+    clearStatusTimer();
+    setStatusOpen((current) => (current === 'pinned' ? false : 'pinned'));
+  };
+  const pinStatus = () => {
+    clearStatusTimer();
+    setStatusOpen('pinned');
+  };
   const [fullscreen, setFullscreen] = useState(false);
   const [notice, setNotice] = useState('');
   const [theme, setTheme] = useState(() => resolveThemePackId(owner.theme_pack, 'modern'));
@@ -330,10 +372,10 @@ function Workbench({
     let queue: Promise<void> = Promise.resolve();
     function handle(action: unknown) {
       if (action === 'about') {
-        setStatusOpen(true);
+        setStatusOpen('pinned');
         setStatusFocusRequest((value) => value + 1);
       } else if (action === 'check-updates') {
-        setStatusOpen(true);
+        setStatusOpen('pinned');
         setCheckRequest((value) => value + 1);
         // Focus the popover, not the check button: a started check disables that button.
         setStatusFocusRequest((value) => value + 1);
@@ -516,7 +558,8 @@ function Workbench({
       const popover = document.getElementById('desktop-status-popover');
       if (event.key === 'Escape' && popover && !popover.hidden) {
         setStatusOpen(false);
-        document.getElementById('desktop-status-chip')?.focus();
+        // Hover must not steal focus from the composer.
+        if (statusOpen === 'pinned') document.getElementById('desktop-status-chip')?.focus();
       }
       if (!event.ctrlKey && !event.metaKey) return;
       if (event.key.toLowerCase() === 'w') {
@@ -579,7 +622,7 @@ function Workbench({
       document.removeEventListener('pointerdown', dismiss);
       document.removeEventListener('focusin', dismiss);
     };
-  }, [fullscreen, activity?.pending, reconnecting, changeZoom, model, openChatView]);
+  }, [fullscreen, activity?.pending, reconnecting, changeZoom, model, openChatView, statusOpen]);
   const failureProvider =
     providerFailure?.provider ??
     activeChatModel?.provider ??
@@ -637,6 +680,12 @@ function Workbench({
                 : model
                   ? 'Ready'
                   : 'No model';
+  const stateTone =
+    stateLabel === 'Ready'
+      ? 'success'
+      : stateLabel === 'Offline' || stateLabel === 'Check model'
+        ? 'error'
+        : 'warning';
   const workbenchVisible = lifecycle.state === 'ready' || lifecycle.state === 'error';
   const workbenchInert = reconnecting || !!activity?.pending;
   const chatRouteActive = active === 'chat';
@@ -729,22 +778,23 @@ function Workbench({
                 id="desktop-update-chip"
                 aria-haspopup="dialog"
                 aria-controls="desktop-status-popover"
-                onClick={() => setStatusOpen(true)}
+                onClick={pinStatus}
               >
                 Update {updateVersion}
               </button>
             )}
             <button
               type="button"
-              className="btn btn-secondary btn-sm"
               id="desktop-status-chip"
-              data-ready={stateLabel === 'Ready'}
-              onClick={() => setStatusOpen(!statusOpen)}
-              aria-expanded={statusOpen}
+              data-tone={stateTone}
+              aria-label={stateLabel}
+              aria-haspopup="dialog"
+              onPointerEnter={enterStatus}
+              onPointerLeave={leaveStatus}
+              onClick={toggleStatus}
+              aria-expanded={Boolean(statusOpen)}
               aria-controls="desktop-status-popover"
-            >
-              {stateLabel}
-            </button>
+            />
             <aside
               id="desktop-status-popover"
               className="card"
@@ -753,12 +803,18 @@ function Workbench({
               hidden={!statusOpen}
               tabIndex={-1}
               data-tauri-drag-region="false"
+              onPointerEnter={enterStatusPopover}
+              onPointerLeave={leaveStatus}
+              onPointerDown={pinStatus}
+              onFocus={pinStatus}
             >
               <strong id="desktop-status-popover-title">Ragtime Desktop {lifecycle.version}</strong>
-              <span>
+              <span id="desktop-status-state">
                 {reconnecting
                   ? 'Reconnecting to local storage. Your draft stays here.'
-                  : 'Local service ready.'}
+                  : stateLabel === 'Ready'
+                    ? 'Local service ready.'
+                    : `Status: ${stateLabel}`}
               </span>
               {!reconnecting && activity?.chat && <span>Chat in progress</span>}
               {chatModelUnavailable ? (

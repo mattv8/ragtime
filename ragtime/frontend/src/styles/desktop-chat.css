@@ -3,11 +3,6 @@
  * fills the window. Modern has its own floating panes in workbench-chat.css.
  */
 
-:root:not([data-theme-pack='modern']) #desktop-workbench #desktop-status-chip[data-ready='true'] {
-  border-color: transparent;
-  color: var(--color-text-secondary);
-}
-
 :root:not([data-theme-pack='modern']) #desktop-workbench #chat-workbench-header {
   background: var(--color-surface);
   border-bottom: 1px solid var(--color-border);

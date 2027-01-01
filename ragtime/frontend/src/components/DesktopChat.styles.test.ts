@@ -95,10 +95,4 @@ describe('desktop chat style contracts', () => {
     expect(focus).toContain('outline: 2px solid Highlight');
     expect(focus).toContain('outline-offset: -2px');
   });
-
-  it('only removes the status border in the ready state', () => {
-    const ready = getRuleBody(css, `${scope} #desktop-status-chip[data-ready='true']`);
-    expect(ready).toContain('border-color: transparent');
-    expect(ready).toContain('color: var(--color-text-secondary)');
-  });
 });
