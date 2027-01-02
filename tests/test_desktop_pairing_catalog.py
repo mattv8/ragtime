@@ -321,11 +321,7 @@ def test_stream_emits_heartbeat_only_for_authorized_items(env, monkeypatch):
     async def subscribe() -> asyncio.Queue[ToolHealthCheckResult]:
         return queue
 
-    async def unsubscribe(_queue: asyncio.Queue[ToolHealthCheckResult]) -> None:
-        return None
-
     env.monitor.subscribe = subscribe
-    env.monitor.unsubscribe = unsubscribe
 
     async def first_heartbeat() -> str:
         stream = catalog.stream_paired_events(cast(Request, FakeRequest()), _principal())

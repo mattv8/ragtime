@@ -102,6 +102,7 @@ async def test_document_search_is_bound_to_authorized_index(monkeypatch, princip
     request = HostedToolCallRequest(call_id="c1", kind="document_index", item_id="i1", arguments={"query": "hello"})
     response = await execution.execute_paired_tool(principal, request)
     assert response.content == "matches"
+    assert execute.await_args is not None
     assert execute.await_args.kwargs["index_name"] == "docs"
 
 

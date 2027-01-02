@@ -29,7 +29,7 @@ class DesktopToolRouteTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException) as error:
                 await route(request, "missing")
             self.assertEqual(error.exception.status_code, 404)
-            self.assertEqual(error.exception.detail["code"], "not_found")
+            self.assertEqual(cast(dict[str, str], error.exception.detail)["code"], "not_found")
         self.assertEqual(tools._selected["chat"], frozenset({"hosted:missing:tool:a"}))
 
     async def test_disconnect_paired_server_removes_only_its_choices(self):

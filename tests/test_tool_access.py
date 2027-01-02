@@ -39,16 +39,34 @@ class _FakeDb:
     async def query_raw(self, query: str, *params: Any) -> list[dict[str, Any]]:
         self.query_calls.append((query, params))
         normalized = " ".join(query.split())
-        if 'FROM "tool_access_policies"' in normalized:
-            return list(self.policy_rows)
-        if 'FROM "tool_user_access"' in normalized:
-            return list(self.user_rows)
-        if 'FROM "tool_auth_group_access"' in normalized:
-            return list(self.group_rows)
-        raise AssertionError(f"Unexpected query: {query}")
+        if 'FROM "tool_configs" resource' not in normalized:
+            raise AssertionError(f"Unexpected query: {query}")
+        rows: list[dict[str, Any]] = []
+        for policy in self.policy_rows:
+            if policy["tool_config_id"] not in params[0]:
+                continue
+            resource = {
+                "resource_key": policy["tool_config_id"],
+                "default_access": policy["default_access"],
+                "allow_write": policy.get("allow_write", False),
+                "tool_type": "postgres",
+            }
+            rules = [
+                {"rule_kind": kind, "access_level": rule["access_level"]}
+                for kind, source in (("user", self.user_rows), ("group", self.group_rows))
+                for rule in source
+                if rule["tool_config_id"] == policy["tool_config_id"] and rule["access_level"] is not None
+            ]
+            rows.extend({**resource, **rule} for rule in (rules or [{"rule_kind": None, "access_level": None}]))
+        return rows
 
 
 class ToolAccessResolverTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        patcher = mock.patch("ragtime.core.tool_access.refresh_ldap_user_groups_if_expired", new=mock.AsyncMock(return_value=False))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _load_module(self) -> Any:
         try:
             return importlib.import_module("ragtime.core.tool_access")
@@ -170,6 +188,20 @@ class ToolAccessResolverTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(resolved, {"tool-1": "deny"})
 
+    async def test_tool_without_policy_fails_closed_to_deny(self) -> None:
+        tool_access = self._load_module()
+        fake_db = _FakeDb(policy_rows=[{"tool_config_id": "tool-1", "default_access": None, "allow_write": True}])
+
+        with mock.patch("ragtime.core.tool_access.get_db", mock.AsyncMock(return_value=fake_db)):
+            resolved = await tool_access.resolve_tool_access(
+                user_id="user-1",
+                is_admin=False,
+                surface="chat",
+                tool_config_ids=["tool-1"],
+            )
+
+        self.assertEqual(resolved, {"tool-1": "deny"})
+
     async def test_admin_bypass_returns_read_write_without_db_lookup(self) -> None:
         tool_access = self._load_module()
         get_db = mock.AsyncMock(side_effect=AssertionError("admin bypass should not hit db"))
@@ -230,6 +262,7 @@ class ToolAccessResolverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('JOIN "auth_group_memberships"', group_query)
         self.assertNotIn('JOIN "auth_groups"', group_query)
         self.assertIn('membership."expires_at" IS NULL OR membership."expires_at" > CURRENT_TIMESTAMP', group_query)
+        self.assertIn("OR access.\"workspace_access\"::text = 'deny'", group_query)
         self.assertEqual(group_params, (["tool-1", "tool-2"], "user-1"))
         self.assertEqual(resolved, {"tool-1": "read", "tool-2": "read_write"})
 
@@ -249,12 +282,21 @@ class ToolAccessResolverTests(unittest.IsolatedAsyncioTestCase):
                 tool_config_ids=tool_ids,
             )
 
-        self.assertEqual(len(fake_db.query_calls), 3)
-        policy_query, _policy_params = fake_db.query_calls[0]
-        self.assertIn('JOIN "tool_configs" tool ON tool."id" = policy."tool_config_id"', policy_query)
-        self.assertIn('tool."allow_write" AS allow_write', policy_query)
-        for _query, params in fake_db.query_calls:
-            self.assertEqual(params[0], tool_ids)
+        self.assertEqual(len(fake_db.query_calls), 1)
+        policy_query, params = fake_db.query_calls[0]
+        self.assertIn('FROM "tool_configs" resource', policy_query)
+        self.assertIn('LEFT JOIN "tool_access_policies" policy', policy_query)
+        self.assertIn('resource."allow_write" AS allow_write', policy_query)
+        # The fake always returns user and group rules, so check that the statement really selects both.
+        normalized_query = " ".join(policy_query.split())
+        self.assertIn('FROM "tool_user_access" access WHERE access."user_id" = $2::text AND access."chat_access" IS NOT NULL UNION ALL', normalized_query)
+        self.assertIn(
+            'FROM "tool_auth_group_access" access JOIN "auth_group_memberships" membership ON membership."group_id" = access."auth_group_id"'
+            ' WHERE membership."user_id" = $2::text AND access."chat_access" IS NOT NULL',
+            normalized_query,
+        )
+        self.assertIn('grants ON grants."policy_id" = policy."id" WHERE resource."id" = ANY($1::text[])', normalized_query)
+        self.assertEqual(params, (tool_ids, "user-1"))
         self.assertEqual(resolved["tool-5"], "read_write")
         self.assertTrue(all(tool_id in resolved for tool_id in tool_ids))
 

@@ -91,19 +91,19 @@ class DevelopmentFinalContractTests(unittest.IsolatedAsyncioTestCase):
 
         class ToolAccessDb:
             async def query_raw(self, query, *params):
-                if 'FROM "tool_access_policies"' in query:
-                    return [{"tool_config_id": "tool-denied", "default_access": "deny", "allow_write": False}]
-                if 'FROM "tool_user_access"' in query:
-                    return []
-                if 'FROM "tool_auth_group_access"' in query:
-                    return (
-                        [{"tool_config_id": "tool-denied", "access_level": "read"}]
-                        if params[1] == "active"
-                        else [{"tool_config_id": "tool-denied", "access_level": "deny"}]
-                        if params[1] == "denied"
-                        else []
-                    )
-                raise AssertionError(f"Unexpected query: {query}")
+                if 'FROM "tool_configs" resource' not in query:
+                    raise AssertionError(f"Unexpected query: {query}")
+                level = {"active": "read", "denied": "deny"}.get(params[1])
+                return [
+                    {
+                        "resource_key": "tool-denied",
+                        "default_access": "deny",
+                        "allow_write": False,
+                        "tool_type": "postgres",
+                        "rule_kind": "group" if level is not None else None,
+                        "access_level": level,
+                    }
+                ]
 
         descriptor = {
             "name": "schema_durable_key",
@@ -117,6 +117,7 @@ class DevelopmentFinalContractTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(development_module, "get_db", mock.AsyncMock(return_value=db)),
             mock.patch.object(development_module.development_service, "_resolve_general_index_descriptor", mock.AsyncMock(return_value=descriptor)),
             mock.patch("ragtime.core.tool_access.get_db", mock.AsyncMock(return_value=ToolAccessDb())),
+            mock.patch("ragtime.core.tool_access.refresh_ldap_user_groups_if_expired", mock.AsyncMock(return_value=False)),
         ):
             active_resources = await development_module.development_service._resources(active_principal, "workspace")
             expired_resources = await development_module.development_service._resources(expired_principal, "workspace")

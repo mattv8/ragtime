@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from enum import Enum
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -75,7 +76,7 @@ async def test_disabled_admission_rejected(key, value, dependencies):
     with pytest.raises(HTTPException) as exc:
         await auth.authenticate_paired_desktop(request("Bearer token"))
     assert exc.value.status_code == 403
-    assert exc.value.detail["code"] == "pairing_admission_denied"
+    assert cast(dict[str, str], exc.value.detail)["code"] == "pairing_admission_denied"
 
 
 @pytest.mark.anyio
@@ -96,7 +97,7 @@ async def test_allowed_group_requires_membership(dependencies):
     with pytest.raises(HTTPException) as exc:
         await auth.authenticate_paired_desktop(request("Bearer token"))
     assert exc.value.status_code == 403
-    assert exc.value.detail["code"] == "pairing_admission_denied"
+    assert cast(dict[str, str], exc.value.detail)["code"] == "pairing_admission_denied"
     auth._strict_user_matches_group.assert_awaited_once_with(dependencies.user, "group")
 
 
@@ -120,6 +121,7 @@ async def test_first_matching_filter_preserves_mcp_selection_semantics(dependenc
     auth._strict_user_matches_group.side_effect = [False, True]
     principal = await auth.authenticate_paired_desktop(request("Bearer token"))
     route = principal.route_filter
+    assert route is not None
     assert route.tool_config_ids == frozenset({"tool-1"})
     assert route.include_knowledge_search and not route.include_git_history
     assert route.selected_document_indexes == expected
@@ -134,7 +136,7 @@ async def test_database_filter_failure_is_unavailable(dependencies):
     with pytest.raises(HTTPException) as exc:
         await auth.authenticate_paired_desktop(request("Bearer token"))
     assert exc.value.status_code == 503
-    assert exc.value.detail["code"] == "policy_unavailable"
+    assert cast(dict[str, str], exc.value.detail)["code"] == "policy_unavailable"
 
 
 @pytest.mark.anyio
@@ -144,7 +146,7 @@ async def test_filter_membership_query_failure_is_unavailable(dependencies):
     with pytest.raises(HTTPException) as exc:
         await auth.authenticate_paired_desktop(request("Bearer token"))
     assert exc.value.status_code == 503
-    assert exc.value.detail["code"] == "policy_unavailable"
+    assert cast(dict[str, str], exc.value.detail)["code"] == "policy_unavailable"
 
 
 @pytest.mark.anyio
@@ -154,6 +156,7 @@ async def test_disabled_knowledge_search_does_not_grant_all_documents(dependenci
     dependencies.rows.return_value = [row]
     auth._strict_user_matches_group.return_value = True
     principal = await auth.authenticate_paired_desktop(request("Bearer token"))
+    assert principal.route_filter is not None
     assert principal.route_filter.selected_document_indexes == frozenset()
 
 
@@ -184,7 +187,7 @@ async def test_ldap_outage_during_filter_is_unavailable(dependencies, monkeypatc
     with pytest.raises(HTTPException) as exc:
         await auth.authenticate_paired_desktop(request("Bearer token"))
     assert exc.value.status_code == 503
-    assert exc.value.detail["code"] == "policy_unavailable"
+    assert cast(dict[str, str], exc.value.detail)["code"] == "policy_unavailable"
 
 
 @pytest.mark.anyio
@@ -194,4 +197,4 @@ async def test_allowed_group_outage_is_unavailable(dependencies):
     with pytest.raises(HTTPException) as exc:
         await auth.authenticate_paired_desktop(request("Bearer token"))
     assert exc.value.status_code == 503
-    assert exc.value.detail["code"] == "policy_unavailable"
+    assert cast(dict[str, str], exc.value.detail)["code"] == "policy_unavailable"
