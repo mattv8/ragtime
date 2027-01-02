@@ -24,9 +24,10 @@ _TOOLS = {
         "36a2d7e274d12e1050d0e9ecfe11d339ed54720b2bec464c286d53f8b07f5c62",
     ),
     _PLUGIN: (
-        # linuxdeploy-plugin-appimage 536b0687. `continuous` moves: review and bump the pin if it stops matching.
+        # linuxdeploy-plugin-appimage 536b0687, built 2027-01-01. `continuous` is rebuilt on the 1st of each month:
+        # review and bump the pin if it stops matching.
         "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage",
-        "31e9f25d8f6169cd27cf443facf36232f95a47dd890b007adcda375cacc1b098",
+        "04b51931f9c2625c5137e5c583d436908cfcbb83ca675558a0e539d23c1ebe13",
     ),
     "runtime-x86_64": (
         # Type 2 runtime fedfad51. `continuous` moves here too; also check _RUNTIME_SIZE when bumping.
