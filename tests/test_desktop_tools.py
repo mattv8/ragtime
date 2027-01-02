@@ -8,6 +8,89 @@ from unittest.mock import AsyncMock, patch
 
 
 class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hosted_schema_preserves_and_enforces_nested_constraints(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "nested": {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer", "minimum": 1, "maximum": 3}},
+                    "required": ["count"],
+                    "additionalProperties": False,
+                },
+                "tags": {"type": "array", "items": {"type": "string", "minLength": 2}},
+            },
+            "required": ["nested", "tags"],
+            "additionalProperties": False,
+        }
+        item = {"kind": "tool_config", "item_id": "one", "name": "Remote", "effective_allow_write": False, "read_input_schema": schema}
+        server = {"id": "server", "host": "example.com", "state": "online", "items": [item]}
+        tools = DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))), cast(Any, SimpleNamespace(list=lambda: [])))
+        manager = SimpleNamespace(list_views=lambda: [server], call_item=AsyncMock(return_value="ok"))
+        tools.paired_servers = manager
+        await tools.select("chat", ["hosted:server:tool:one"])
+        (tool,) = await tools.for_chat("owner", "chat")
+        self.assertEqual(tool.args_schema, schema)
+        invalid_cases: list[dict[str, Any]] = [
+            {"nested": {"count": 0}, "tags": ["ok"]},
+            {"nested": {"count": 4}, "tags": ["ok"]},
+            {"nested": {"count": 2, "extra": True}, "tags": ["ok"]},
+            {"nested": {"count": 2}, "tags": [42]},
+            {"nested": {"count": 2}, "tags": ["x"]},
+            {"nested": {"count": 2}, "tags": [], "extra": True},
+        ]
+        for invalid in invalid_cases:
+            self.assertTrue((await tool.ainvoke(invalid)).startswith("Invalid arguments:"))
+        manager.call_item.assert_not_awaited()
+        self.assertEqual(await tool.ainvoke({"nested": {"count": 2}, "tags": ["ok"]}), "ok")
+
+    async def test_hosted_selection_survives_offline_and_revokes_server_writes(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        item = {"kind": "tool_config", "item_id": "one", "name": "Remote", "group_id": None, "effective_allow_write": True}
+        server = {"id": "server", "host": "example.com", "origin": "https://example.com", "state": "online", "items": [item]}
+        tools = DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))), cast(Any, SimpleNamespace(list=lambda: [])))
+        tools.paired_servers = SimpleNamespace(list_views=lambda: [server])
+        choice = "hosted:server:tool:one"
+        await tools.select("chat", [choice], write_ids=[choice])
+        server["state"] = "offline"
+        view = await tools.catalog("chat")
+        self.assertEqual(view["selected"], [choice])
+        self.assertEqual(next(row for row in view["catalog"] if row["id"] == choice)["unavailable_code"], "server_offline")
+        self.assertEqual(await tools.for_chat("owner", "chat"), [])
+        tools.revoke_server_writes("server")
+        self.assertEqual(tools._write_selected["chat"], frozenset())
+
+    async def test_hosted_write_returns_completed_output_after_revocation(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        item = {
+            "kind": "tool_config",
+            "item_id": "one",
+            "name": "Remote",
+            "slug": "remote",
+            "group_id": None,
+            "effective_allow_write": True,
+            "write_input_schema": {"properties": {"query": {"type": "string"}}, "required": ["query"]},
+        }
+        server = {"id": "server", "host": "example.com", "state": "online", "items": [item]}
+        tools = DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))), cast(Any, SimpleNamespace(list=lambda: [])))
+
+        async def call_item(*args, **kwargs):
+            tools.revoke_server_writes("server")
+            return "completed"
+
+        manager = SimpleNamespace(list_views=lambda: [server], call_item=AsyncMock(side_effect=call_item))
+        tools.paired_servers = manager
+        choice = "hosted:server:tool:one"
+        await tools.select("chat", [choice], write_ids=[choice])
+        (tool,) = await tools.for_chat("owner", "chat")
+        self.assertEqual(await tool.ainvoke({"query": "hello"}), "completed")
+        self.assertEqual(manager.call_item.await_args.kwargs["arguments"], {"query": "hello"})
+        self.assertTrue(manager.call_item.await_args.kwargs["allow_write"])
+
     async def test_mutation_fence_invalidates_stamps_on_exception(self) -> None:
         from ragtime.desktop_tools import DesktopTools
 
@@ -69,40 +152,18 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
         cfg.enabled = True
         self.assertEqual(await tools.selected_tool_configs_for_chat("owner", "chat"), ([], frozenset()))
 
-    async def test_company_scope_survives_restart_and_catalog_disables_other_family(self) -> None:
+    async def test_legacy_company_scope_is_purged(self) -> None:
+        import json
+
         from ragtime.desktop_tools import DesktopTools
 
-        cfg = SimpleNamespace(
-            id="one",
-            name="DB",
-            tool_type=SimpleNamespace(value="postgres"),
-            enabled=True,
-            allow_write=False,
-            description=None,
-            group_id="g",
-            group_name="Group",
-        )
-        folders = cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[{"id": "f", "label": "Files"}])))
-        connections = cast(Any, SimpleNamespace(list=lambda: []))
-        loader = AsyncMock(return_value=[cfg])
-        company = SimpleNamespace(identity="company", choices=lambda: {"company:search": "Company: Search"})
         with tempfile.TemporaryDirectory() as directory:
-            tools = DesktopTools("owner", folders, connections, Path(directory), tool_configs_loader=loader)
-            tools.company = company
-            await tools.select("chat", ["company:search"])
-            view = await tools.catalog("chat")
-            entries = {item["id"]: item for item in view["catalog"]}
-            self.assertEqual(view["scope"], "company")
-            self.assertEqual(entries["toolconfig:one"]["disabled_reason"], "Use a separate chat")
-            self.assertTrue(entries["company:search"]["available"])
-            restarted = DesktopTools("owner", folders, connections, Path(directory), tool_configs_loader=loader)
-            restarted.company = company
-            with self.assertRaisesRegex(ValueError, "separate chat"):
-                await restarted.select("chat", ["toolconfig:one"])
-            await restarted.select("local", ["toolconfig:one"])
-            entries = {item["id"]: item for item in (await restarted.catalog("local"))["catalog"]}
-            self.assertFalse(entries["company:search"]["available"])
-            self.assertEqual(entries["company:search"]["disabled_reason"], "Use a separate chat")
+            path = Path(directory) / "chat-scopes.json"
+            path.write_text(json.dumps({"chat": "company:old", "vault": "pdm:old"}))
+            tools = DesktopTools("owner", cast(Any, None), cast(Any, None), Path(directory))
+            self.assertTrue(tools.can_open("chat"))
+            self.assertFalse(tools.can_open("vault"))
+            self.assertEqual(json.loads(path.read_text()), {"vault": "pdm:old"})
 
     async def test_mcp_revision_conflicts_and_local_queue_stamps(self) -> None:
         from fastapi import HTTPException
@@ -162,8 +223,8 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
         tools.mcp = mcp
         original = tools.choices
 
-        async def paused_choices(configs=None):
-            options = await original(configs)
+        async def paused_choices(configs=None, **kwargs):
+            options = await original(configs, **kwargs)
             if not entered.is_set():
                 entered.set()
                 await resume.wait()
@@ -234,8 +295,8 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
         await tools.select("chat", [item], mcp_revision=0)
         original = tools.choices
 
-        async def paused_choices(configs=None):
-            choices = await original(configs)
+        async def paused_choices(configs=None, **kwargs):
+            choices = await original(configs, **kwargs)
             if not entered.is_set():
                 entered.set()
                 await resume.wait()
@@ -636,6 +697,56 @@ class DesktopToolsTests(unittest.IsolatedAsyncioTestCase):
         configs.clear()
         self.assertNotIn("fixture", await selected.ainvoke({"arguments": {}}))
         network.read.assert_not_awaited()
+
+    async def test_hosted_schema_ref_is_rejected_without_network_io(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        schema = {"$ref": "http://127.0.0.1:9/schema.json"}
+        item = {"kind": "tool_config", "item_id": "one", "name": "Remote", "effective_allow_write": False, "read_input_schema": schema}
+        server = {"id": "server", "host": "example.com", "state": "online", "items": [item]}
+        tools = DesktopTools("owner", cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))), cast(Any, SimpleNamespace(list=lambda: [])))
+        manager = SimpleNamespace(list_views=lambda: [server], call_item=AsyncMock(return_value="ok"))
+        tools.paired_servers = manager
+        await tools.select("chat", ["hosted:server:tool:one"])
+        (tool,) = await tools.for_chat("owner", "chat")
+        with patch("urllib.request.urlopen", side_effect=AssertionError("network I/O")) as urlopen:
+            output = await tool.ainvoke({"anything": 1})
+        self.assertEqual(output, "Invalid arguments: schema reference could not be resolved.")
+        urlopen.assert_not_called()
+        manager.call_item.assert_not_awaited()
+
+    async def test_catalog_ignores_servers_paired_while_groups_load(self) -> None:
+        from ragtime.desktop_tools import DesktopTools
+
+        item_a = {"kind": "tool_config", "item_id": "a", "name": "Alpha", "group_id": None, "effective_allow_write": False}
+        item_b = {"kind": "tool_config", "item_id": "b", "name": "Beta", "group_id": None, "effective_allow_write": False}
+        server_a = {"id": "server-a", "host": "a.example", "origin": "https://a.example", "state": "online", "items": [item_a]}
+        server_b = {"id": "server-b", "host": "b.example", "origin": "https://b.example", "state": "online", "items": [item_b]}
+        servers = [server_a]
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def groups() -> list:
+            entered.set()
+            await resume.wait()
+            return []
+
+        tools = DesktopTools(
+            "owner",
+            cast(Any, SimpleNamespace(list_folders=AsyncMock(return_value=[]))),
+            cast(Any, SimpleNamespace(list=lambda: [])),
+            tool_groups_loader=groups,
+        )
+        tools.paired_servers = SimpleNamespace(list_views=lambda: list(servers))
+        await tools.select("chat", ["hosted:server-a:tool:a"])
+        pending = asyncio.create_task(tools.catalog("chat"))
+        await asyncio.wait_for(entered.wait(), 5)
+        servers.append(server_b)
+        resume.set()
+        view = await pending
+        rows = {row["id"]: row for row in view["catalog"]}
+        self.assertEqual(set(rows), {"hosted:server-a:tool:a"})
+        row = rows["hosted:server-a:tool:a"]
+        self.assertEqual((row["name"], row["source_label"], row["server_id"], row["available"]), ("Alpha", "a.example", "server-a", True))
 
 
 class DesktopGitToolsTests(unittest.IsolatedAsyncioTestCase):

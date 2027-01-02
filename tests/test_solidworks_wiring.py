@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest import mock
 
@@ -7,6 +8,7 @@ from mcp.types import ListToolsRequest, ListToolsResult, Tool, ToolAnnotations
 from ragtime.mcp import server as mcp_server
 from ragtime.mcp.tools import MCPToolAdapter, MCPToolDefinition
 from ragtime.rag.components import RAGComponents
+from ragtime.solidworks.service import SolidworksService
 from ragtime.solidworks.tool import SOLIDWORKS_TOOL_INPUT_SCHEMA, build_solidworks_tool_description
 
 
@@ -161,6 +163,64 @@ class SolidworksWiringTests(unittest.IsolatedAsyncioTestCase):
         for tool in result.root.tools:
             self.assertEqual(_annotations(tool).readOnlyHint, tool.name != "sw_True_True")
             self.assertEqual(_annotations(tool).destructiveHint, tool.name == "sw_True_True")
+
+
+STORED_PDM_SETTINGS = {
+    "enabled": True,
+    "allow_write": True,
+    "pdm_links": [
+        {"pdm_tool_id": "pdm-1", "allow_write": True, "approved_folders": ["/Vault"]},
+        {"pdm_tool_id": "pdm-2", "allow_write": True, "approved_folders": ["/Other"]},
+    ],
+}
+
+
+class SolidworksStoredPdmCapTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.config = {"id": "sw-1", "name": "Design", "tool_type": "solidworks", "connection_config": {}, "allow_write": True}
+
+    async def _execute_captured(self, config, operation="status", arguments=None):
+        service = SolidworksService()
+        captured: dict = {}
+
+        async def fake_execute_host(cfg, op, args, connection, allow_write, key, link, deadline, links, retry_stopped):
+            captured.update(config=cfg, connection=connection, allow_write=allow_write)
+            return {"ok": True}
+
+        with (
+            mock.patch("ragtime.solidworks.service.pdm_link.load_stored_pdm_settings", new=mock.AsyncMock(return_value=STORED_PDM_SETTINGS)),
+            mock.patch.object(service, "_execute_host", new=mock.AsyncMock(side_effect=fake_execute_host)),
+        ):
+            result = await service.execute(config, operation, arguments)
+        return captured, result
+
+    async def test_read_only_caller_cap_survives_reloaded_pdm_settings(self):
+        captured, _ = await self._execute_captured({**self.config, "allow_write": False})
+
+        self.assertIs(captured["config"]["allow_write"], False)
+        self.assertIs(captured["allow_write"], False)
+        links = captured["config"]["connection_config"]["pdm_links"]
+        self.assertEqual([link["allow_write"] for link in links], [False, False])
+
+    async def test_read_only_caller_cannot_run_scripts(self):
+        config = {**self.config, "allow_write": False, "connection_config": {"allow_scripts": True}}
+
+        _, result = await self._execute_captured(config, "script.run", {"source": "x", "purpose": "test"})
+
+        self.assertEqual(json.loads(result)["error"]["code"], "scripts_not_allowed")
+
+    async def test_authorized_pdm_tool_ids_filter_reloaded_links(self):
+        captured, _ = await self._execute_captured({**self.config, "_authorized_pdm_tool_ids": ["pdm-1"]})
+
+        links = captured["config"]["connection_config"]["pdm_links"]
+        self.assertEqual([link["pdm_tool_id"] for link in links], ["pdm-1"])
+
+    async def test_writable_pdm_tool_ids_clamp_reloaded_link_write(self):
+        captured, _ = await self._execute_captured({**self.config, "_writable_pdm_tool_ids": {"pdm-2"}})
+
+        links = {link["pdm_tool_id"]: link["allow_write"] for link in captured["config"]["connection_config"]["pdm_links"]}
+        self.assertEqual(links, {"pdm-1": False, "pdm-2": True})
+        self.assertIs(captured["config"]["allow_write"], True)
 
 
 def _annotations(tool: Tool) -> ToolAnnotations:

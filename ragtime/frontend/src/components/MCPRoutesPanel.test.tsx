@@ -225,12 +225,14 @@ async function renderPanel({
   contentProtectionConfig = CONTENT_PROTECTION_CONFIG,
   skillSummary = { tools: {}, routes: {} },
   rejectSkillSummary = false,
+  authMethod = 'password',
 }: {
   routes?: McpRouteConfig[];
   ldapConfigured?: boolean;
   contentProtectionConfig?: typeof CONTENT_PROTECTION_CONFIG;
   skillSummary?: InstructionSkillSummary | null;
   rejectSkillSummary?: boolean;
+  authMethod?: 'password' | 'oauth2';
 } = {}) {
   apiMock.listMcpRoutes.mockResolvedValue({ routes, count: routes.length });
   apiMock.listMcpDefaultFilters.mockResolvedValue({ filters: [], count: 0 });
@@ -242,8 +244,7 @@ async function renderPanel({
   apiMock.getSettings.mockResolvedValue({
     settings: {
       aggregate_search: true,
-      mcp_default_route_auth: false,
-      mcp_default_route_auth_method: 'password',
+      mcp_default_route_auth_method: authMethod,
     },
   });
   contentProtectionMock.getConfig.mockResolvedValue(contentProtectionConfig);
@@ -263,6 +264,14 @@ async function openCreateRoute(user: ReturnType<typeof userEvent.setup>) {
 }
 
 describe('MCPRoutesPanel', () => {
+  it.each([
+    ['oauth2', true],
+    ['password', false],
+  ] as const)('shows default filters for LDAP with %s: %s', async (authMethod, visible) => {
+    await renderPanel({ ldapConfigured: true, authMethod });
+    expect(Boolean(screen.queryByRole('button', { name: /default route filters/i }))).toBe(visible);
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     apiMock.createMcpRoute.mockResolvedValue(makeRoute());

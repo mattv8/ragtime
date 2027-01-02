@@ -143,10 +143,10 @@ function ClaudeGuide({
       <Alternative summary="Troubleshooting and changes" disclosure="claude-troubleshooting">
         <p>
           After header or credential changes, remove and re-add the Claude connector and have
-          members reconnect. If OAuth sign-in or workspace tools fail, verify the shared{' '}
-          <code>/mcp</code> route uses OAuth2 (Settings → Enable MCP Server, Require authentication
-          for default /mcp route, Authentication Method: OAuth2) and that the signed-in user already
-          has access to this workspace.
+          members reconnect. If OAuth sign-in or workspace tools fail, open Settings → MCP
+          Configuration and verify that Enable MCP Server is on and Authentication Method is OAuth2
+          for the shared <code>/mcp</code> route. Also verify that the signed-in user already has
+          access to this workspace.
         </p>
       </Alternative>
       <section
@@ -258,10 +258,10 @@ export function CodingAgentClientGuide({ clientId, mcpUrl, workspaceId }: Props)
           <Verify workspaceId={workspaceId} />
           <Alternative summary="Troubleshooting" disclosure="chatgpt-troubleshooting">
             <p>
-              If OAuth is unavailable, verify the Ragtime instance has it enabled for the default{' '}
-              <code>/mcp</code> route (Settings → Enable MCP Server, Require authentication for
-              default /mcp route, Authentication Method: OAuth2) and that your account has the
-              existing workspace access required for the development tools you use.
+              If OAuth is unavailable, open Settings → MCP Configuration and verify that Enable MCP
+              Server is on and Authentication Method is OAuth2 for the default <code>/mcp</code>{' '}
+              route. Also verify that your account has the existing workspace access required for
+              the development tools you use.
             </p>
           </Alternative>
           <Docs href={docs} />

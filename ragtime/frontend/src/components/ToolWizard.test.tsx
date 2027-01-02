@@ -1368,6 +1368,49 @@ describe('ToolWizard', () => {
     expect(screen.getByText('ACL failed closed')).toBeTruthy();
   });
 
+  async function continueToAccessStep() {
+    for (let step = 0; step < 8 && !document.getElementById('tool-wizard-access-step'); step += 1) {
+      await waitFor(() =>
+        expect(
+          (screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled,
+        ).toBe(false),
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    }
+  }
+
+  it('shows Retry instead of the access editor when the existing policy fails to load', async () => {
+    apiMock.getToolAccessPolicy.mockRejectedValueOnce(new Error('policy unavailable'));
+    render(<ToolWizard existingTool={postgresContainerTool} onClose={vi.fn()} onSave={vi.fn()} />);
+    await waitForConnectionReady();
+
+    await continueToAccessStep();
+
+    expect((await screen.findByRole('alert')).textContent).toContain('policy unavailable');
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(
+      true,
+    );
+    expect(apiMock.updateToolAccessPolicy).not.toHaveBeenCalled();
+  });
+
+  it('enables Continue after Retry loads the existing access policy', async () => {
+    apiMock.getToolAccessPolicy.mockRejectedValueOnce(new Error('policy unavailable'));
+    render(<ToolWizard existingTool={postgresContainerTool} onClose={vi.fn()} onSave={vi.fn()} />);
+    await waitForConnectionReady();
+    await continueToAccessStep();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    await waitFor(() =>
+      expect((screen.getByRole('button', { name: 'Continue' }) as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+    expect(apiMock.getToolAccessPolicy).toHaveBeenCalledTimes(2);
+  });
+
   async function openFolderDraft() {
     apiMock.createToolConfig.mockResolvedValueOnce({
       ...postgresContainerTool,
@@ -1440,6 +1483,168 @@ describe('ToolWizard', () => {
     expect(apiMock.triggerFilesystemIndex).not.toHaveBeenCalled();
     return { ...view, onSave };
   }
+
+  async function flushAccessLoad() {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+
+  async function goToNewSshAccessStep() {
+    render(
+      <ToolWizard
+        existingTool={null}
+        onClose={vi.fn()}
+        onSave={vi.fn()}
+        defaultToolType="ssh_shell"
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Manual (SSH)' }));
+    fireEvent.change(screen.getByPlaceholderText('server.example.com'), {
+      target: { value: 'server.example.com' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('ubuntu'), { target: { value: 'deploy' } });
+    fireEvent.change(screen.getByPlaceholderText('Enter SSH password'), {
+      target: { value: 'secret' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.change(screen.getByPlaceholderText('e.g., Production Database, Staging Odoo'), {
+      target: { value: 'Deploy Shell' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await flushAccessLoad();
+  }
+
+  it('applies access presets to Chat, Workspace, and MCP while keeping user rules', async () => {
+    apiMock.listUsers.mockResolvedValue([
+      { id: 'user-1', username: 'alice', display_name: 'Alice Admin', role: 'user' },
+    ]);
+    await goToNewSshAccessStep();
+
+    fireEvent.click(screen.getByRole('button', { name: /browse all/i }));
+    fireEvent.click(screen.getByRole('option', { name: 'Add Alice Admin' }));
+    fireEvent.click(screen.getByRole('combobox', { name: 'Alice Admin chat access' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Deny' }));
+
+    expect(
+      screen.getByText(
+        'Control who can use this tool in Chat, Workspace, and MCP. Route tool selections can narrow MCP access further, never widen it.',
+      ),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open to everyone' }));
+    expect(screen.getByText('1 user and group rule still applies.')).toBeTruthy();
+    expect(screen.getByRole('combobox', { name: 'Alice Admin chat access' }).textContent).toBe(
+      'Deny',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Admins only' }));
+    expect(screen.getByRole('combobox', { name: 'Alice Admin chat access' }).textContent).toBe(
+      'Deny',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Open to everyone' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
+
+    await waitFor(() => {
+      expect(apiMock.updateToolAccessPolicy).toHaveBeenCalledWith(
+        'tool-http-api-created',
+        expect.objectContaining({
+          default_chat_access: 'read',
+          default_workspace_access: 'read',
+          default_mcp_access: 'read',
+          users: [
+            expect.objectContaining({
+              principal_id: 'user-1',
+              chat_access: 'deny',
+              workspace_access: null,
+              mcp_access: null,
+            }),
+          ],
+          groups: [],
+        }),
+      );
+    });
+  });
+
+  it('restores all three surfaces to Admins only without touching user rules', async () => {
+    apiMock.listUsers.mockResolvedValue([
+      { id: 'user-1', username: 'alice', display_name: 'Alice Admin', role: 'user' },
+    ]);
+    await goToNewSshAccessStep();
+
+    fireEvent.click(screen.getByRole('button', { name: /browse all/i }));
+    fireEvent.click(screen.getByRole('option', { name: 'Add Alice Admin' }));
+    fireEvent.click(screen.getByRole('combobox', { name: 'Alice Admin workspace access' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Read' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Open to everyone' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Admins only' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
+
+    await waitFor(() => {
+      expect(apiMock.updateToolAccessPolicy).toHaveBeenCalledWith(
+        'tool-http-api-created',
+        expect.objectContaining({
+          default_chat_access: 'deny',
+          default_workspace_access: 'deny',
+          default_mcp_access: 'deny',
+          users: [
+            expect.objectContaining({
+              principal_id: 'user-1',
+              workspace_access: 'read',
+            }),
+          ],
+        }),
+      );
+    });
+  });
+
+  it('strips rows with no rule before saving the access policy', async () => {
+    apiMock.listUsers.mockResolvedValue([
+      { id: 'user-1', username: 'alice', display_name: 'Alice Admin', role: 'user' },
+    ]);
+    await goToNewSshAccessStep();
+
+    fireEvent.click(screen.getByRole('button', { name: /browse all/i }));
+    fireEvent.click(screen.getByRole('option', { name: 'Add Alice Admin' }));
+    expect(screen.getByText("1 entry has no rule and won't be saved.")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
+
+    await waitFor(() => {
+      expect(apiMock.updateToolAccessPolicy).toHaveBeenCalledWith(
+        'tool-http-api-created',
+        expect.objectContaining({ users: [], groups: [] }),
+      );
+    });
+  });
+
+  it('caps Open to everyone to Read and omits Read+Write for filesystem indexes', async () => {
+    const { onSave } = await reviewFolderDraft();
+    fireEvent.click(screen.getByRole('button', { name: /User Access/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Open to everyone' }));
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Default chat access' }));
+    expect(screen.queryByRole('option', { name: 'Read+Write' })).toBeNull();
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Create Tool' }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(apiMock.updateToolAccessPolicy).toHaveBeenCalledWith(
+      'tool-filesystem-created',
+      expect.objectContaining({
+        default_chat_access: 'read',
+        default_workspace_access: 'read',
+        default_mcp_access: 'read',
+      }),
+    );
+  });
 
   it('leaves a cancelled analysis draft disabled without activating or indexing it', async () => {
     const { unmount, onSave } = await openFolderDraft();

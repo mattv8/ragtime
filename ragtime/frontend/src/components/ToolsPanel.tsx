@@ -40,7 +40,12 @@ import {
 } from './shared/SearchFilterBar';
 import { HardDrive, Trash2, Pencil, X, Upload } from 'lucide-react';
 import { resolveSourceDisplayPath } from '@/utils/mountPaths';
-import { toToolAccessGroupOptions, toToolAccessUserOptions } from '@/utils/toolAccessOptions';
+import {
+  formatAccessSummaryPill,
+  summarizeDraftAccessPolicy,
+  toToolAccessGroupOptions,
+  toToolAccessUserOptions,
+} from '@/utils/toolAccessOptions';
 import {
   EMPTY_INSTRUCTION_SKILL_SUMMARY,
   countInstructionSkills,
@@ -356,6 +361,9 @@ export function ToolsPanel({
   >([]);
   const [toolAccessLoading, setToolAccessLoading] = useState(false);
   const [toolAccessSaving, setToolAccessSaving] = useState(false);
+  const [toolAccessLoadError, setToolAccessLoadError] = useState<string | null>(null);
+  // Invalidates in-flight policy loads when the modal is closed, saved, or reopened.
+  const accessLoadSeqRef = useRef(0);
   const [instructionSkillSummary, setInstructionSkillSummary] = useState<InstructionSkillSummary>(
     EMPTY_INSTRUCTION_SKILL_SUMMARY,
   );
@@ -893,34 +901,36 @@ export function ToolsPanel({
     if (toolAccessSaving) {
       return;
     }
+    accessLoadSeqRef.current += 1;
     setToolAccessModalTool(null);
     setToolAccessPolicy(null);
     setToolAccessLoading(false);
+    setToolAccessLoadError(null);
   }, [toolAccessSaving]);
 
-  const handleOpenToolAccess = useCallback(
-    async (tool: ToolConfig) => {
-      setToolAccessModalTool(tool);
-      setToolAccessPolicy(null);
-      setToolAccessLoading(true);
-      try {
-        const [policy, users, groups] = await Promise.all([
-          api.getToolAccessPolicy(tool.id),
-          api.listUsers(),
-          api.listAuthGroups(),
-        ]);
-        setToolAccessPolicy(policy);
-        setToolAccessUserOptions(toToolAccessUserOptions(users));
-        setToolAccessGroupOptions(toToolAccessGroupOptions(groups));
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : 'Failed to load tool access');
-        setToolAccessModalTool(null);
-      } finally {
-        setToolAccessLoading(false);
-      }
-    },
-    [toast],
-  );
+  const handleOpenToolAccess = useCallback(async (tool: ToolConfig) => {
+    const seq = ++accessLoadSeqRef.current;
+    setToolAccessModalTool(tool);
+    setToolAccessPolicy(null);
+    setToolAccessLoadError(null);
+    setToolAccessLoading(true);
+    try {
+      const [policy, users, groups] = await Promise.all([
+        api.getToolAccessPolicy(tool.id),
+        api.listUsers(),
+        api.listAuthGroups(),
+      ]);
+      if (accessLoadSeqRef.current !== seq) return;
+      setToolAccessPolicy(policy);
+      setToolAccessUserOptions(toToolAccessUserOptions(users));
+      setToolAccessGroupOptions(toToolAccessGroupOptions(groups));
+    } catch (err) {
+      if (accessLoadSeqRef.current !== seq) return;
+      setToolAccessLoadError(err instanceof Error ? err.message : 'Failed to load tool access');
+    } finally {
+      if (accessLoadSeqRef.current === seq) setToolAccessLoading(false);
+    }
+  }, []);
 
   const handleSaveToolAccess = useCallback(
     async (policy: ToolAccessPolicy) => {
@@ -930,13 +940,16 @@ export function ToolsPanel({
       setToolAccessSaving(true);
       try {
         const savedPolicy = await api.updateToolAccessPolicy(toolAccessModalTool.id, policy);
-        setToolAccessPolicy(savedPolicy);
+        const accessSummary = summarizeDraftAccessPolicy(savedPolicy);
+        setTools((current) =>
+          current.map((tool) =>
+            tool.id === toolAccessModalTool.id ? { ...tool, access_summary: accessSummary } : tool,
+          ),
+        );
         toast.success('Tool access saved');
+        accessLoadSeqRef.current += 1;
         setToolAccessModalTool(null);
         setToolAccessPolicy(null);
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : 'Failed to save tool access');
-        throw err;
       } finally {
         setToolAccessSaving(false);
       }
@@ -2185,6 +2198,11 @@ export function ToolsPanel({
                 loading={toolAccessLoading}
                 saving={toolAccessSaving}
                 globalWriteEnabled={toolAccessModalTool?.allow_write ?? true}
+                supportsWrite={toolAccessModalTool?.tool_type !== 'filesystem_indexer'}
+                loadError={toolAccessLoadError}
+                onRetryLoad={() => {
+                  if (toolAccessModalTool) void handleOpenToolAccess(toolAccessModalTool);
+                }}
                 onChange={(policy) => setToolAccessPolicy(policy)}
                 onSave={handleSaveToolAccess}
                 onContentProtectionModeChange={handleContentProtectionModeChange}
@@ -2262,8 +2280,11 @@ export function ToolsPanel({
                       ...(capabilities.allowUserAccessControl
                         ? [
                             {
-                              label: 'Edit Users',
+                              label: 'Access',
                               icon: 'shield-check' as const,
+                              description: formatAccessSummaryPill(
+                                contextTool.access_summary,
+                              )?.replace(/^Access:\s*/, ''),
                               onSelect: () =>
                                 closeAnd(() => void handleOpenToolAccess(contextTool)),
                             },

@@ -677,6 +677,7 @@ export interface IndexInfo {
   has_git_history: boolean; // True if .git_repo exists with history
   // Vector store backend
   vector_store_type?: VectorStoreType; // faiss (default) or pgvector
+  access_summary?: AccessSummaryMode | null;
 }
 
 export type GitWebhookDeliveryStatus =
@@ -1189,7 +1190,6 @@ export interface AppSettings {
   tool_output_mode: ToolOutputMode;
   // MCP Configuration
   mcp_enabled: boolean;
-  mcp_default_route_auth: boolean;
   mcp_default_route_auth_method: 'password' | 'oauth2' | 'client_credentials';
   mcp_default_route_allowed_group: string | null;
   mcp_default_route_client_id?: string | null;
@@ -1356,7 +1356,6 @@ export interface UpdateSettingsRequest {
   tool_output_mode?: ToolOutputMode;
   // MCP settings
   mcp_enabled?: boolean;
-  mcp_default_route_auth?: boolean;
   mcp_default_route_auth_method?: 'password' | 'oauth2' | 'client_credentials';
   mcp_default_route_allowed_group?: string | null;
   mcp_default_route_client_id?: string | null;
@@ -2320,6 +2319,7 @@ export interface ToolConfig {
   last_test_at: string | null;
   last_test_result: boolean | null;
   last_test_error: string | null;
+  access_summary?: AccessSummaryMode | null;
   created_at: string;
   updated_at: string;
 }
@@ -2422,13 +2422,20 @@ export interface ToolGroup {
 }
 
 export type ToolAccessLevel = 'deny' | 'read' | 'read_write';
+export type IndexAccessLevel = 'deny' | 'read';
+export type AccessSummaryMode = 'admins_only' | 'everyone' | 'custom';
 
-export interface ToolAccessEntry {
+export interface ToolAccessEntryUpdate {
   principal_id: string;
   chat_access: ToolAccessLevel | null;
   workspace_access: ToolAccessLevel | null;
+  mcp_access?: ToolAccessLevel | null;
+}
+
+export interface ToolAccessEntry extends ToolAccessEntryUpdate {
   display_name?: string | null;
   principal_detail?: string | null;
+  member_count?: number | null;
   orphaned?: boolean;
 }
 
@@ -2436,8 +2443,84 @@ export interface ToolAccessPolicy {
   tool_id: string;
   default_chat_access: ToolAccessLevel;
   default_workspace_access: ToolAccessLevel;
+  default_mcp_access?: ToolAccessLevel;
   users: ToolAccessEntry[];
   groups: ToolAccessEntry[];
+}
+
+export interface IndexAccessEntryUpdate {
+  principal_id: string;
+  chat_access: IndexAccessLevel | null;
+  workspace_access: IndexAccessLevel | null;
+  mcp_access: IndexAccessLevel | null;
+}
+
+export interface IndexAccessPolicyUpdateRequest {
+  default_chat_access: IndexAccessLevel;
+  default_workspace_access: IndexAccessLevel;
+  default_mcp_access: IndexAccessLevel;
+  users: IndexAccessEntryUpdate[];
+  groups: IndexAccessEntryUpdate[];
+}
+
+export interface IndexAccessPolicy {
+  index_id: string;
+  index_name: string;
+  default_chat_access: IndexAccessLevel;
+  default_workspace_access: IndexAccessLevel;
+  default_mcp_access: IndexAccessLevel;
+  users: ToolAccessEntry[];
+  groups: ToolAccessEntry[];
+}
+
+export type AccessPolicyPreviewSubjectKind = 'user' | 'shared_credential';
+
+export interface AccessPolicyPreviewDraft {
+  default_chat_access: ToolAccessLevel;
+  default_workspace_access: ToolAccessLevel;
+  default_mcp_access: ToolAccessLevel;
+  users: ToolAccessEntryUpdate[];
+  groups: ToolAccessEntryUpdate[];
+}
+
+export interface AccessPolicyPreviewRequest {
+  subject_kind: AccessPolicyPreviewSubjectKind;
+  /** Required when subject_kind is 'user'; must be null for 'shared_credential'. */
+  user_id: string | null;
+  policy: AccessPolicyPreviewDraft;
+}
+
+export interface AccessPolicyPreviewRuleMatch {
+  principal_kind: 'user' | 'group';
+  principal_id: string;
+  display_name: string;
+  provider: string | null;
+  level: ToolAccessLevel;
+}
+
+export interface AccessPolicyPreviewSurfaceResult {
+  effective_level: ToolAccessLevel | 'not_applicable';
+  source:
+    | 'admin'
+    | 'shared_credential_default'
+    | 'not_applicable'
+    | 'explicit_deny'
+    | 'explicit_grant'
+    | 'default';
+  default_level: ToolAccessLevel;
+  write_disabled_on_tool: boolean;
+  winning_rules: AccessPolicyPreviewRuleMatch[];
+  overridden_rules: AccessPolicyPreviewRuleMatch[];
+}
+
+export interface AccessPolicyPreviewResponse {
+  subject_kind: AccessPolicyPreviewSubjectKind;
+  user_id: string | null;
+  is_admin: boolean;
+  supports_write: boolean;
+  chat: AccessPolicyPreviewSurfaceResult;
+  workspace: AccessPolicyPreviewSurfaceResult;
+  mcp: AccessPolicyPreviewSurfaceResult;
 }
 
 export interface CreateToolGroupRequest {

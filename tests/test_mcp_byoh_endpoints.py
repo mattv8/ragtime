@@ -77,6 +77,53 @@ def _is_error_result(result: ServerResult | None) -> bool:
 
 
 class McpByohEndpointTests(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_open_setting_does_not_allow_anonymous_or_cookie(self) -> None:
+        settings = {"mcp_enabled": True, "mcp_default_route_auth": False, "mcp_default_route_auth_method": "oauth2"}
+        with (
+            mock.patch("ragtime.mcp.routes.get_app_settings", mock.AsyncMock(return_value=settings)),
+            mock.patch("ragtime.mcp.routes.get_session_manager", mock.AsyncMock()) as manager,
+            mock.patch("ragtime.mcp.routes._log_mcp", mock.AsyncMock()),
+        ):
+            for headers in ({"host": "ragtime.example"}, {"host": "ragtime.example", "cookie": "session=legacy"}):
+                scope = _scope(headers=headers)
+                scope["scheme"] = "https"
+                messages = await _endpoint_messages(routes.MCPTransportEndpoint(), scope)
+                self.assertEqual(messages[0]["status"], 401)
+                self.assertIn(b"resource_metadata=", dict(messages[0]["headers"])[b"www-authenticate"])
+            manager.assert_not_awaited()
+
+    async def test_workspace_credential_is_accepted_for_every_auth_method(self) -> None:
+        principal = DevelopmentPrincipal(user_id="user-1", is_admin=False, general_tools_allowed=False, auth_source="workspace_credential")
+        seen_principals = []
+
+        async def serve_request(*_args: object) -> None:
+            seen_principals.append(server.get_request_development_principal())
+
+        with (
+            mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
+            mock.patch("ragtime.mcp.routes._get_default_route_auth_config", mock.AsyncMock()) as config,
+            mock.patch("ragtime.mcp.routes.resolve_development_principal", mock.AsyncMock(return_value=principal)) as resolve,
+            mock.patch("ragtime.mcp.routes._serve_http", mock.AsyncMock(side_effect=serve_request)) as serve,
+            mock.patch("ragtime.mcp.routes._log_mcp", mock.AsyncMock()),
+            mock.patch("ragtime.mcp.server.get_default_route_skills", mock.AsyncMock(return_value=[])),
+        ):
+            for method in ("oauth2", "password", "client_credentials"):
+                config.return_value = (method, None, None, None)
+                scope = _scope(headers={"authorization": "Bearer rtdev_credential"})
+                await _endpoint_messages(routes.MCPTransportEndpoint(), scope)
+                self.assertFalse(scope["_mcp_general_tools_allowed"])
+            self.assertEqual(serve.await_count, 3)
+            self.assertEqual(resolve.await_count, 3)
+            self.assertEqual(len(seen_principals), 3)
+            for seen in seen_principals:
+                self.assertIs(seen, principal)
+
+            resolve.return_value = None
+            messages = await _endpoint_messages(routes.MCPTransportEndpoint(), _scope(headers={"authorization": "Bearer rtdev_invalid"}))
+            self.assertEqual(messages[0]["status"], 401)
+            self.assertEqual(serve.await_count, 3)
+            self.assertEqual(resolve.await_count, 4)
+
     def _server_with_general_tool(
         self,
         route_filter: McpRouteFilter | None = None,
@@ -101,8 +148,8 @@ class McpByohEndpointTests(unittest.IsolatedAsyncioTestCase):
         return (
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
             mock.patch(
-                "ragtime.mcp.routes._check_default_route_auth",
-                mock.AsyncMock(return_value=(True, "oauth2", password, "cn=members", None)),
+                "ragtime.mcp.routes._get_default_route_auth_config",
+                mock.AsyncMock(return_value=("oauth2", password, "cn=members", None)),
             ),
             mock.patch("ragtime.mcp.routes.validate_session_and_fetch_user", mock.AsyncMock(return_value=(token_data, user))),
             mock.patch("ragtime.mcp.routes.user_matches_group_identifier", mock.AsyncMock(return_value=group_matches)),
@@ -159,7 +206,7 @@ class McpByohEndpointTests(unittest.IsolatedAsyncioTestCase):
             mock.patch("ragtime.mcp.routes._get_user_matching_filter", mock.AsyncMock(return_value="filter-1")),
             mock.patch("ragtime.mcp.routes.handle_filtered_request", dispatcher),
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
-            mock.patch("ragtime.mcp.routes._check_default_route_auth", mock.AsyncMock(return_value=(True, "oauth2", None, "cn=members", None))),
+            mock.patch("ragtime.mcp.routes._get_default_route_auth_config", mock.AsyncMock(return_value=("oauth2", None, "cn=members", None))),
             mock.patch("ragtime.mcp.routes.validate_session_and_fetch_user", mock.AsyncMock(return_value=(SimpleNamespace(user_id="user-1"), user))),
             mock.patch("ragtime.mcp.routes.user_matches_group_identifier", mock.AsyncMock(side_effect=matches)),
             mock.patch("ragtime.mcp.routes._log_mcp", mock.AsyncMock()),
@@ -204,7 +251,7 @@ class McpByohEndpointTests(unittest.IsolatedAsyncioTestCase):
             messages = await _endpoint_messages(routes.MCPCustomRouteEndpoint(), _scope("/mcp/team", {"authorization": "Bearer token"}))
         self.assertEqual(messages[0]["status"], 401)
 
-    async def test_password_open_and_unstored_password_legacy_routes_keep_general_catalog(self) -> None:
+    async def test_password_and_unstored_password_routes_keep_general_catalog(self) -> None:
         registered_server, adapter, _execute_tool = self._server_with_general_tool()
         general_tool = MCPToolDefinition("execute", "general", {}, {}, mock.AsyncMock(return_value="executed"))
         manager = _RegisteredHandlerManager(registered_server, ListToolsRequest())
@@ -219,19 +266,20 @@ class McpByohEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
-            mock.patch("ragtime.mcp.routes._check_default_route_auth", mock.AsyncMock(return_value=(False, "oauth2", None, None, None))),
-            mock.patch("ragtime.mcp.routes.get_session_manager", mock.AsyncMock(return_value=manager)),
+            mock.patch("ragtime.mcp.routes._get_default_route_auth_config", mock.AsyncMock(return_value=("oauth2", None, None, None))),
+            mock.patch("ragtime.mcp.routes.get_session_manager", mock.AsyncMock(return_value=manager)) as session_manager,
             mock.patch("ragtime.mcp.routes._log_mcp", mock.AsyncMock()),
             mock.patch.object(adapter, "get_available_tools", new=mock.AsyncMock(return_value=[general_tool])),
         ):
-            await _endpoint_messages(routes.MCPTransportEndpoint(), _scope())
-            self.assertEqual(_listed_tool_names(manager.result), ["execute"])
+            messages = await _endpoint_messages(routes.MCPTransportEndpoint(), _scope())
+            self.assertEqual(messages[0]["status"], 401)
+            session_manager.assert_not_awaited()
 
         with (
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
             mock.patch(
-                "ragtime.mcp.routes._check_default_route_auth",
-                mock.AsyncMock(return_value=(True, "password", None, None, None)),
+                "ragtime.mcp.routes._get_default_route_auth_config",
+                mock.AsyncMock(return_value=("password", None, None, None)),
             ),
             mock.patch(
                 "ragtime.mcp.routes.validate_session",
@@ -249,7 +297,7 @@ class McpByohEndpointTests(unittest.IsolatedAsyncioTestCase):
         for validator_result in ((False, None, "OAuth2 token is invalid, expired, or unauthorized."), (True, "oauth2_development", None)):
             with (
                 mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
-                mock.patch("ragtime.mcp.routes._check_default_route_auth", mock.AsyncMock(return_value=(True, "oauth2", None, "cn=members", None))),
+                mock.patch("ragtime.mcp.routes._get_default_route_auth_config", mock.AsyncMock(return_value=("oauth2", None, "cn=members", None))),
                 mock.patch("ragtime.mcp.routes._validate_oauth2_or_password_fallback", mock.AsyncMock(return_value=validator_result)),
                 mock.patch("ragtime.mcp.routes._resolve_default_development_principal", mock.AsyncMock(return_value=None)),
                 mock.patch("ragtime.mcp.routes._log_mcp", mock.AsyncMock()),
@@ -260,7 +308,7 @@ class McpByohEndpointTests(unittest.IsolatedAsyncioTestCase):
         manager = mock.Mock(handle_request=mock.AsyncMock())
         with (
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
-            mock.patch("ragtime.mcp.routes._check_default_route_auth", mock.AsyncMock(return_value=(True, "oauth2", None, "cn=members", None))),
+            mock.patch("ragtime.mcp.routes._get_default_route_auth_config", mock.AsyncMock(return_value=("oauth2", None, "cn=members", None))),
             mock.patch("ragtime.mcp.routes.is_mcp_access_token_candidate", return_value=True),
             mock.patch("ragtime.mcp.routes.validate_mcp_token_and_fetch_user", mock.AsyncMock(return_value=(None, None))),
             mock.patch("ragtime.mcp.routes.get_session_manager", mock.AsyncMock(return_value=manager)),
@@ -277,7 +325,7 @@ class McpByohEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         with (
             mock.patch("ragtime.mcp.routes._check_mcp_enabled", mock.AsyncMock(return_value=True)),
-            mock.patch("ragtime.mcp.routes._check_default_route_auth", mock.AsyncMock(return_value=(True, "oauth2", None, "cn=members", None))),
+            mock.patch("ragtime.mcp.routes._get_default_route_auth_config", mock.AsyncMock(return_value=("oauth2", None, "cn=members", None))),
             mock.patch("ragtime.mcp.routes._validate_oauth2_or_password_fallback", validated_nonmember),
             mock.patch("ragtime.mcp.routes._log_mcp", mock.AsyncMock()),
         ):

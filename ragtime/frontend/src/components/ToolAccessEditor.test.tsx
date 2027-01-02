@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { act, cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -62,11 +62,15 @@ function Harness({
   userOptions = STANDARD_USER_OPTIONS,
   disabled = false,
   globalWriteEnabled = true,
+  supportsWrite = true,
+  onCheckUserAccess,
 }: {
   initialPolicy?: ToolAccessPolicy;
   userOptions?: ToolAccessUserOption[];
   disabled?: boolean;
   globalWriteEnabled?: boolean;
+  supportsWrite?: boolean;
+  onCheckUserAccess?: (userId: string) => void;
 }) {
   const [policy, setPolicy] = useState(initialPolicy);
 
@@ -77,6 +81,8 @@ function Harness({
       groupOptions={GROUP_OPTIONS}
       disabled={disabled}
       globalWriteEnabled={globalWriteEnabled}
+      supportsWrite={supportsWrite}
+      onCheckUserAccess={onCheckUserAccess}
       onChange={setPolicy}
     />
   );
@@ -88,6 +94,33 @@ afterEach(() => {
 });
 
 describe('ToolAccessEditor', () => {
+  it('adds users with no grants on any surface', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(
+      <ToolAccessEditor
+        policy={BASE_POLICY}
+        userOptions={STANDARD_USER_OPTIONS}
+        groupOptions={GROUP_OPTIONS}
+        onChange={onChange}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /browse all/i }));
+    await user.click(screen.getByRole('option', { name: 'Add Alice Admin' }));
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        users: [
+          expect.objectContaining({
+            chat_access: null,
+            workspace_access: null,
+            mcp_access: null,
+          }),
+        ],
+      }),
+    );
+  });
+
   it('renders compact defaults without a warning callout by default', () => {
     render(<Harness />);
 
@@ -96,7 +129,7 @@ describe('ToolAccessEditor', () => {
     expect(screen.queryByText(/admins always have full access/i)).toBeNull();
   });
 
-  it('shows a warning callout only for explicit denies', () => {
+  it('keeps explicit denies out of the alert role', () => {
     render(
       <ToolAccessEditor
         policy={{
@@ -119,11 +152,7 @@ describe('ToolAccessEditor', () => {
       />,
     );
 
-    const alert = screen.getByRole('alert');
-    expect(alert.textContent).toMatch(/explicit deny overrides/i);
-    expect(alert.textContent).not.toContain(
-      'Read+Write stays read-only here until the tool itself allows writes.',
-    );
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('does not show a write warning when only Read+Write is unavailable', () => {
@@ -269,7 +298,7 @@ describe('ToolAccessEditor', () => {
     const options = screen.getByRole('listbox', { name: 'Default chat access options' });
     expect(options.style.bottom).toBe('115px');
     expect(options.style.top).toBe('');
-    expect(options.style.maxHeight).toBe('311px');
+    expect(options.style.maxHeight).toBe('288px');
 
     Object.defineProperty(window, 'innerHeight', {
       configurable: true,
@@ -372,7 +401,7 @@ describe('ToolAccessEditor', () => {
     await user.click(screen.getByRole('button', { name: /browse all/i }));
     expect(screen.getByRole('listbox', { name: /add users and groups/i })).toBeTruthy();
 
-    await user.click(screen.getByRole('textbox', { name: /search or add users and groups/i }));
+    await user.click(screen.getByRole('combobox', { name: /search or add users and groups/i }));
 
     expect(screen.queryByRole('listbox', { name: /add users and groups/i })).toBeNull();
     expect(screen.getByRole('button', { name: /browse all/i }).getAttribute('aria-expanded')).toBe(
@@ -380,7 +409,7 @@ describe('ToolAccessEditor', () => {
     );
   });
 
-  it('adds a principal from the search dropdown, initializes read/read, and clears search', async () => {
+  it('adds a principal from the search dropdown with inherited access and clears search', async () => {
     const user = userEvent.setup();
 
     render(<Harness userOptions={USER_OPTIONS} />);
@@ -396,11 +425,11 @@ describe('ToolAccessEditor', () => {
     expect(
       (screen.getByRole('combobox', { name: 'Alice Admin chat access' }) as HTMLSelectElement)
         .value,
-    ).toBe('read');
+    ).toBe('inherit');
     expect(
       (screen.getByRole('combobox', { name: 'Alice Admin workspace access' }) as HTMLSelectElement)
         .value,
-    ).toBe('read');
+    ).toBe('inherit');
     expect(screen.queryByRole('listbox', { name: /add users and groups/i })).toBeNull();
   });
 
@@ -430,10 +459,10 @@ describe('ToolAccessEditor', () => {
     expect(within(adminOption).getByText('Admin')).toBeTruthy();
     expect((adminOption as HTMLButtonElement).disabled).toBe(true);
     const accessTable = screen.getByRole('table', { name: 'Tool access policy editor' });
-    expect(within(accessTable).getByRole('row', { name: /Admin User/ })).toBeTruthy();
+    expect(within(accessTable).queryByRole('row', { name: /Admin User/ })).toBeNull();
 
     await user.click(adminOption);
-    expect(within(accessTable).getAllByRole('row', { name: /Admin User/ })).toHaveLength(1);
+    expect(within(accessTable).queryByRole('row', { name: /Admin User/ })).toBeNull();
   });
 
   it('uses structured provider and member details for group candidates', async () => {
@@ -451,6 +480,7 @@ describe('ToolAccessEditor', () => {
     expect(within(ldapGroup).getByText('4 members')).toBeTruthy();
     expect(within(ldapGroup).queryByText(/·/)).toBeNull();
     expect(within(internalGroup).queryByText('LDAP')).toBeNull();
+    expect(within(internalGroup).getByText('Internal')).toBeTruthy();
     expect(within(internalGroup).getByText('0 members')).toBeTruthy();
   });
 
@@ -515,7 +545,7 @@ describe('ToolAccessEditor', () => {
     expect(workspaceSelect.textContent).toBe('Read+Write');
   });
 
-  it('removes a row when both surfaces are set back to inherit', async () => {
+  it('keeps a row when both surfaces are set back to inherit', async () => {
     const user = userEvent.setup();
 
     render(
@@ -542,7 +572,7 @@ describe('ToolAccessEditor', () => {
     await user.click(screen.getByRole('combobox', { name: 'Alice Admin workspace access' }));
     await user.click(screen.getByRole('option', { name: 'Inherit' }));
 
-    expect(screen.queryByText('Alice Admin')).toBeNull();
+    expect(screen.getByText('Alice Admin')).toBeTruthy();
   });
 
   it('filters existing rows by the search query and shows a no matches row', async () => {
@@ -654,6 +684,7 @@ describe('ToolAccessEditor', () => {
 
     render(<Harness userOptions={USER_OPTIONS} globalWriteEnabled={false} />);
 
+    await user.click(screen.getByRole('button', { name: /admins \(1\)/i }));
     const adminRow = screen.getByText('Admin User').closest('[role="row"]');
     expect(adminRow).toBeTruthy();
     expect(within(adminRow as HTMLElement).getByText('Admin')).toBeTruthy();
@@ -746,5 +777,535 @@ describe('ToolAccessEditor', () => {
     expect(screen.getByRole('combobox', { name: 'Default workspace access' })).toBeTruthy();
     expect(screen.getByRole('combobox', { name: 'Alice Admin chat access' })).toBeTruthy();
     expect(screen.getByRole('combobox', { name: 'Alice Admin workspace access' })).toBeTruthy();
+  });
+
+  it('shows an MCP column whose Default is Deny', () => {
+    render(<Harness />);
+
+    expect(screen.getByRole('columnheader', { name: 'MCP' })).toBeTruthy();
+    expect(screen.getByRole('combobox', { name: 'Default MCP access' }).textContent).toBe('Deny');
+  });
+
+  it('offers only Deny and Read when writes are unsupported and shows legacy Read+Write as Read', async () => {
+    const user = userEvent.setup();
+    render(
+      <Harness
+        supportsWrite={false}
+        initialPolicy={{
+          ...BASE_POLICY,
+          default_chat_access: 'read_write',
+          users: [
+            {
+              principal_id: 'user-1',
+              chat_access: 'read_write',
+              workspace_access: null,
+              mcp_access: null,
+              display_name: 'Alice Admin',
+              principal_detail: '@alice',
+            },
+          ],
+        }}
+      />,
+    );
+
+    const aliceChat = screen.getByRole('combobox', { name: 'Alice Admin chat access' });
+    expect(aliceChat.textContent).toBe('Read');
+    await user.click(aliceChat);
+    const aliceOptions = screen.getByRole('listbox', { name: 'Alice Admin chat access options' });
+    expect(
+      within(aliceOptions)
+        .getAllByRole('option')
+        .map((o) => o.textContent),
+    ).toEqual(['Inherit', 'Deny', 'Read']);
+
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('combobox', { name: 'Default chat access' }));
+    const defaultOptions = screen.getByRole('listbox', { name: 'Default chat access options' });
+    expect(
+      within(defaultOptions)
+        .getAllByRole('option')
+        .map((o) => o.textContent),
+    ).toEqual(['Deny', 'Read']);
+  });
+
+  it('shows a locked admin Read+Write level as Read when writes are unsupported', async () => {
+    const user = userEvent.setup();
+    render(<Harness supportsWrite={false} userOptions={USER_OPTIONS} />);
+
+    await user.click(screen.getByRole('button', { name: /admins \(1\)/i }));
+    const adminRow = screen.getByText('Admin User').closest('[role="row"]') as HTMLElement;
+
+    expect(
+      within(adminRow).getByRole('combobox', { name: 'Admin User chat access' }).textContent,
+    ).toBe('Read');
+  });
+
+  it('describes an inherited surface with the level it falls back to', () => {
+    render(
+      <Harness
+        initialPolicy={{
+          ...BASE_POLICY,
+          default_chat_access: 'read',
+          users: [
+            {
+              principal_id: 'user-1',
+              chat_access: null,
+              workspace_access: 'deny',
+              mcp_access: null,
+              display_name: 'Alice Admin',
+              principal_detail: '@alice',
+            },
+          ],
+        }}
+      />,
+    );
+
+    const chatAccess = screen.getByRole('combobox', { name: 'Alice Admin chat access' });
+    expect(chatAccess.textContent).toBe('Inherit');
+    const hintId = chatAccess.getAttribute('aria-describedby') ?? '';
+    expect(document.getElementById(hintId)?.textContent).toBe('Default: Read');
+  });
+
+  it('labels a principal whose surfaces all inherit as having no rule yet', () => {
+    render(
+      <Harness
+        initialPolicy={{
+          ...BASE_POLICY,
+          users: [
+            {
+              principal_id: 'user-1',
+              chat_access: null,
+              workspace_access: null,
+              mcp_access: null,
+              display_name: 'Alice Admin',
+              principal_detail: '@alice',
+            },
+          ],
+        }}
+      />,
+    );
+
+    expect(screen.getByText('No rule yet')).toBeTruthy();
+  });
+
+  it.each([
+    ['Deny on all surfaces', 'deny'],
+    ['Allow Read on all surfaces', 'read'],
+  ])('applies "%s" to every surface of a row', async (menuItem, level) => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(
+      <ToolAccessEditor
+        policy={{
+          ...BASE_POLICY,
+          users: [
+            {
+              principal_id: 'user-1',
+              chat_access: 'read_write',
+              workspace_access: null,
+              mcp_access: 'read',
+              display_name: 'Alice Admin',
+              principal_detail: '@alice',
+            },
+          ],
+        }}
+        userOptions={STANDARD_USER_OPTIONS}
+        groupOptions={GROUP_OPTIONS}
+        onChange={onChange}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'More actions for Alice Admin' }));
+    await user.click(screen.getByRole('menuitem', { name: menuItem }));
+
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        users: [
+          expect.objectContaining({
+            chat_access: level,
+            workspace_access: level,
+            mcp_access: level,
+          }),
+        ],
+      }),
+    );
+  });
+
+  it('offers Check access on user rows only when a handler is provided', async () => {
+    const user = userEvent.setup();
+    const onCheckUserAccess = vi.fn();
+    render(
+      <Harness
+        userOptions={STANDARD_USER_OPTIONS}
+        onCheckUserAccess={onCheckUserAccess}
+        initialPolicy={{
+          ...BASE_POLICY,
+          users: [
+            {
+              principal_id: 'user-1',
+              chat_access: 'read',
+              workspace_access: null,
+              mcp_access: null,
+              display_name: 'Alice Admin',
+              principal_detail: '@alice',
+            },
+          ],
+          groups: [
+            {
+              principal_id: 'group-1',
+              chat_access: 'read',
+              workspace_access: null,
+              mcp_access: null,
+              display_name: 'Engineering',
+              principal_detail: 'ldap',
+            },
+          ],
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'More actions for Alice Admin' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Check access' }));
+    expect(onCheckUserAccess).toHaveBeenCalledWith('user-1');
+
+    await user.click(screen.getByRole('button', { name: 'More actions for Engineering' }));
+    expect(screen.queryByRole('menuitem', { name: 'Check access' })).toBeNull();
+  });
+
+  it('closes the row actions menu on Escape without reaching parent key handlers', async () => {
+    const user = userEvent.setup();
+    const onParentKeyDown = vi.fn();
+    render(
+      <div onKeyDown={onParentKeyDown}>
+        <Harness
+          initialPolicy={{
+            ...BASE_POLICY,
+            users: [
+              {
+                principal_id: 'user-1',
+                chat_access: 'read',
+                workspace_access: null,
+                mcp_access: null,
+                display_name: 'Alice Admin',
+                principal_detail: '@alice',
+              },
+            ],
+          }}
+        />
+      </div>,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'More actions for Alice Admin' }));
+    expect(screen.getByRole('menu')).toBeTruthy();
+
+    await user.keyboard('{Escape}');
+
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(onParentKeyDown).not.toHaveBeenCalled();
+  });
+
+  it('collapses automatic admins into one summary row that expands on demand', async () => {
+    const user = userEvent.setup();
+    render(<Harness userOptions={USER_OPTIONS} />);
+
+    expect(screen.queryByText('Admin User')).toBeNull();
+    const toggle = screen.getByRole('button', { name: /admins \(1\)/i });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+
+    await user.click(toggle);
+
+    expect(screen.getByText('Admin User')).toBeTruthy();
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('shows a matching admin row while searching without expanding the summary', async () => {
+    const user = userEvent.setup();
+    render(<Harness userOptions={USER_OPTIONS} />);
+
+    await user.type(
+      screen.getByRole('textbox', { name: /search or add users and groups/i }),
+      'admin user',
+    );
+
+    const accessTable = screen.getByRole('table', { name: 'Tool access policy editor' });
+    expect(within(accessTable).getByText('Admin User')).toBeTruthy();
+  });
+
+  it('renders browse candidates in the document body so the modal body cannot clip them', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    await user.click(screen.getByRole('button', { name: /browse all/i }));
+
+    expect(screen.getByRole('listbox', { name: /add users and groups/i }).parentElement).toBe(
+      document.body,
+    );
+  });
+
+  it('moves focus through permission options with arrow, Home and End keys', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    const defaultChat = screen.getByRole('combobox', { name: 'Default chat access' });
+    await user.click(defaultChat);
+    expect(document.activeElement?.textContent).toBe('Read');
+
+    await user.keyboard('{End}');
+    expect(document.activeElement?.textContent).toBe('Read+Write');
+    await user.keyboard('{Home}');
+    expect(document.activeElement?.textContent).toBe('Deny');
+    await user.keyboard('{ArrowDown}');
+    expect(document.activeElement?.textContent).toBe('Read');
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox', { name: 'Default chat access options' })).toBeNull();
+    expect(document.activeElement).toBe(defaultChat);
+  });
+
+  it('moves focus from the browse control into browse candidates', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    await user.click(screen.getByRole('button', { name: /browse all/i }));
+    const dropdown = screen.getByRole('listbox', { name: /add users and groups/i });
+
+    await user.keyboard('{ArrowDown}');
+
+    expect(document.activeElement).toBe(within(dropdown).getAllByRole('option')[0]);
+  });
+
+  it('closes browse candidates on Escape without reaching parent key handlers', async () => {
+    const user = userEvent.setup();
+    const onParentKeyDown = vi.fn();
+    render(
+      <div onKeyDown={onParentKeyDown}>
+        <Harness />
+      </div>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /browse all/i }));
+    const dropdown = screen.getByRole('listbox', { name: /add users and groups/i });
+    const firstOption = within(dropdown).getAllByRole('option')[0];
+    act(() => firstOption.focus());
+
+    await user.keyboard('{Escape}');
+
+    expect(screen.queryByRole('listbox', { name: /add users and groups/i })).toBeNull();
+    expect(onParentKeyDown).not.toHaveBeenCalled();
+  });
+
+  it('adds the highlighted search result with ArrowDown and Enter instead of creating a filter tag', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    const input = screen.getByRole('textbox', { name: /search or add users and groups/i });
+    await user.type(input, 'ali');
+    await user.keyboard('{ArrowDown}{Enter}');
+
+    expect(within(screen.getByRole('table')).getByText('Alice Admin')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /remove filter: ali/i })).toBeNull();
+    expect((input as HTMLInputElement).value).toBe('');
+    expect(screen.queryByRole('listbox', { name: /add users and groups/i })).toBeNull();
+  });
+
+  it('closes typed search results on Escape without reaching parent key handlers', async () => {
+    const user = userEvent.setup();
+    const onParentKeyDown = vi.fn();
+    render(
+      <div onKeyDown={onParentKeyDown}>
+        <Harness />
+      </div>,
+    );
+
+    const input = screen.getByRole('textbox', { name: /search or add users and groups/i });
+    await user.type(input, 'ali');
+    expect(screen.getByRole('listbox', { name: /add users and groups/i })).toBeTruthy();
+    onParentKeyDown.mockClear();
+
+    await user.keyboard('{Escape}');
+
+    expect(screen.queryByRole('listbox', { name: /add users and groups/i })).toBeNull();
+    expect(onParentKeyDown).not.toHaveBeenCalled();
+    expect((input as HTMLInputElement).value).toBe('ali');
+  });
+
+  it('closes an open access select when Tab moves focus away from it', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    await user.click(screen.getByRole('combobox', { name: 'Default chat access' }));
+    expect(screen.getByRole('listbox', { name: 'Default chat access options' })).toBeTruthy();
+
+    await user.keyboard('{Tab}');
+
+    expect(screen.queryByRole('listbox', { name: 'Default chat access options' })).toBeNull();
+  });
+
+  it('closes a row actions menu when Tab moves focus away from it', async () => {
+    const user = userEvent.setup();
+    render(
+      <Harness
+        initialPolicy={{
+          ...BASE_POLICY,
+          users: [
+            {
+              principal_id: 'user-1',
+              chat_access: 'read',
+              workspace_access: null,
+              mcp_access: null,
+              display_name: 'Alice Admin',
+              principal_detail: '@alice',
+            },
+          ],
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'More actions for Alice Admin' }));
+    expect(screen.getByRole('menu')).toBeTruthy();
+
+    await user.keyboard('{Tab}');
+
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('moves focus to the next remaining row when a row is removed', async () => {
+    const user = userEvent.setup();
+    render(
+      <Harness
+        initialPolicy={{
+          ...BASE_POLICY,
+          groups: [
+            {
+              principal_id: 'group-1',
+              chat_access: 'read',
+              workspace_access: 'read',
+              display_name: 'Engineering',
+              principal_detail: 'ldap',
+            },
+            {
+              principal_id: 'group-2',
+              chat_access: 'read',
+              workspace_access: 'read',
+              display_name: 'Orphaned Group',
+              principal_detail: 'Internal',
+            },
+          ],
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Remove Engineering' }));
+
+    expect(screen.queryByText('Engineering')).toBeNull();
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Remove Orphaned Group' }),
+    );
+  });
+
+  it('closes browse candidates on Tab from inside the list and returns focus to the browse control', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    await user.click(screen.getByRole('button', { name: /browse all/i }));
+    await user.keyboard('{ArrowDown}');
+    expect(screen.getByRole('listbox', { name: /add users and groups/i })).toBeTruthy();
+
+    await user.keyboard('{Tab}');
+
+    expect(screen.queryByRole('listbox', { name: /add users and groups/i })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: /browse all/i }));
+  });
+
+  it('closes browse candidates when Tab leaves the browse control', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    await user.click(screen.getByRole('button', { name: /browse all/i }));
+    expect(screen.getByRole('listbox', { name: /add users and groups/i })).toBeTruthy();
+
+    await user.keyboard('{Tab}');
+
+    expect(screen.queryByRole('listbox', { name: /add users and groups/i })).toBeNull();
+  });
+
+  it('links the search input to the highlighted candidate as a combobox', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    const input = screen.getByRole('textbox', { name: /search or add users and groups/i });
+    await user.type(input, 'e');
+    const listbox = screen.getByRole('listbox', { name: /add users and groups/i });
+    expect(listbox.getAttribute('data-tool-access-candidates')).not.toBeNull();
+
+    const combobox = screen.getByRole('combobox', { name: /search or add users and groups/i });
+    expect(combobox.getAttribute('aria-expanded')).toBe('true');
+    expect(combobox.getAttribute('aria-controls')).toBe(listbox.id);
+    const firstOption = within(listbox).getByRole('option', { name: 'Add Alice Admin' });
+    expect(combobox.getAttribute('aria-activedescendant')).toBe(firstOption.id);
+
+    await user.keyboard('{ArrowDown}');
+
+    const engineeringOption = within(listbox).getByRole('option', { name: 'Add Engineering' });
+    expect(combobox.getAttribute('aria-activedescendant')).toBe(engineeringOption.id);
+    expect(engineeringOption.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('reopens results when the same search text is typed again after clearing', async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    const input = screen.getByRole('textbox', { name: /search or add users and groups/i });
+    await user.type(input, 'ali');
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox', { name: /add users and groups/i })).toBeNull();
+
+    await user.clear(input);
+    await user.type(input, 'ali');
+
+    expect(screen.getByRole('listbox', { name: /add users and groups/i })).toBeTruthy();
+  });
+
+  it('skips disabled admin candidates when moving through the browse list with arrow keys', async () => {
+    const user = userEvent.setup();
+    render(<Harness userOptions={USER_OPTIONS} />);
+
+    await user.click(screen.getByRole('button', { name: /browse all/i }));
+    await user.keyboard('{ArrowDown}{ArrowDown}');
+    expect(document.activeElement).toBe(screen.getByRole('option', { name: 'Add bob' }));
+
+    await user.keyboard('{ArrowDown}');
+
+    expect(document.activeElement).toBe(screen.getByRole('option', { name: 'Add Engineering' }));
+  });
+
+  it('stores the group provider as structured principal detail when adding a group', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(
+      <ToolAccessEditor
+        policy={BASE_POLICY}
+        userOptions={STANDARD_USER_OPTIONS}
+        groupOptions={GROUP_OPTIONS}
+        onChange={onChange}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /browse all/i }));
+    await user.click(screen.getByRole('option', { name: /engineering/i }));
+
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({
+        groups: [
+          expect.objectContaining({
+            principal_id: 'group-1',
+            principal_detail: 'ldap',
+            chat_access: null,
+            workspace_access: null,
+            mcp_access: null,
+          }),
+        ],
+      }),
+    );
   });
 });

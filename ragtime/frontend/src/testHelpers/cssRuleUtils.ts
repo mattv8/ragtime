@@ -3,9 +3,11 @@ import { expect } from 'vitest';
 /**
  * Extracts the body of a CSS rule by selector.
  * Handles nested rules and tracks brace depth.
+ * Matches selectors that Prettier wraps across lines.
  */
 export function getRuleBody(css: string, selector: string): string {
-  const start = css.indexOf(`${selector} {`);
+  const escapedSelector = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const start = css.search(new RegExp(`${escapedSelector.replace(/\s+/g, '\\s+')}\\s+\\{`));
   expect(start).toBeGreaterThanOrEqual(0);
 
   const bodyStart = css.indexOf('{', start);

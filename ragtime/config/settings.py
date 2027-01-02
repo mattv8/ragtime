@@ -84,10 +84,20 @@ class Settings(BaseSettings):
     )
 
     # Database (Prisma)
-    database_url: str = Field(
-        default="postgresql://ragtime:ragtime_dev@localhost:5434/ragtime",
-        alias="DATABASE_URL",
-    )
+    dev_db_port: int = Field(default=15434, alias="RAGTIME_DEV_DB_PORT", ge=1, le=65535)
+    database_url: str = Field(default="", alias="DATABASE_URL")
+
+    @field_validator("dev_db_port", mode="before")
+    @classmethod
+    def default_empty_dev_port(cls, value: object) -> object:
+        return 15434 if value == "" else value
+
+    @model_validator(mode="after")
+    def configure_local_database(self) -> "Settings":
+        if "database_url" not in self.model_fields_set:
+            self.database_url = f"postgresql://ragtime:ragtime_dev@127.0.0.1:{self.dev_db_port}/ragtime"
+        return self
+
     prisma_timeout: int = Field(
         default=60,
         alias="PRISMA_TIMEOUT",

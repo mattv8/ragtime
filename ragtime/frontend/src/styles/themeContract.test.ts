@@ -34,6 +34,8 @@ const REQUIRED_THEME_TOKENS = [
   '--color-editor',
   '--color-panel',
   '--color-widget',
+  '--color-badge-accent-bg',
+  '--color-badge-accent-text',
   '--color-focus',
   '--color-sash-hover',
   '--color-terminal-surface',
@@ -341,6 +343,47 @@ function contrastRatio(foreground: string, background: string): number {
   const darker = Math.min(...luminances);
   return (lighter + 0.05) / (darker + 0.05);
 }
+
+describe('tool count badge contrast', () => {
+  it('meets AA in every theme mode and uses the badge tokens', () => {
+    const base = readProjectFile('src/styles/theme.css');
+    const modes = [
+      getMergedRuleProperties(base, ':root'),
+      getMergedRuleProperties(base, "[data-theme='light']"),
+      getMergedRuleProperties(
+        getRuleBody(base, '@media (prefers-color-scheme: light)'),
+        ":root:not([data-theme='dark'])",
+      ),
+    ];
+    const allModes = [...modes];
+    for (const pack of ['modern', 'serif']) {
+      const css = readProjectFile(`src/styles/themes/${pack}.css`);
+      const selector = `[data-theme-pack='${pack}']`;
+      allModes.push(
+        { ...modes[0], ...getMergedRuleProperties(css, selector) },
+        { ...modes[1], ...getMergedRuleProperties(css, `${selector}[data-theme='light']`) },
+        {
+          ...modes[2],
+          ...getMergedRuleProperties(
+            getRuleBody(css, '@media (prefers-color-scheme: light)'),
+            `${selector}:not([data-theme='dark'])`,
+          ),
+        },
+      );
+    }
+    for (const properties of allModes) {
+      expect(
+        contrastRatio(
+          resolveColorToken(properties, '--color-badge-accent-text'),
+          resolveColorToken(properties, '--color-badge-accent-bg'),
+        ),
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+    const badge = getRuleBody(readProjectFile('src/styles/components.css'), '.tool-count-badge');
+    expect(badge).toContain('background: var(--color-badge-accent-bg);');
+    expect(badge).toContain('color: var(--color-badge-accent-text);');
+  });
+});
 
 describe('faint text contrast', () => {
   it('keeps muted, link and warning text at 4.5:1 on surfaces in every Serif and Default mode', () => {

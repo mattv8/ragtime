@@ -13,6 +13,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -22,7 +23,10 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 CODE_SERVICES = ("ragtime", "runtime", "runtime-s3")
-CONTAINERS = {"ragtime": "ragtime-dev", "runtime": "runtime-dev", "runtime-s3": "runtime-s3-dev"}
+DEPENDENCIES = ("ragtime-db", "searxng")
+CONTAINERS = {service: f"{service}-dev" for service in (*CODE_SERVICES, *DEPENDENCIES)}
+DEV_DATABASE = re.compile(r"postgresql(?:\+[^:]+)?://[^@]+@ragtime-db:5432/ragtime(?:\?[^\s]*)?")
+READY_TIMEOUT = 300
 
 
 class SwitchRefusal(RuntimeError):
@@ -53,6 +57,13 @@ def code_label(item: Worktree | None) -> str:
     if item.branch == "detached":
         return f"detached@{item.head[:12]}"
     return item.branch
+
+
+def listener_port(value: object, variable: str) -> int:
+    text = str(value)
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", text) or int(text) > 65535:
+        raise SwitchRefusal(f"set {variable} to one port between 1 and 65535 without leading zeros in the primary .env")
+    return int(text)
 
 
 def print_error(message: str) -> None:
@@ -227,21 +238,22 @@ class Switcher:
         self.sources: list[Path] = []
         self.initial_fingerprint = ""
         self.helper_name = f"worktree-switch-{self.run_root.name}"
+        self.helper_started = False
         self.db_volume = ""
         self.target_config: dict[str, Any] = {}
+        self.existing: dict[str, dict[str, Any]] = {}
         self.image_ids: dict[str, str] = {}
         self.api_url = "http://localhost:8000"
         self.vite_url = "http://localhost:8001"
         self.app_url = "unavailable"
 
-    def compose(self, *, primary: bool = False, override: bool = True) -> list[str]:
-        root = self.primary if primary else self.target.path
+    def compose(self, *, override: bool = True) -> list[str]:
+        root = self.target.path
         compose_file = root / "docker/docker-compose.dev.yml"
         command = [
             "docker",
             "compose",
-            "--project-name",
-            self.project,
+            *(["--project-name", self.project] if self.project else []),
             "--project-directory",
             str(root / "docker"),
             "--env-file",
@@ -249,7 +261,7 @@ class Switcher:
             "--file",
             str(compose_file),
         ]
-        if not primary and override:
+        if override:
             command += ["--file", str(self.override)]
         return command
 
@@ -267,77 +279,174 @@ class Switcher:
         if host and not host.startswith("unix://"):
             raise SwitchRefusal("refusing remote DOCKER_HOST; switcher is local-development only")
         context = self.output(["docker", "context", "show"])
-        if context not in {"default", "colima"}:
+        if context not in {"default", "colima", "desktop-linux"}:
             raise SwitchRefusal(f"refusing non-local Docker context: {context}")
+        endpoint = self.output(["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", context])
+        if not endpoint.startswith("unix://"):
+            raise SwitchRefusal("development stack requires a local Docker socket")
 
-    def validate(self) -> None:
+    def validate(self, action: str = "switch") -> None:
         self.require_local_docker()
-        if not (self.primary / ".env").is_file() or not (self.primary / ".data").is_dir():
-            raise SwitchRefusal("primary .env and .data must exist")
+        if not (self.primary / ".env").is_file():
+            raise SwitchRefusal(f"configure {self.primary / '.env'} from .env.example before starting")
         common = git(self.runner, self.primary, "rev-parse", "--path-format=absolute", "--git-common-dir")
         target_common = git(self.runner, self.target.path, "rev-parse", "--path-format=absolute", "--git-common-dir")
         if common != target_common:
             raise SwitchRefusal("target is not a registered worktree of this repository")
-        if self.target.path not in {item.path for item in worktrees(self.runner, self.primary)}:
+        registered = {item.path for item in worktrees(self.runner, self.primary)}
+        if self.target.path not in registered:
             raise SwitchRefusal("target is not currently registered as a Git worktree")
-        labels = self.output(["docker", "inspect", "--format", '{{index .Config.Labels "com.docker.compose.project"}}', "ragtime-db-dev"])
-        if not labels:
-            raise SwitchRefusal("development database is not running; start the existing dev stack first")
-        self.project = labels
-        if self.output(["docker", "inspect", "--format", "{{.State.Running}}", "ragtime-db-dev"]) != "true":
-            raise SwitchRefusal("development database is not running; start the existing dev stack first")
-        db_volume = self.output(
-            ["docker", "inspect", "--format", '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql"}}{{.Name}}{{end}}{{end}}', "ragtime-db-dev"]
-        )
-        if db_volume != f"{self.project}_ragtime-db-data":
-            raise SwitchRefusal(f"refusing non-development DB volume: {db_volume!r}")
-        self.db_volume = db_volume
-        app_project = self.output(["docker", "inspect", "--format", '{{index .Config.Labels "com.docker.compose.project"}}', "ragtime-dev"])
-        if app_project != self.project:
-            raise SwitchRefusal("ragtime-dev is not owned by the existing development Compose project")
-        for container in ("ragtime-dev", "runtime-dev"):
-            details = self.inspect(container)
-            labels = details.get("Config", {}).get("Labels", {})
-            networks = details.get("NetworkSettings", {}).get("Networks", {})
-            if labels.get("com.docker.compose.project") != self.project or f"{self.project}_default" not in networks:
-                raise SwitchRefusal(f"{container} is not on the expected local development Compose network")
-        db_url = self.output(["docker", "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", "ragtime-dev"])
-        if not any(re.match(r"DATABASE_URL=postgresql(?:\+[^:]+)?://[^@]+@ragtime-db:5432/ragtime(?:\?|$)", line) for line in db_url.splitlines()):
-            raise SwitchRefusal("ragtime-dev DATABASE_URL does not point at the existing development database")
-        self.state_root.mkdir(parents=True, exist_ok=True)
+        self.sources = sorted(registered - {self.primary, self.target.path})
         self.run_root.mkdir(parents=True)
         try:
             base_config = json.loads(self.output([*self.compose(override=False), "config", "--no-interpolate", "--format", "json"]))
             if not isinstance(base_config, dict):
                 raise SwitchRefusal("target Compose model is invalid")
+            self.project = base_config["name"]
             storage = storage_mounts(base_config)
-        except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
-            raise SwitchRefusal("target Compose file is invalid") from error
-        write_override(self.override, self.primary, self.target.path, storage=storage)
-        config = json.loads(self.output([*self.compose(), "config", "--format", "json"]))
+            write_override(self.override, self.primary, self.target.path, storage=storage)
+            config = json.loads(self.output([*self.compose(), "config", "--format", "json"]))
+        except (subprocess.CalledProcessError, json.JSONDecodeError, KeyError) as error:
+            raise SwitchRefusal("target Compose file is invalid; check PORT, API_PORT and RAGTIME_DEV_DB_PORT in the primary .env") from error
         available = config.get("services", {})
-        if not {"ragtime", "runtime"}.issubset(available):
-            raise SwitchRefusal("target Compose must contain ragtime and runtime services")
+        if not {"ragtime", "runtime", *DEPENDENCIES}.issubset(available):
+            raise SwitchRefusal("target Compose is missing a required development service")
+        for service, name in CONTAINERS.items():
+            if service in available and available[service].get("container_name") != name:
+                raise SwitchRefusal(f"unexpected container name for {service}")
+        self.db_volume = f"{self.project}_ragtime-db-data"
+        db_mounts = available["ragtime-db"].get("volumes", [])
+        if config.get("volumes", {}).get("ragtime-db-data", {}).get("name") != self.db_volume or not any(
+            mount.get("type") == "volume" and mount.get("source") == "ragtime-db-data" and mount.get("target") == "/var/lib/postgresql" for mount in db_mounts
+        ):
+            raise SwitchRefusal("target Compose does not use the development database volume")
         target_environment = available["ragtime"].get("environment", [])
-        if isinstance(target_environment, dict):
-            target_database_url = target_environment.get("DATABASE_URL", "")
-        else:
-            target_database_url = next((item.removeprefix("DATABASE_URL=") for item in target_environment if item.startswith("DATABASE_URL=")), "")
-        if not re.fullmatch(r"postgresql(?:\+[^:]+)?://[^@]+@ragtime-db:5432/ragtime(?:\?[^\s]*)?", str(target_database_url)):
+        if isinstance(target_environment, list):
+            target_environment = dict(item.split("=", 1) for item in target_environment if "=" in item)
+        if not DEV_DATABASE.fullmatch(str(target_environment.get("DATABASE_URL", ""))):
             raise SwitchRefusal("target Compose DATABASE_URL does not point at the existing development database")
+        if action not in ("stop", "down"):
+            backend = listener_port(target_environment.get("PORT", "8000"), "PORT")
+            frontend = listener_port(target_environment.get("API_PORT", "8001"), "API_PORT")
+            if frontend == backend:
+                raise SwitchRefusal(f"API_PORT must differ from the internal backend port {backend}")
         self.services = [name for name in CODE_SERVICES if name in available]
         self.target_config = config
-        # Storage is optional in older target Compose files, but an outgoing
-        # writer must still be stopped before migration reconciliation.
-        self.stop_services = list(self.services)
-        if "runtime-s3" not in self.stop_services:
-            try:
-                if self.output(["docker", "inspect", "--format", "{{.State.Running}}", "runtime-s3-dev"]) == "true":
-                    self.stop_services.append("runtime-s3")
-            except subprocess.CalledProcessError:
-                pass
-        self.sources = [item.path for item in worktrees(self.runner, self.primary) if item.path not in {self.primary, self.target.path}]
         self.initial_fingerprint = fingerprint_target(self.target.path)
+
+    def inspect_stack(self, action: str) -> None:
+        present = set(self.output(["docker", "ps", "--all", "--format", "{{.Names}}"]).splitlines())
+        roots = {str(path / "docker") for path in (self.primary, self.target.path, *self.sources)}
+        for service, name in CONTAINERS.items():
+            if name not in present:
+                continue
+            details = self.inspect(name)
+            labels = details["Config"]["Labels"]
+            if (
+                labels.get("com.docker.compose.project") != self.project
+                or labels.get("com.docker.compose.service") != service
+                or labels.get("com.docker.compose.project.working_dir") not in roots
+            ):
+                raise SwitchRefusal(f"{name} belongs to another Compose stack")
+            if details["State"]["Running"] and f"{self.project}_default" not in details["NetworkSettings"]["Networks"]:
+                raise SwitchRefusal(f"{name} is not on the expected development network")
+            mounts = {mount["Destination"]: mount for mount in details.get("Mounts", [])}
+            if service == "ragtime-db" and mounts.get("/var/lib/postgresql", {}).get("Name") != self.db_volume:
+                raise SwitchRefusal("refusing non-development DB volume")
+            if service == "ragtime" and not any(
+                DEV_DATABASE.fullmatch(value.removeprefix("DATABASE_URL=")) for value in details["Config"]["Env"] if value.startswith("DATABASE_URL=")
+            ):
+                raise SwitchRefusal("ragtime-dev DATABASE_URL does not point at the development database")
+            if service in ("ragtime", "runtime"):
+                if mounts.get("/data", {}).get("Source") != str(self.primary / ".data"):
+                    raise SwitchRefusal(f"{name} uses another checkout's data directory")
+                mounted = mounts.get(f"/{service}/{service}", {}).get("Source")
+                if action in ("restart", "stop", "down") and mounted != str(self.target.path / service):
+                    raise SwitchRefusal(f"{name} belongs to a different worktree: {mounted}")
+            self.existing[service] = details
+        self.stop_services = [service for service in CODE_SERVICES if service in self.services or service in self.existing]
+
+    def check_ports(self, action: str) -> None:
+        # Docker can reserve ports inside a VM even when a host bind succeeds.
+        owners: dict[int, str] = {}
+        for line in self.output(["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"]).splitlines():
+            name, _, bindings = line.partition("\t")
+            for port in re.findall(r":(\d+)->\d+/tcp", bindings):
+                owners[int(port)] = name
+        requested: set[int] = set()
+        for service, variable in (("ragtime-db", "RAGTIME_DEV_DB_PORT"), ("ragtime", "PORT")):
+            current = next((port for port, owner in owners.items() if owner == CONTAINERS[service]), None)
+            if service == "ragtime-db" and action == "switch" and current is not None:
+                # Older worktrees still declare 5434. A code-only switch keeps
+                # the existing database container and its published port.
+                continue
+            for binding in self.target_config["services"][service].get("ports", []):
+                port = listener_port(binding.get("published"), variable)
+                if port in requested:
+                    raise SwitchRefusal(f"duplicate host port {port}; check {variable} in the primary .env")
+                requested.add(port)
+                owner = owners.get(port)
+                if owner == CONTAINERS[service] and service in self.existing:
+                    continue
+                hint = f"set {variable} to a free port in {self.primary / '.env'}"
+                if owner:
+                    raise SwitchRefusal(f"port {port} is already published by {owner}; {hint}")
+                if service == "ragtime-db" and current is not None:
+                    raise SwitchRefusal(f"database is running on port {current}; stop the active dev stack before changing {variable}")
+                try:
+                    with socket.socket() as probe:
+                        # Colima can retain closing browser connections after
+                        # the forwarding listener itself has gone away.
+                        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        probe.bind((binding.get("host_ip") or "0.0.0.0", port))
+                except OSError as error:
+                    raise SwitchRefusal(f"port {port} is unavailable ({error}); {hint}") from error
+
+    def database_identity(self) -> dict[str, str]:
+        created = self.output(["docker", "volume", "inspect", "--format", "{{.CreatedAt}}", self.db_volume])
+        if not created or created == "<no value>":
+            raise SwitchRefusal(f"cannot identify development volume {self.db_volume}")
+        return {"primary": str(self.primary), "volume": self.db_volume, "created": created}
+
+    def record_database(self) -> None:
+        temporary = self.run_root / "database.json"
+        temporary.write_text(json.dumps(self.database_identity()) + "\n", encoding="utf-8")
+        temporary.replace(self.state_root / "database.json")
+
+    def check_retained_database(self) -> None:
+        # Compose names the project after docker/, so unrelated clones can
+        # share the same volume name even after all containers were removed.
+        if "ragtime-db" in self.existing or self.db_volume not in self.output(["docker", "volume", "ls", "--format", "{{.Name}}"]).splitlines():
+            return
+        try:
+            recorded = json.loads((self.state_root / "database.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            recorded = None
+        if recorded != self.database_identity():
+            raise SwitchRefusal(f"cannot verify retained database volume {self.db_volume} for {self.primary}; check its original checkout before starting")
+
+    def ensure_dependencies(self, action: str) -> None:
+        if self.dry_run:
+            if not self.existing.get("ragtime-db", {}).get("State", {}).get("Running"):
+                raise SwitchRefusal("development database is not running; run bash scripts/dev-stack.sh start first")
+            return
+        self.check_retained_database()
+        self.check_ports(action)
+        pending = []
+        for service in DEPENDENCIES:
+            state = self.existing.get(service, {}).get("State", {})
+            if not state.get("Running"):
+                pending.append(service)
+                continue
+            health = state.get("Health", {}).get("Status", "unknown")
+            if health != "healthy":
+                raise SwitchRefusal(f"{service} is running but health is {health}; check docker logs {CONTAINERS[service]} and retry when healthy")
+        if pending:
+            self.runner.run([*self.compose(), "up", "-d", "--no-deps", "--wait", "--wait-timeout", "120", *pending])
+        db = self.inspect("ragtime-db-dev")
+        if not any(m.get("Name") == self.db_volume and m.get("Destination") == "/var/lib/postgresql" for m in db["Mounts"]):
+            raise SwitchRefusal("development DB volume changed during startup")
+        self.record_database()
 
     def _lock_owner_alive(self, pid_text: str) -> bool:
         if not pid_text.isdigit():
@@ -384,7 +493,7 @@ class Switcher:
     def helper(self, command: str, plan: Path) -> str:
         mounts = [
             "-v",
-            f"{self.primary / 'scripts'}:/switch-tools:ro",
+            f"{Path(__file__).resolve().parent}:/switch-tools:ro",
             "-v",
             f"{self.target.path}:/switch-target:ro",
             "-v",
@@ -420,12 +529,15 @@ class Switcher:
                 "--state-root",
                 "/switch-state",
                 "--registry",
-                "/switch-tools/worktree_down_migrations.json",
+                "/switch-primary/scripts/worktree_down_migrations.json",
             ]
             for index in range(len(self.sources)):
                 args += ["--source", f"/switch-sources/{index}"]
         try:
-            return self.output(args)
+            self.helper_started = True
+            result = self.output(args)
+            self.helper_started = False
+            return result
         except subprocess.CalledProcessError as error:
             # `check` deliberately uses exit 2 for a safe migration refusal,
             # while still returning its machine-readable diagnostics on stdout.
@@ -439,8 +551,9 @@ class Switcher:
         if fingerprint_target(self.target.path) != self.initial_fingerprint:
             raise SwitchRefusal("target Prisma files changed during switch; rerun the full command")
 
-    def build(self) -> None:
-        self.runner.run([*self.compose(), "build", *self.services])
+    def build(self, action: str = "switch") -> None:
+        options = ["--no-cache"] if action == "rebuild" else []
+        self.runner.run([*self.compose(), "build", *options, *self.services])
         image_ids: dict[str, str] = {}
         for service in self.services:
             # Compose's `images` command describes existing containers, which
@@ -462,15 +575,9 @@ class Switcher:
 
     def stop_writers(self) -> None:
         for service in self.stop_services:
-            container = CONTAINERS[service]
-            try:
-                if self.output(["docker", "inspect", "--format", "{{.State.Running}}", container]) == "true":
-                    container_id = self.output(["docker", "inspect", "--format", "{{.Id}}", container])
-                    if not container_id:
-                        raise SwitchRefusal(f"unable to identify outgoing {service} container")
-                    self.stopped.append((service, container_id))
-            except subprocess.CalledProcessError:
-                continue
+            container = self.existing.get(service)
+            if container and container["State"]["Running"]:
+                self.stopped.append((service, container["Id"]))
         if self.stopped:
             self.runner.run(["docker", "stop", *[container_id for _, container_id in self.stopped]])
 
@@ -501,19 +608,24 @@ class Switcher:
         db = self.inspect("ragtime-db-dev")
         if not any(item.get("Name") == self.db_volume and item.get("Destination") == "/var/lib/postgresql" for item in db.get("Mounts", [])):
             raise RuntimeError("development DB volume changed during activation")
-        # API needs the app's real healthy status, not merely an HTTP connection.
-        deadline = time.monotonic() + 90
+        self.wait_ready()
+
+    def wait_ready(self) -> None:
+        deadline = time.monotonic() + READY_TIMEOUT
         while time.monotonic() < deadline:
             if self._services_ready():
                 return
             time.sleep(1)
-        raise RuntimeError("Ragtime API/Vite readiness timed out")
+        raise RuntimeError("Ragtime API/Vite readiness timed out; check docker logs ragtime-dev and docker logs runtime-dev")
 
     def _services_ready(self) -> bool:
         try:
             ragtime = self.inspect("ragtime-dev")
             runtime = self.inspect("runtime-dev")
-            if any(item.get("State", {}).get("Health", {}).get("Status") != "healthy" for item in (ragtime, runtime)):
+            required = [ragtime, runtime]
+            if "runtime-s3" in self.services:
+                required.append(self.inspect("runtime-s3-dev"))
+            if any(item.get("State", {}).get("Health", {}).get("Status") != "healthy" for item in required):
                 return False
             env = dict(value.split("=", 1) for value in ragtime.get("Config", {}).get("Env", []) if "=" in value)
             scheme = "https" if env.get("ENABLE_HTTPS", "").lower() in {"1", "true", "yes"} else "http"
@@ -523,7 +635,15 @@ class Switcher:
             ports = (ragtime.get("NetworkSettings") or {}).get("Ports") or {}
             bindings = ports.get(f"{vite_port}/tcp") or []
             host_port = next((binding.get("HostPort") for binding in bindings if isinstance(binding, dict) and binding.get("HostPort")), None)
-            self.app_url = f"{scheme}://localhost:{host_port}" if host_port else "unavailable"
+            if not host_port:
+                return False
+            self.app_url = f"{scheme}://localhost:{host_port}"
+            probe = ["curl", "--noproxy", "*", "-kfsS", "--max-time", "3"]
+            if json.loads(self.output([*probe, self.app_url + "/health"])).get("status") != "healthy":
+                return False
+            self.output([*probe, "-o", os.devnull, self.app_url + "/"])
+            # Dev HTTPS uses a self-signed localhost certificate.
+            tls = ",context=ssl._create_unverified_context()" if scheme == "https" else ""
             health = json.loads(
                 self.output(
                     [
@@ -532,7 +652,7 @@ class Switcher:
                         "ragtime-dev",
                         "python",
                         "-c",
-                        f"import urllib.request; print(urllib.request.urlopen('{self.api_url}/health',timeout=2).read().decode())",
+                        f"import ssl, urllib.request; print(urllib.request.urlopen('{self.api_url}/health',timeout=2{tls}).read().decode())",
                     ]
                 )
             )
@@ -545,7 +665,7 @@ class Switcher:
                     "ragtime-dev",
                     "python",
                     "-c",
-                    f"import urllib.request; urllib.request.urlopen('{self.vite_url}',timeout=2)",
+                    f"import ssl, urllib.request; urllib.request.urlopen('{self.vite_url}',timeout=2{tls})",
                 ],
                 capture=True,
             )
@@ -572,12 +692,24 @@ class Switcher:
         )
         temporary.replace(state)
 
-    def run(self) -> None:
-        self.validate()
+    def run(self, *, action: str = "switch") -> None:
+        self.validate(action)
         self.acquire_lock()
         try:
-            if not self.dry_run:
-                self.build()
+            self.inspect_stack(action)
+            if action in ("stop", "down"):
+                if action == "down" and "ragtime-db" in self.existing:
+                    self.record_database()
+                if self.existing:
+                    self.runner.run([*self.compose(), action, *self.existing])
+                return
+            if action == "restart":
+                if any(not self.existing.get(service, {}).get("State", {}).get("Running") for service in (*self.services, *DEPENDENCIES)):
+                    raise SwitchRefusal("stack is not running; run bash scripts/dev-stack.sh start")
+            else:
+                self.ensure_dependencies(action)
+                if not self.dry_run:
+                    self.build(action)
             plan = self.run_root / "plan.json"
             check = json.loads(self.helper("check", plan))
             for key in ("reverse", "forward", "warnings"):
@@ -589,7 +721,16 @@ class Switcher:
                     f"migration check refused (active code: {code_label(self.outgoing)}; "
                     f"target code: {code_label(self.target)}): " + "; ".join(check.get("reasons", []))
                 )
+            if action != "switch" and check.get("reverse"):
+                raise SwitchRefusal("reversing migrations requires an explicit switch; inspect bash scripts/switch-dev-worktree.sh --dry-run first")
             self.assert_unchanged()
+            if action == "restart":
+                if check.get("forward"):
+                    raise SwitchRefusal("pending migrations; run bash scripts/dev-stack.sh start")
+                self.runner.run(["docker", "restart", self.existing["ragtime"]["Id"]])
+                self.wait_ready()
+                print(f"Restarted {self.target.branch}; App {self.app_url}")
+                return
             if self.dry_run:
                 print(
                     json.dumps(
@@ -608,7 +749,8 @@ class Switcher:
             self.stopped.clear()
             print(f"Switched to {self.target.branch} ({self.target.path}); App {self.app_url}")
         except BaseException:
-            self.runner.run(["docker", "rm", "-f", self.helper_name], check=False)
+            if self.helper_started or self.apply_started:
+                self.runner.run(["docker", "rm", "-f", self.helper_name], check=False)
             if self.apply_started:
                 try:
                     self.runner.run(["docker", "stop", *[CONTAINERS[service] for service in self.stop_services]], check=False)
@@ -679,7 +821,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("selection", nargs="?", help="branch name or absolute registered worktree path")
     parser.add_argument("--list", action="store_true", help="list registered eligible worktrees")
     parser.add_argument("--dry-run", action="store_true", help="check and render a non-disruptive switch")
+    parser.add_argument("--action", choices=("start", "restart", "rebuild", "stop", "down"), help="manage the selected worktree's development stack")
     args = parser.parse_args(argv)
+    if args.action and (not args.selection or args.list or args.dry_run):
+        parser.error("--action requires a target and cannot be combined with --list or --dry-run")
     runner = Runner()
     primary = repository_root(runner, Path(__file__).resolve())
     active = ""
@@ -715,7 +860,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if recorded_target and not any(str(item.path) == recorded_target and item.active for item in candidates):
         print(f"Warning: state.json records {recorded_target}, but observed Ragtime mounts do not match it.", file=sys.stderr)
     outgoing = next((item for item in candidates if item.active), None)
-    Switcher(runner, primary, target, args.dry_run, outgoing=outgoing).run()
+    switcher = Switcher(runner, primary, target, args.dry_run, outgoing=outgoing)
+    if args.action:
+        switcher.run(action=args.action)
+    else:
+        switcher.run()
     return 0
 
 

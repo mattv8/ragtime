@@ -46,7 +46,6 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_MAX_ITERATIONS,
     DEFAULT_MAX_QUERY_RESULTS,
     DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-    DEFAULT_MCP_DEFAULT_ROUTE_AUTH,
     DEFAULT_MCP_DEFAULT_ROUTE_AUTH_METHOD,
     DEFAULT_MCP_ENABLED,
     DEFAULT_OCR_CONCURRENCY_LIMIT,
@@ -193,6 +192,7 @@ class OcrProvider(str, Enum):
 
 
 SearchMode = Literal["hybrid", "text"]
+AccessSummaryMode = Literal["admins_only", "everyone", "custom"]
 
 
 class VectorStoreType(str, Enum):
@@ -366,6 +366,7 @@ class IndexInfo(BaseModel):
     """Information about an existing index."""
 
     search_mode: SearchMode | None = None
+    access_summary: Optional[AccessSummaryMode] = Field(default=None, description="Summary of the index access policy")
     name: str  # Safe tool name (lowercase, alphanumeric with underscores)
     display_name: Optional[str] = None  # Human-readable name for UI display
     path: str
@@ -1045,10 +1046,6 @@ class AppSettings(BaseModel):
     mcp_enabled: bool = Field(
         default=DEFAULT_MCP_ENABLED,
         description="If True, enable the MCP (Model Context Protocol) server endpoints.",
-    )
-    mcp_default_route_auth: bool = Field(
-        default=DEFAULT_MCP_DEFAULT_ROUTE_AUTH,
-        description="If True, require Bearer token authentication for the default /mcp route.",
     )
     mcp_default_route_auth_method: str = Field(
         default=DEFAULT_MCP_DEFAULT_ROUTE_AUTH_METHOD,
@@ -1808,7 +1805,6 @@ class UpdateSettingsRequest(BaseModel):
     )
     # MCP configuration
     mcp_enabled: Optional[bool] = None
-    mcp_default_route_auth: Optional[bool] = None
     mcp_default_route_auth_method: Optional[str] = Field(
         default=None,
         description="Authentication method for default MCP route: 'password', 'oauth2', or 'client_credentials'.",
@@ -2665,6 +2661,7 @@ class ToolConfig(BaseModel):
     """Configuration for a tool instance."""
 
     id: Optional[str] = None
+    access_summary: Optional[AccessSummaryMode] = Field(default=None, description="Summary of the tool access policy")
     name: str = Field(description="User-friendly name for this tool instance")
     tool_type: ToolType = Field(description="Type of tool")
     group_id: Optional[str] = Field(default=None, description="Tool group ID")
@@ -2756,6 +2753,7 @@ class UpdateToolConfigRequest(BaseModel):
 
 
 ToolAccessLevel = Literal["deny", "read", "read_write"]
+IndexAccessLevel = Literal["deny", "read"]
 
 
 class ToolAccessEntryUpdate(BaseModel):
@@ -2764,6 +2762,7 @@ class ToolAccessEntryUpdate(BaseModel):
     principal_id: str = Field(description="User id or auth group id")
     chat_access: ToolAccessLevel | None = Field(default=None, description="Chat access level; null inherits the default policy")
     workspace_access: ToolAccessLevel | None = Field(default=None, description="Workspace access level; null inherits the default policy")
+    mcp_access: ToolAccessLevel | None = Field(default=None, description="MCP access level; null inherits the default policy")
 
 
 class ToolAccessEntry(ToolAccessEntryUpdate):
@@ -2771,6 +2770,7 @@ class ToolAccessEntry(ToolAccessEntryUpdate):
 
     display_name: str | None = Field(default=None, description="Display label for the user or auth group")
     principal_detail: str | None = Field(default=None, description="Secondary principal detail such as username or provider")
+    member_count: int | None = Field(default=None, description="Number of group members")
     orphaned: bool = Field(default=False, description="True when the principal is missing or has no active memberships")
 
 
@@ -2780,6 +2780,7 @@ class ToolAccessPolicyResponse(BaseModel):
     tool_id: str
     default_chat_access: ToolAccessLevel
     default_workspace_access: ToolAccessLevel
+    default_mcp_access: ToolAccessLevel = "deny"
     users: list[ToolAccessEntry] = Field(default_factory=list)
     groups: list[ToolAccessEntry] = Field(default_factory=list)
 
@@ -2789,8 +2790,108 @@ class ToolAccessPolicyUpdateRequest(BaseModel):
 
     default_chat_access: ToolAccessLevel
     default_workspace_access: ToolAccessLevel
+    default_mcp_access: ToolAccessLevel | None = None
     users: list[ToolAccessEntryUpdate] = Field(default_factory=list)
     groups: list[ToolAccessEntryUpdate] = Field(default_factory=list)
+
+
+class IndexAccessEntryUpdate(BaseModel):
+    """Request-direction document index access row."""
+
+    principal_id: str = Field(description="User id or auth group id")
+    chat_access: IndexAccessLevel | None = Field(default=None, description="Chat access level; null inherits the default policy")
+    workspace_access: IndexAccessLevel | None = Field(default=None, description="Workspace access level; null inherits the default policy")
+    mcp_access: IndexAccessLevel | None = Field(default=None, description="MCP access level; null inherits the default policy")
+
+
+class IndexAccessEntry(IndexAccessEntryUpdate):
+    """Response-direction index access row with display metadata."""
+
+    display_name: str | None = Field(default=None, description="Display label for the user or auth group")
+    principal_detail: str | None = Field(default=None, description="Secondary principal detail such as username or provider")
+    member_count: int | None = Field(default=None, description="Number of group members")
+    orphaned: bool = Field(default=False, description="True when the principal is missing or has no active memberships")
+
+
+class IndexAccessPolicyResponse(BaseModel):
+    """Admin-facing document index ACL."""
+
+    index_id: str
+    index_name: str
+    default_chat_access: IndexAccessLevel
+    default_workspace_access: IndexAccessLevel
+    default_mcp_access: IndexAccessLevel = "deny"
+    users: list[IndexAccessEntry] = Field(default_factory=list)
+    groups: list[IndexAccessEntry] = Field(default_factory=list)
+
+
+class IndexAccessPolicyUpdateRequest(BaseModel):
+    """Replace-all document index ACL update."""
+
+    default_chat_access: IndexAccessLevel
+    default_workspace_access: IndexAccessLevel
+    default_mcp_access: IndexAccessLevel = "deny"
+    users: list[IndexAccessEntryUpdate] = Field(default_factory=list)
+    groups: list[IndexAccessEntryUpdate] = Field(default_factory=list)
+
+
+class AccessPolicyPreviewDraft(BaseModel):
+    """Unsaved access policy to evaluate."""
+
+    default_chat_access: ToolAccessLevel
+    default_workspace_access: ToolAccessLevel
+    default_mcp_access: ToolAccessLevel = "deny"
+    users: list[ToolAccessEntryUpdate] = Field(default_factory=list)
+    groups: list[ToolAccessEntryUpdate] = Field(default_factory=list)
+
+
+class AccessPolicyPreviewRequest(BaseModel):
+    """Subject and unsaved policy for access preview."""
+
+    subject_kind: Literal["user", "shared_credential"] = "user"
+    user_id: str | None = None
+    policy: AccessPolicyPreviewDraft
+
+    @model_validator(mode="after")
+    def validate_subject(self) -> "AccessPolicyPreviewRequest":
+        if self.subject_kind == "user" and not self.user_id:
+            raise ValueError("user_id is required for a user subject")
+        if self.subject_kind == "shared_credential" and self.user_id is not None:
+            raise ValueError("user_id must be absent for a shared credential")
+        return self
+
+
+class AccessPolicyPreviewRuleMatch(BaseModel):
+    """A principal rule involved in a preview result."""
+
+    principal_kind: Literal["user", "group"]
+    principal_id: str
+    display_name: str
+    provider: str | None = None
+    level: ToolAccessLevel
+
+
+class AccessPolicyPreviewSurfaceResult(BaseModel):
+    """Effective access and provenance for one surface."""
+
+    effective_level: Literal["deny", "read", "read_write", "not_applicable"]
+    source: Literal["admin", "shared_credential_default", "not_applicable", "explicit_deny", "explicit_grant", "default"]
+    default_level: ToolAccessLevel
+    write_disabled_on_tool: bool = False
+    winning_rules: list[AccessPolicyPreviewRuleMatch] = Field(default_factory=list)
+    overridden_rules: list[AccessPolicyPreviewRuleMatch] = Field(default_factory=list)
+
+
+class AccessPolicyPreviewResponse(BaseModel):
+    """Preview results across all surfaces."""
+
+    subject_kind: Literal["user", "shared_credential"]
+    user_id: str | None = None
+    is_admin: bool = False
+    supports_write: bool = True
+    chat: AccessPolicyPreviewSurfaceResult
+    workspace: AccessPolicyPreviewSurfaceResult
+    mcp: AccessPolicyPreviewSurfaceResult
 
 
 class ReorderToolsRequest(BaseModel):

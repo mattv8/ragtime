@@ -141,7 +141,7 @@ class DefaultRouteGuidanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_http_initialize_respects_request_principal(self):
         app = FastAPI()
         app.router.routes.extend(cast(Any, routes.get_mcp_routes()))
-        settings = {"mcp_enabled": True, "mcp_default_route_auth": False, "server_name": "guidance-test"}
+        settings = {"mcp_enabled": True, "mcp_default_route_auth_method": "oauth2", "server_name": "guidance-test"}
         previous = routes._mcp_http_state["session_manager"]
         routes._mcp_http_state["session_manager"] = None
         resolve = mock.AsyncMock()
@@ -150,12 +150,14 @@ class DefaultRouteGuidanceTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(routes, "get_app_settings", mock.AsyncMock(return_value=settings)),
                 mock.patch.object(server, "get_app_settings", mock.AsyncMock(return_value=settings)),
                 mock.patch.object(routes, "_resolve_default_development_principal", resolve),
+                mock.patch.object(routes, "_validate_oauth2_or_password_fallback", mock.AsyncMock()) as validate,
                 mock.patch.object(routes, "_log_mcp", mock.AsyncMock()),
             ):
                 async with routes.mcp_lifespan_manager():
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://mcp.test") as client:
                         for principal, general in ((None, True), (SimpleNamespace(general_tools_allowed=False), False)):
                             resolve.return_value = principal
+                            validate.return_value = (True, "oauth2" if general else "oauth2_development", None)
                             response = await client.post(
                                 "/mcp",
                                 headers={"Accept": "application/json, text/event-stream"},

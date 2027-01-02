@@ -755,7 +755,6 @@ function SharedChatSurface({
                                                     : undefined
                                                 }
                                                 durationSeconds={pendingReasoningDurationSeconds}
-                                                showToolCalls={true}
                                               />
                                             </div>,
                                           );

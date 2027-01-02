@@ -27,7 +27,8 @@ class GrantIdentityTests(unittest.IsolatedAsyncioTestCase):
         for client in (self.db, self.tx):
             client.indexmetadata.find_unique = mock.AsyncMock(side_effect=lambda **_: self.document)
         self.enterContext(mock.patch.object(development, "get_db", return_value=self.db))
-        self.enterContext(mock.patch.object(self.service, "_workspace", mock.AsyncMock()))
+        self.enterContext(mock.patch.object(self.service, "_workspace", mock.AsyncMock(return_value=SimpleNamespace(owner_user_id=None))))
+        self.enterContext(mock.patch.object(development, "resolve_index_access", mock.AsyncMock(return_value={"manuals": "read"})))
         self.enterContext(mock.patch.object(self.service, "_audit_operation", mock.AsyncMock()))
         self.enterContext(mock.patch.object(development.userspace_service, "enforce_workspace_role", mock.AsyncMock()))
         self.enterContext(mock.patch.object(self.service, "_resources", return_value={"indexes": [self.descriptor]}))

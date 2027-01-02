@@ -857,9 +857,15 @@ describe('App chat fullscreen layout', () => {
     render(<App />);
 
     await waitFor(() => expect(oauthLoginPageSpy).toHaveBeenCalled());
-    const props = oauthLoginPageSpy.mock.calls[0]?.[0] as { params: Record<string, string> };
+    const props = oauthLoginPageSpy.mock.calls[0]?.[0] as {
+      params: Record<string, string>;
+      authStatus: unknown;
+    };
     expect(props.params.resource).toBe('https://ragtime.example/mcp/engineering');
     expect(props.params.scope).toBe('tools.read tools.search');
+    expect(props.authStatus).toEqual(
+      expect.objectContaining({ authenticated: false, debug_mode: false }),
+    );
   });
 
   it('renders initial OAuth loading inside the shared auth gradient surface but leaves plain app loading unchanged', async () => {

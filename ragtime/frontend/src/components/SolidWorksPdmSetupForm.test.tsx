@@ -113,6 +113,7 @@ describe('SolidWorksPdmSetupForm', () => {
       tool_id: 'new',
       default_chat_access: 'deny',
       default_workspace_access: 'deny',
+      default_mcp_access: 'deny',
       users: [],
       groups: [],
     });

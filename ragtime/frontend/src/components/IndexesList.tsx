@@ -1,13 +1,21 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { HardDrive, MemoryStick, GitCommitHorizontal, AlertTriangle } from 'lucide-react';
 import { api } from '@/api';
 import { formatSizeMB } from '@/utils';
+import {
+  formatAccessSummaryPill,
+  summarizeDraftAccessPolicy,
+  toToolAccessGroupOptions,
+  toToolAccessUserOptions,
+} from '@/utils/toolAccessOptions';
 import type {
+  AccessSummaryMode,
   ImportFaissIndexResponse,
   IndexInfo,
   IndexJob,
   RepoVisibilityResponse,
   IndexLoadingDetail,
+  ToolAccessPolicy,
 } from '@/types';
 import { GitIndexWizard } from './GitIndexWizard';
 import { UploadForm } from './UploadForm';
@@ -17,6 +25,9 @@ import { DeleteConfirmButton } from './DeleteConfirmButton';
 import { IndexSectionHeader } from './IndexSectionHeader';
 import { IndexingPill } from './IndexingPill';
 import { isGitAuthenticationError, useGitTokenValidation } from './gitTokenValidation';
+import { ToolAccessModal } from './ToolAccessModal';
+import type { ToolAccessGroupOption, ToolAccessUserOption } from './ToolAccessEditor';
+import { ToastContainer, useToast } from './shared/Toast';
 
 interface IndexesListProps {
   indexes: IndexInfo[];
@@ -33,6 +44,8 @@ interface IndexesListProps {
   embeddingDimensions?: number | null;
   /** Called when user wants to navigate to settings */
   onNavigateToSettings?: () => void;
+  /** When false, hide the per-index Access control and summary pill (e.g. Desktop) */
+  allowUserAccessControl?: boolean;
 }
 
 type SourceType = 'upload' | 'git' | 'import';
@@ -146,8 +159,24 @@ export function IndexesList({
   aggregateSearch = true,
   embeddingDimensions,
   onNavigateToSettings,
+  allowUserAccessControl = true,
 }: IndexesListProps) {
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [toasts, toast] = useToast();
+
+  // Document index access modal state
+  const [accessModalIndex, setAccessModalIndex] = useState<IndexInfo | null>(null);
+  const [accessPolicy, setAccessPolicy] = useState<ToolAccessPolicy | null>(null);
+  const [accessUserOptions, setAccessUserOptions] = useState<ToolAccessUserOption[]>([]);
+  const [accessGroupOptions, setAccessGroupOptions] = useState<ToolAccessGroupOption[]>([]);
+  const [accessLoading, setAccessLoading] = useState(false);
+  const [accessLoadError, setAccessLoadError] = useState<string | null>(null);
+  const [accessSaving, setAccessSaving] = useState(false);
+  // Invalidates in-flight policy loads when the modal is closed, saved, or reopened.
+  const accessLoadSeqRef = useRef(0);
+  const [localSummaryOverrides, setLocalSummaryOverrides] = useState<
+    Record<string, AccessSummaryMode>
+  >({});
   const [_toggling, setToggling] = useState<string | null>(null);
   // editingIndex removed in favor of inline editing
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -428,6 +457,62 @@ export function IndexesList({
     }
   };
 
+  const loadAccessPolicy = async (index: IndexInfo) => {
+    const seq = ++accessLoadSeqRef.current;
+    setAccessLoading(true);
+    setAccessLoadError(null);
+    setAccessPolicy(null);
+    try {
+      const [policy, users, groups] = await Promise.all([
+        api.getIndexAccessPolicy(index.name),
+        api.listUsers(),
+        api.listAuthGroups(),
+      ]);
+      if (accessLoadSeqRef.current !== seq) return;
+      setAccessPolicy(policy);
+      setAccessUserOptions(toToolAccessUserOptions(users));
+      setAccessGroupOptions(toToolAccessGroupOptions(groups));
+    } catch (err) {
+      if (accessLoadSeqRef.current !== seq) return;
+      setAccessLoadError(err instanceof Error ? err.message : 'Failed to load index access');
+    } finally {
+      if (accessLoadSeqRef.current === seq) setAccessLoading(false);
+    }
+  };
+
+  const handleOpenAccess = (index: IndexInfo) => {
+    setAccessModalIndex(index);
+    void loadAccessPolicy(index);
+  };
+
+  const closeAccessModal = () => {
+    if (accessSaving) return;
+    accessLoadSeqRef.current += 1;
+    setAccessModalIndex(null);
+    setAccessPolicy(null);
+    setAccessLoadError(null);
+    setAccessLoading(false);
+  };
+
+  const handleSaveAccess = async (policy: ToolAccessPolicy) => {
+    if (!accessModalIndex) return;
+    const index = accessModalIndex;
+    setAccessSaving(true);
+    try {
+      const savedPolicy = await api.updateIndexAccessPolicy(index.name, policy);
+      setLocalSummaryOverrides((prev) => ({
+        ...prev,
+        [index.name]: summarizeDraftAccessPolicy(savedPolicy),
+      }));
+      toast.success(`Access updated for ${index.display_name || index.name}`);
+      accessLoadSeqRef.current += 1;
+      setAccessModalIndex(null);
+      setAccessPolicy(null);
+    } finally {
+      setAccessSaving(false);
+    }
+  };
+
   const handleReindex = async () => {
     if (!reindexingIndex) return;
     if (reindexTokenBlocked) {
@@ -626,6 +711,7 @@ export function IndexesList({
       {/* Hide existing indexes when wizard is open */}
       {!showCreateWizard && (
         <>
+          <ToastContainer toasts={toasts} onDismiss={toast.dismiss} />
           {errorMessage && (
             <div className="error-banner">
               {errorMessage}
@@ -679,6 +765,13 @@ export function IndexesList({
             const metaPills = (
               <>
                 <span className="meta-pill documents">{idx.document_count} documents</span>
+                {allowUserAccessControl && (
+                  <span className="meta-pill">
+                    {formatAccessSummaryPill(
+                      localSummaryOverrides[idx.name] ?? idx.access_summary ?? 'admins_only',
+                    )}
+                  </span>
+                )}
                 {(() => {
                   const ramMb = getIndexMemory(idx.name);
                   const diskMb = idx.size_mb;
@@ -795,6 +888,17 @@ export function IndexesList({
                 // Currently uploaded indexes only have description.
                 // So we can remove the Edit button for non-git indexes.
                 null}
+                {allowUserAccessControl && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-secondary"
+                    data-access-resource={idx.name}
+                    aria-label={`Access for ${idx.display_name || idx.name}`}
+                    onClick={() => handleOpenAccess(idx)}
+                  >
+                    Access
+                  </button>
+                )}
                 {/* Only show Download for completed indexes */}
                 {!hasActiveGitJob && !isFailedOrInterrupted && !hasError && (
                   <button
@@ -856,6 +960,8 @@ export function IndexesList({
             return (
               <IndexCard
                 key={idx.name}
+                id={`document-index-${idx.name}`}
+                dataAttributes={{ 'data-index-kind': 'document' }}
                 title={idx.display_name || idx.name}
                 description={idx.description}
                 enabled={effectiveEnabled}
@@ -881,6 +987,31 @@ export function IndexesList({
               />
             );
           })}
+
+          {allowUserAccessControl && (
+            <ToolAccessModal
+              open={accessModalIndex != null}
+              toolName={accessModalIndex?.display_name || accessModalIndex?.name || ''}
+              policy={accessPolicy}
+              userOptions={accessUserOptions}
+              groupOptions={accessGroupOptions}
+              loading={accessLoading}
+              saving={accessSaving}
+              resourceKind="index"
+              supportsWrite={false}
+              showContentProtection={false}
+              loadError={accessLoadError}
+              onRetryLoad={() => {
+                if (accessModalIndex) void loadAccessPolicy(accessModalIndex);
+              }}
+              onPreview={(request) =>
+                api.previewIndexAccessPolicy(accessModalIndex?.name ?? '', request)
+              }
+              onChange={(policy) => setAccessPolicy(policy)}
+              onSave={handleSaveAccess}
+              onClose={closeAccessModal}
+            />
+          )}
 
           {weightEditIndex && (
             <EditWeightModal

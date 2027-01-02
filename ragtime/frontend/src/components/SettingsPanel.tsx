@@ -663,6 +663,15 @@ interface SettingsPanelProps {
   onNavigateToSetting?: (settingId: string) => void;
 }
 
+function getDefaultMcpRouteProtectionLabel(settings: AppSettings): string {
+  if (settings.mcp_default_route_auth_method === 'oauth2') {
+    return settings.has_mcp_default_password ? 'OAuth2 + Password protected' : 'OAuth2';
+  }
+  return settings.mcp_default_route_auth_method === 'client_credentials'
+    ? 'Client credentials protected'
+    : 'Password protected';
+}
+
 export function SettingsPanel({
   currentUser,
   onServerNameChange,
@@ -2567,7 +2576,6 @@ export function SettingsPanel({
         tool_output_mode: data.tool_output_mode,
         // MCP settings
         mcp_enabled: data.mcp_enabled,
-        mcp_default_route_auth: data.mcp_default_route_auth,
         mcp_default_route_auth_method: data.mcp_default_route_auth_method,
         mcp_default_route_allowed_group: data.mcp_default_route_allowed_group,
         mcp_default_route_client_id: data.mcp_default_route_client_id ?? '',
@@ -3512,7 +3520,7 @@ export function SettingsPanel({
     const pwd = formData.mcp_default_route_password;
     const authMethod =
       formData.mcp_default_route_auth_method ?? settings?.mcp_default_route_auth_method ?? 'oauth2';
-    const authEnabled = formData.mcp_default_route_auth ?? settings?.mcp_default_route_auth;
+    const mcpEnabled = formData.mcp_enabled ?? settings?.mcp_enabled ?? false;
     const clientId = (
       formData.mcp_default_route_client_id ??
       settings?.mcp_default_route_client_id ??
@@ -3523,13 +3531,13 @@ export function SettingsPanel({
       setMcpSaving(false);
       return;
     }
-    if (authEnabled && authMethod === 'client_credentials' && !clientId) {
+    if (mcpEnabled && authMethod === 'client_credentials' && !clientId) {
       setMcpError('Client ID is required for client credentials authentication');
       setMcpSaving(false);
       return;
     }
     if (
-      authEnabled &&
+      mcpEnabled &&
       authMethod === 'client_credentials' &&
       !settings?.has_mcp_default_password &&
       (!pwd || pwd === '')
@@ -3548,7 +3556,6 @@ export function SettingsPanel({
           : null;
       const dataToSave: UpdateSettingsRequest = {
         mcp_enabled: formData.mcp_enabled,
-        mcp_default_route_auth: formData.mcp_default_route_auth,
         mcp_default_route_auth_method: formData.mcp_default_route_auth_method,
         mcp_default_route_allowed_group: allowedGroup,
       };
@@ -3567,7 +3574,6 @@ export function SettingsPanel({
       setFormData((prev) => ({
         ...prev,
         mcp_enabled: updated.mcp_enabled,
-        mcp_default_route_auth: updated.mcp_default_route_auth,
         mcp_default_route_auth_method: updated.mcp_default_route_auth_method,
         mcp_default_route_allowed_group: updated.mcp_default_route_allowed_group,
         mcp_default_route_client_id: updated.mcp_default_route_client_id ?? '',
@@ -4815,40 +4821,42 @@ export function SettingsPanel({
           Connect AI assistants (Claude Desktop, VS Code, etc.) using:
         </p>
         <div className="settings-mcp-route-list" data-settings-boundary="mcp-route-list">
-          <div className="settings-mcp-route-row">
+          <div className="settings-mcp-route-row" data-mcp-route="default">
             <code>{getDisplayUrl('/mcp')}</code>
             <span className="muted" style={{ fontSize: '0.85em' }}>
               (default - all tools)
             </span>
-            {settings?.mcp_default_route_auth &&
-            (settings?.has_mcp_default_password ||
-              settings?.mcp_default_route_auth_method === 'oauth2') ? (
+            {settings &&
+            (settings.has_mcp_default_password ||
+              settings.mcp_default_route_auth_method === 'oauth2') ? (
               <span
-                title={
-                  settings?.mcp_default_route_auth_method === 'oauth2'
-                    ? settings?.has_mcp_default_password
-                      ? 'OAuth2 + Password protected'
-                      : 'OAuth2'
-                    : settings?.mcp_default_route_auth_method === 'client_credentials'
-                      ? 'Client credentials protected'
-                      : 'Password protected'
-                }
+                title={getDefaultMcpRouteProtectionLabel(settings)}
+                role="img"
+                aria-label={getDefaultMcpRouteProtectionLabel(settings)}
               >
                 <Lock size={14} style={{ color: 'var(--color-success)' }} />
               </span>
-            ) : (
+            ) : settings ? (
               <span
+                title={
+                  settings.mcp_default_route_auth_method === 'client_credentials'
+                    ? 'MCP clients cannot sign in with client credentials until you set a client secret'
+                    : 'MCP clients need a valid Ragtime session token until you set a password'
+                }
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: '0.25rem',
-                  color: 'var(--color-error)',
+                  color: 'var(--color-warning-text)',
                   fontSize: '0.8em',
                 }}
               >
-                <LockOpen size={14} /> unprotected
+                <Lock size={14} />{' '}
+                {settings.mcp_default_route_auth_method === 'client_credentials'
+                  ? 'no client secret set'
+                  : 'no password set'}
               </span>
-            )}
+            ) : null}
           </div>
           {mcpRoutes
             .filter((r) => r.enabled)

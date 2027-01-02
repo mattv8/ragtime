@@ -29,7 +29,14 @@ def test_token_storage_and_callback():
             reader, writer = await asyncio.open_connection("127.0.0.1", uri.port)
             writer.write(f"GET /callback?code=code123&state=abc HTTP/1.1\r\nHost: 127.0.0.1:{uri.port}\r\n\r\n".encode())
             await writer.drain()
-            assert b"200 OK" in await reader.read()
+            response = await reader.read()
+            head, body = response.split(b"\r\n\r\n", 1)
+            assert b"200 OK" in head
+            assert b"Content-Type: text/html; charset=utf-8" in head
+            assert f"Content-Length: {len(body)}".encode() in head
+            assert b"script-src 'none'" in head
+            assert b'data-tone="success"' in body
+            assert b"<script" not in body
             writer.close()
             await writer.wait_closed()
             assert await flow.callback_handler() == ("code123", "abc")
@@ -112,7 +119,9 @@ def test_rejects_bad_host_state_and_http_authorization():
                 reader, writer = await asyncio.open_connection("127.0.0.1", port)
                 writer.write(f"GET /callback?code=x&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
                 await writer.drain()
-                assert b"400 Bad Request" in await reader.read()
+                response = await reader.read()
+                assert b"400 Bad Request" in response
+                assert b"This sign-in link is not valid" in response
                 writer.close()
                 await writer.wait_closed()
             assert flow._result is not None
@@ -123,7 +132,8 @@ def test_rejects_bad_host_state_and_http_authorization():
     asyncio.run(run())
 
 
-def test_valid_denial_finishes_without_exposing_details():
+@pytest.mark.parametrize(("provider_error", "heading"), [("access_denied", b"Sign-in was cancelled"), ("server_error", b"Sign-in could not be completed")])
+def test_valid_denial_finishes_without_exposing_details(provider_error, heading):
     async def run():
         flow = McpOAuthFlow("https://example.test/mcp", {})
         await flow.start()
@@ -131,9 +141,11 @@ def test_valid_denial_finishes_without_exposing_details():
         port = urlsplit(flow.redirect_uri).port
         waiter = asyncio.create_task(flow.callback_handler())
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        writer.write(f"GET /callback?error=access_denied&error_description=private&state=abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        writer.write(f"GET /callback?error={provider_error}&error_description=private&state=abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
         await writer.drain()
-        await reader.read()
+        response = await reader.read()
+        assert heading in response
+        assert b"private" not in response
         writer.close()
         await writer.wait_closed()
         with pytest.raises(ValueError, match="OAuth authorization denied") as error:

@@ -373,8 +373,9 @@ class DesktopEmbeddingsTests(unittest.TestCase):
         self.assertEqual(first, asset_fingerprint(copy))
         self.assertRegex(first, r"^[0-9a-f]{64}$")
 
-        (copy / "model.onnx").write_bytes(b"other-model")
-        self.assertNotEqual(first, asset_fingerprint(copy))
+        # Same size, so only the bytes differ. A new path avoids the cache keyed by file timestamps.
+        changed = _make_assets(Path(self._tmp.name) / "changed", model=b"other-model")
+        self.assertNotEqual(first, asset_fingerprint(changed))
 
     def test_fingerprint_changes_with_tokenizer_and_processing_version(self) -> None:
         first = asset_fingerprint(self.asset_dir)

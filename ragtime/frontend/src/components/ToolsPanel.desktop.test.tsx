@@ -103,7 +103,7 @@ describe('desktop ToolsPanel', () => {
     expect(within(connections).getByRole('button', { name: /Add Tool/i })).toBeTruthy();
     fireEvent.contextMenu(tool);
     const menu = within(screen.getByRole('group', { name: 'Tool actions for Ungrouped Tool' }));
-    expect(menu.queryByRole('button', { name: 'Edit Users' })).toBeNull();
+    expect(menu.queryByRole('button', { name: 'Access' })).toBeNull();
     for (const name of ['Test', 'Edit', 'Skills', 'Duplicate', 'Export', 'Delete']) {
       expect(menu.getByRole('button', { name: new RegExp(`^${name}`) })).toBeTruthy();
     }

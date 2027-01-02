@@ -112,6 +112,24 @@ cpu_baseline_preflight
 
 if [ "$DEBUG_MODE" = "true" ]; then
     log "WARNING" "Running in DEBUG mode"
+    python3 - "$PORT" "$API_PORT" "${RAGTIME_DEV_VITE_PORT:-$API_PORT}" "${RAGTIME_DEV_PUBLIC_PORT:-$API_PORT}" <<'PY'
+import socket
+import sys
+
+ports = sys.argv[1:]
+if any(not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535 for port in ports):
+    sys.exit("Invalid development listener port")
+if int(ports[0]) == int(ports[1]):
+    sys.exit("Development listener ports must be distinct")
+if int(ports[1]) != int(ports[2]):
+    sys.exit("Development Vite health port must match API_PORT")
+for port in ports[:2]:
+    try:
+        with socket.socket() as listener:
+            listener.bind(("0.0.0.0", int(port)))
+    except OSError as error:
+        sys.exit(f"Development listener port {port} unavailable: {error}")
+PY
 fi
 
 # Security check: Require API_KEY in production
@@ -169,11 +187,17 @@ fi
 # Generate Prisma client and run migrations
 cd /ragtime
 if [ "$DEBUG_MODE" = "true" ]; then
-    "$PYTHON_BIN" -m prisma generate >/dev/null 2>&1
+    "$PYTHON_BIN" -m prisma generate || {
+        log "ERROR" "Prisma client generation failed"
+        exit 1
+    }
     # Dev mode: use migrations (same as production) to preserve pgvector columns
     # Note: We can't use "db push" because it drops vector columns not in Prisma schema
     if [ -n "$DATABASE_URL" ]; then
-        "$PYTHON_BIN" -m prisma migrate deploy >/dev/null 2>&1 || true
+        "$PYTHON_BIN" -m prisma migrate deploy || {
+            log "ERROR" "Migration failed; refusing to start"
+            exit 1
+        }
     fi
 else
     # Production mode: apply migrations safely
@@ -350,16 +374,34 @@ if [ "$DEBUG_MODE" = "true" ]; then
     fi
 
     "${UVICORN_CMD[@]}" &
+    backend_pid=$!
+    frontend_pid=""
+    cleanup_dev_children() {
+        [ -z "$frontend_pid" ] || kill "$frontend_pid" 2>/dev/null || true
+        kill "$backend_pid" 2>/dev/null || true
+        [ -z "$frontend_pid" ] || wait "$frontend_pid" 2>/dev/null || true
+        wait "$backend_pid" 2>/dev/null || true
+    }
+    trap cleanup_dev_children EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
 
-    # Wait for backend to be ready (up to 30s) before starting frontend
+    # Bound both the number of attempts and each health request.
     log "INFO" "Waiting for backend to be ready on port $PORT..."
     timeout=30
-    while ! curl -s -k "$PROTOCOL://localhost:$PORT/health" >/dev/null; do
+    while true; do
+        if ! kill -0 "$backend_pid" 2>/dev/null; then
+            log "ERROR" "Backend exited before becoming ready."
+            exit 1
+        fi
+        if curl -fsS -k --max-time 2 "$PROTOCOL://localhost:$PORT/health" >/dev/null && kill -0 "$backend_pid" 2>/dev/null; then
+            break
+        fi
         sleep 1
         timeout=$((timeout - 1))
         if [ "$timeout" -le 0 ]; then
-            log "WARNING" "Timed out waiting for backend to start."
-            break
+            log "ERROR" "Timed out waiting for backend to start."
+            exit 1
         fi
     done
 
@@ -368,7 +410,17 @@ if [ "$DEBUG_MODE" = "true" ]; then
     cd /ragtime/ragtime/frontend
     # Pass SSL env vars to Vite
     # Use --silent (npm) and --logLevel warn (vite) to suppress duplicate startup logs since we print our own banner
-    ENABLE_HTTPS=$ENABLE_HTTPS SSL_CERT_FILE=$SSL_CERT_FILE SSL_KEY_FILE=$SSL_KEY_FILE exec npm run dev --silent -- --host 0.0.0.0 --logLevel warn
+    ENABLE_HTTPS=$ENABLE_HTTPS SSL_CERT_FILE=$SSL_CERT_FILE SSL_KEY_FILE=$SSL_KEY_FILE npm run dev --silent -- --host 0.0.0.0 --logLevel warn &
+    frontend_pid=$!
+    while kill -0 "$backend_pid" 2>/dev/null && kill -0 "$frontend_pid" 2>/dev/null; do
+        sleep 1
+    done
+    if ! kill -0 "$backend_pid" 2>/dev/null; then
+        log "ERROR" "Backend exited after startup."
+        wait "$backend_pid" || exit $?
+        exit 1
+    fi
+    wait "$frontend_pid"
 else
     # Production mode - print banner then start server
     print_banner 8000 8000 http

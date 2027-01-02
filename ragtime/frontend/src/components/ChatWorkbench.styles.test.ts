@@ -22,6 +22,58 @@ function read(filePath: string): string {
 }
 
 describe('Chat workbench surface contract', () => {
+  it('provides coarse-pointer chat header targets and hides the phone label accessibly', () => {
+    const webChatPanel =
+      '.chat-panel:not(.chat-panel-embedded, .chat-panel-desktop, .chat-panel-shared)';
+    const css = read(responsiveCssPath)
+      .split('/* Chat header touch targets */')[1]
+      .replace(/\s+/g, ' ');
+    const coarse = getRuleBody(css, '@media (pointer: coarse)');
+    const touchTargets = getRuleBody(
+      coarse,
+      `${webChatPanel} #chat-mobile-sidebar-toggle, .chat-header .chat-header-actions .btn.btn-sm`,
+    );
+    for (const declaration of [
+      'height: 44px;',
+      'min-width: 44px;',
+      'min-height: 44px;',
+      'justify-content: center;',
+    ]) {
+      expect(touchTargets).toContain(declaration);
+    }
+    expect(
+      getRuleBody(
+        coarse,
+        "[data-theme-pack='modern'] .chat-panel:not(.chat-panel-shared) .chat-header",
+      ),
+    ).toContain('padding-block: var(--space-xs);');
+    expect(getRuleBody(coarse, `${webChatPanel} .chat-header`)).toContain('flex-wrap: wrap;');
+    const info = getRuleBody(coarse, `${webChatPanel} .chat-header-info`);
+    expect(info).toContain('flex-basis: 12rem;');
+    expect(info).toContain('min-height: 44px;');
+    const actions = getRuleBody(coarse, `${webChatPanel} .chat-header-actions`);
+    for (const declaration of [
+      'flex-shrink: 1;',
+      'flex-wrap: wrap;',
+      'justify-content: flex-end;',
+      'margin-inline-start: auto;',
+    ]) {
+      expect(actions).toContain(declaration);
+    }
+    const phone = getRuleBody(css, '@media (pointer: coarse) and (max-width: 480px)');
+    const label = getRuleBody(phone, `${webChatPanel} .chat-new-chat-label`);
+    for (const declaration of [
+      'position: absolute;',
+      'width: 1px;',
+      'height: 1px;',
+      'overflow: hidden;',
+      'clip-path: inset(50%);',
+      'white-space: nowrap;',
+    ]) {
+      expect(label).toContain(declaration);
+    }
+  });
+
   it('stretches the editable composer and marks read-only surfaces', () => {
     const css = read(join(cwd(), 'src/styles/chat-composer.css'));
     const field = getRuleBody(css, '.chat-composer-card > .chat-input-field');

@@ -46,6 +46,7 @@ from ragtime.core.encryption import decrypt_secret
 from ragtime.core.logging import get_logger
 from ragtime.core.mcp_accounting import log_mcp_request
 from ragtime.core.security import extract_bearer_token, require_admin
+from ragtime.core.tool_access import AccessSubject
 from ragtime.core.tool_timeouts import http_tool_call
 from ragtime.mcp.oauth import (
     _resource_base,
@@ -72,16 +73,42 @@ from ragtime.userspace.development_access import DevelopmentPrincipal, resolve_d
 logger = get_logger(__name__)
 
 
-def _protection_principal(scope: Scope, development_principal: Any | None = None) -> Any | None:
-    """Use only server-verified request identity, never a cached MCP server."""
+def _protection_principal(scope: Scope, development_principal: Any | None = None, *, custom_route: bool = False) -> Any | None:
+    """Use only server-verified request identity, never a cached MCP server.
+
+    A development principal is returned unchanged so its type stays intact.
+    A shared credential gets a principal only on custom routes, which never
+    expose workspace-development tools; on ``/mcp`` a non-None principal would.
+    """
     if development_principal is not None:
         return development_principal
     general_tools_allowed = bool(scope.get("_mcp_general_tools_allowed"))
     user = scope.get("_mcp_oauth_user")
     if user is not None:
-        return SimpleNamespace(user_id=getattr(user, "id", None), general_tools_allowed=general_tools_allowed)
-    user_id = scope.get("_mcp_user_id")
-    return SimpleNamespace(user_id=user_id, general_tools_allowed=general_tools_allowed) if user_id else None
+        user_id = str(getattr(user, "id", ""))
+        is_admin = str(getattr(user, "role", "")) == "admin"
+        return SimpleNamespace(
+            user_id=user_id,
+            is_admin=is_admin,
+            general_tools_allowed=general_tools_allowed,
+            acl_subject=AccessSubject.authenticated_user(user_id, is_admin),
+        )
+    scoped_user_id = scope.get("_mcp_user_id")
+    if scoped_user_id:
+        return SimpleNamespace(
+            user_id=str(scoped_user_id),
+            is_admin=False,
+            general_tools_allowed=general_tools_allowed,
+            acl_subject=AccessSubject.authenticated_user(str(scoped_user_id), False),
+        )
+    if custom_route:
+        return SimpleNamespace(
+            user_id=None,
+            is_admin=False,
+            general_tools_allowed=general_tools_allowed,
+            acl_subject=AccessSubject.shared_credential(),
+        )
+    return None
 
 
 router = APIRouter(prefix="/mcp-debug", tags=["MCP Debug"])
@@ -370,7 +397,7 @@ async def _validate_bearer_token(scope: Scope) -> bool:
     Validate Bearer token from Authorization header using session validation.
 
     Uses the same session validation as the rest of Ragtime.
-    Used for default /mcp route when mcp_default_route_auth is enabled.
+    Used for the default /mcp route when no password is configured.
 
     Returns:
         True if valid, False otherwise
@@ -502,10 +529,6 @@ async def _resolve_default_development_principal(
                 auth_source="user",
                 oauth_grant_id=str(grant_id) if grant_id else None,
             )
-        # Session credentials remain valid on the external development surface.
-        # Do not attempt to reinterpret MCP grant or client credentials here.
-        if _has_bearer_authorization(scope) or dict(scope.get("headers", [])).get(b"cookie"):
-            return await resolve_development_principal(Request(scope))
     except HTTPException:
         return None
     return None
@@ -664,21 +687,14 @@ async def _validate_route_password(scope: Scope, encrypted_password: str, *, all
     return hmac.compare_digest(provided_password, stored_password)
 
 
-async def _check_default_route_auth() -> tuple[bool, str, str | None, str | None, str | None]:
-    """
-    Check if default /mcp route requires authentication and get auth configuration.
-
-    Returns:
-        Tuple of (require_auth, auth_method, encrypted_password, allowed_group_dn,
-        client_id)
-    """
+async def _get_default_route_auth_config() -> tuple[str, str | None, str | None, str | None]:
+    """Get the default /mcp route authentication configuration."""
     app_settings = await get_app_settings()
-    require_auth = app_settings.get("mcp_default_route_auth", False)
     auth_method = app_settings.get("mcp_default_route_auth_method", DEFAULT_MCP_DEFAULT_ROUTE_AUTH_METHOD)
     encrypted_password = app_settings.get("mcp_default_route_password")
     allowed_group = app_settings.get("mcp_default_route_allowed_group")
     client_id = app_settings.get("mcp_default_route_client_id")
-    return require_auth, auth_method, encrypted_password, allowed_group, client_id
+    return auth_method, encrypted_password, allowed_group, client_id
 
 
 async def _check_mcp_enabled() -> bool:
@@ -777,84 +793,78 @@ class MCPTransportEndpoint:
             await _log_mcp(scope, status_code=503)
             return
 
-        # Check if default route requires auth and get auth config
-        require_auth, auth_method, encrypted_password, allowed_group, client_id = await _check_default_route_auth()
+        auth_method, encrypted_password, allowed_group, client_id = await _get_default_route_auth_config()
 
         resolved_auth_method = "none"
-        if require_auth:
-            is_valid = False
-            failure_detail = None
+        is_valid = False
+        failure_detail = None
+        principal = None
 
-            # rtdev credentials are accepted only on this default external
-            # development surface. They are not password/OAuth fallbacks and
-            # the server exposes them only workspace-development tools.
-            if _is_development_credential(scope):
-                principal = await _resolve_default_development_principal(scope, auth_method=auth_method, resolved_auth_method="workspace_development")
-                is_valid = principal is not None
-                resolved_auth_method = "workspace_development"
-            elif auth_method == "oauth2":
-                is_valid, oauth2_auth_method, failure_detail = await _validate_oauth2_or_password_fallback(
-                    scope,
-                    allowed_group_dn=allowed_group,
-                    encrypted_password=encrypted_password,
-                    allow_development_only=True,
-                )
-                resolved_auth_method = oauth2_auth_method or "none"
-            elif auth_method == "client_credentials":
-                resolved_auth_method = "client_credentials"
-                # Accept either direct Basic auth or a Bearer token issued by
-                # the client_credentials token endpoint for the default route.
-                is_valid = validate_client_credentials_bearer(scope, None)
-                if not is_valid:
-                    is_valid = await validate_client_credentials_basic(scope, client_id, encrypted_password)
-            elif encrypted_password:
-                resolved_auth_method = "password"
-                # Password-based auth
-                is_valid = await _validate_route_password(scope, encrypted_password)
-            else:
-                resolved_auth_method = "bearer"
-                # Fall back to session token validation
-                is_valid = await _validate_bearer_token(scope)
-
+        # Workspace credentials are accepted only on this development surface.
+        if _is_development_credential(scope):
+            principal = await _resolve_default_development_principal(scope, auth_method=auth_method, resolved_auth_method="workspace_development")
+            is_valid = principal is not None
+            resolved_auth_method = "workspace_development"
+        elif auth_method == "oauth2":
+            is_valid, oauth2_auth_method, failure_detail = await _validate_oauth2_or_password_fallback(
+                scope,
+                allowed_group_dn=allowed_group,
+                encrypted_password=encrypted_password,
+                allow_development_only=True,
+            )
+            resolved_auth_method = oauth2_auth_method or "none"
+        elif auth_method == "client_credentials":
+            resolved_auth_method = "client_credentials"
+            # Accept either Basic auth or a route-bound Bearer token.
+            is_valid = validate_client_credentials_bearer(scope, None)
             if not is_valid:
-                dual_auth_enabled = auth_method == "oauth2" and bool(encrypted_password)
-                www_authenticate = _build_www_authenticate_header(
-                    scope,
-                    include_resource_metadata=auth_method in ("oauth2", "client_credentials"),
-                    include_mcp_password=dual_auth_enabled,
-                )
-                # Send 401 Unauthorized
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 401,
-                        "headers": [
-                            (b"content-type", b"application/json"),
-                            (b"www-authenticate", www_authenticate),
-                        ],
-                    }
-                )
-                if auth_method == "oauth2":
-                    detail = failure_detail or "OAuth2 token is invalid, expired, or unauthorized."
-                elif auth_method == "client_credentials":
-                    detail = (
-                        "OAuth2 client_credentials required - provide client_id/client_secret "
-                        "via HTTP Basic auth or exchange them for a Bearer token at /mcp/oauth/token"
-                    )
-                elif encrypted_password:
-                    detail = "Password required (use MCP-Password header or Authorization: Bearer)"
-                else:
-                    detail = "Bearer token required"
-                await send(
-                    {
-                        "type": "http.response.body",
-                        "body": f'{{"error": "Unauthorized", "detail": "{detail}"}}'.encode(),
-                    }
-                )
-                await _log_mcp(scope, auth_method=resolved_auth_method, status_code=401)
-                return
+                is_valid = await validate_client_credentials_basic(scope, client_id, encrypted_password)
+        elif encrypted_password:
+            resolved_auth_method = "password"
+            is_valid = await _validate_route_password(scope, encrypted_password)
+        else:
+            resolved_auth_method = "bearer"
+            is_valid = await _validate_bearer_token(scope)
 
-        principal = await _resolve_default_development_principal(scope, auth_method=auth_method, resolved_auth_method=resolved_auth_method)
+        if not is_valid:
+            dual_auth_enabled = auth_method == "oauth2" and bool(encrypted_password)
+            www_authenticate = _build_www_authenticate_header(
+                scope,
+                include_resource_metadata=auth_method in ("oauth2", "client_credentials"),
+                include_mcp_password=dual_auth_enabled,
+            )
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"www-authenticate", www_authenticate),
+                    ],
+                }
+            )
+            if auth_method == "oauth2":
+                detail = failure_detail or "OAuth2 token is invalid, expired, or unauthorized."
+            elif auth_method == "client_credentials":
+                detail = (
+                    "OAuth2 client_credentials required - provide client_id/client_secret "
+                    "via HTTP Basic auth or exchange them for a Bearer token at /mcp/oauth/token"
+                )
+            elif encrypted_password:
+                detail = "Password required (use MCP-Password header or Authorization: Bearer)"
+            else:
+                detail = "Bearer token required"
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": f'{{"error": "Unauthorized", "detail": "{detail}"}}'.encode(),
+                }
+            )
+            await _log_mcp(scope, auth_method=resolved_auth_method, status_code=401)
+            return
+
+        if resolved_auth_method != "workspace_development":
+            principal = await _resolve_default_development_principal(scope, auth_method=auth_method, resolved_auth_method=resolved_auth_method)
         if resolved_auth_method == "oauth2_development" and principal is None:
             www_authenticate = _build_www_authenticate_header(scope, include_resource_metadata=True)
             await send(
@@ -872,11 +882,10 @@ class MCPTransportEndpoint:
             )
             await _log_mcp(scope, auth_method=resolved_auth_method, status_code=401)
             return
-        if require_auth:
-            scope["_mcp_general_tools_allowed"] = resolved_auth_method != "oauth2_development" and not _is_development_credential(scope)
+        scope["_mcp_general_tools_allowed"] = resolved_auth_method not in ("oauth2_development", "workspace_development")
 
         # If using OAuth2 auth, check for LDAP group-based tool filtering
-        if require_auth and auth_method == "oauth2" and resolved_auth_method == "oauth2":
+        if auth_method == "oauth2" and resolved_auth_method == "oauth2":
             # Try to find a matching default route filter for this user
             matching_filter_id = await _get_user_matching_filter(scope)
             if matching_filter_id:
@@ -1136,12 +1145,13 @@ class MCPCustomRouteEndpoint:
                 )
                 return
 
-            scope["_mcp_general_tools_allowed"] = True
+        # Authorized or open: custom routes always grant their selected general tools.
+        scope["_mcp_general_tools_allowed"] = True
 
         # Handle request directly with the server (bypasses session manager)
         send_with_status, response_state = _wrap_send_for_status(send)
         try:
-            with mcp_request_context(_protection_principal(scope), route_path):
+            with mcp_request_context(_protection_principal(scope, custom_route=True), route_path):
                 await _serve_http(scope, receive, send_with_status, server)
         except Exception:
             await _log_mcp(

@@ -8,6 +8,7 @@ from mcp.server import Server
 from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, ListToolsRequest, ListToolsResult, TextContent
 
 import ragtime.mcp.server as mcp_server
+from ragtime.core.tool_access import AccessSubject
 from ragtime.mcp.skills import RouteSkillSet, proposal_catalog
 from ragtime.mcp.tools import McpRouteFilter, MCPToolAdapter, MCPToolDefinition
 from ragtime.skills import proposal_repository
@@ -34,6 +35,7 @@ class ProposalMcpTests(unittest.IsolatedAsyncioTestCase):
         self.execute_tool = mock.AsyncMock(return_value={"configured": True})
         for name, replacement in (
             ("get_available_tools", self.available_tools),
+            ("get_available_skill_sources", self.available_tools),
             ("resolve_canonical_tool_id", mock.AsyncMock(return_value=None)),
             ("is_tool_allowed_by_route_filter", mock.AsyncMock(return_value=True)),
             ("execute_tool", self.execute_tool),
@@ -78,7 +80,7 @@ class ProposalMcpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(catalog.tools, {"query_example": self.config, "example": self.config})
         self.assertEqual(catalog.skills, {build_skill_uri("tool", "pdm-1", "guide"): (self.pdm, self.skill)})
         self.assertEqual(guard.await_count, 1)
-        self.available_tools.assert_awaited_with(route_filter=self.filter)
+        self.available_tools.assert_awaited_with(route_filter=self.filter, subject=AccessSubject.authenticated_user("user-1"))
 
     async def test_refused_identities_and_empty_catalog(self):
         cases = [
@@ -107,6 +109,8 @@ class ProposalMcpTests(unittest.IsolatedAsyncioTestCase):
             mcp_server.mcp_request_context(self.user),
             mock.patch.object(mcp_server, "authorize_external_content", new=mock.AsyncMock()),
             mock.patch.object(mcp_server, "propose_skill", new=mock.AsyncMock()) as propose,
+            mock.patch.object(self.adapter, "resolve_effective_route_filter", new=mock.AsyncMock(return_value=(self.filter, None))),
+            mock.patch.object(self.adapter, "resolve_tool_definition_for_call", new=mock.AsyncMock(return_value=self.definition)),
         ):
             self.assertEqual((await self.listed()).count("propose_skill"), 1)
             await self.call()

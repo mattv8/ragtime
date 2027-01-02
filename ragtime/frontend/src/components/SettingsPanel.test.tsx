@@ -460,7 +460,6 @@ function buildSettingsResponse(
     openapi_model_prefix_enabled: true,
     show_tool_card_footer_actions: false,
     mcp_enabled: true,
-    mcp_default_route_auth: true,
     mcp_default_route_auth_method: 'oauth2',
     mcp_default_route_allowed_group: null,
     mcp_default_route_client_id: '',
@@ -1375,7 +1374,6 @@ describe('SettingsPanel', () => {
           (props.setFormData as (value: unknown) => void)((prev: Record<string, unknown>) => ({
             ...prev,
             mcp_enabled: true,
-            mcp_default_route_auth: true,
             mcp_default_route_auth_method: 'oauth2',
             mcp_default_route_password: 'fallback-pass1',
           }));
@@ -1407,7 +1405,64 @@ describe('SettingsPanel', () => {
         mcp_default_route_password: 'fallback-pass1',
       }),
     );
+    expect(apiMock.updateSettings.mock.calls[0]?.[0]).not.toHaveProperty('mcp_default_route_auth');
   }, 10000);
+
+  it.each([false, true])(
+    'validates missing client secret only when MCP is enabled: %s',
+    async (enabled) => {
+      apiMock.getSettings.mockResolvedValue(
+        buildSettingsResponse({
+          mcp_enabled: enabled,
+          mcp_default_route_auth_method: 'client_credentials',
+          mcp_default_route_client_id: 'cid-test',
+          has_mcp_default_password: false,
+        }),
+      );
+      render(<SettingsPanel />);
+      await waitFor(() => expect(mcpSectionState.latestProps?.settings).toBeTruthy());
+      await act(async () => {
+        await (mcpSectionState.latestProps?.handleSaveMcp as () => Promise<void>)();
+      });
+      if (enabled) {
+        expect(apiMock.updateSettings).not.toHaveBeenCalled();
+        expect(mcpSectionState.latestProps?.mcpError).toBe(
+          'Client secret is required for client credentials authentication',
+        );
+      } else {
+        expect(apiMock.updateSettings).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it.each([
+    ['oauth2', false, 'OAuth2'],
+    ['oauth2', true, 'OAuth2 + Password protected'],
+    ['password', true, 'Password protected'],
+    ['client_credentials', true, 'Client credentials protected'],
+    ['password', false, 'no password set'],
+    ['client_credentials', false, 'no client secret set'],
+  ] as const)(
+    'shows the default route status for %s and secret %s',
+    async (method, hasSecret, label) => {
+      apiMock.getSettings.mockResolvedValue(
+        buildSettingsResponse({
+          mcp_default_route_auth_method: method,
+          has_mcp_default_password: hasSecret,
+        }),
+      );
+      const { container } = render(<SettingsPanel currentUser={adminUser} />);
+      await waitFor(() => expect(mcpSectionState.latestProps?.settings).toBeTruthy());
+      const row = container.querySelector('[data-mcp-route="default"]') as HTMLElement;
+      expect(row).toBeTruthy();
+      expect(row.textContent).not.toContain('unprotected');
+      if (hasSecret || method === 'oauth2') {
+        expect(within(row).getByRole('img', { name: label })).toBeTruthy();
+      } else {
+        expect(within(row).getByText(label)).toBeTruthy();
+      }
+    },
+  );
 
   it('retains an existing OAuth2 fallback password when the admin saves without changing it', async () => {
     mcpSectionState.run = (props) => {
@@ -1445,7 +1500,6 @@ describe('SettingsPanel', () => {
           (props.setFormData as (value: unknown) => void)((prev: Record<string, unknown>) => ({
             ...prev,
             mcp_enabled: true,
-            mcp_default_route_auth: true,
             mcp_default_route_auth_method: 'oauth2',
             mcp_default_route_password: '',
           }));

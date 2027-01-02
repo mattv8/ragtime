@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -766,9 +766,18 @@ it('offers an available update in the top bar and keeps its status in the popove
     return undefined;
   });
   render(<DesktopApp />);
-  await screen.findByRole('button', { name: 'Update 2.0.0' });
-  expect(document.getElementById('desktop-status-popover')?.hasAttribute('hidden')).toBe(false);
+  const updateChip = await screen.findByRole('button', { name: 'Update 2.0.0' });
+  const popover = document.getElementById('desktop-status-popover') as HTMLElement;
+  expect(popover.hidden).toBe(false);
   expect(screen.getByText(/Ragtime 2\.0\.0 is available/)).toBeTruthy();
+
+  fireEvent.keyDown(document, { key: 'Escape' });
+  expect(popover.hidden).toBe(true);
+  vi.useFakeTimers();
+  fireEvent.click(updateChip);
+  fireEvent.pointerLeave(popover);
+  act(() => vi.advanceTimersByTime(150));
+  expect(popover.hidden).toBe(false);
 });
 
 function fixture(
@@ -803,10 +812,108 @@ function fixture(
           }
         : path === '/desktop/provider'
           ? provider
-          : { configured: false },
+          : path === '/desktop/paired-servers'
+            ? { servers: [] }
+            : { configured: false },
     ),
   );
 }
+
+const pairedServer = {
+  id: 'a1b2c3d4e5f60718',
+  origin: 'https://ragtime.example.com',
+  host: 'ragtime.example.com',
+  state: 'online',
+  account_label: 'alex@example.com',
+  last_checked_at: '2026-12-31T16:55:00Z',
+  available_count: 0,
+  total_count: 0,
+  groups: [],
+  items: [],
+};
+
+it('summarizes a paired server in the status popover and shows its tools panel', async () => {
+  fixture(null, ['chat'], ['chat', 'tools', 'settings']);
+  const previous = vi.mocked(apiFetch).getMockImplementation()!;
+  vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
+    path === '/desktop/paired-servers'
+      ? Response.json({ servers: [pairedServer] })
+      : previous(path, ...args),
+  );
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  await waitFor(() =>
+    expect(document.getElementById('desktop-status-server')?.textContent).toBe(
+      'Server tools: Online',
+    ),
+  );
+  expect(document.getElementById('desktop-status-chip')?.getAttribute('aria-label')).toBe(
+    'No model',
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  expect(
+    document.querySelector('#workbench-tools-route [data-tools-panel="paired-server"]'),
+  ).toBeTruthy();
+});
+
+it('lays a paired server hosted tool out as a list item in the tools grid', async () => {
+  fixture(null, ['chat'], ['chat', 'tools', 'settings']);
+  const previous = vi.mocked(apiFetch).getMockImplementation()!;
+  const hostedTool = {
+    kind: 'tool_config',
+    item_id: 't1',
+    slug: 'sales',
+    name: 'Sales Warehouse',
+    tool_type: 'postgres',
+    description: '',
+    group_id: null,
+    group_name: null,
+    effective_allow_write: false,
+    available: true,
+    unavailable_code: null,
+    skill_count: 0,
+  };
+  vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
+    path === '/desktop/paired-servers'
+      ? Response.json({
+          servers: [{ ...pairedServer, available_count: 1, total_count: 1, items: [hostedTool] }],
+        })
+      : previous(path, ...args),
+  );
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  await waitFor(() =>
+    expect(document.getElementById('desktop-status-server')?.textContent).toBe(
+      'Server tools: Online',
+    ),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  expect(
+    document.querySelector(
+      '#workbench-tools-route [data-tools-panel="paired-server"] .tools-grid [role="listitem"] #desktop-hosted-tool-a1b2c3d4e5f60718-t1',
+    ),
+  ).toBeTruthy();
+});
+
+it('omits the paired server status and opens pairing from the MCP help when none is paired', async () => {
+  fixture(null, ['chat', 'mcp'], ['chat', 'tools', 'settings']);
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  expect(document.getElementById('desktop-status-server')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+  expect(
+    document.querySelector('#workbench-tools-route [data-tools-panel="paired-server"]'),
+  ).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'pair it in Settings' }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole('button', { name: /Ragtime servers/ }).getAttribute('aria-expanded'),
+    ).toBe('true'),
+  );
+});
 
 it('shows desktop tools and opens MCP settings from its companion panel', async () => {
   fixture(null, ['chat', 'mcp'], ['chat', 'tools', 'settings']);
@@ -867,6 +974,44 @@ it('announces tool changes from the tools panel to the chat composer', async () 
   expect(onChanged).toHaveBeenCalledTimes(1);
 });
 
+/** Runs queued animation frames, including frames that a frame queues, until none remain. */
+async function flushFrames(frames: FrameRequestCallback[]) {
+  for (let pass = 0; pass < 4 && frames.length > 0; pass += 1) {
+    const pending = frames.splice(0);
+    await act(async () => {
+      pending.forEach((frame) => frame(0));
+    });
+  }
+}
+
+it.each([
+  { action: 'Manage', state: 'online', target: 'desktop-paired-server-refresh' },
+  { action: 'Sign in again', state: 'auth_expired', target: 'desktop-paired-server-reauth' },
+])(
+  'focuses the server control, not the Settings header, after $action from Tools',
+  async ({ action, state, target }) => {
+    fixture(null, ['chat'], ['chat', 'tools', 'settings']);
+    const previous = vi.mocked(apiFetch).getMockImplementation()!;
+    vi.mocked(apiFetch).mockImplementation(async (path, ...args) =>
+      path === '/desktop/paired-servers'
+        ? Response.json({ servers: [{ ...pairedServer, state }] })
+        : previous(path, ...args),
+    );
+    native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (fn: FrameRequestCallback) => frames.push(fn));
+    render(<DesktopApp />);
+    await screen.findByLabelText('Draft');
+    fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
+    fireEvent.click(await screen.findByRole('button', { name: action }));
+    await waitFor(() => expect(document.getElementById(target)).not.toBeNull());
+
+    await flushFrames(frames);
+
+    expect(document.activeElement).toBe(document.getElementById(target));
+  },
+);
+
 it('nests the version inside the brand so the topnav keeps its layout', async () => {
   fixture();
   native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
@@ -905,7 +1050,9 @@ it('prefills the restored provider destination while keeping no model active', a
     provider: 'openrouter',
     model: 'm1',
   });
-  expect(document.getElementById('desktop-status-chip')?.textContent).toBe('No model');
+  expect(document.getElementById('desktop-status-chip')?.getAttribute('aria-label')).toBe(
+    'No model',
+  );
 });
 
 it('re-reads the saved provider when the AI model selection changes', async () => {
@@ -920,19 +1067,149 @@ it('re-reads the saved provider when the AI model selection changes', async () =
   render(<DesktopApp />);
   await screen.findByLabelText('Draft');
   await waitFor(() =>
-    expect(document.getElementById('desktop-status-chip')?.textContent).toBe('Ready'),
+    expect(document.getElementById('desktop-status-chip')?.getAttribute('aria-label')).toBe(
+      'Ready',
+    ),
   );
-  expect(document.getElementById('desktop-status-chip')?.getAttribute('data-ready')).toBe('true');
+  expect(document.getElementById('desktop-status-chip')?.getAttribute('data-tone')).toBe('success');
   Object.assign(provider, { configured: false, provider: null, model: null, has_key: false });
   fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
   fireEvent.click(screen.getByText('Selection changed'));
   await waitFor(() =>
-    expect(document.getElementById('desktop-status-chip')?.textContent).toBe('No model'),
+    expect(document.getElementById('desktop-status-chip')?.getAttribute('aria-label')).toBe(
+      'No model',
+    ),
   );
-  expect(document.getElementById('desktop-status-chip')?.getAttribute('data-ready')).toBe('false');
+  expect(document.getElementById('desktop-status-chip')?.getAttribute('data-tone')).toBe('warning');
   expect(
     vi.mocked(apiFetch).mock.calls.filter(([path]) => path === '/desktop/provider').length,
   ).toBeGreaterThanOrEqual(2);
+});
+
+async function renderStatus() {
+  fixture();
+  native.mockImplementation(async (name) => (name === 'desktop_status' ? status : undefined));
+  render(<DesktopApp />);
+  await screen.findByLabelText('Draft');
+  return {
+    chip: screen.getByRole('button', { name: 'No model' }),
+    popover: document.getElementById('desktop-status-popover') as HTMLElement,
+  };
+}
+
+function enablePointerEvents() {
+  vi.stubGlobal(
+    'PointerEvent',
+    class extends MouseEvent {
+      pointerType: string;
+      constructor(type: string, init: PointerEventInit) {
+        super(type, init);
+        this.pointerType = init.pointerType ?? '';
+      }
+    },
+  );
+}
+
+it('shows warning and error tones for model and provider states', async () => {
+  const { chip } = await renderStatus();
+  expect(chip.getAttribute('data-tone')).toBe('warning');
+  fireEvent.click(screen.getByText('Offline'));
+  expect(chip.getAttribute('aria-label')).toBe('Offline');
+  expect(chip.getAttribute('data-tone')).toBe('error');
+  fireEvent.click(screen.getByText('Report Claude unavailable'));
+  expect(chip.getAttribute('aria-label')).toBe('Check model');
+  expect(chip.getAttribute('data-tone')).toBe('error');
+});
+
+it('opens after the hover delay and closes after leaving the popover', async () => {
+  const { chip, popover } = await renderStatus();
+  enablePointerEvents();
+  vi.useFakeTimers();
+  fireEvent.pointerEnter(chip, { pointerType: 'mouse' });
+  act(() => vi.advanceTimersByTime(149));
+  expect(popover.hidden).toBe(true);
+  act(() => vi.advanceTimersByTime(1));
+  expect(popover.hidden).toBe(false);
+  fireEvent.pointerLeave(chip, { pointerType: 'mouse' });
+  fireEvent.pointerEnter(popover, { pointerType: 'mouse' });
+  act(() => vi.advanceTimersByTime(150));
+  expect(popover.hidden).toBe(false);
+  fireEvent.pointerLeave(popover, { pointerType: 'mouse' });
+  act(() => vi.advanceTimersByTime(150));
+  expect(popover.hidden).toBe(true);
+});
+
+it('ignores touch hover and pins on click', async () => {
+  const { chip, popover } = await renderStatus();
+  enablePointerEvents();
+  vi.useFakeTimers();
+  fireEvent.pointerEnter(chip, { pointerType: 'touch' });
+  act(() => vi.advanceTimersByTime(150));
+  expect(popover.hidden).toBe(true);
+  fireEvent.click(chip);
+  fireEvent.pointerLeave(chip, { pointerType: 'touch' });
+  act(() => vi.advanceTimersByTime(150));
+  expect(popover.hidden).toBe(false);
+});
+
+it('pins a hover-opened status and cancels pending hover on two clicks', async () => {
+  const { chip, popover } = await renderStatus();
+  enablePointerEvents();
+  vi.useFakeTimers();
+  fireEvent.pointerEnter(chip, { pointerType: 'mouse' });
+  act(() => vi.advanceTimersByTime(150));
+  fireEvent.click(chip);
+  fireEvent.pointerLeave(chip, { pointerType: 'mouse' });
+  act(() => vi.advanceTimersByTime(150));
+  expect(popover.hidden).toBe(false);
+  fireEvent.click(chip);
+  fireEvent.pointerEnter(chip, { pointerType: 'mouse' });
+  fireEvent.click(chip);
+  fireEvent.click(chip);
+  act(() => vi.advanceTimersByTime(150));
+  expect(popover.hidden).toBe(true);
+});
+
+it.each(['pointer', 'focus'])('pins the popover on %s interaction', async (interaction) => {
+  const { chip, popover } = await renderStatus();
+  enablePointerEvents();
+  vi.useFakeTimers();
+  fireEvent.pointerEnter(chip, { pointerType: 'pen' });
+  act(() => vi.advanceTimersByTime(150));
+  if (interaction === 'pointer') fireEvent.pointerDown(popover, { pointerType: 'pen' });
+  else fireEvent.focus(popover);
+  fireEvent.pointerLeave(popover, { pointerType: 'pen' });
+  act(() => vi.advanceTimersByTime(150));
+  expect(popover.hidden).toBe(false);
+});
+
+it('keeps composer focus on Escape from a hover-opened popover', async () => {
+  const { chip, popover } = await renderStatus();
+  enablePointerEvents();
+  const draft = screen.getByLabelText('Draft');
+  draft.focus();
+  vi.useFakeTimers();
+  fireEvent.pointerEnter(chip, { pointerType: 'mouse' });
+  act(() => vi.advanceTimersByTime(150));
+  fireEvent.keyDown(document, { key: 'Escape' });
+  expect(popover.hidden).toBe(true);
+  expect(document.activeElement).toBe(draft);
+});
+
+it('shows the current state in the status line', async () => {
+  const { chip } = await renderStatus();
+  fireEvent.click(chip);
+  expect(document.getElementById('desktop-status-state')?.textContent).toBe('Status: No model');
+  fireEvent.click(
+    within(document.getElementById('workbench-topnav-links')!).getByRole('button', {
+      name: 'Settings',
+    }),
+  );
+  fireEvent.click(screen.getByText('Connect saved model'));
+  expect(chip.getAttribute('aria-label')).toBe('Ready');
+  expect(chip.getAttribute('data-tone')).toBe('success');
+  fireEvent.click(chip);
+  expect(document.getElementById('desktop-status-state')?.textContent).toBe('Local service ready.');
 });
 
 it('keeps focus in the status popover when a native update check disables its button', async () => {
@@ -1000,13 +1277,13 @@ it('ignores an older selection read that finishes after a newer save', async () 
   fireEvent.click(screen.getByText('Selection changed'));
   await waitFor(() => expect(releaseStale).toBeTypeOf('function'));
   fireEvent.click(screen.getByText('Connect saved model'));
-  expect(document.getElementById('desktop-status-chip')?.textContent).toBe('Ready');
+  expect(document.getElementById('desktop-status-chip')?.getAttribute('aria-label')).toBe('Ready');
   await act(async () => {
     releaseStale?.(
       Response.json({ configured: false, provider: null, model: null, has_key: false }),
     );
   });
-  expect(document.getElementById('desktop-status-chip')?.textContent).toBe('Ready');
+  expect(document.getElementById('desktop-status-chip')?.getAttribute('aria-label')).toBe('Ready');
 });
 
 afterEach(() => {
@@ -1838,7 +2115,11 @@ it('shows the selected display name after connecting rather than a raw model ide
   fireEvent.change(await screen.findByLabelText('API key'), { target: { value: 'synthetic' } });
   fireEvent.click(screen.getByRole('button', { name: 'Show models' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Connect' }));
-  await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Chat Model'));
+  await waitFor(() =>
+    expect(
+      screen.getAllByRole('status').some((element) => element.textContent?.includes('Chat Model')),
+    ).toBe(true),
+  );
   fireEvent.click(screen.getByRole('button', { name: 'Ready' }));
   expect(document.getElementById('desktop-status-popover')?.textContent).toContain('Chat Model');
   expect(document.getElementById('desktop-status-popover')?.textContent).not.toContain('Address:');
@@ -1865,7 +2146,7 @@ it('does not discard an unconfigured recovery model during bootstrap', async () 
   expect(document.activeElement?.getAttribute('aria-describedby')).toBe(reason.id);
   expect(screen.queryByRole('alert')).toBeNull();
   expect(document.getElementById('desktop-notice-slot')).toBeNull();
-  expect(screen.getByText('Needs key')).toBeDefined();
+  expect(screen.getByRole('button', { name: 'Needs key' })).toBeDefined();
 });
 
 it('opens a replacement in Settings with only its newly bootstrapped endpoint', async () => {
@@ -1914,9 +2195,14 @@ it('opens a replacement in Settings with only its newly bootstrapped endpoint', 
   });
   fireEvent.click(screen.getByRole('button', { name: /AI models/i }));
   fireEvent.click(await screen.findByRole('button', { name: 'Edit connection' }));
-  expect((screen.getByLabelText('Server address') as HTMLInputElement).value).toBe(
-    'https://replacement.invalid/v1',
-  );
+  // Scoped to AI models: the paired-server form in Settings has its own "Server address" field.
+  expect(
+    (
+      within(document.getElementById('desktop-provider-settings') as HTMLElement).getByLabelText(
+        'Server address',
+      ) as HTMLInputElement
+    ).value,
+  ).toBe('https://replacement.invalid/v1');
   expect((screen.getByLabelText(/^API key/) as HTMLInputElement).value).toBe('');
   await act(async () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show models' }));

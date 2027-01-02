@@ -29,9 +29,9 @@ Ragtime has three external-agent surfaces. Do not substitute one for another:
   - Default-route auth `oauth2`, user outside the allowed group: admitted as
     `oauth2_development` on `/mcp` only. Workspace-development tools only;
     general tools are neither listed nor callable.
-  - Default-route auth `password`, `client_credentials`, or disabled: no
+  - Default-route auth `password` or `client_credentials`: no
     development principal, so no workspace-development tools. BYOH OAuth setup
-    needs default-route auth enabled with method `oauth2`.
+    needs default-route method `oauth2`.
 - `general_tools_allowed` on `DevelopmentPrincipal` controls only the general
   catalog. Workspace authorization (membership role, credential scopes,
   workspace tool selection, and tool ACLs on the `workspace` surface) is
@@ -186,9 +186,8 @@ Ragtime has three external-agent surfaces. Do not substitute one for another:
 - Eligibility: `propose_skill` is offered when the request carries a
   server-verified user identity and the caller can use the route's general tools,
   whichever credential established them. Examples: allowed-group OAuth; a valid
-  OAuth token outside the group that passed the route password; a verified web
-  session on the open default route. Ragtime knows the user; it does not check
-  the auth lane.
+  OAuth token outside the group that passed the route password. Ragtime knows
+  the user; it does not check the auth lane.
 - Never offered to `rtdev_`, `oauth2_development`, pure password,
   client-credential, unauthenticated, or stdio callers.
 - Visibility: arguments show in the proposing conversation's tool activity,

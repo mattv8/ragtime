@@ -79,10 +79,17 @@ import type { ToolTestResponse } from '@/types';
 import {
   ToolAccessEditor,
   type ToolAccessGroupOption,
+  type ToolAccessLevel,
   type ToolAccessPolicy,
   type ToolAccessUserOption,
 } from './ToolAccessEditor';
-import { toToolAccessGroupOptions, toToolAccessUserOptions } from '@/utils/toolAccessOptions';
+import {
+  countEmptyAccessEntries,
+  normalizePolicyForCapability,
+  stripEmptyAccessEntries,
+  toToolAccessGroupOptions,
+  toToolAccessUserOptions,
+} from '@/utils/toolAccessOptions';
 
 // System mounts to filter out from the "Available Mounts" display
 // These are internal container mounts not useful for user filesystem indexing
@@ -2348,6 +2355,7 @@ function createDefaultToolAccessPolicy(toolId: string = ''): ToolAccessPolicy {
     tool_id: toolId,
     default_chat_access: 'deny',
     default_workspace_access: 'deny',
+    default_mcp_access: 'deny',
     users: [],
     groups: [],
   };
@@ -2489,6 +2497,7 @@ export function ToolWizard({
   const focusScripts = useRef(false);
   const effectiveAllowWrite =
     toolType === 'solidworks' ? pdmLinks.some((link) => link.allow_write) : allowWrite;
+  const toolSupportsWrite = toolType !== 'filesystem_indexer';
   const [solidworksOptions, setSolidworksOptions] = useState<SolidworksOptions>(() => {
     const config =
       existingTool?.tool_type === 'solidworks'
@@ -2516,6 +2525,9 @@ export function ToolWizard({
   const [accessUserOptions, setAccessUserOptions] = useState<ToolAccessUserOption[]>([]);
   const [accessGroupOptions, setAccessGroupOptions] = useState<ToolAccessGroupOption[]>([]);
   const [accessLoading, setAccessLoading] = useState(false);
+  const [accessLoadError, setAccessLoadError] = useState<string | null>(null);
+  const [accessPolicyLoaded, setAccessPolicyLoaded] = useState(!existingTool);
+  const accessRequestIdRef = useRef(0);
 
   const parseNumberOrDefault = (value: string, defaultValue: number): number => {
     const parsed = Number.parseInt(value, 10);
@@ -4144,43 +4156,46 @@ export function ToolWizard({
     }));
   }, [createdToolId, existingTool?.id]);
 
-  useEffect(() => {
+  const loadAccess = useCallback(async () => {
     if (!capabilities.allowUserAccessControl) return;
-    let cancelled = false;
+    accessRequestIdRef.current += 1;
+    const requestId = accessRequestIdRef.current;
+    const isCurrentRequest = () => accessRequestIdRef.current === requestId;
     setAccessLoading(Boolean(existingTool));
+    setAccessLoadError(null);
+    setAccessPolicyLoaded(!existingTool);
 
-    const loadAccess = async () => {
-      try {
-        const [users, groups, policy] = await Promise.all([
-          api.listUsers(),
-          api.listAuthGroups(),
-          existingTool
-            ? api.getToolAccessPolicy(existingTool.id)
-            : Promise.resolve(createDefaultToolAccessPolicy()),
-        ]);
-        if (cancelled) {
-          return;
-        }
-        setAccessUserOptions(toToolAccessUserOptions(users));
-        setAccessGroupOptions(toToolAccessGroupOptions(groups));
-        setAccessPolicy(policy);
-      } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : 'Failed to load access policy');
-        }
-      } finally {
-        if (!cancelled) {
-          setAccessLoading(false);
-        }
+    try {
+      const [users, groups, policy] = await Promise.all([
+        api.listUsers(),
+        api.listAuthGroups(),
+        existingTool
+          ? api.getToolAccessPolicy(existingTool.id)
+          : Promise.resolve(createDefaultToolAccessPolicy()),
+      ]);
+      if (!isCurrentRequest()) return;
+      setAccessUserOptions(toToolAccessUserOptions(users));
+      setAccessGroupOptions(toToolAccessGroupOptions(groups));
+      setAccessPolicy(policy);
+      setAccessPolicyLoaded(true);
+    } catch (err) {
+      if (isCurrentRequest()) {
+        setAccessLoadError(err instanceof Error ? err.message : 'Failed to load access policy');
       }
-    };
-
-    void loadAccess();
-
-    return () => {
-      cancelled = true;
-    };
+    } finally {
+      if (isCurrentRequest()) {
+        setAccessLoading(false);
+      }
+    }
   }, [existingTool, capabilities.allowUserAccessControl]);
+
+  useEffect(() => {
+    void loadAccess();
+    return () => {
+      // Invalidate any in-flight load for the previous tool or capability state.
+      accessRequestIdRef.current += 1;
+    };
+  }, [loadAccess]);
 
   // Filesystem analysis handlers
   const handleStartFilesystemAnalysis = async () => {
@@ -4353,11 +4368,20 @@ export function ToolWizard({
         throw new Error('Tool save did not return an id');
       }
 
-      if (capabilities.allowUserAccessControl) {
-        await api.updateToolAccessPolicy(savedToolId, {
-          ...accessPolicy,
-          tool_id: savedToolId,
-        });
+      // An existing tool's policy is written only after it loaded, so a failed load never blanks it.
+      if (capabilities.allowUserAccessControl && (!existingTool || accessPolicyLoaded)) {
+        await api.updateToolAccessPolicy(
+          savedToolId,
+          normalizePolicyForCapability(
+            {
+              ...accessPolicy,
+              tool_id: savedToolId,
+              users: stripEmptyAccessEntries(accessPolicy.users),
+              groups: stripEmptyAccessEntries(accessPolicy.groups),
+            },
+            { supportsWrite: toolSupportsWrite },
+          ),
+        );
       }
 
       if (activatingFolder || activateIndex) {
@@ -4437,7 +4461,7 @@ export function ToolWizard({
       case 'options':
         return true;
       case 'access':
-        return !accessLoading;
+        return !accessLoading && !accessLoadError;
       case 'review':
         return true;
     }
@@ -7864,20 +7888,26 @@ export function ToolWizard({
 
   const renderAccess = () => {
     const applyPreset = (mode: 'admins_only' | 'open_to_everyone') => {
+      const openLevel: ToolAccessLevel =
+        toolSupportsWrite && effectiveAllowWrite ? 'read_write' : 'read';
+      const level: ToolAccessLevel = mode === 'open_to_everyone' ? openLevel : 'deny';
       setAccessPolicy((current) => ({
         ...current,
-        default_chat_access: mode === 'open_to_everyone' ? 'read_write' : 'deny',
-        default_workspace_access: mode === 'open_to_everyone' ? 'read_write' : 'deny',
-        users: [],
-        groups: [],
+        default_chat_access: level,
+        default_workspace_access: level,
+        default_mcp_access: level,
       }));
     };
+    const activeRuleCount =
+      stripEmptyAccessEntries(accessPolicy.users).length +
+      stripEmptyAccessEntries(accessPolicy.groups).length;
+    const emptyRuleCount = countEmptyAccessEntries([...accessPolicy.users, ...accessPolicy.groups]);
 
     return (
-      <div className="wizard-content">
+      <div className="wizard-content" id="tool-wizard-access-step">
         <p className="wizard-help">
-          Control who can use this tool in Chat and Workspace. MCP routes remain a separate trust
-          domain.
+          Control who can use this tool in Chat, Workspace, and MCP. Route tool selections can
+          narrow MCP access further, never widen it.
         </p>
         <div className="form-row" style={{ marginBottom: '1rem' }}>
           <button
@@ -7895,31 +7925,52 @@ export function ToolWizard({
             Open to everyone
           </button>
         </div>
+        {activeRuleCount > 0 && (
+          <p className="field-help" style={{ marginTop: 0 }}>
+            {`${activeRuleCount} user and group ${activeRuleCount === 1 ? 'rule still applies' : 'rules still apply'}.`}
+          </p>
+        )}
         {accessLoading ? (
-          <p className="field-help" style={{ margin: 0 }}>
+          <p className="field-help" role="status" style={{ margin: 0 }}>
             Loading access policy...
           </p>
+        ) : accessLoadError ? (
+          <div className="tool-access-load-error tool-access-modal-alert" role="alert">
+            <p>{accessLoadError}</p>
+            <button type="button" className="btn btn-secondary" onClick={() => void loadAccess()}>
+              Retry
+            </button>
+          </div>
         ) : (
           <ToolAccessEditor
             policy={accessPolicy}
             userOptions={accessUserOptions}
             groupOptions={accessGroupOptions}
-            globalWriteEnabled={allowWrite}
+            globalWriteEnabled={effectiveAllowWrite}
+            supportsWrite={toolSupportsWrite}
             onChange={setAccessPolicy}
           />
+        )}
+        {emptyRuleCount > 0 && (
+          <p className="field-help">
+            {`${emptyRuleCount} ${emptyRuleCount === 1 ? 'entry has' : 'entries have'} no rule and won't be saved.`}
+          </p>
         )}
       </div>
     );
   };
 
   const formatAccessSummary = (
-    surface: 'chat' | 'workspace',
-    defaultAccess: 'deny' | 'read' | 'read_write',
+    surface: 'chat' | 'workspace' | 'mcp',
+    defaultAccess: ToolAccessLevel,
   ): string => {
+    const surfaceField = {
+      chat: 'chat_access',
+      workspace: 'workspace_access',
+      mcp: 'mcp_access',
+    } as const;
     const entries = [...accessPolicy.users, ...accessPolicy.groups];
-    const explicitCount = entries.filter((entry) =>
-      surface === 'chat' ? entry.chat_access != null : entry.workspace_access != null,
-    ).length;
+    const explicitCount = entries.filter((entry) => entry[surfaceField[surface]] != null).length;
     const defaultLabel =
       defaultAccess === 'read_write'
         ? 'Open to everyone'
@@ -8118,6 +8169,7 @@ export function ToolWizard({
               <li>
                 Workspace: {formatAccessSummary('workspace', accessPolicy.default_workspace_access)}
               </li>
+              <li>MCP: {formatAccessSummary('mcp', accessPolicy.default_mcp_access ?? 'deny')}</li>
             </ul>
           </div>
         ) : (

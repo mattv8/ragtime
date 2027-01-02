@@ -367,8 +367,6 @@ async def _get_route_client_credentials(
         return route.authClientId, route.authPassword
 
     app_settings = await get_app_settings()
-    if not app_settings.get("mcp_default_route_auth"):
-        return None
     if app_settings.get("mcp_default_route_auth_method") != "client_credentials":
         return None
     return (

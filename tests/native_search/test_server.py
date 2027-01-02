@@ -398,11 +398,12 @@ class ServerGrantTests(unittest.IsolatedAsyncioTestCase):
             return [{"source": "guide.py", "content": "revoked"}], []
 
         with (
-            mock.patch.object(service, "_workspace", mock.AsyncMock()),
+            mock.patch.object(service, "_workspace", mock.AsyncMock(return_value=SimpleNamespace(owner_user_id=None))),
             mock.patch.object(service, "_audit_operation", mock.AsyncMock()),
             mock.patch.object(service, "_resources", mock.AsyncMock(return_value={"indexes": [grant]})),
             mock.patch.object(ownership, "index_owner", return_value=ownership.IndexOwner("upload", "d1")),
             mock.patch.object(development, "get_db", return_value=db),
+            mock.patch.object(development, "resolve_index_access", mock.AsyncMock(return_value={"manuals": "read"})),
             mock.patch.object(development, "search_filesystem_index", side_effect=AssertionError("document grant cannot search all folders")),
             mock.patch.object(development, "search_documents", read_documents, create=True),
             self.assertRaises(HTTPException) as denied,

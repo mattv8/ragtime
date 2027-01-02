@@ -4,6 +4,8 @@ import { useMemo, useState } from 'react';
 import type { ComponentProps } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('@/api', () => ({ api: {} }));
+
 import {
   ToolSelectorDropdown,
   type ToolSelectorFocusRequest,
@@ -46,6 +48,125 @@ const builtInTool: ToolSelectorTool = {
 
 const disabledWriteAccessDescription =
   'Ask an admin to enable Allow Write Operations for this tool.';
+
+it.each([
+  {
+    online: 0,
+    offline: 2,
+    extra: false,
+    direct: false,
+    mode: 'custom',
+    label: '2/2 selected, 2 unavailable',
+    badge: null,
+  },
+  {
+    online: 2,
+    offline: 1,
+    extra: true,
+    direct: false,
+    mode: 'custom',
+    label: '3/4 selected, 1 unavailable',
+    badge: '2',
+  },
+  {
+    online: 2,
+    offline: 1,
+    extra: false,
+    direct: false,
+    mode: 'custom',
+    label: '3/3 selected, 1 unavailable',
+    badge: '2',
+  },
+  {
+    online: 0,
+    offline: 1,
+    extra: false,
+    direct: true,
+    mode: 'custom',
+    label: '1/1 selected, 1 unavailable',
+    badge: null,
+  },
+  {
+    online: 1,
+    offline: 1,
+    extra: false,
+    direct: false,
+    mode: 'default_all',
+    label: '1/1 selected',
+    badge: '1',
+  },
+  {
+    online: 0,
+    offline: 0,
+    extra: false,
+    direct: false,
+    mode: 'custom',
+    label: '0/0 selected',
+    badge: null,
+  },
+] as const)(
+  'counts selected unavailable tools: $label',
+  ({ online, offline, extra, direct, mode, label, badge }) => {
+    const unselectedGroupOfflineTool: ToolSelectorTool = {
+      ...groupedTool,
+      id: 'other-group-offline',
+      group_id: 'group-2',
+      group_name: 'Unselected Group',
+      available: false,
+    };
+    const tools: ToolSelectorTool[] = [
+      ...Array.from({ length: online }, (_, index) => ({ ...groupedTool, id: `online-${index}` })),
+      ...Array.from({ length: offline }, (_, index) => ({
+        ...groupedTool,
+        id: `offline-${index}`,
+        available: false,
+      })),
+      unselectedGroupOfflineTool,
+      ...(extra ? [ungroupedTool] : []),
+    ];
+    const { container } = render(
+      <ToolSelectorDropdown
+        availableTools={tools}
+        selectedToolIds={new Set(direct ? ['offline-0'] : [])}
+        selectedToolGroupIds={new Set(['group-1'])}
+        toolSelectionMode={mode}
+        onSelectionChange={vi.fn()}
+        title="Conversation Tools"
+      />,
+    );
+    const trigger = screen.getByRole('button', { name: `Conversation Tools (${label})` });
+    expect(trigger.getAttribute('title')).toBe(`Conversation Tools (${label})`);
+    expect(container.querySelector('.tool-count-badge')?.textContent ?? null).toBe(badge);
+  },
+);
+
+it('retains and permits unchecking a selected offline tool', async () => {
+  const user = userEvent.setup();
+  const offline: ToolSelectorTool = {
+    id: 'hosted:server:tool:a',
+    name: 'Remote',
+    tool_type: 'postgres',
+    available: false,
+    source_label: 'example.com',
+    disabled_reason: 'Offline',
+  };
+  render(
+    <ControlledDropdown
+      availableTools={[offline, ungroupedTool]}
+      builtInTools={[]}
+      initialSelection={{ mode: 'custom', toolIds: [offline.id], toolGroupIds: [] }}
+    />,
+  );
+  await user.click(screen.getByRole('button', { name: /1 unavailable/ }));
+  const checkbox = screen.getByRole('checkbox', {
+    name: 'Remote, from example.com',
+  }) as HTMLInputElement;
+  expect(checkbox.checked).toBe(true);
+  expect(checkbox.disabled).toBe(false);
+  await user.click(checkbox);
+  expect(checkbox.checked).toBe(false);
+  expect(checkbox.disabled).toBe(true);
+});
 
 function expectCheckbox(name: string | RegExp, checked: boolean) {
   expect((screen.getByRole('checkbox', { name }) as HTMLInputElement).checked).toBe(checked);
@@ -302,7 +423,8 @@ describe('ToolSelectorDropdown bulk selection', () => {
       name: /Ungrouped Tool/,
     }) as HTMLInputElement;
     expect(disabledCheckbox.disabled).toBe(true);
-    expect(screen.getByText('postgres - Disabled in Workspace')).toBeDefined();
+    expect(screen.getByText('postgres')).toBeDefined();
+    expect(screen.getByText('Disabled in Workspace')).toBeDefined();
 
     await user.hover(screen.getByText('Ungrouped Tool'));
 
@@ -575,7 +697,7 @@ describe('ToolSelectorDropdown bulk selection', () => {
       />,
     );
 
-    await user.click(screen.getByTitle('Conversation Tools (0/0 selected)'));
+    await user.click(screen.getByTitle('Conversation Tools (1/1 selected, 1 unavailable)'));
 
     const titleRow = screen.getByText('Ungrouped Tool').closest('.userspace-tool-item-title-row');
     expect(titleRow?.querySelector('.userspace-tool-status-badge')).toBeNull();
@@ -825,7 +947,7 @@ describe('ToolSelectorDropdown trigger and surface options', () => {
 
   it('focuses the zero-tool dialog and restores trigger focus on Escape', async () => {
     const user = userEvent.setup();
-    renderStandalone({ hideBulkToggle: true, triggerId: 'tools-trigger' });
+    renderStandalone({ hideTitle: true, triggerId: 'tools-trigger' });
     const trigger = screen.getByRole('button', { name: 'Conversation Tools (0/0 selected)' });
     await user.click(trigger);
     const dialog = screen.getByRole('dialog', { name: 'Conversation Tools' });
@@ -875,8 +997,8 @@ describe('ToolSelectorDropdown trigger and surface options', () => {
     expectCheckbox('Ungrouped Tool', true);
   });
 
-  it('renders an unlabeled Wrench trigger with aria state and no count badge at zero', () => {
-    renderStandalone({ triggerIcon: 'wrench' });
+  it('renders a Wrench trigger with aria state and no count badge at zero', () => {
+    renderStandalone();
 
     const trigger = screen.getByRole('button', { name: 'Conversation Tools (0/0 selected)' });
     expect(trigger.textContent).toBe('');
@@ -890,9 +1012,8 @@ describe('ToolSelectorDropdown trigger and surface options', () => {
     expect(document.querySelector('.userspace-tool-dropdown-surface')).not.toBeNull();
   });
 
-  it('shows the selected count badge on the Wrench trigger when count is above zero', () => {
+  it('shows the selected count badge when count is above zero', () => {
     renderStandalone({
-      triggerIcon: 'wrench',
       builtInTools: [builtInTool],
       selectedBuiltInToolIds: new Set([builtInTool.id]),
     });
@@ -902,12 +1023,19 @@ describe('ToolSelectorDropdown trigger and surface options', () => {
     expect(trigger.querySelector('.tool-count-badge')?.textContent).toBe('1');
   });
 
-  it('keeps the settings trigger and always-shown badge by default', () => {
-    renderStandalone();
+  it('hides the badge but reports the selection when only unavailable tools are selected', () => {
+    const offline = { ...ungroupedTool, available: false, disabled_reason: 'Offline' };
+    renderStandalone({
+      availableTools: [offline],
+      selectedToolIds: new Set([offline.id]),
+      toolSelectionMode: 'custom',
+    });
 
-    const trigger = screen.getByRole('button', { name: 'Conversation Tools (0/0 selected)' });
-    expect(trigger.querySelector('.lucide-settings')).not.toBeNull();
-    expect(trigger.querySelector('.tool-count-badge')?.textContent).toBe('0');
+    const trigger = screen.getByRole('button', {
+      name: 'Conversation Tools (1/1 selected, 1 unavailable)',
+    });
+    expect(trigger.querySelector('.tool-count-badge')).toBeNull();
+    expect(trigger.getAttribute('title')).toBe('Conversation Tools (1/1 selected, 1 unavailable)');
   });
 
   it('renders subtitle and footer inside the dropdown surface', () => {
@@ -930,19 +1058,36 @@ describe('ToolSelectorDropdown trigger and surface options', () => {
     expect(surface.lastElementChild).toBe(footer);
   });
 
-  it('hides the bulk toggle when hideBulkToggle is set', () => {
+  it('hides the title row while retaining the dialog name', () => {
     renderStandalone({
       builtInTools: [builtInTool],
       selectedBuiltInToolIds: new Set(),
-      hideBulkToggle: true,
+      hideTitle: true,
+      saving: true,
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Conversation Tools (0/1 selected)' }));
 
     expect(document.querySelector('.userspace-tool-bulk-toggle')).toBeNull();
-    expect(document.querySelector('.userspace-tool-dropdown-title h4')?.textContent).toBe(
-      'Conversation Tools',
-    );
+    const dialog = screen.getByRole('dialog', { name: 'Conversation Tools' });
+    expect(dialog.getAttribute('aria-label')).toBe('Conversation Tools');
+    expect(dialog.hasAttribute('aria-labelledby')).toBe(false);
+    expect(dialog.querySelector('.userspace-tool-dropdown-title')).toBeNull();
+    expect(dialog.querySelector('h4')).toBeNull();
+    expect(dialog.querySelector('.userspace-tool-list')?.getAttribute('aria-busy')).toBe('true');
+    expect(screen.queryByText('Saving...')).toBeNull();
+    expect(screen.queryByText('Show tool calls')).toBeNull();
+  });
+
+  it('keeps the title and saving status by default', () => {
+    renderStandalone({ saving: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Conversation Tools (0/0 selected)' }));
+    const dialog = screen.getByRole('dialog', { name: 'Conversation Tools' });
+    expect(dialog.getAttribute('aria-labelledby')).toBeTruthy();
+    expect(dialog.querySelector('h4')?.textContent).toBe('Conversation Tools');
+    expect(dialog.querySelector('.userspace-tool-bulk-toggle')).not.toBeNull();
+    expect(dialog.querySelector('.userspace-tool-list')?.getAttribute('aria-busy')).toBe('true');
+    expect(screen.getByText('Saving...')).toBeTruthy();
   });
 
   it('shows emptyMessage instead of the no-match fallback when nothing is configured', () => {
@@ -967,5 +1112,96 @@ describe('ToolSelectorDropdown trigger and surface options', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Conversation Tools (0/1 selected)' }));
 
     expect(document.querySelector('[data-tool-selector-empty]')).toBeNull();
+  });
+});
+
+describe('ToolSelectorDropdown group and row accessibility', () => {
+  function renderStandalone(props: Partial<ComponentProps<typeof ToolSelectorDropdown>> = {}) {
+    return render(
+      <ToolSelectorDropdown
+        availableTools={[]}
+        selectedToolIds={new Set()}
+        onSelectionChange={vi.fn()}
+        title="Conversation Tools"
+        {...props}
+      />,
+    );
+  }
+
+  it('names the group toggle by its visible text and the checkbox with its source', async () => {
+    const user = userEvent.setup();
+    renderStandalone({
+      availableTools: [{ ...groupedTool, source_label: 'example.com' }],
+      builtInTools: [],
+    });
+
+    await user.click(screen.getByRole('button', { name: /Conversation Tools/ }));
+
+    const toggle = screen.getByRole('button', { name: /Alpha Group.*example\.com/ });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    const checkbox = screen.getByRole('checkbox', {
+      name: 'Select all tools in Alpha Group from example.com',
+    });
+    expect(checkbox.closest('label')?.classList.contains('tool-group-checkbox-hit')).toBe(true);
+    expect(checkbox.closest('.tool-group-header-toggle')).toBeNull();
+    expect(toggle.closest('.tool-group-section')?.getAttribute('data-tool-group-id')).toBe(
+      'group-1',
+    );
+  });
+
+  it('describes an unavailable tool checkbox with its visible reason', async () => {
+    const user = userEvent.setup();
+    render(
+      <ControlledDropdown
+        availableTools={[
+          groupedTool,
+          { ...ungroupedTool, available: false, disabled_reason: 'Offline' },
+        ]}
+        builtInTools={[]}
+        initialBuiltInToolIds={[]}
+      />,
+    );
+
+    await user.click(screen.getByTitle('Conversation Tools (1/1 selected)'));
+
+    const checkbox = screen.getByRole('checkbox', { name: /Ungrouped Tool/ });
+    const describedBy = checkbox.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy!)?.textContent).toBe('Offline');
+  });
+
+  it('toggles a mixed-availability group without selecting its unavailable member', async () => {
+    const user = userEvent.setup();
+    const offlineGroupTool: ToolSelectorTool = {
+      id: 'tool-grouped-offline',
+      name: 'Offline Grouped Tool',
+      tool_type: 'ssh_shell',
+      group_id: 'group-1',
+      group_name: 'Alpha Group',
+      available: false,
+      disabled_reason: 'Offline',
+    };
+    render(
+      <ControlledDropdown
+        availableTools={[groupedTool, offlineGroupTool]}
+        builtInTools={[]}
+        initialBuiltInToolIds={[]}
+      />,
+    );
+
+    await user.click(screen.getByTitle('Conversation Tools (1/1 selected)'));
+    expectCheckbox('Select all tools in Alpha Group', true);
+
+    await user.click(screen.getByRole('checkbox', { name: 'Select all tools in Alpha Group' }));
+    expectCheckbox('Select all tools in Alpha Group', false);
+    expect(screen.getByTestId('selection-state').textContent).toBe(
+      JSON.stringify({ mode: 'custom', toolIds: [], toolGroupIds: [] }),
+    );
+
+    await user.click(screen.getByRole('checkbox', { name: 'Select all tools in Alpha Group' }));
+    expectCheckbox('Select all tools in Alpha Group', true);
+    expect(screen.getByTestId('selection-state').textContent).toBe(
+      JSON.stringify({ mode: 'custom', toolIds: [], toolGroupIds: ['group-1'] }),
+    );
   });
 });

@@ -1447,7 +1447,7 @@ export function App() {
       );
     }
     // Not authenticated - show OAuth login page
-    return <OAuthLoginPage params={oauthParams} serverName={serverName} />;
+    return <OAuthLoginPage params={oauthParams} authStatus={authStatus} serverName={serverName} />;
   }
 
   if (authPhase === 'unavailable') {

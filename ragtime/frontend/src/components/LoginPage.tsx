@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import { api } from '@/api';
 import { sessionLifecycle } from '@/auth/sessionLifecycle';
+import { useDebugTotpPrefill } from '@/auth/useDebugTotpPrefill';
 import type { User, AuthStatus, AuthMethodStatus, MfaMethod } from '@/types';
 import { BrandName } from '@/utils/buildEnvironment';
 import { AuthCredentialsForm } from './AuthCredentialsForm';
@@ -14,9 +15,6 @@ interface LoginPageProps {
   initialError?: string | null;
 }
 
-// TOTP window is 30s and verification accepts a +/-1 step grace period, so a
-// 15s refresh keeps the pre-filled code inside its valid window at click time.
-const DEBUG_TOTP_REFRESH_MS = 15_000;
 const isObsoleteResult = (error: unknown) =>
   error instanceof DOMException && error.name === 'AbortError';
 
@@ -56,41 +54,11 @@ export function LoginCard({
   const [mfaMode, setMfaMode] = useState<'none' | 'verify' | 'enroll' | 'recovery'>('none');
   const [mfaMethods, setMfaMethods] = useState<MfaMethod[]>(['totp']);
   const [mfaPreferredMethod, setMfaPreferredMethod] = useState<MfaMethod | null>(null);
-  const [mfaCode, setMfaCode] = useState(authStatus.debug_totp_code || '');
+  const [mfaCode, setMfaCode] = useDebugTotpPrefill(
+    mfaMode === 'verify',
+    authStatus.debug_totp_code,
+  );
   const [rememberDevice, setRememberDevice] = useState(true);
-  const lastAutoFilledCodeRef = useRef(authStatus.debug_totp_code || '');
-
-  // TOTP codes rotate every 30s, so the code computed when the page loaded
-  // goes stale while the user is on the MFA step. Poll a fresh code from the
-  // debug endpoint (DEBUG_MODE only) and keep the pre-filled field rotating.
-  // If the user typed their own code, auto-fill stops so we never clobber it.
-  useEffect(() => {
-    if (mfaMode !== 'verify' || !authStatus.debug_totp_code) {
-      return;
-    }
-    let disposed = false;
-
-    const refreshDebugCode = async () => {
-      try {
-        const { code } = await api.getDebugTotpCode();
-        if (disposed || !code) return;
-        setMfaCode((prev) => {
-          if (prev !== lastAutoFilledCodeRef.current) return prev;
-          lastAutoFilledCodeRef.current = code;
-          return code;
-        });
-      } catch {
-        // Best effort: transient failures keep the previous code in place.
-      }
-    };
-
-    void refreshDebugCode();
-    const timer = window.setInterval(refreshDebugCode, DEBUG_TOTP_REFRESH_MS);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-    };
-  }, [mfaMode, authStatus.debug_totp_code]);
 
   const finishLogin = async (userOverride?: User | null) => {
     const context = sessionLifecycle.capture('session');

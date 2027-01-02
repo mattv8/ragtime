@@ -13,6 +13,7 @@ from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, To
 
 from ragtime.content_protection.models import ContentProtectionError
 from ragtime.content_protection.service import canonical_serialize, normalize_transport_value
+from ragtime.core.tool_access import AccessSubject
 from ragtime.mcp.server import _register_handlers, mcp_request_context
 from ragtime.mcp.tools import McpRouteFilter, MCPToolAdapter, MCPToolDefinition
 from ragtime.rag.components import FRONTEND_JSON_DISPLAY_INTEGRITY_TOOL_NAMES, RAGComponents, wrap_tool_with_truncation
@@ -501,6 +502,26 @@ class SSHTransferIntegrationTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(adapter, "resolve_canonical_tool_id", mock.AsyncMock(return_value="ssh_transfer")),
             mock.patch.object(adapter, "execute_ssh_transfer", execute_transfer),
             mock.patch.object(adapter, "get_ssh_transfer_definition", mock.AsyncMock(return_value=SimpleNamespace(is_synthetic=True))),
+            mock.patch.object(
+                adapter,
+                "resolve_effective_route_filter",
+                mock.AsyncMock(return_value=(McpRouteFilter(tool_config_ids=["ssh-1"]), {"ssh-1": "read_write"})),
+            ),
+            mock.patch.object(adapter, "is_tool_allowed_by_route_filter", mock.AsyncMock(return_value=True)),
+            mock.patch.object(
+                adapter,
+                "resolve_tool_definition_for_call",
+                mock.AsyncMock(
+                    return_value=MCPToolDefinition(
+                        name="ssh_transfer",
+                        description="",
+                        input_schema=SSHTransferInput.model_json_schema(),
+                        tool_config={"id": "ssh-1"},
+                        execute_fn=mock.AsyncMock(return_value="ok"),
+                        is_synthetic=True,
+                    )
+                ),
+            ),
             mock.patch("ragtime.mcp.server.authorize_external_content", mock.AsyncMock()),
         ):
             server = Server("test")
@@ -539,6 +560,9 @@ class SSHTransferIntegrationTests(unittest.IsolatedAsyncioTestCase):
             execute_fn=mock.AsyncMock(),
         )
         with (
+            mock.patch("ragtime.mcp.tools.get_tool_configs", mock.AsyncMock(return_value=[legacy])),
+            mock.patch("ragtime.mcp.tools.resolve_tool_access", mock.AsyncMock(return_value={"ssh-1": "read_write"})),
+            mock.patch("ragtime.mcp.tools.filter_index_names_by_access", mock.AsyncMock(return_value=[])),
             mock.patch.object(adapter, "_get_configs_for_name_resolution", mock.AsyncMock(return_value=[legacy])),
             mock.patch.object(adapter, "get_available_tools", mock.AsyncMock(return_value=[definition])),
             mock.patch.object(adapter, "execute_tool", mock.AsyncMock(return_value="legacy shell output")) as execute,
@@ -549,7 +573,14 @@ class SSHTransferIntegrationTests(unittest.IsolatedAsyncioTestCase):
             response = await server.request_handlers[CallToolRequest](request)
         assert isinstance(response.root, CallToolResult)
         self.assertEqual(getattr(response.root.content[0], "text", None), "legacy shell output")
-        execute.assert_awaited_once_with("ssh_transfer", {"command": "pwd"})
+        execute.assert_awaited_once_with(
+            "ssh_transfer",
+            {"command": "pwd"},
+            route_filter=McpRouteFilter(tool_config_ids=["ssh-1"]),
+            subject=AccessSubject.shared_credential(),
+            access=mock.ANY,
+            resolved_definition=mock.ANY,
+        )
         synthetic.assert_not_awaited()
 
     async def test_legacy_transfer_shell_output_retains_truncation(self) -> None:

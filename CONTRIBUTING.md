@@ -11,9 +11,10 @@ To get started with contributing, follow these bare-minimum steps:
    cp .env.example .env
    # macOS Colima users: echo 'DOCKER_SOCKET_PATH=$HOME/.colima/default/docker.sock' >> .env
    ```
-3. **Start the development stack:**
+3. **Start the development stack** from the checkout you want to serve. Use Bash, Git, Python 3, curl, and a local Docker engine with Compose 2.24.4 or newer:
+   - **OpenChamber:** `Start Dev Server Here`
    - **VS Code:** Press `Ctrl+Shift+P` → `Tasks: Run Task` → `Start Development Stack`
-   - **Command line:** `docker compose -f docker/docker-compose.dev.yml up --build`
+   - **Command line:** `bash scripts/dev-stack.sh start`
 4. **Access the services:**
    - **UI (Vite hot reload) and API:** http://localhost:8000
    - **API Docs:** http://localhost:8000/docs
@@ -21,6 +22,25 @@ To get started with contributing, follow these bare-minimum steps:
    - If you access the live UI on a custom hostname, set `EXTERNAL_BASE_URL` to that origin. Update local OAuth callback registrations that still use port `8001`.
 5. **Make your changes** on a new branch.
 6. **Open a Pull Request** against the **`beta`** branch. All PRs must target `beta` (not `main`).
+
+### Manage the local development stack
+
+All worktrees share the primary checkout's `.env`, `.data`, and Docker volumes. Run the launcher from your selected checkout. It starts the dependencies, builds the selected code, checks migrations, and prints the published URL after the UI and `/health` respond. The containers keep running after the command exits.
+
+OpenChamber loads shared actions from the primary checkout. If the new actions only exist on a linked branch, use the command line there. Older personal actions that invoke Compose directly can still start the primary checkout.
+
+- `bash scripts/dev-stack.sh restart` restarts just the app on the active checkout. Use `start` to apply new migrations or configuration.
+- `bash scripts/dev-stack.sh rebuild` rebuilds the app and runtime images without the build cache.
+- `bash scripts/dev-stack.sh stop` stops the stack and keeps its containers. `bash scripts/dev-stack.sh down` removes the containers and keeps the named volumes.
+- `bash scripts/switch-dev-worktree.sh --list` shows which checkout is mounted. If switching requires reversing migrations, inspect `bash scripts/switch-dev-worktree.sh --dry-run "$PWD"` first. Reversals can discard branch-specific data. Back up anything you need before explicitly switching with `bash scripts/switch-dev-worktree.sh "$PWD"`.
+
+PostgreSQL listens on `127.0.0.1:15434` by default. If another service owns that port, choose a free `RAGTIME_DEV_DB_PORT` in the primary `.env`. Use `PORT` for a web port conflict. Stop the stack before changing database ports, then start it again. Containers always use `ragtime-db:5432`.
+
+The launcher records the database volume's identity under the primary checkout's `.data/worktree-switch/`. If only a volume remains and its identity cannot be verified, startup stops before mounting it. Check which clone created the volume and back up the data before attempting recovery.
+
+For editor type checking, run **Bootstrap Python Dev Environment** or `bash scripts/bootstrap-dev-python.sh` in each checkout that needs it. This installs the Python 3.12 environment separately from the Docker startup.
+
+To pair Desktop with this stack, check that **Authentication Method** is **OAuth2** in the server's MCP settings. In Desktop, enter the local development URL `http://app.lvh.me:8000` under **Settings > Ragtime servers**. Desktop opens OAuth sign-in at `127.0.0.1` on the same port, in a browser session separate from the `app.lvh.me` page.
 
 ## Build Ragtime Desktop
 
@@ -327,7 +347,7 @@ docker exec ragtime-db-dev bash -c \
 
 # Full reset (destroys volume)
 docker compose -f docker/docker-compose.dev.yml down -v
-docker compose -f docker/docker-compose.dev.yml up --build
+bash scripts/dev-stack.sh start
 ```
 
 ## Runtime Auth Token

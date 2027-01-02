@@ -9,8 +9,49 @@
       "platforms": [
         "macos",
         "linux"
-      ],
-      "runIn": "parent"
+      ]
+    },
+    {
+      "id": "ragtime-dev-start",
+      "name": "Start Dev Server Here",
+      "icon": "rocket",
+      "command": "bash scripts/dev-stack.sh start",
+      "platforms": ["macos", "linux"]
+    },
+    {
+      "id": "ragtime-dev-stop",
+      "name": "Stop Dev Server Here",
+      "icon": "stop",
+      "command": "bash scripts/dev-stack.sh stop",
+      "platforms": ["macos", "linux"]
+    },
+    {
+      "id": "ragtime-dev-restart",
+      "name": "Restart Dev Server Here",
+      "icon": "refresh",
+      "command": "bash scripts/dev-stack.sh restart",
+      "platforms": ["macos", "linux"]
+    },
+    {
+      "id": "ragtime-dev-rebuild",
+      "name": "Rebuild Dev Server Here",
+      "icon": "refresh",
+      "command": "bash scripts/dev-stack.sh rebuild",
+      "platforms": ["macos", "linux"]
+    },
+    {
+      "id": "ragtime-dev-down",
+      "name": "Tear Down Dev Stack Here",
+      "icon": "stop",
+      "command": "bash scripts/dev-stack.sh down",
+      "platforms": ["macos", "linux"]
+    },
+    {
+      "id": "ragtime-bootstrap-python",
+      "name": "Bootstrap Python Dev Environment",
+      "icon": "terminal",
+      "command": "bash scripts/bootstrap-dev-python.sh",
+      "platforms": ["macos", "linux"]
     },
     {
       "id": "build-open-desktop-dev",

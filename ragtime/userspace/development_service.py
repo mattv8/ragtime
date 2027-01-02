@@ -25,7 +25,7 @@ from ragtime.content_protection import service as content_protection_service
 from ragtime.content_protection.external import authorize_external_content, context_for_principal, external_protection_context, public_error_detail
 from ragtime.core.database import get_db
 from ragtime.core.http_timeouts import get_http_proxy_safe_timeout_seconds
-from ragtime.core.tool_access import resolve_tool_access
+from ragtime.core.tool_access import resolve_index_access, resolve_tool_access
 from ragtime.http_api.models import HttpApiConnectionConfig, HttpApiRequest
 from ragtime.http_api.openapi import search_openapi_catalog
 from ragtime.indexer.models import SCHEMA_INDEXER_CAPABLE_TOOL_TYPES, ToolType
@@ -1024,16 +1024,41 @@ class DevelopmentService:
             surface="workspace",
             tool_config_ids=backing_tool_ids,
         )
+        document_names = [descriptor["name"] for descriptor in granted_descriptors.values() if not descriptor.get("backing_tool_id")]
+        allowed_document_names = await self._workspace_index_names_allowed(principal, workspace, document_names)
         if granted_descriptors:
             live_grants = await db.workspaceindexgrant.find_many(where={"workspaceId": workspace_id}, order={"indexName": "asc"})
             for grant in live_grants:
                 descriptor = granted_descriptors.get((grant.id, grant.indexName))
-                if descriptor and (not descriptor.get("backing_tool_id") or index_levels.get(descriptor["backing_tool_id"]) in {"read", "read_write"}):
+                if descriptor and (
+                    index_levels.get(descriptor["backing_tool_id"]) in {"read", "read_write"}
+                    if descriptor.get("backing_tool_id")
+                    else descriptor["name"] in allowed_document_names
+                ):
                     indexes.append(descriptor)
         return {
             "tools": tools,
             "indexes": indexes,
             "catalog_revision": self._hash(json.dumps({"tools": tools, "indexes": indexes}, default=str, sort_keys=True))[:16],
+        }
+
+    async def _workspace_index_names_allowed(self, principal: DevelopmentPrincipal, workspace: Any, index_names: list[str]) -> set[str]:
+        """Upload and Git indexes need workspace-surface read for both the caller and the workspace owner."""
+        if not index_names:
+            return set()
+        caller_levels = await resolve_index_access(user_id=principal.user_id, is_admin=principal.is_admin, surface="workspace", index_names=index_names)
+        owner_user_id = userspace_service._workspace_owner_user_id(workspace)
+        owner_levels = caller_levels
+        if owner_user_id and owner_user_id != principal.user_id:
+            owner_principal = await userspace_service._resolve_workspace_owner_principal(workspace)
+            if owner_principal is None:
+                return set()
+            owner_id, owner_is_admin = owner_principal
+            owner_levels = await resolve_index_access(user_id=owner_id, is_admin=owner_is_admin, surface="workspace", index_names=index_names)
+        return {
+            name
+            for name in index_names
+            if caller_levels.get(name, "deny") in {"read", "read_write"} and owner_levels.get(name, "deny") in {"read", "read_write"}
         }
 
     async def _resolve_general_index_descriptor(self, index_name: str) -> dict[str, Any] | None:
@@ -1100,6 +1125,10 @@ class DevelopmentService:
                     levels = await resolve_tool_access(user_id=principal.user_id, is_admin=principal.is_admin, surface="workspace", tool_config_ids=[tool_id])
                     if levels.get(tool_id) not in {"read", "read_write"}:
                         raise HTTPException(status_code=403, detail="Index access is unavailable")
+                elif expected.owner.source in {"upload", "git"}:
+                    workspace = await self._workspace(principal, workspace_id, "read", sync_runtime_bootstrap=False)
+                    if name not in await self._workspace_index_names_allowed(principal, workspace, [name]):
+                        raise HTTPException(status_code=403, detail="Index access is unavailable")
                 await tx.workspaceindexgrant.upsert(
                     where={"workspaceId_indexName": {"workspaceId": workspace_id, "indexName": name}},
                     data={"create": {"workspaceId": workspace_id, "indexName": name, "createdById": principal.user_id}, "update": {}},
@@ -1148,6 +1177,10 @@ class DevelopmentService:
             if tool_id:
                 levels = await resolve_tool_access(user_id=principal.user_id, is_admin=principal.is_admin, surface="workspace", tool_config_ids=[tool_id])
                 if levels.get(tool_id) not in {"read", "read_write"}:
+                    return False
+            else:
+                workspace = await self._workspace(principal, workspace_id, "read", sync_runtime_bootstrap=False)
+                if name not in await self._workspace_index_names_allowed(principal, workspace, [name]):
                     return False
             live = await db.workspaceindexgrant.find_unique(where=where)
             return live is not None and live.id == grant.id

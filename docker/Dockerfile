@@ -183,7 +183,9 @@ COPY --from=local-search-assets /opt/ragtime/models/ /opt/ragtime/models/
 RUN --network=none python -m docker.scripts.install_local_search verify
 COPY pyproject.toml .jscpd.json /ragtime/
 COPY docker/Dockerfile docker/Dockerfile.dev docker/Dockerfile.runtime docker/Dockerfile.storage /ragtime/docker/
-COPY docker/entrypoint.sh /ragtime/docker/entrypoint.sh
+COPY docker/entrypoint.sh docker/entrypoint.runtime.sh /ragtime/docker/
+COPY .openchamber/project.json /ragtime/.openchamber/project.json
+COPY .vscode/tasks.json /ragtime/.vscode/tasks.json
 COPY docker/scripts/ /ragtime/docker/scripts/
 COPY docker/buildkitd.ci.toml /ragtime/docker/buildkitd.ci.toml
 COPY docker/licenses/ /ragtime/docker/licenses/

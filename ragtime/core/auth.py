@@ -1904,6 +1904,41 @@ async def authenticate_ldap(username: str, password: str) -> AuthResult:
                 pass
 
 
+async def refresh_ldap_user_groups_if_expired(user_id: str) -> bool:
+    """Refresh expired LDAP memberships without granting access on failure."""
+    try:
+        db = await get_db()
+        user = await db.user.find_unique(where={"id": user_id})
+        if not user or _provider_value(user.authProvider) != "ldap":
+            return False
+        now = datetime.now(timezone.utc)
+        expires = user.sourceExpiresAt
+        if expires is not None and expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        expired_membership = await db.authgroupmembership.find_first(where={"userId": user_id, "sourceProvider": AuthProvider.ldap, "expiresAt": {"lte": now}})
+        if (expires is None or expires > now) and not expired_membership:
+            return False
+        ldap_config = await get_ldap_config()
+        if not ldap_config.serverUrl or not ldap_config.bindDn:
+            return False
+        profile = await search_ldap_user_profile(user.username)
+        if profile is None:
+            return False
+        if user.ldapDn and (not profile.source_dn or user.ldapDn.casefold() != profile.source_dn.casefold()):
+            return False
+        config = await get_auth_provider_config()
+        expires_at = now + timedelta(minutes=config.cache_ttl_minutes)
+        await _sync_user_auth_groups(user_id=user_id, source_provider=AuthProvider.ldap, group_identifiers=profile.groups, expires_at=expires_at)
+        await db.user.update(
+            where={"id": user_id},
+            data={"cachedGroups": Json(list(profile.groups)), "sourceSyncedAt": now, "sourceExpiresAt": expires_at},
+        )
+        return True
+    except Exception as exc:
+        logger.warning(f"LDAP group refresh failed for {user_id}: {exc}")
+        return False
+
+
 async def search_ldap_user_profile(username: str) -> AuthUserProfile | None:
     """Search LDAP for one user and return the provider-neutral profile."""
     ldap_config = await get_ldap_config()

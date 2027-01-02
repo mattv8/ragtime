@@ -113,7 +113,6 @@ class McpOAuthRefreshDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.audience = f"{self.issuer}/mcp/{self.route_path}"
         self.mcp_settings = {
             "mcp_enabled": True,
-            "mcp_default_route_auth": True,
             "mcp_default_route_auth_method": "oauth2",
         }
 

@@ -9,6 +9,9 @@ readme = "README.md"
 requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.package-data]
+ragtime = ["oauth_callback.html"]
+
 [tool.setuptools.packages.find]
 include = ["ragtime*", "runtime*"]
 exclude = ["docker*", "prisma*", "tests*"]
@@ -65,6 +68,7 @@ app = [
     "rawpy>=0.19.0,<1.0.0",
     "numpy>=1.24.0,<3.0.0",
     "mcp>=1.30.0,<2.0.0",
+    "jsonschema>=4.0.0,<5.0.0",
     "pysmb>=1.2.9,<2.0.0",
     "psutil>=5.9.0,<6.0.0",
     "sqlglot>=26.0.0,<31.0.0",
@@ -75,6 +79,7 @@ runtime = [
     "pydantic>=2.5.0,<3.0.0",
     "httpx>=0.26.0,<1.0.0",
     "mcp>=1.0.0,<2.0.0",
+    "jsonschema>=4.0.0,<5.0.0",
     "firecrawl-anydoc==0.2.4",
 ]
 test = [
@@ -89,6 +94,7 @@ test = [
     "pytest-timeout>=2.3.0,<3.0.0",
     "pytest-xdist>=3.6.0,<4.0.0",
     "ruff>=0.8.0,<1.0.0",
+    "types-jsonschema>=4.0.0,<5.0.0",
     "types-ldap3>=0.1.0,<3.0.0",
     "types-openpyxl>=0.1.0,<4.0.0",
     "types-paramiko>=0.1.0,<1.0.0",

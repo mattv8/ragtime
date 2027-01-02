@@ -1,6 +1,7 @@
 import {
   Component,
   type ReactNode,
+  type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
   useMemo,
@@ -28,6 +29,12 @@ import {
   type Provider,
 } from '@/desktopProviders';
 import { ToolsPanel } from '@/components/ToolsPanel';
+import { DesktopPairedToolsPanels } from '@/components/DesktopPairedToolsPanels';
+import {
+  DesktopPairedServers,
+  type PairedServerFocusRequest,
+} from '@/components/settings/DesktopPairedServers';
+import { useDesktopPairedServers } from '@/hooks/useDesktopPairedServers';
 import { createDesktopToolsCapabilities } from '@/types/toolCapabilities';
 import { DesktopData } from '@/components/DesktopData';
 import { DesktopEngineering } from '@/components/DesktopEngineering';
@@ -56,10 +63,14 @@ import { AvailableModelsProvider, useAvailableModels } from '@/contexts/Availabl
 import { providersSame } from '@/utils/modelProviders';
 import { getStoredColorMode, resolveThemePackId, setColorMode, setThemePack } from '@/theme';
 import type { User } from '@/types';
+import type { LocalPairedServerView } from '@/types/desktopPairing';
 import '@/styles/global.css';
 import '@/styles/desktop.css';
 import '@/styles/desktop-chat.css';
 import '@/styles/desktop-pages.css';
+
+const STATUS_HOVER_DELAY_MS = 150;
+type StatusOpen = false | 'hover' | 'pinned';
 
 type Activity = {
   mode: 'first' | 'ordinary' | 'upgrade';
@@ -140,6 +151,15 @@ function focusSettingsSection(sectionId: DesktopSettingsSectionId) {
     }),
   );
 }
+/** One status for all paired servers; the local service status stays in the chip. */
+function pairedServersSummary(servers: LocalPairedServerView[]): string {
+  const online = servers.filter((server) => server.state === 'online').length;
+  if (servers.some((server) => server.state === 'auth_expired')) return 'Sign in required';
+  if (online === servers.length) return 'Online';
+  if (online === 0 && servers.every((server) => server.state === 'offline')) return 'Offline';
+  return `${online} of ${servers.length} online`;
+}
+
 type Session = {
   profile: ProfileView;
   owner: User;
@@ -249,7 +269,45 @@ function Workbench({
     () => createDesktopToolsCapabilities({ recipient }),
     [recipient],
   );
-  const [statusOpen, setStatusOpen] = useState(false);
+  const [statusOpen, setStatusOpen] = useState<StatusOpen>(false);
+  const statusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (statusTimer.current !== null) clearTimeout(statusTimer.current);
+    },
+    [],
+  );
+  const clearStatusTimer = () => {
+    if (statusTimer.current !== null) clearTimeout(statusTimer.current);
+    statusTimer.current = null;
+  };
+  const enterStatus = (event: ReactPointerEvent) => {
+    if (event.pointerType === 'touch') return;
+    clearStatusTimer();
+    statusTimer.current = setTimeout(
+      () => setStatusOpen((current) => current || 'hover'),
+      STATUS_HOVER_DELAY_MS,
+    );
+  };
+  const enterStatusPopover = (event: ReactPointerEvent) => {
+    if (event.pointerType !== 'touch') clearStatusTimer();
+  };
+  const leaveStatus = (event: ReactPointerEvent) => {
+    if (event.pointerType === 'touch') return;
+    clearStatusTimer();
+    statusTimer.current = setTimeout(
+      () => setStatusOpen((current) => (current === 'hover' ? false : current)),
+      STATUS_HOVER_DELAY_MS,
+    );
+  };
+  const toggleStatus = () => {
+    clearStatusTimer();
+    setStatusOpen((current) => (current === 'pinned' ? false : 'pinned'));
+  };
+  const pinStatus = () => {
+    clearStatusTimer();
+    setStatusOpen('pinned');
+  };
   const [fullscreen, setFullscreen] = useState(false);
   const [notice, setNotice] = useState('');
   const [theme, setTheme] = useState(() => resolveThemePackId(owner.theme_pack, 'modern'));
@@ -263,6 +321,32 @@ function Workbench({
   const [settingsFocusRequest, setSettingsFocusRequest] = useState(0);
   // Counts native status-popover focus requests; the effect focuses after the popover is visible.
   const [statusFocusRequest, setStatusFocusRequest] = useState(0);
+  const pairedServers = useDesktopPairedServers();
+  const { reload: reloadPairedServers } = pairedServers;
+  useEffect(() => {
+    // A new launch is a new local service, so its paired-server list is read again.
+    void reloadPairedServers();
+  }, [launchId, reloadPairedServers]);
+  const [pairedServerFocus, setPairedServerFocus] = useState<PairedServerFocusRequest>();
+  const openPairedServersSettings = (
+    serverId?: string,
+    action?: PairedServerFocusRequest['action'],
+  ) => {
+    setStatusOpen(false);
+    setSettingsVisited(true);
+    setActive('settings');
+    setSettingsRequest((previous) => ({
+      id: 'ragtime-server',
+      request: (previous?.request ?? 0) + 1,
+    }));
+    // A server action focuses its own control once the Settings section is visible.
+    if (!action) focusSettingsSection('ragtime-server');
+    setPairedServerFocus((previous) => ({
+      serverId,
+      action,
+      request: (previous?.request ?? 0) + 1,
+    }));
+  };
   const settingsActive = active === 'settings' && !reconnecting;
   useEffect(() => {
     if (active === 'settings') setSettingsVisited(true);
@@ -288,10 +372,10 @@ function Workbench({
     let queue: Promise<void> = Promise.resolve();
     function handle(action: unknown) {
       if (action === 'about') {
-        setStatusOpen(true);
+        setStatusOpen('pinned');
         setStatusFocusRequest((value) => value + 1);
       } else if (action === 'check-updates') {
-        setStatusOpen(true);
+        setStatusOpen('pinned');
         setCheckRequest((value) => value + 1);
         // Focus the popover, not the check button: a started check disables that button.
         setStatusFocusRequest((value) => value + 1);
@@ -474,7 +558,8 @@ function Workbench({
       const popover = document.getElementById('desktop-status-popover');
       if (event.key === 'Escape' && popover && !popover.hidden) {
         setStatusOpen(false);
-        document.getElementById('desktop-status-chip')?.focus();
+        // Hover must not steal focus from the composer.
+        if (statusOpen === 'pinned') document.getElementById('desktop-status-chip')?.focus();
       }
       if (!event.ctrlKey && !event.metaKey) return;
       if (event.key.toLowerCase() === 'w') {
@@ -537,7 +622,7 @@ function Workbench({
       document.removeEventListener('pointerdown', dismiss);
       document.removeEventListener('focusin', dismiss);
     };
-  }, [fullscreen, activity?.pending, reconnecting, changeZoom, model, openChatView]);
+  }, [fullscreen, activity?.pending, reconnecting, changeZoom, model, openChatView, statusOpen]);
   const failureProvider =
     providerFailure?.provider ??
     activeChatModel?.provider ??
@@ -595,6 +680,12 @@ function Workbench({
                 : model
                   ? 'Ready'
                   : 'No model';
+  const stateTone =
+    stateLabel === 'Ready'
+      ? 'success'
+      : stateLabel === 'Offline' || stateLabel === 'Check model'
+        ? 'error'
+        : 'warning';
   const workbenchVisible = lifecycle.state === 'ready' || lifecycle.state === 'error';
   const workbenchInert = reconnecting || !!activity?.pending;
   const chatRouteActive = active === 'chat';
@@ -610,6 +701,10 @@ function Workbench({
         if (node) node.inert = workbenchInert;
       }}
     >
+      {/* Outside the route containers so transitions are announced while a route is hidden. */}
+      <div id="desktop-server-announcer" role="status" aria-live="polite" aria-atomic="true">
+        {pairedServers.announcement}
+      </div>
       <button
         type="button"
         id="desktop-skip-message"
@@ -683,22 +778,23 @@ function Workbench({
                 id="desktop-update-chip"
                 aria-haspopup="dialog"
                 aria-controls="desktop-status-popover"
-                onClick={() => setStatusOpen(true)}
+                onClick={pinStatus}
               >
                 Update {updateVersion}
               </button>
             )}
             <button
               type="button"
-              className="btn btn-secondary btn-sm"
               id="desktop-status-chip"
-              data-ready={stateLabel === 'Ready'}
-              onClick={() => setStatusOpen(!statusOpen)}
-              aria-expanded={statusOpen}
+              data-tone={stateTone}
+              aria-label={stateLabel}
+              aria-haspopup="dialog"
+              onPointerEnter={enterStatus}
+              onPointerLeave={leaveStatus}
+              onClick={toggleStatus}
+              aria-expanded={Boolean(statusOpen)}
               aria-controls="desktop-status-popover"
-            >
-              {stateLabel}
-            </button>
+            />
             <aside
               id="desktop-status-popover"
               className="card"
@@ -707,12 +803,18 @@ function Workbench({
               hidden={!statusOpen}
               tabIndex={-1}
               data-tauri-drag-region="false"
+              onPointerEnter={enterStatusPopover}
+              onPointerLeave={leaveStatus}
+              onPointerDown={pinStatus}
+              onFocus={pinStatus}
             >
               <strong id="desktop-status-popover-title">Ragtime Desktop {lifecycle.version}</strong>
-              <span>
+              <span id="desktop-status-state">
                 {reconnecting
                   ? 'Reconnecting to local storage. Your draft stays here.'
-                  : 'Local service ready.'}
+                  : stateLabel === 'Ready'
+                    ? 'Local service ready.'
+                    : `Status: ${stateLabel}`}
               </span>
               {!reconnecting && activity?.chat && <span>Chat in progress</span>}
               {chatModelUnavailable ? (
@@ -745,6 +847,11 @@ function Workbench({
                 </>
               )}
               <span>History is stored on this computer.</span>
+              {pairedServers.servers.length > 0 && (
+                <span id="desktop-status-server">
+                  {`Server tools: ${pairedServersSummary(pairedServers.servers)}`}
+                </span>
+              )}
               <button
                 type="button"
                 className="btn btn-sm btn-secondary"
@@ -845,12 +952,17 @@ function Workbench({
             <ChatPanel
               key={JSON.stringify(activity?.locked ?? [])}
               desktop
-              desktopRecipient={recipient}
               onOpenDesktopTools={() => {
                 setVisitedTools(true);
                 setActive('tools');
               }}
               onOpenDesktopIndexer={() => setActive('indexer')}
+              onOpenDesktopPairedServers={(serverId) =>
+                openPairedServersSettings(serverId, 'reauth')
+              }
+              desktopRefreshingServerIds={pairedServers.refreshingIds}
+              desktopServerRefreshErrors={pairedServers.refreshErrors}
+              onRefreshDesktopPairedServer={(serverId) => void pairedServers.refresh(serverId)}
               desktopRouteActive={chatInteractive && !onboardingActive}
               focusComposerRequest={focusComposerRequest}
               onHasPersistedChatsChange={reportPersistedChats}
@@ -897,6 +1009,14 @@ function Workbench({
                   window.dispatchEvent(new Event('ragtime-desktop-tools-changed'))
                 }
               />
+              <DesktopPairedToolsPanels
+                servers={pairedServers.servers}
+                refreshingIds={pairedServers.refreshingIds}
+                refreshErrors={pairedServers.refreshErrors}
+                onRefresh={(id) => void pairedServers.refresh(id)}
+                onOpenSettings={(serverId) => openPairedServersSettings(serverId, 'manage')}
+                onReauthenticate={(server) => openPairedServersSettings(server.id, 'reauth')}
+              />
               {profile.capabilities.includes('mcp') && (
                 <section id="desktop-tools-mcp" className="card" data-tools-panel="mcp">
                   <div className="card-header">
@@ -917,9 +1037,17 @@ function Workbench({
                     </button>
                   </div>
                   <p className="fieldset-help">
-                    Connect external or company MCP servers with OAuth or local commands in
-                    Settings. Enable configured MCP tools per chat using the wrench button in the
-                    chat composer.
+                    Connect external MCP servers with OAuth or local commands in Settings. Enable
+                    configured tools per chat using the wrench button in the chat composer. To use
+                    tools from a Ragtime server,{' '}
+                    <button
+                      type="button"
+                      className="btn-link"
+                      onClick={() => openPairedServersSettings()}
+                    >
+                      pair it in Settings
+                    </button>
+                    .
                   </p>
                 </section>
               )}
@@ -978,6 +1106,35 @@ function Workbench({
                           />
                         )}
                       </div>
+                    ),
+                  },
+                  'ragtime-server': {
+                    status:
+                      pairedServers.servers.length > 0 ? (
+                        <span>
+                          {pairedServers.servers.length === 1 ? (
+                            <span className="paired-server-host">
+                              {pairedServers.servers[0].host}
+                            </span>
+                          ) : (
+                            `${pairedServers.servers.length} paired`
+                          )}
+                        </span>
+                      ) : undefined,
+                    content: (
+                      <DesktopPairedServers
+                        servers={pairedServers.servers}
+                        loading={pairedServers.loading}
+                        loadError={pairedServers.loadError}
+                        onReload={() => void pairedServers.reload()}
+                        focusServerRequest={pairedServerFocus}
+                        onConnect={pairedServers.connect}
+                        onCancelConnect={pairedServers.cancelConnect}
+                        onRefresh={pairedServers.refresh}
+                        onUnpair={pairedServers.unpair}
+                        refreshingIds={pairedServers.refreshingIds}
+                        refreshErrors={pairedServers.refreshErrors}
+                      />
                     ),
                   },
                   'mcp-servers': {

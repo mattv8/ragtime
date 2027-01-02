@@ -6,9 +6,13 @@ import {
   fetchUserSpaceToolCatalog,
   getCappedUserSpaceToolIdSet,
   getNextWorkspaceToolOptions,
+  getUserSpaceGroupCheckState,
   getUserSpaceToolWorkspaceWriteState,
   hasUserSpaceToolWriteAccessLevel,
   isUserSpaceToolWriteEnabledForWorkspace,
+  toggleUserSpaceToolGroupSelection,
+  toggleUserSpaceToolSelection,
+  setUserSpaceToolSelectionForTools,
   type UserSpaceToolSelection,
 } from './userSpaceTools';
 import type { UserSpaceAvailableTool, WorkspaceToolOptionState } from '@/types';
@@ -47,6 +51,52 @@ const tools: UserSpaceAvailableTool[] = [
     access_level: 'read_write',
   },
 ];
+
+it('preserves selected unavailable tools except when explicitly unchecked', () => {
+  const catalog = [tools[0], { ...tools[1], available: false }];
+  const selection: UserSpaceToolSelection = {
+    mode: 'custom',
+    toolIds: ['tool-b'],
+    toolGroupIds: [],
+  };
+  const changed = toggleUserSpaceToolSelection(selection, catalog, 'tool-a');
+  expect(changed.toolIds).toEqual(expect.arrayContaining(['tool-a', 'tool-b']));
+  expect(toggleUserSpaceToolSelection(changed, catalog, 'tool-b').toolIds).toEqual(['tool-a']);
+  expect(setUserSpaceToolSelectionForTools(selection, catalog, ['tool-a'], true).toolIds).toEqual(
+    expect.arrayContaining(['tool-a', 'tool-b']),
+  );
+});
+
+it('keeps unavailable selections when a mixed-availability group is toggled off and on', () => {
+  const groupTools: UserSpaceAvailableTool[] = [tools[0], { ...tools[1], available: false }];
+  const selection: UserSpaceToolSelection = {
+    mode: 'custom',
+    toolIds: ['tool-a', 'tool-b'],
+    toolGroupIds: [],
+  };
+
+  const deselected = toggleUserSpaceToolGroupSelection(
+    selection,
+    groupTools,
+    'group-1',
+    groupTools,
+  );
+  expect(deselected).toEqual({ mode: 'custom', toolIds: ['tool-b'], toolGroupIds: [] });
+  expect(getUserSpaceGroupCheckState(deselected, groupTools, 'group-1', groupTools)).toBe('none');
+
+  const reselected = toggleUserSpaceToolGroupSelection(
+    deselected,
+    groupTools,
+    'group-1',
+    groupTools,
+  );
+  expect(reselected).toEqual({
+    mode: 'custom',
+    toolIds: ['tool-b'],
+    toolGroupIds: ['group-1'],
+  });
+  expect(getUserSpaceGroupCheckState(reselected, groupTools, 'group-1', groupTools)).toBe('all');
+});
 
 describe('userSpaceTools workspace capping', () => {
   beforeEach(() => {

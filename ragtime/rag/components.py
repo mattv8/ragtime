@@ -214,7 +214,7 @@ from ragtime.core.ssh import (
     ssh_tunnel_config_from_dict,
 )
 from ragtime.core.tokenization import count_tokens, truncate_to_token_budget
-from ragtime.core.tool_access import ToolAccessLevel, ToolSurface, resolve_tool_access
+from ragtime.core.tool_access import AccessSubject, ToolAccessLevel, ToolSurface, filter_index_names_by_access, resolve_tool_access
 from ragtime.core.tool_timeouts import http_tool_call, resolve_effective_command_timeout, resolve_effective_tool_timeout
 from ragtime.core.type_coercion import coerce_int_metadata, coerce_nonnegative_int_metadata
 from ragtime.core.userspace_limits import (
@@ -1273,6 +1273,9 @@ def _json_schema_to_pydantic(model_name: str, schema: dict[str, Any]) -> type[Ba
     return create_model(f"{safe_name}Args", **fields)
 
 
+DOCUMENT_INDEX_TOOL_METADATA_KEY = "_ragtime_document_index_tool"
+
+
 def wrap_tool_with_truncation(
     tool: StructuredTool,
     max_chars: int,
@@ -1323,6 +1326,7 @@ def wrap_tool_with_truncation(
         "args_schema": tool.args_schema,
         "return_direct": tool.return_direct,
         "handle_tool_error": tool.handle_tool_error,
+        "metadata": getattr(tool, "metadata", None),
     }
     if hasattr(tool, "handle_validation_error"):
         tool_kwargs["handle_validation_error"] = getattr(
@@ -6097,7 +6101,7 @@ class RAGComponents:
             )
         )
 
-    def _create_knowledge_search_tool(self) -> StructuredTool:
+    def _create_knowledge_search_tool(self, selected_indexes: list[str] | None = None) -> StructuredTool:
         """Create a tool for on-demand FAISS knowledge search.
 
         This allows the agent to search the indexed documentation at any point
@@ -6108,7 +6112,7 @@ class RAGComponents:
         - max_chars_per_result: How much content to show per result (default 500, 0=unlimited)
         """
         # Build index_name description with available indexes
-        advertised = self.document_indexes()
+        advertised = self.document_indexes(selected_indexes)
         index_names = list(advertised)
         index_name_desc = "Optional: specific index to search (leave empty to search all indexes)"
         if index_names:
@@ -6163,6 +6167,7 @@ class RAGComponents:
                 k=k,
                 max_chars_per_result=max_chars_per_result,
                 mode=mode,
+                selected=lambda: selected_indexes,
             )
             if native is not None:
                 return native
@@ -6297,15 +6302,17 @@ class RAGComponents:
         ) -> str:
             return run_async_tool_sync(lambda: search_knowledge(query, index_name, k, max_chars_per_result, mode))
 
-        return StructuredTool(
-            func=_search_knowledge_sync,
-            coroutine=_search_knowledge_async,
-            name="search_knowledge",
-            description=description,
-            args_schema=KnowledgeSearchInput,
+        return self._mark_document_index_tool(
+            StructuredTool(
+                func=_search_knowledge_sync,
+                coroutine=_search_knowledge_async,
+                name="search_knowledge",
+                description=description,
+                args_schema=KnowledgeSearchInput,
+            )
         )
 
-    def _create_file_access_tools(self) -> list:
+    def _create_file_access_tools(self, selected_indexes: list[str] | None = None) -> list:
         """Create tools for direct file access from indexed repositories.
 
         Provides two tools:
@@ -6315,7 +6322,7 @@ class RAGComponents:
         These complement the search tools by allowing direct file access
         when the AI knows which file it needs.
         """
-        index_names = [name for name in self.document_indexes() if name in self.retrievers]
+        index_names = [name for name in self.document_indexes(selected_indexes) if name in self.retrievers]
         if not index_names:
             return []
 
@@ -6336,7 +6343,7 @@ class RAGComponents:
             target_indexes = [index_name] if index_name else index_names
 
             for idx_name in target_indexes:
-                if idx_name not in index_names or idx_name not in self.document_indexes():
+                if idx_name not in index_names or idx_name not in self.document_indexes(selected_indexes):
                     continue
                 faiss_db = self.faiss_dbs.get(idx_name)
 
@@ -6425,7 +6432,7 @@ class RAGComponents:
             target_indexes = [index_name] if index_name else index_names
 
             for idx_name in target_indexes:
-                if idx_name not in index_names or idx_name not in self.document_indexes():
+                if idx_name not in index_names or idx_name not in self.document_indexes(selected_indexes):
                     continue
                 faiss_db = self.faiss_dbs.get(idx_name)
                 if not faiss_db:
@@ -6493,7 +6500,7 @@ class RAGComponents:
         )
         tools.append(list_files_tool)
 
-        return tools
+        return [self._mark_document_index_tool(tool) for tool in tools]
 
     def git_search_access(
         self, advertised: dict[str, dict], selected: Callable[[], list[str] | None] = lambda: None
@@ -6509,7 +6516,7 @@ class RAGComponents:
 
         return authorized
 
-    async def _create_git_history_tools(self) -> List[Any]:
+    async def _create_git_history_tools(self, selected_indexes: list[str] | None = None) -> List[Any]:
         """Create git history search tool(s) for git-based indexes.
 
         When aggregate_search is enabled: creates a single search_git_history tool
@@ -6534,8 +6541,8 @@ class RAGComponents:
                         repos.append((index_dir.name, git_repo))
             return repos
 
-        advertised = self.document_indexes()
-        authorized = self.git_search_access(advertised)
+        advertised = self.document_indexes(selected_indexes)
+        authorized = self.git_search_access(advertised, lambda: selected_indexes)
         disk_repos = await asyncio.to_thread(_discover_git_repos)
 
         for repo_name, git_repo in disk_repos:
@@ -6586,9 +6593,9 @@ class RAGComponents:
                 tools.append(tool)
             logger.info(f"Added {len(tools)} per-index git history search tools")
 
-        return tools
+        return [self._mark_document_index_tool(tool) for tool in tools]
 
-    def _create_per_index_search_tools(self) -> List[Any]:
+    def _create_per_index_search_tools(self, selected_indexes: list[str] | None = None) -> List[Any]:
         """Create separate search tools for each index.
 
         When aggregate_search is disabled, this creates search_<index_name>
@@ -6612,7 +6619,7 @@ class RAGComponents:
                 index_weights[name] = idx.get("search_weight", 1.0)
                 index_descriptions[name] = idx.get("description", "")
 
-        advertised = self.document_indexes()
+        advertised = self.document_indexes(selected_indexes)
         for index_name in advertised:
             # Create a closure to capture the current index_name and db
             def make_search_func(
@@ -6644,6 +6651,7 @@ class RAGComponents:
                         k=k,
                         max_chars_per_result=max_chars_per_result,
                         mode=mode,
+                        selected=lambda: selected_indexes,
                     )
                     if native is not None:
                         return native
@@ -6775,7 +6783,7 @@ class RAGComponents:
                 description=tool_description,
                 args_schema=IndexSearchInput,
             )
-            tools.append(tool)
+            tools.append(self._mark_document_index_tool(tool))
 
         return tools
 
@@ -10307,6 +10315,7 @@ class RAGComponents:
             tool_skill_mode=current_request_context.get("tool_skill_mode", "disabled"),
             loaded_tool_skill_ids=current_request_context.get("tool_skill_loaded_ids"),
             tool_skill_has_loadable=bool(current_request_context.get("tool_skill_has_loadable", False)),
+            allowed_document_index_names=current_request_context.get("allowed_document_index_names"),
         )
         system_prompt += current_request_context["prompt_additions"]
         tool_scope_prompt = self._build_request_tool_scope_prompt(
@@ -15140,6 +15149,7 @@ class RAGComponents:
                 "handle_tool_error",
                 getattr(tool, "handle_tool_error", False),
             ),
+            "metadata": overrides.get("metadata", getattr(tool, "metadata", None)),
         }
 
         if "handle_validation_error" in overrides or hasattr(
@@ -15156,6 +15166,19 @@ class RAGComponents:
         except TypeError:
             kwargs.pop("handle_validation_error", None)
             return StructuredTool(**kwargs)
+
+    @classmethod
+    def _mark_document_index_tool(cls, tool: Any) -> StructuredTool:
+        """Tag a document-index tool so per-request ACLs can find it regardless of its name."""
+        metadata = {**(getattr(tool, "metadata", None) or {}), DOCUMENT_INDEX_TOOL_METADATA_KEY: True}
+        return cls._clone_structured_tool(tool, metadata=metadata)
+
+    @staticmethod
+    def _is_document_index_tool(tool: Any, fallback_names: set[str]) -> bool:
+        """Return True for tagged document-index tools, or untagged tools named in ``fallback_names``."""
+        if (getattr(tool, "metadata", None) or {}).get(DOCUMENT_INDEX_TOOL_METADATA_KEY) is True:
+            return True
+        return getattr(tool, "name", "") in fallback_names
 
     def _wrap_desktop_tool_with_revocation(self, tool: Any, *, conversation_id: str, stamp: object) -> StructuredTool:
         async def invoke(*args: Any, **kwargs: Any) -> Any:
@@ -16310,24 +16333,89 @@ class RAGComponents:
             handle_tool_error=True,
         )
 
-    async def _apply_conversation_tool_overrides(
+    async def _apply_request_document_index_acls(
         self,
-        conversation_id: Optional[str],
         runtime_tools: list[Any],
         *,
-        user_id: Optional[str] = None,
-        is_admin: bool = False,
-    ) -> list[Any]:
-        """Rebuild configured runtime tools whose per-conversation write policy differs from global config.
+        request_user_id: str,
+        request_is_admin: bool,
+        current_user_context: dict[str, Any] | None,
+        workspace_id: str = "",
+        blocked_tool_names: set[str] | None = None,
+    ) -> tuple[list[Any], list[str] | None]:
+        """Replace global document-index tools with per-request tools limited to authorized indexes.
 
-        This only touches tools generated from ``ToolConfig`` rows; built-in,
-        userspace, and MCP tools are left unchanged. Rebuilt tools are wrapped
-        with the same output truncation as the agent-wide tools.
+        Returns the adjusted tools and the authorized index names, or ``None`` when no restriction applies.
+        The shared ``runtime_tools`` list and the cached global tools are never mutated.
         """
-        if not conversation_id or not self._tool_configs:
-            return runtime_tools
+        surface: ToolSurface = "workspace" if workspace_id else "chat"
+        if request_user_id:
+            subject = AccessSubject.authenticated_user(request_user_id, request_is_admin)
+        elif current_user_context is None and not workspace_id:
+            subject = AccessSubject.service_baseline()
+        else:
+            subject = AccessSubject("user", "", False)
+        if not workspace_id and (subject.is_admin or subject.kind == "service" or desktop_launch() is not None):
+            return runtime_tools, None
 
-        # Load persisted conversation-scoped tool options.
+        all_index_names = list(self.document_indexes())
+        if not all_index_names:
+            return runtime_tools, []
+        allowed = await filter_index_names_by_access(subject=subject, surface=surface, index_names=all_index_names)
+        if workspace_id and allowed:
+            try:
+                workspace = await userspace_service.get_workspace(workspace_id, request_user_id)
+                owner_user_id = str(getattr(workspace, "owner_user_id", "") or "").strip()
+                if owner_user_id and owner_user_id != request_user_id:
+                    owner_principal = await userspace_service._resolve_workspace_owner_principal(workspace)
+                    if owner_principal is None:
+                        allowed = []
+                    else:
+                        allowed = await filter_index_names_by_access(
+                            user_id=owner_principal[0],
+                            is_admin=owner_principal[1],
+                            surface="workspace",
+                            index_names=allowed,
+                        )
+            except Exception:
+                logger.warning("Failed to resolve workspace owner document index access", exc_info=True)
+                allowed = []
+
+        global_document_tool_names = {"search_knowledge", "read_file_from_index", "list_files_in_index", "search_git_history"}
+        for name in all_index_names:
+            safe_name = name.replace("-", "_").replace(" ", "_").lower()
+            global_document_tool_names.update({f"search_{safe_name}", f"search_git_history_{safe_name}"})
+        config_tool_names = {name for config in self._tool_configs or [] for name in self._derive_config_tool_names(config)}
+        removable_names = global_document_tool_names - config_tool_names
+        retained = [tool for tool in runtime_tools if not self._is_document_index_tool(tool, removable_names)]
+        if not allowed:
+            return retained, []
+
+        document_tools: list[Any] = []
+        if (self._app_settings or {}).get("aggregate_search", True):
+            document_tools.append(self._create_knowledge_search_tool(allowed))
+        else:
+            document_tools.extend(self._create_per_index_search_tools(allowed))
+        document_tools.extend(self._create_file_access_tools(allowed))
+        if desktop_launch() is None:
+            document_tools.extend(await self._create_git_history_tools(allowed))
+
+        max_tool_output_chars = int((self._app_settings or {}).get("max_tool_output_chars", DEFAULT_MAX_TOOL_OUTPUT_CHARS))
+        if max_tool_output_chars > 0:
+            document_tools = [
+                wrap_tool_with_truncation(
+                    tool,
+                    max_tool_output_chars,
+                    preserve_output_tool_names=FRONTEND_JSON_DISPLAY_INTEGRITY_TOOL_NAMES,
+                )
+                for tool in document_tools
+            ]
+        blocked = blocked_tool_names or set()
+        retained.extend(tool for tool in document_tools if getattr(tool, "name", "") not in blocked)
+        return retained, allowed
+
+    async def _load_conversation_tool_options(self, conversation_id: str) -> dict[str, dict[str, bool]]:
+        """Load persisted conversation-scoped tool options keyed by ToolConfig id."""
         try:
             db = await get_db()
             option_rows = await db.conversationtooloption.find_many(where={"conversationId": conversation_id})
@@ -16337,7 +16425,7 @@ class RAGComponents:
                 conversation_id,
                 _format_exception_message(exc),
             )
-            return runtime_tools
+            return {}
 
         options_by_id: dict[str, dict[str, bool]] = {}
         for row in option_rows:
@@ -16345,104 +16433,236 @@ class RAGComponents:
             opts = load_conversation_tool_options(cast(dict[str, Any] | None, raw_options))
             if opts:
                 options_by_id[row.toolConfigId] = opts
+        return options_by_id
 
-        if not options_by_id:
+    @staticmethod
+    async def _resolve_caller_tool_access(
+        *,
+        user_id: Optional[str],
+        is_admin: bool,
+        surface: ToolSurface,
+        tool_config_ids: list[str],
+    ) -> dict[str, ToolAccessLevel]:
+        """Return the caller's grants; any failure yields no grants, so every tool is capped."""
+        if not user_id or not tool_config_ids:
+            return {}
+        try:
+            return await resolve_tool_access(
+                user_id=user_id,
+                is_admin=is_admin,
+                surface=surface,
+                tool_config_ids=tool_config_ids,
+            )
+        except Exception as exc:
+            logger.warning("Failed to resolve chat tool access: %s", _format_exception_message(exc))
+            return {}
+
+    def _override_scope_tool_ids(self, runtime_tool_names: set[str], *, include_pdm_links: bool) -> list[str]:
+        """Config ids whose access must be resolved: runtime-visible tools plus, when capping, every enabled PDM vault."""
+        scoped: list[str] = []
+        for config in self._tool_configs or []:
+            config_id = str(config.get("id") or "").strip()
+            if not config_id:
+                continue
+            is_pdm_vault = include_pdm_links and config.get("tool_type") == "solidworks_pdm" and config.get("enabled", True)
+            if is_pdm_vault or self._derive_config_tool_names(config).intersection(runtime_tool_names):
+                scoped.append(config_id)
+        return scoped
+
+    def _scope_config_to_caller(
+        self,
+        config: dict[str, Any],
+        *,
+        options_by_id: dict[str, dict[str, bool]],
+        access_by_tool_id: dict[str, ToolAccessLevel],
+        caller_capped: bool,
+        owner_pdm_levels: dict[str, ToolAccessLevel] | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the config a caller's runtime tool must be rebuilt from, or None when the tool is already correct."""
+        config_id = str(config.get("id") or "").strip()
+        global_allow_write = bool(config.get("allow_write", False))
+        caller_read_only = access_by_tool_id.get(config_id, "deny") != "read_write"
+        allow_write = False if caller_read_only else resolve_effective_allow_write(global_allow_write, options_by_id.get(config_id))
+        if config.get("tool_type") == "solidworks" and (caller_capped or owner_pdm_levels is not None):
+            return self._solidworks_caller_config(
+                config,
+                allow_write=allow_write,
+                caller_read_only=caller_read_only,
+                access_by_tool_id=access_by_tool_id,
+                owner_pdm_levels=owner_pdm_levels,
+            )
+        if allow_write == global_allow_write:
+            return None
+        return {**config, "allow_write": allow_write}
+
+    @staticmethod
+    def _solidworks_caller_config(
+        config: dict[str, Any],
+        *,
+        allow_write: bool,
+        caller_read_only: bool,
+        access_by_tool_id: dict[str, ToolAccessLevel],
+        owner_pdm_levels: dict[str, ToolAccessLevel] | None = None,
+    ) -> dict[str, Any]:
+        """Clamp a SolidWorks config to the caller's and workspace owner's linked-PDM grants so its executor cannot reach denied vaults."""
+        linked_pdm_ids = [str(link["pdm_tool_id"]) for link in links_of(config)]
+        # ``None`` means no workspace-owner restriction applies: every linked vault is owner-readable.
+        owner_levels = owner_pdm_levels if owner_pdm_levels is not None else dict.fromkeys(linked_pdm_ids, "read_write")
+        authorized_pdm_ids = frozenset(
+            pdm_id for pdm_id in linked_pdm_ids if access_by_tool_id.get(pdm_id, "deny") != "deny" and owner_levels.get(pdm_id, "deny") != "deny"
+        )
+        writable_pdm_ids = frozenset(
+            pdm_id
+            for pdm_id in authorized_pdm_ids
+            if allow_write and access_by_tool_id.get(pdm_id) == "read_write" and owner_levels.get(pdm_id) == "read_write"
+        )
+        connection_config = {**(config.get("connection_config") or {})}
+        if caller_read_only:
+            connection_config["allow_scripts"] = False
+        return {
+            **config,
+            "allow_write": allow_write,
+            "connection_config": connection_config,
+            "_caller_read_only": caller_read_only,
+            "_authorized_pdm_tool_ids": authorized_pdm_ids,
+            "_writable_pdm_tool_ids": writable_pdm_ids,
+        }
+
+    def _enabled_pdm_tool_ids(self) -> list[str]:
+        return [
+            pdm_id
+            for config in self._tool_configs or []
+            if config.get("tool_type") == "solidworks_pdm" and config.get("enabled", True) and (pdm_id := str(config.get("id") or "").strip())
+        ]
+
+    @staticmethod
+    async def _resolve_workspace_owner_pdm_levels(
+        *,
+        workspace_id: Optional[str],
+        user_id: Optional[str],
+        tool_config_ids: list[str],
+    ) -> dict[str, ToolAccessLevel] | None:
+        """Linked-vault grants of the workspace owner; None when the owner is the caller, {} (deny all) on any failure."""
+        if not workspace_id or not user_id or not tool_config_ids:
+            return None
+        try:
+            workspace = await userspace_service.get_workspace(workspace_id, user_id)
+            owner = await userspace_service._resolve_workspace_owner_principal(workspace)
+            if owner is None:
+                return {}
+            owner_user_id, owner_is_admin = owner
+            if owner_user_id == user_id:
+                return None
+            return await resolve_tool_access(
+                user_id=owner_user_id,
+                is_admin=owner_is_admin,
+                surface="workspace",
+                tool_config_ids=tool_config_ids,
+            )
+        except Exception as exc:
+            logger.warning("Failed to resolve workspace owner PDM access for %s: %s", workspace_id, _format_exception_message(exc))
+            return {}
+
+    async def _apply_conversation_tool_overrides(
+        self,
+        conversation_id: Optional[str],
+        runtime_tools: list[Any],
+        *,
+        user_id: Optional[str] = None,
+        is_admin: bool = False,
+        workspace_id: Optional[str] = None,
+    ) -> list[Any]:
+        """Rebuild configured runtime tools whose write policy or PDM scope differs from the caller's grants.
+
+        This only touches tools generated from ``ToolConfig`` rows; built-in,
+        userspace, and MCP tools are left unchanged. Non-admin callers are always
+        capped by their tool grants, even without a conversation or option rows.
+        Rebuilt tools are wrapped with the same output truncation as the agent-wide tools.
+        """
+        if not self._tool_configs:
+            return runtime_tools
+        caller_capped = bool(user_id) and not is_admin and desktop_launch() is None
+        # Workspace owners' linked-vault grants apply to every caller, admins included.
+        workspace_owner_capped = bool(workspace_id and user_id) and desktop_launch() is None
+        if not conversation_id and not caller_capped and not workspace_owner_capped:
+            return runtime_tools
+
+        options_by_id = await self._load_conversation_tool_options(conversation_id) if conversation_id else {}
+        if not options_by_id and not caller_capped and not workspace_owner_capped:
             return runtime_tools
 
         runtime_tool_names = {getattr(tool, "name", "") for tool in runtime_tools if getattr(tool, "name", "")}
         if not runtime_tool_names:
             return runtime_tools
 
-        access_by_tool_id: dict[str, ToolAccessLevel] = {}
-        if user_id:
-            scoped_tool_ids = [
-                scoped_config_id
-                for config in self._tool_configs
-                if (scoped_config_id := str(config.get("id") or "").strip()) and self._derive_config_tool_names(config).intersection(runtime_tool_names)
-            ]
-            if scoped_tool_ids:
-                try:
-                    access_by_tool_id = await resolve_tool_access(
-                        user_id=user_id,
-                        is_admin=is_admin,
-                        surface="chat",
-                        tool_config_ids=scoped_tool_ids,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to resolve chat tool access for %s: %s",
-                        conversation_id,
-                        _format_exception_message(exc),
-                    )
+        access_by_tool_id = await self._resolve_caller_tool_access(
+            user_id=user_id,
+            is_admin=is_admin,
+            surface="workspace" if workspace_id else "chat",
+            tool_config_ids=self._override_scope_tool_ids(runtime_tool_names, include_pdm_links=caller_capped or workspace_owner_capped),
+        )
 
-        # Determine which configs need an override and rebuild only those.
+        owner_pdm_levels = await self._resolve_workspace_owner_pdm_levels(
+            workspace_id=workspace_id,
+            user_id=user_id if workspace_owner_capped else None,
+            tool_config_ids=self._enabled_pdm_tool_ids(),
+        )
+
+        # Sort configs into rebuilds (scoped to the caller) and denials (tools the caller may not reach at all).
         override_configs: list[dict[str, Any]] = []
+        denied_tool_names: set[str] = set()
         for config in self._tool_configs:
             config_id = str(config.get("id") or "").strip()
-            if not config_id or config_id not in options_by_id:
+            is_solidworks = config.get("tool_type") == "solidworks"
+            if not config_id:
                 continue
-            if not self._derive_config_tool_names(config).intersection(runtime_tool_names):
+            if not caller_capped and config_id not in options_by_id and not (owner_pdm_levels is not None and is_solidworks):
                 continue
-            global_allow_write = bool(config.get("allow_write", False))
-            effective = resolve_effective_allow_write(global_allow_write, options_by_id[config_id])
-            if access_by_tool_id.get(config_id) != "read_write":
-                effective = False
-            if effective != global_allow_write:
-                overridden = dict(config)
-                overridden["allow_write"] = effective
+            config_tool_names = self._derive_config_tool_names(config)
+            if not config_tool_names.intersection(runtime_tool_names):
+                continue
+            if caller_capped and access_by_tool_id.get(config_id, "deny") == "deny":
+                denied_tool_names.update(config_tool_names)
+                continue
+            overridden = self._scope_config_to_caller(
+                config,
+                options_by_id=options_by_id,
+                access_by_tool_id=access_by_tool_id,
+                caller_capped=caller_capped,
+                owner_pdm_levels=owner_pdm_levels,
+            )
+            if overridden is not None:
                 override_configs.append(overridden)
 
-        if not override_configs:
+        if not override_configs and not denied_tool_names:
             return runtime_tools
 
-        # Rebuild only the overridden configs in parallel.
-        try:
-            rebuild_results = await asyncio.gather(
-                *[self.build_tools_from_runtime_config(cfg) for cfg in override_configs],
-                return_exceptions=True,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Failed to rebuild overridden conversation tools for %s: %s",
-                conversation_id,
-                _format_exception_message(exc),
-            )
-            return runtime_tools
+        # Strip every tool these configs own before rebuilding, so a failed rebuild leaves no unrestricted executor behind.
+        names_to_strip = denied_tool_names.union(*(self._derive_config_tool_names(cfg) for cfg in override_configs))
+        retained = [tool for tool in runtime_tools if getattr(tool, "name", "") not in names_to_strip]
 
+        rebuild_results = await asyncio.gather(
+            *[self.build_tools_from_runtime_config(cfg) for cfg in override_configs],
+            return_exceptions=True,
+        )
         max_tool_output_chars = int((self._app_settings or {}).get("max_tool_output_chars", DEFAULT_MAX_TOOL_OUTPUT_CHARS))
-
-        names_to_replace: set[str] = set()
-        rebuilt_tools: list[Any] = []
-        for result in rebuild_results:
+        for cfg, result in zip(override_configs, rebuild_results, strict=True):
             if isinstance(result, BaseException):
-                logger.warning("Overridden conversation tool build failed: %s", result)
+                logger.warning("Overridden conversation tool build failed for %s; its tools stay removed: %s", cfg.get("id"), result)
                 continue
-            for tool in result or []:
-                tool_name = getattr(tool, "name", "")
-                if not tool_name:
-                    continue
-                if tool_name not in runtime_tool_names:
-                    continue
-                names_to_replace.add(tool_name)
-                rebuilt_tools.append(tool)
-
-        if not names_to_replace:
-            return runtime_tools
-
-        # Apply output truncation so replaced tools match agent-wide wrapping.
-        if max_tool_output_chars > 0:
-            rebuilt_tools = [
-                wrap_tool_with_truncation(
-                    t,
-                    max_tool_output_chars,
-                    preserve_output_tool_names=FRONTEND_JSON_DISPLAY_INTEGRITY_TOOL_NAMES,
-                )
-                for t in rebuilt_tools
-            ]
-
-        filtered = [tool for tool in runtime_tools if getattr(tool, "name", "") not in names_to_replace]
-        filtered.extend(rebuilt_tools)
-        return filtered
+            rebuilt_tools = [tool for tool in result or [] if getattr(tool, "name", "") in runtime_tool_names]
+            # Apply output truncation so replaced tools match agent-wide wrapping.
+            if max_tool_output_chars > 0:
+                rebuilt_tools = [
+                    wrap_tool_with_truncation(
+                        tool,
+                        max_tool_output_chars,
+                        preserve_output_tool_names=FRONTEND_JSON_DISPLAY_INTEGRITY_TOOL_NAMES,
+                    )
+                    for tool in rebuilt_tools
+                ]
+            retained.extend(rebuilt_tools)
+        return retained
 
     async def _build_request_runtime_context(
         self,
@@ -16571,6 +16791,15 @@ class RAGComponents:
             runtime_tools,
             user_id=request_user_id or None,
             is_admin=request_is_admin,
+            workspace_id=workspace_id or None,
+        )
+        runtime_tools, allowed_document_index_names = await self._apply_request_document_index_acls(
+            runtime_tools,
+            request_user_id=request_user_id,
+            request_is_admin=request_is_admin,
+            current_user_context=current_user_context,
+            workspace_id=workspace_id,
+            blocked_tool_names=blocked_tool_names,
         )
         accessible_workspace_modes: dict[str, str] = {}
         if isinstance(raw_accessible_modes, dict):
@@ -17112,6 +17341,7 @@ class RAGComponents:
             "mode": mode,
             "prompt_is_ui": prompt_is_ui,
             "allowed_tool_config_ids": allowed_tool_config_ids,
+            "allowed_document_index_names": allowed_document_index_names,
             "runtime_tools": runtime_tools,
             "runtime_tool_source": runtime_tool_source,
             "prompt_additions": prompt_additions,
@@ -17143,8 +17373,9 @@ class RAGComponents:
         tool_skill_mode: str = "disabled",
         loaded_tool_skill_ids: list[str] | None = None,
         tool_skill_has_loadable: bool = False,
+        allowed_document_index_names: list[str] | None = None,
     ) -> str:
-        """Build request-scoped system prompt with optional tool visibility filtering."""
+        """Build request-scoped system prompt with optional tool and document index visibility filtering."""
         if allowed_tool_config_ids is None and runtime_tools is None:
             if mode == "userspace":
                 # Userspace mode appends its own prompt additions per request, so
@@ -17199,12 +17430,17 @@ class RAGComponents:
             instruction_skill_loader_available,
             bool(self._app_settings and self._app_settings.get("tool_output_mode", "default") == "auto"),
             bool(tool_configs and allowed_tool_config_ids is not None and len(allowed_tool_config_ids) == 0),
+            None if allowed_document_index_names is None else tuple(sorted(allowed_document_index_names)),
         )
         cached_prompt = self._request_prompt_cache.get(cache_key)
         if cached_prompt is not None:
             return cached_prompt
 
-        index_prompt_section = build_index_system_prompt(self._index_metadata or [])
+        index_metadata = self._index_metadata or []
+        if allowed_document_index_names is not None:
+            allowed_index_set = set(allowed_document_index_names)
+            index_metadata = [row for row in index_metadata if row.get("name") in allowed_index_set]
+        index_prompt_section = build_index_system_prompt(index_metadata)
         tool_prompt_section = build_tool_system_prompt(
             filtered_tool_configs,
             unavailable_tool_configs=unavailable_tool_configs,
@@ -18990,6 +19226,7 @@ class RAGComponents:
                 tool_skill_mode=request_context.get("tool_skill_mode", "disabled"),
                 loaded_tool_skill_ids=request_context.get("tool_skill_loaded_ids"),
                 tool_skill_has_loadable=bool(request_context.get("tool_skill_has_loadable", False)),
+                allowed_document_index_names=request_context.get("allowed_document_index_names"),
             )
             system_prompt += request_context["prompt_additions"]
             runtime_tools = request_context["runtime_tools"]
@@ -19495,6 +19732,7 @@ class RAGComponents:
             tool_skill_mode=request_context.get("tool_skill_mode", "disabled"),
             loaded_tool_skill_ids=request_context.get("tool_skill_loaded_ids"),
             tool_skill_has_loadable=bool(request_context.get("tool_skill_has_loadable", False)),
+            allowed_document_index_names=request_context.get("allowed_document_index_names"),
         )
         system_prompt += request_context["prompt_additions"]
         runtime_tools = request_context["runtime_tools"]

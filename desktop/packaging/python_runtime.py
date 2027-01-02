@@ -37,6 +37,7 @@ def _copy_ragtime(source: Path, destination: Path) -> None:
             if not (
                 path.suffix == ".py"
                 or relative == Path("core/logging_config.json")
+                or relative == Path("oauth_callback.html")
                 or (relative.parent == Path("solidworks/guidance") and path.suffix == ".md")
             ):
                 continue

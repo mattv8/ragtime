@@ -11,6 +11,7 @@ import { SettingsAccordionSection } from './SettingsAccordionSection';
 
 export const DESKTOP_SETTINGS_SECTION_IDS = [
   'llm-providers',
+  'ragtime-server',
   'mcp-servers',
   'appearance',
   'startup',
@@ -47,6 +48,10 @@ const SECTION_DEFINITIONS: Record<DesktopSettingsSectionId, DesktopSettingsSecti
     title: 'AI Models',
     searchText:
       'ai models llm providers provider model api key sign in claude copilot codex ollama lm studio openrouter default executable',
+  },
+  'ragtime-server': {
+    title: 'Ragtime servers',
+    searchText: 'ragtime server servers pair paired company sign in hosted tools knowledge remote',
   },
   'mcp-servers': {
     title: 'MCP servers',

@@ -164,7 +164,6 @@ function buildSettings(overrides: Partial<AppSettings> = {}): AppSettings {
     chunking_max_batch_size: 1,
     tool_output_mode: 'default',
     mcp_enabled: true,
-    mcp_default_route_auth: true,
     mcp_default_route_auth_method: 'oauth2',
     mcp_default_route_allowed_group: null,
     mcp_default_route_client_id: '',
@@ -210,15 +209,17 @@ function renderSection({
   settings = buildSettings(),
   formData = {},
   ldapConfigured = false,
+  initialError = null,
 }: {
   settings?: AppSettings;
   formData?: UpdateSettingsRequest;
   ldapConfigured?: boolean;
+  initialError?: string | null;
 }) {
   function Wrapper(): JSX.Element {
     const [currentFormData, setCurrentFormData] = useState<UpdateSettingsRequest>(formData);
     const [showMcpPassword, setShowMcpPassword] = useState(false);
-    const [mcpError, setMcpError] = useState<string | null>(null);
+    const [mcpError, setMcpError] = useState<string | null>(initialError);
 
     return (
       <McpSettingsSection
@@ -247,6 +248,70 @@ function renderSection({
 }
 
 describe('McpSettingsSection', () => {
+  it('exposes the required authentication methods and warns for non-OAuth methods', async () => {
+    const user = userEvent.setup();
+    renderSection({});
+
+    expect(
+      screen.queryByRole('checkbox', { name: /Require authentication for default/ }),
+    ).toBeNull();
+    expect(screen.getByRole('radiogroup', { name: 'Authentication Method' })).toBeTruthy();
+    expect(screen.queryByText(/Coding agents cannot sign in/)).toBeNull();
+    await user.click(screen.getByRole('radio', { name: 'Password' }));
+    expect(screen.getByText(/Coding agents cannot sign in/)).toBeTruthy();
+    await user.click(screen.getByRole('radio', { name: 'Client Credentials' }));
+    expect(screen.getByText(/Coding agents cannot sign in/)).toBeTruthy();
+  });
+
+  it('explains that authentication is always required in an info popover', async () => {
+    const user = userEvent.setup();
+    renderSection({});
+
+    expect(screen.queryByText(/Authentication is always required/)).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'About authentication' }));
+    expect(document.getElementById('mcp-auth-required-help-content')?.textContent).toBe(
+      'Authentication is always required for the default /mcp route. Custom routes have their own setting.',
+    );
+  });
+
+  it.each(['oauth2', 'password', 'client_credentials'] as const)(
+    'shows one save error for %s',
+    (method) => {
+      renderSection({
+        settings: buildSettings({ mcp_default_route_auth_method: method }),
+        initialError: 'Save failed',
+      });
+      expect(screen.getAllByRole('alert')).toHaveLength(1);
+    },
+  );
+
+  it('shows a save error when MCP is disabled', () => {
+    renderSection({ settings: buildSettings({ mcp_enabled: false }), initialError: 'Save failed' });
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+  });
+
+  it.each([true, false])('describes password fallback when configured: %s', (configured) => {
+    renderSection({
+      settings: buildSettings({
+        mcp_default_route_auth_method: 'password',
+        has_mcp_default_password: configured,
+      }),
+    });
+    expect(screen.getByText(/valid Ragtime session token as the Bearer token/)).toBeTruthy();
+  });
+
+  it('explains the effect of clearing a configured client secret', () => {
+    renderSection({
+      settings: buildSettings({
+        mcp_default_route_auth_method: 'client_credentials',
+        has_mcp_default_password: true,
+      }),
+    });
+    expect(
+      screen.getByText(/cannot sign in with client credentials until you set a new secret/),
+    ).toBeTruthy();
+  });
+
   it('saves the default route classification requirement independently', async () => {
     const user = userEvent.setup();
 

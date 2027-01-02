@@ -1,17 +1,22 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OAuthLoginPage, type OAuthParams } from './OAuthLoginPage';
+import type { AuthStatus } from '@/types';
 
 const apiMock = vi.hoisted(() => ({
   verifyMfaChallenge: vi.fn(),
+  getDebugTotpCode: vi.fn(),
   apiFetch: vi.fn(),
   beginResponseSessionEstablishment: vi.fn(),
   isResponseAuthContextCurrent: vi.fn(),
 }));
 
 vi.mock('@/api', () => ({
-  api: { verifyMfaChallenge: apiMock.verifyMfaChallenge },
+  api: {
+    verifyMfaChallenge: apiMock.verifyMfaChallenge,
+    getDebugTotpCode: apiMock.getDebugTotpCode,
+  },
   apiFetch: apiMock.apiFetch,
   beginResponseSessionEstablishment: apiMock.beginResponseSessionEstablishment,
   isResponseAuthContextCurrent: apiMock.isResponseAuthContextCurrent,
@@ -31,6 +36,17 @@ const oauthParams: OAuthParams = {
   resource: 'https://ragtime.example/mcp/engineering',
   scope: 'tools.read tools.search',
 };
+const status: AuthStatus = {
+  authenticated: false,
+  ldap_configured: false,
+  local_admin_enabled: true,
+  debug_mode: false,
+  api_key_configured: false,
+  session_cookie_secure: false,
+  allowed_origins_open: false,
+  chat_enabled: false,
+  userspace_generation_enabled: false,
+};
 
 describe('OAuthLoginPage gradient shell', () => {
   beforeEach(() => {
@@ -41,6 +57,191 @@ describe('OAuthLoginPage gradient shell', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
+  });
+
+  it('prefills and submits debug credentials', async () => {
+    const debugStatus = { ...status, debug_username: 'dev', debug_password: 'secret' };
+    apiMock.apiFetch.mockResolvedValue({
+      ok: true,
+      redirected: false,
+      json: async () => ({ mfa_required: true, mfa_challenge_token: 'token' }),
+    });
+    render(<OAuthLoginPage params={oauthParams} authStatus={debugStatus} />);
+    expect((screen.getByLabelText('Username') as HTMLInputElement).value).toBe('dev');
+    expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe('secret');
+    fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));
+    await screen.findByLabelText('Authenticator or recovery code');
+    const body = new URLSearchParams(apiMock.apiFetch.mock.calls[0][1].body);
+    expect(body.get('username')).toBe('dev');
+    expect(body.get('password')).toBe('secret');
+  });
+
+  it.each([undefined, null, status])(
+    'leaves credentials empty without debug fields: %s',
+    (authStatus) => {
+      render(<OAuthLoginPage params={oauthParams} authStatus={authStatus} />);
+      expect((screen.getByLabelText('Username') as HTMLInputElement).value).toBe('');
+      expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe('');
+      expect(apiMock.getDebugTotpCode).not.toHaveBeenCalled();
+    },
+  );
+
+  it('preserves edits and cleared credentials when status changes', () => {
+    const { rerender } = render(<OAuthLoginPage params={oauthParams} authStatus={status} />);
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'edited' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'x' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: '' } });
+    rerender(
+      <OAuthLoginPage
+        params={oauthParams}
+        authStatus={{ ...status, debug_username: 'dev', debug_password: 'secret' }}
+      />,
+    );
+    expect((screen.getByLabelText('Username') as HTMLInputElement).value).toBe('edited');
+    expect((screen.getByLabelText('Password') as HTMLInputElement).value).toBe('');
+  });
+
+  it('does not enable TOTP prefill after a late status update', async () => {
+    apiMock.apiFetch.mockResolvedValue({
+      ok: true,
+      redirected: false,
+      json: async () => ({ mfa_required: true, mfa_challenge_token: 'token' }),
+    });
+    const { rerender } = render(<OAuthLoginPage params={oauthParams} authStatus={null} />);
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'user' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password' } });
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Sign In' })));
+    const input = screen.getByLabelText('Authenticator or recovery code') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '123456' } });
+    fireEvent.change(input, { target: { value: '' } });
+    rerender(
+      <OAuthLoginPage params={oauthParams} authStatus={{ ...status, debug_totp_code: '111111' }} />,
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(apiMock.getDebugTotpCode).not.toHaveBeenCalled();
+    expect(input.value).toBe('');
+  });
+
+  it('does not poll or prefill MFA with production debug fields', async () => {
+    apiMock.apiFetch.mockResolvedValue({
+      ok: true,
+      redirected: false,
+      json: async () => ({ mfa_required: true, mfa_challenge_token: 'token' }),
+    });
+    render(
+      <OAuthLoginPage
+        params={oauthParams}
+        authStatus={{
+          ...status,
+          debug_username: undefined,
+          debug_password: undefined,
+          debug_totp_code: null,
+        }}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'user' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));
+    const input = (await screen.findByLabelText(
+      'Authenticator or recovery code',
+    )) as HTMLInputElement;
+    expect(input.value).toBe('');
+    expect(apiMock.getDebugTotpCode).not.toHaveBeenCalled();
+  });
+
+  it('preserves manual edits against an in-flight TOTP refresh', async () => {
+    let resolveCode!: (value: { code: string }) => void;
+    apiMock.getDebugTotpCode.mockReturnValue(
+      new Promise((resolve) => {
+        resolveCode = resolve;
+      }),
+    );
+    apiMock.apiFetch.mockResolvedValue({
+      ok: true,
+      redirected: false,
+      json: async () => ({ mfa_required: true, mfa_challenge_token: 'token' }),
+    });
+    render(
+      <OAuthLoginPage
+        params={oauthParams}
+        authStatus={{
+          ...status,
+          debug_username: 'dev',
+          debug_password: 'secret',
+          debug_totp_code: '111111',
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Sign In' }));
+    const input = (await screen.findByLabelText(
+      'Authenticator or recovery code',
+    )) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '123456' } });
+    fireEvent.change(input, { target: { value: '' } });
+    await act(async () => resolveCode({ code: '222222' }));
+    expect(input.value).toBe('');
+  });
+
+  it('rotates debug TOTP on verification without clobbering a cleared code', async () => {
+    apiMock.getDebugTotpCode
+      .mockResolvedValueOnce({ code: '222222' })
+      .mockResolvedValue({ code: '333333' });
+    apiMock.apiFetch.mockResolvedValue({
+      ok: true,
+      redirected: false,
+      json: async () => ({ mfa_required: true, mfa_challenge_token: 'token' }),
+    });
+    render(
+      <OAuthLoginPage
+        params={oauthParams}
+        authStatus={{
+          ...status,
+          debug_username: 'dev',
+          debug_password: 'secret',
+          debug_totp_code: '111111',
+        }}
+      />,
+    );
+    expect(apiMock.getDebugTotpCode).not.toHaveBeenCalled();
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Sign In' })));
+    const input = screen.getByLabelText('Authenticator or recovery code') as HTMLInputElement;
+    expect(input.value).toBe('222222');
+    expect(screen.queryByLabelText('Password')).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(input.value).toBe('333333');
+    fireEvent.change(input, { target: { value: 'custom' } });
+    const callsBeforeEdit = apiMock.getDebugTotpCode.mock.calls.length;
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(input.value).toBe('custom');
+    expect(apiMock.getDebugTotpCode).toHaveBeenCalledTimes(callsBeforeEdit);
+    fireEvent.change(input, { target: { value: '' } });
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(input.value).toBe('');
+  });
+
+  it('stops polling when the debug TOTP code is withdrawn during verification', async () => {
+    apiMock.getDebugTotpCode.mockResolvedValue({ code: '222222' });
+    apiMock.apiFetch.mockResolvedValue({
+      ok: true,
+      redirected: false,
+      json: async () => ({ mfa_required: true, mfa_challenge_token: 'token' }),
+    });
+    const debugStatus = {
+      ...status,
+      debug_username: 'dev',
+      debug_password: 'secret',
+      debug_totp_code: '111111',
+    };
+    const { rerender } = render(<OAuthLoginPage params={oauthParams} authStatus={debugStatus} />);
+    vi.useFakeTimers();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Sign In' })));
+    expect(apiMock.getDebugTotpCode).toHaveBeenCalledTimes(1);
+    rerender(<OAuthLoginPage params={oauthParams} authStatus={null} />);
+    await act(async () => vi.advanceTimersByTimeAsync(15_000));
+    expect(apiMock.getDebugTotpCode).toHaveBeenCalledTimes(1);
   });
 
   it('renders the credential step inside the shared auth gradient surface', () => {
@@ -75,6 +276,7 @@ describe('OAuthLoginPage gradient shell', () => {
     await waitFor(() => {
       expect(screen.getByLabelText('Authenticator or recovery code')).toBeTruthy();
     });
+    expect(apiMock.getDebugTotpCode).not.toHaveBeenCalled();
 
     const surface = document.querySelector('[data-auth-surface="gradient"]');
     expect(surface).toBeTruthy();

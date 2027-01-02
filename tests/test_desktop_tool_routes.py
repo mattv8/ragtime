@@ -14,6 +14,38 @@ from ragtime.indexer.models import CreateToolConfigRequest, ToolConfig, ToolType
 
 
 class DesktopToolRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unknown_paired_server_returns_404_without_changing_selections(self):
+        from ragtime.desktop_company import disconnect_paired_server, refresh_paired_server
+        from ragtime.desktop_tools import DesktopTools
+
+        tools = DesktopTools("owner", cast(Any, None), cast(Any, None))
+        tools._selected["chat"] = frozenset({"hosted:missing:tool:a"})
+        tools.paired_servers = SimpleNamespace(
+            disconnect=mock.AsyncMock(side_effect=KeyError("missing")),
+            refresh_server=mock.AsyncMock(side_effect=KeyError("missing")),
+        )
+        request = cast(Any, SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(desktop_tools=tools))))
+        for route in (disconnect_paired_server, refresh_paired_server):
+            with self.assertRaises(HTTPException) as error:
+                await route(request, "missing")
+            self.assertEqual(error.exception.status_code, 404)
+            self.assertEqual(cast(dict[str, str], error.exception.detail)["code"], "not_found")
+        self.assertEqual(tools._selected["chat"], frozenset({"hosted:missing:tool:a"}))
+
+    async def test_disconnect_paired_server_removes_only_its_choices(self):
+        from ragtime.desktop_company import disconnect_paired_server
+        from ragtime.desktop_tools import DesktopTools
+
+        tools = DesktopTools("owner", cast(Any, None), cast(Any, None))
+        tools._selected["chat"] = frozenset({"hosted:one:tool:a", "hosted:two:tool:b"})
+        tools._write_selected["chat"] = frozenset({"hosted:one:tool:a"})
+        tools.paired_servers = SimpleNamespace(disconnect=mock.AsyncMock(return_value={"removed": True, "partial_unpair": False, "message": None}))
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(desktop_tools=tools)))
+        result = await disconnect_paired_server(cast(Any, request), "one")
+        self.assertTrue(result["removed"])
+        self.assertEqual(tools._selected["chat"], frozenset({"hosted:two:tool:b"}))
+        self.assertEqual(tools._write_selected["chat"], frozenset())
+
     async def test_update_eagerly_revokes_write_and_disabled_choices(self):
         from ragtime.desktop_tools import DesktopTools
 

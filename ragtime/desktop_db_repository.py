@@ -37,10 +37,15 @@ _RELATIONS = {
 _UNIQUE = {
     models.User: "username",
     models.ToolAccessPolicy: "toolConfigId",
+    models.IndexAccessPolicy: "indexMetadataId",
     models.IndexMetadata: "name",
     models.ToolGroup: "name",
 }
-_CONNECT = {models.ChatTask: "conversation", models.ToolAccessPolicy: "toolConfig"}
+_CONNECT = {
+    models.ChatTask: "conversation",
+    models.ToolAccessPolicy: "toolConfig",
+    models.IndexAccessPolicy: "indexMetadata",
+}
 
 # An unacknowledged commit may still be finishing on the old backend. Wait
 # for its conversation lock before taking a fresh snapshot of the new task.
@@ -75,6 +80,7 @@ _OPERATIONS: dict[type[models.Record], set[str]] = {
     models.ToolConfig: {"create", "find_unique", "find_many", "update", "delete"},
     models.ToolGroup: {"create", "find_unique", "find_many", "update", "delete"},
     models.ToolAccessPolicy: {"find_unique", "upsert"},
+    models.IndexAccessPolicy: {"find_unique", "upsert"},
     models.InstructionSkill: {"find_many", "create", "create_many", "update", "delete"},
     models.ConversationToolSelection: {"find_many", "create", "delete_many"},
     models.ConversationToolGroupSelection: {"find_many", "create", "delete_many"},
@@ -294,7 +300,7 @@ class Repository(Generic[_Row]):
 
     async def upsert(self, *, where: _Fields, data: _Fields) -> _Row:
         key = self._unique(where)
-        if self._model not in (models.User, models.ToolAccessPolicy) or data.keys() != {"create", "update"}:
+        if self._model not in (models.User, models.ToolAccessPolicy, models.IndexAccessPolicy) or data.keys() != {"create", "update"}:
             raise _unsupported()
         create = self._insert_fields(data["create"])
         if any(create.get(k) != v for k, v in where.items()):

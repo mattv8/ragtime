@@ -16,11 +16,12 @@ import importlib
 import json
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, List, Mapping, Optional, cast
+from typing import Any, Iterable, List, Literal, Mapping, Optional, cast
 
 from fastapi import HTTPException
 
@@ -59,7 +60,6 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_MAX_ITERATIONS,
     DEFAULT_MAX_QUERY_RESULTS,
     DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-    DEFAULT_MCP_DEFAULT_ROUTE_AUTH,
     DEFAULT_MCP_DEFAULT_ROUTE_AUTH_METHOD,
     DEFAULT_MCP_ENABLED,
     DEFAULT_OCR_CONCURRENCY_LIMIT,
@@ -92,6 +92,7 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_USERSPACE_MOUNT_SYNC_INTERVAL_SECONDS,
 )
 from ragtime.core.app_settings import invalidate_settings_cache
+from ragtime.core.auth import refresh_ldap_user_groups_if_expired
 from ragtime.core.database import get_db
 from ragtime.core.datetimes import (
     coerce_utc_datetime,
@@ -114,7 +115,17 @@ from ragtime.core.sql import sql_quote_literal as _sql_quote_literal
 from ragtime.core.sql_utils import strip_table_metadata
 from ragtime.core.theme import canonicalize_theme_pack_id
 from ragtime.core.tokenization import count_tokens
-from ragtime.core.tool_access import normalize_default_access_level
+from ragtime.core.tool_access import (
+    AccessSubject,
+    IndexAccessLevel,
+    MatchedAccessRule,
+    ToolSurface,
+    ensure_index_access_policy,
+    evaluate_surface_access,
+    normalize_default_access_level,
+    summarize_access_policy,
+    tool_type_supports_write,
+)
 from ragtime.core.userspace_limits import (
     clamp_archive_max_file_count,
     clamp_archive_max_total_size_bytes,
@@ -153,6 +164,11 @@ from ragtime.indexer.job_warnings import warnings_from_persisted
 from ragtime.indexer.models import (
     DEFAULT_USERSPACE_CODE_INDEX_MAX_CONCURRENCY,
     SCHEMA_INDEXER_CAPABLE_TOOL_TYPES,
+    AccessPolicyPreviewRequest,
+    AccessPolicyPreviewResponse,
+    AccessPolicyPreviewRuleMatch,
+    AccessPolicyPreviewSurfaceResult,
+    AccessSummaryMode,
     AppSettings,
     ChatMessage,
     ChatTask,
@@ -168,6 +184,10 @@ from ragtime.indexer.models import (
     ConversationWindowEntry,
     ConversationWindowMetadata,
     FaissSearchConcurrencyMode,
+    IndexAccessEntry,
+    IndexAccessEntryUpdate,
+    IndexAccessPolicyResponse,
+    IndexAccessPolicyUpdateRequest,
     IndexConfig,
     IndexJob,
     IndexJobPhase,
@@ -179,6 +199,7 @@ from ragtime.indexer.models import (
     ReceivedConversationShare,
     ToolAccessEntry,
     ToolAccessEntryUpdate,
+    ToolAccessLevel,
     ToolAccessPolicyResponse,
     ToolAccessPolicyUpdateRequest,
     ToolCallRecord,
@@ -721,6 +742,243 @@ class _SearchTransaction:
         return nullcontext(self._transaction)
 
 
+_ACCESS_SURFACES: tuple[ToolSurface, ...] = ("chat", "workspace", "mcp")
+_PRISMA_DEFAULT_FIELDS: dict[str, str] = {
+    "default_chat_access": "defaultChatAccess",
+    "default_workspace_access": "defaultWorkspaceAccess",
+    "default_mcp_access": "defaultMcpAccess",
+}
+
+
+@dataclass(frozen=True)
+class _AccessTables:
+    """SQL table names and Prisma delegate names for one resource's ACL tables."""
+
+    resource_table: str
+    resource_key: str
+    policy_table: str
+    user_table: str
+    group_table: str
+    owner_column: str
+    owner_field: str
+    owner_relation: str
+    policy_delegate: str
+    user_delegate: str
+    group_delegate: str
+
+
+_TOOL_ACCESS_TABLES = _AccessTables(
+    resource_table="tool_configs",
+    resource_key="id",
+    policy_table="tool_access_policies",
+    user_table="tool_user_access",
+    group_table="tool_auth_group_access",
+    owner_column="tool_config_id",
+    owner_field="toolConfigId",
+    owner_relation="toolConfig",
+    policy_delegate="toolaccesspolicy",
+    user_delegate="tooluseraccess",
+    group_delegate="toolauthgroupaccess",
+)
+_INDEX_ACCESS_TABLES = _AccessTables(
+    resource_table="index_metadata",
+    resource_key="name",
+    policy_table="index_access_policies",
+    user_table="index_user_access",
+    group_table="index_auth_group_access",
+    owner_column="index_metadata_id",
+    owner_field="indexMetadataId",
+    owner_relation="indexMetadata",
+    policy_delegate="indexaccesspolicy",
+    user_delegate="indexuseraccess",
+    group_delegate="indexauthgroupaccess",
+)
+
+
+def _has_access_surface(entry: Any) -> bool:
+    return any(getattr(entry, f"{surface}_access") is not None for surface in _ACCESS_SURFACES)
+
+
+def _cap_access_level(level: Any, *, supports_write: bool) -> ToolAccessLevel | None:
+    if level is None:
+        return None
+    return normalize_default_access_level(level, allow_write=supports_write)
+
+
+def _cap_entry_levels(entry: Any, *, supports_write: bool) -> Any:
+    """Cap a principal row's levels to what the resource type supports."""
+    return entry.model_copy(
+        update={f"{surface}_access": _cap_access_level(getattr(entry, f"{surface}_access"), supports_write=supports_write) for surface in _ACCESS_SURFACES}
+    )
+
+
+def _tool_default_allow_write(tool: Any) -> bool:
+    return bool(getattr(tool, "allowWrite", False)) and tool_type_supports_write(getattr(tool, "toolType", None))
+
+
+def _enum_text(value: Any) -> str | None:
+    return None if value is None else str(getattr(value, "value", value))
+
+
+def _normalized_defaults(source: Any, *, allow_write: bool, existing_mcp_access: str | None) -> dict[str, ToolAccessLevel]:
+    """Normalize draft or request defaults; a missing MCP default keeps the existing one."""
+    mcp_level = source.default_mcp_access if source.default_mcp_access is not None else existing_mcp_access
+    return {
+        "default_chat_access": normalize_default_access_level(source.default_chat_access, allow_write=allow_write),
+        "default_workspace_access": normalize_default_access_level(source.default_workspace_access, allow_write=allow_write),
+        "default_mcp_access": normalize_default_access_level(mcp_level, allow_write=allow_write),
+    }
+
+
+def _update_defaults(request: Any, defaults: dict[str, ToolAccessLevel]) -> dict[str, ToolAccessLevel]:
+    """Omit the MCP default from updates when the request left it unset."""
+    if request.default_mcp_access is not None:
+        return dict(defaults)
+    return {key: level for key, level in defaults.items() if key != "default_mcp_access"}
+
+
+def _access_default_fields(policy: Any, *, allow_write: bool) -> dict[str, ToolAccessLevel]:
+    return {
+        "default_chat_access": normalize_default_access_level(getattr(policy, "defaultChatAccess", None), allow_write=allow_write),
+        "default_workspace_access": normalize_default_access_level(getattr(policy, "defaultWorkspaceAccess", None), allow_write=allow_write),
+        "default_mcp_access": normalize_default_access_level(getattr(policy, "defaultMcpAccess", None), allow_write=allow_write),
+    }
+
+
+def _index_access_default_fields(policy: Any) -> dict[str, IndexAccessLevel]:
+    """Index defaults never grant write, so every normalized level is deny or read."""
+    return cast(dict[str, IndexAccessLevel], _access_default_fields(policy, allow_write=False))
+
+
+def _access_row(policy_id: str, principal_key: str, entry: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "policyId": policy_id,
+        principal_key: entry.principal_id,
+        "chatAccess": entry.chat_access,
+        "workspaceAccess": entry.workspace_access,
+    }
+    if entry.mcp_access is not None:
+        row["mcpAccess"] = entry.mcp_access
+    return row
+
+
+def _preserves_mcp_access(request: ToolAccessPolicyUpdateRequest) -> bool:
+    """A request that omits every MCP field predates MCP rules, so existing MCP rules must survive it."""
+    if "default_mcp_access" in request.model_fields_set:
+        return False
+    return all("mcp_access" not in entry.model_fields_set for entry in [*request.users, *request.groups])
+
+
+async def _carry_forward_mcp_access(
+    user_delegate: Any,
+    group_delegate: Any,
+    policy_id: str,
+    users: list[Any],
+    groups: list[Any],
+) -> tuple[list[Any], list[Any]]:
+    existing_users = _existing_mcp_levels(await user_delegate.find_many(where={"policyId": policy_id}), "userId")
+    existing_groups = _existing_mcp_levels(await group_delegate.find_many(where={"policyId": policy_id}), "authGroupId")
+    return _with_mcp_levels(users, existing_users), _with_mcp_levels(groups, existing_groups)
+
+
+def _existing_mcp_levels(rows: Sequence[Any], principal_field: str) -> dict[str, ToolAccessLevel]:
+    return {str(getattr(row, principal_field)): getattr(row, "mcpAccess") for row in rows if getattr(row, "mcpAccess", None) is not None}
+
+
+def _with_mcp_levels(entries: list[Any], existing: dict[str, ToolAccessLevel]) -> list[Any]:
+    """Keep each requested principal's existing MCP level and add MCP-only rows the request does not mention."""
+    requested_ids = {entry.principal_id for entry in entries}
+    kept = [entry.model_copy(update={"mcp_access": existing.get(entry.principal_id)}) for entry in entries]
+    mcp_only = [
+        ToolAccessEntryUpdate(principal_id=principal_id, mcp_access=level) for principal_id, level in existing.items() if principal_id not in requested_ids
+    ]
+    return [*kept, *mcp_only]
+
+
+def _surface_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "chat_access": row.get("chat_access"),
+        "workspace_access": row.get("workspace_access"),
+        "mcp_access": row.get("mcp_access"),
+    }
+
+
+def _user_entry_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "principal_id": str(row.get("principal_id") or ""),
+        **_surface_fields(row),
+        "display_name": row.get("display_name"),
+        "principal_detail": row.get("username"),
+        "orphaned": not bool(row.get("username") or row.get("display_name")),
+    }
+
+
+def _group_entry_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    member_count = int(row.get("active_member_count") or 0)
+    return {
+        "principal_id": str(row.get("principal_id") or ""),
+        **_surface_fields(row),
+        "display_name": row.get("display_name"),
+        "principal_detail": row.get("provider"),
+        "member_count": member_count,
+        "orphaned": member_count <= 0 or not bool(row.get("display_name")),
+    }
+
+
+def _written_user_fields(entry: Any, user: Any) -> dict[str, Any]:
+    return {
+        **entry.model_dump(),
+        "display_name": getattr(user, "displayName", None),
+        "principal_detail": getattr(user, "username", None),
+        "orphaned": False,
+    }
+
+
+def _written_group_fields(entry: Any, group: Any) -> dict[str, Any]:
+    return {
+        **entry.model_dump(),
+        "display_name": getattr(group, "displayName", None),
+        "principal_detail": _enum_text(getattr(group, "provider", None)),
+        "orphaned": False,
+    }
+
+
+def _matching_preview_rules(
+    surface: str,
+    *,
+    subject_user: Any | None,
+    draft_users: list[Any],
+    draft_groups: list[Any],
+    memberships: dict[str, dict[str, Any]],
+) -> list[MatchedAccessRule]:
+    """Match draft rules to the subject; expired memberships only contribute explicit denies."""
+    if subject_user is None:
+        return []
+    rules: list[MatchedAccessRule] = []
+    for entry in draft_users:
+        level = getattr(entry, f"{surface}_access")
+        if entry.principal_id == subject_user.id and level is not None:
+            display_name = str(getattr(subject_user, "displayName", None) or getattr(subject_user, "username", None) or subject_user.id)
+            rules.append(MatchedAccessRule("user", subject_user.id, display_name, _enum_text(getattr(subject_user, "authProvider", None)), level))
+    for entry in draft_groups:
+        level = getattr(entry, f"{surface}_access")
+        membership = memberships.get(entry.principal_id)
+        if level is None or membership is None:
+            continue
+        if not (membership.get("is_active") or level == "deny"):
+            continue
+        rules.append(
+            MatchedAccessRule(
+                "group",
+                entry.principal_id,
+                str(membership.get("display_name") or entry.principal_id),
+                membership.get("provider"),
+                level,
+            )
+        )
+    return rules
+
+
 class IndexerRepository:
     """Repository for indexer data persistence via Prisma."""
 
@@ -1235,7 +1493,9 @@ class IndexerRepository:
                 running = await writer.indexjob.find_unique(where={"id": job_id})
                 if not running or running.name != name or running.sourceType != source_type or running.status not in ("pending", "processing"):
                     raise ownership.IndexOwnershipError("The indexing job is no longer active.")
-            await writer.indexmetadata.upsert(where={"name": name}, data=cast(Any, {"create": create_data, "update": update_data}))
+            record = await writer.indexmetadata.upsert(where={"name": name}, data=cast(Any, {"create": create_data, "update": update_data}))
+            if current is None:
+                await ensure_index_access_policy(record.id, db=writer)
 
         logger.debug(f"Upserted metadata for index {name}")
 
@@ -1847,11 +2107,6 @@ class IndexerRepository:
             tool_output_mode=ToolOutputMode(getattr(settings, "toolOutputMode", DEFAULT_TOOL_OUTPUT_MODE) or DEFAULT_TOOL_OUTPUT_MODE),
             # MCP configuration
             mcp_enabled=getattr(settings, "mcpEnabled", DEFAULT_MCP_ENABLED),
-            mcp_default_route_auth=getattr(
-                settings,
-                "mcpDefaultRouteAuth",
-                DEFAULT_MCP_DEFAULT_ROUTE_AUTH,
-            ),
             mcp_default_route_auth_method=getattr(
                 settings,
                 "mcpDefaultRouteAuthMethod",
@@ -2120,7 +2375,6 @@ class IndexerRepository:
             "tool_output_mode": "toolOutputMode",
             # MCP configuration
             "mcp_enabled": "mcpEnabled",
-            "mcp_default_route_auth": "mcpDefaultRouteAuth",
             "mcp_default_route_auth_method": "mcpDefaultRouteAuthMethod",
             "mcp_default_route_password": "mcpDefaultRoutePassword",
             "mcp_default_route_client_id": "mcpDefaultRouteClientId",
@@ -2512,86 +2766,77 @@ class IndexerRepository:
     async def get_tool_access_policy(self, tool_id: str) -> ToolAccessPolicyResponse:
         """Return the admin-facing ACL policy for one tool."""
         db = await self._get_db()
-        db_any = cast(Any, db)
         tool = await db.toolconfig.find_unique(where={"id": tool_id})
         if tool is None:
             raise HTTPException(status_code=404, detail="Tool configuration not found")
 
-        policy = await db_any.toolaccesspolicy.find_unique(where={"toolConfigId": tool_id})
+        policy = await cast(Any, db).toolaccesspolicy.find_unique(where={"toolConfigId": tool_id})
+        user_rows, group_rows = await self._fetch_access_principal_rows(db, _TOOL_ACCESS_TABLES, tool_id)
+        return ToolAccessPolicyResponse(
+            tool_id=tool_id,
+            **_access_default_fields(policy, allow_write=_tool_default_allow_write(tool)),
+            users=[ToolAccessEntry(**_user_entry_fields(row)) for row in user_rows],
+            groups=[ToolAccessEntry(**_group_entry_fields(row)) for row in group_rows],
+        )
+
+    async def get_index_access_policy(self, index_name: str) -> IndexAccessPolicyResponse:
+        """Return the admin-facing ACL policy for one document index."""
+        db = await self._get_db()
+        index = await self._find_index_for_access(db, index_name)
+        policy = await cast(Any, db).indexaccesspolicy.find_unique(where={"indexMetadataId": index.id})
+        user_rows, group_rows = await self._fetch_access_principal_rows(db, _INDEX_ACCESS_TABLES, index.id)
+        return IndexAccessPolicyResponse(
+            index_id=index.id,
+            index_name=index_name,
+            **_index_access_default_fields(policy),
+            users=[IndexAccessEntry(**_user_entry_fields(row)) for row in user_rows],
+            groups=[IndexAccessEntry(**_group_entry_fields(row)) for row in group_rows],
+        )
+
+    async def _fetch_access_principal_rows(self, db: Any, tables: _AccessTables, owner_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         user_rows: list[dict[str, Any]] = await db.query_raw(
-            """
+            f"""
             SELECT
                 access."user_id" AS principal_id,
                 access."chat_access"::text AS chat_access,
                 access."workspace_access"::text AS workspace_access,
+                access."mcp_access"::text AS mcp_access,
                 users."display_name" AS display_name,
                 users."username" AS username
-            FROM "tool_user_access" access
-            JOIN "tool_access_policies" policy ON policy."id" = access."policy_id"
+            FROM "{tables.user_table}" access
+            JOIN "{tables.policy_table}" policy ON policy."id" = access."policy_id"
             LEFT JOIN "users" users ON users."id" = access."user_id"
-            WHERE policy."tool_config_id" = $1::text
+            WHERE policy."{tables.owner_column}" = $1::text
             ORDER BY COALESCE(users."display_name", users."username", ''), access."user_id"
             """,
-            tool_id,
+            owner_id,
         )
         group_rows: list[dict[str, Any]] = await db.query_raw(
-            """
+            f"""
             SELECT
                 access."auth_group_id" AS principal_id,
                 access."chat_access"::text AS chat_access,
                 access."workspace_access"::text AS workspace_access,
+                access."mcp_access"::text AS mcp_access,
                 groups."display_name" AS display_name,
                 groups."provider"::text AS provider,
                 COUNT(membership."id")::int AS active_member_count
-            FROM "tool_auth_group_access" access
-            JOIN "tool_access_policies" policy ON policy."id" = access."policy_id"
+            FROM "{tables.group_table}" access
+            JOIN "{tables.policy_table}" policy ON policy."id" = access."policy_id"
             LEFT JOIN "auth_groups" groups ON groups."id" = access."auth_group_id"
             LEFT JOIN "auth_group_memberships" membership
                 ON membership."group_id" = access."auth_group_id"
                AND (membership."expires_at" IS NULL OR membership."expires_at" > CURRENT_TIMESTAMP)
-            WHERE policy."tool_config_id" = $1::text
-            GROUP BY access."auth_group_id", access."chat_access", access."workspace_access", groups."display_name", groups."provider"
+            WHERE policy."{tables.owner_column}" = $1::text
+            GROUP BY access."auth_group_id", access."chat_access", access."workspace_access", access."mcp_access", groups."display_name", groups."provider"
             ORDER BY COALESCE(groups."display_name", ''), access."auth_group_id"
             """,
-            tool_id,
+            owner_id,
         )
-
-        return ToolAccessPolicyResponse(
-            tool_id=tool_id,
-            default_chat_access=normalize_default_access_level(
-                cast(Optional[str], getattr(policy, "defaultChatAccess", None)),
-                allow_write=bool(getattr(tool, "allowWrite", False)),
-            ),
-            default_workspace_access=normalize_default_access_level(
-                cast(Optional[str], getattr(policy, "defaultWorkspaceAccess", None)),
-                allow_write=bool(getattr(tool, "allowWrite", False)),
-            ),
-            users=[
-                ToolAccessEntry(
-                    principal_id=str(row.get("principal_id") or ""),
-                    chat_access=cast(Any, row.get("chat_access")),
-                    workspace_access=cast(Any, row.get("workspace_access")),
-                    display_name=cast(Optional[str], row.get("display_name")),
-                    principal_detail=cast(Optional[str], row.get("username")),
-                    orphaned=not bool(row.get("username") or row.get("display_name")),
-                )
-                for row in user_rows
-            ],
-            groups=[
-                ToolAccessEntry(
-                    principal_id=str(row.get("principal_id") or ""),
-                    chat_access=cast(Any, row.get("chat_access")),
-                    workspace_access=cast(Any, row.get("workspace_access")),
-                    display_name=cast(Optional[str], row.get("display_name")),
-                    principal_detail=cast(Optional[str], row.get("provider")),
-                    orphaned=(int(row.get("active_member_count") or 0) <= 0) or not bool(row.get("display_name")),
-                )
-                for row in group_rows
-            ],
-        )
+        return user_rows, group_rows
 
     @staticmethod
-    def _validate_access_entries(entries: list[ToolAccessEntryUpdate], *, label: str) -> None:
+    def _validate_access_entries(entries: Sequence[ToolAccessEntryUpdate | IndexAccessEntryUpdate], *, label: str) -> None:
         seen: set[str] = set()
         duplicates: list[str] = []
         null_entries: list[str] = []
@@ -2599,7 +2844,7 @@ class IndexerRepository:
             if entry.principal_id in seen and entry.principal_id not in duplicates:
                 duplicates.append(entry.principal_id)
             seen.add(entry.principal_id)
-            if entry.chat_access is None and entry.workspace_access is None:
+            if not _has_access_surface(entry):
                 null_entries.append(entry.principal_id)
         if duplicates:
             raise HTTPException(status_code=400, detail=f"Duplicate {label} principals: {', '.join(sorted(duplicates))}")
@@ -2608,6 +2853,84 @@ class IndexerRepository:
                 status_code=400,
                 detail=f"{label.capitalize()} entries must define at least one surface: {', '.join(sorted(null_entries))}",
             )
+
+    def _prepare_access_entries(
+        self,
+        request: ToolAccessPolicyUpdateRequest | IndexAccessPolicyUpdateRequest,
+        *,
+        supports_write: bool,
+    ) -> tuple[list[Any], list[Any]]:
+        self._validate_access_entries(request.users, label="user")
+        self._validate_access_entries(request.groups, label="group")
+        users = [_cap_entry_levels(entry, supports_write=supports_write) for entry in request.users]
+        groups = [_cap_entry_levels(entry, supports_write=supports_write) for entry in request.groups]
+        return users, groups
+
+    async def _load_access_principals(self, db: Any, users: list[Any], groups: list[Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        user_ids = list(dict.fromkeys(entry.principal_id for entry in users if entry.principal_id))
+        group_ids = list(dict.fromkeys(entry.principal_id for entry in groups if entry.principal_id))
+        existing_users = await db.user.find_many(where={"id": {"in": user_ids}}) if user_ids else []
+        existing_groups = await db.authgroup.find_many(where={"id": {"in": group_ids}}) if group_ids else []
+        users_by_id = {str(getattr(user, "id", "")): user for user in existing_users}
+        groups_by_id = {str(getattr(group, "id", "")): group for group in existing_groups}
+        missing_users = sorted(user_id for user_id in user_ids if user_id not in users_by_id)
+        missing_groups = sorted(group_id for group_id in group_ids if group_id not in groups_by_id)
+        if missing_users or missing_groups:
+            missing_parts: list[str] = []
+            if missing_users:
+                missing_parts.append(f"users: {', '.join(missing_users)}")
+            if missing_groups:
+                missing_parts.append(f"groups: {', '.join(missing_groups)}")
+            raise HTTPException(status_code=400, detail=f"Unknown tool access principals: {'; '.join(missing_parts)}")
+        return users_by_id, groups_by_id
+
+    async def _write_access_policy(
+        self,
+        db: Any,
+        tables: _AccessTables,
+        *,
+        owner_id: str,
+        defaults: dict[str, ToolAccessLevel],
+        update_defaults: dict[str, ToolAccessLevel],
+        users: list[Any],
+        groups: list[Any],
+        label: str,
+        preserve_mcp_access: bool = False,
+    ) -> tuple[list[Any], list[Any]]:
+        """Replace one resource's policy defaults and principal rows in a single transaction.
+
+        Returns the principal rows as written, including MCP rules carried forward when requested.
+        """
+        prisma_defaults = {_PRISMA_DEFAULT_FIELDS[field]: level for field, level in defaults.items()}
+        prisma_updates = {_PRISMA_DEFAULT_FIELDS[field]: level for field, level in update_defaults.items()}
+        try:
+            async with db.tx() as tx:
+                tx_any = cast(Any, tx)
+                policy = await getattr(tx_any, tables.policy_delegate).upsert(
+                    where={tables.owner_field: owner_id},
+                    data=cast(
+                        Any,
+                        {
+                            "create": {tables.owner_relation: {"connect": {"id": owner_id}}, **prisma_defaults},
+                            "update": prisma_updates,
+                        },
+                    ),
+                )
+                user_delegate = getattr(tx_any, tables.user_delegate)
+                group_delegate = getattr(tx_any, tables.group_delegate)
+                if preserve_mcp_access:
+                    users, groups = await _carry_forward_mcp_access(user_delegate, group_delegate, policy.id, users, groups)
+                await user_delegate.delete_many(where={"policyId": policy.id})
+                if users:
+                    await user_delegate.create_many(data=cast(Any, [_access_row(policy.id, "userId", entry) for entry in users]))
+                await group_delegate.delete_many(where={"policyId": policy.id})
+                if groups:
+                    await group_delegate.create_many(data=cast(Any, [_access_row(policy.id, "authGroupId", entry) for entry in groups]))
+        except Exception as exc:
+            if _is_unique_violation(exc):
+                raise HTTPException(status_code=409, detail=f"{label} access policy changed concurrently; retry the update") from exc
+            raise
+        return users, groups
 
     async def replace_tool_access_policy(
         self,
@@ -2620,129 +2943,207 @@ class IndexerRepository:
         if tool is None:
             raise HTTPException(status_code=404, detail="Tool configuration not found")
 
-        self._validate_access_entries(request.users, label="user")
-        self._validate_access_entries(request.groups, label="group")
-        normalized_default_chat_access = normalize_default_access_level(
-            request.default_chat_access,
-            allow_write=bool(getattr(tool, "allowWrite", False)),
+        supports_write = tool_type_supports_write(getattr(tool, "toolType", None))
+        users, groups = self._prepare_access_entries(request, supports_write=supports_write)
+        await self._load_access_principals(db, users, groups)
+        existing_policy = await cast(Any, db).toolaccesspolicy.find_unique(where={"toolConfigId": tool_id})
+        existing_mcp = getattr(existing_policy, "defaultMcpAccess", None)
+        allow_write = _tool_default_allow_write(tool)
+        defaults = _normalized_defaults(request, allow_write=allow_write, existing_mcp_access=existing_mcp)
+        update_defaults = _update_defaults(request, defaults)
+        written_users, written_groups = await self._write_access_policy(
+            db,
+            _TOOL_ACCESS_TABLES,
+            owner_id=tool_id,
+            defaults=defaults,
+            update_defaults=update_defaults,
+            users=users,
+            groups=groups,
+            label="Tool",
+            preserve_mcp_access=_preserves_mcp_access(request),
         )
-        normalized_default_workspace_access = normalize_default_access_level(
-            request.default_workspace_access,
-            allow_write=bool(getattr(tool, "allowWrite", False)),
-        )
-
-        user_ids = list(dict.fromkeys(entry.principal_id for entry in request.users if entry.principal_id))
-        group_ids = list(dict.fromkeys(entry.principal_id for entry in request.groups if entry.principal_id))
-        existing_users = await db.user.find_many(where={"id": {"in": user_ids}}) if user_ids else []
-        existing_groups = await db.authgroup.find_many(where={"id": {"in": group_ids}}) if group_ids else []
-        existing_user_ids = {str(getattr(user, "id", "")) for user in existing_users}
-        existing_group_ids = {str(getattr(group, "id", "")) for group in existing_groups}
-        missing_users = sorted(user_id for user_id in user_ids if user_id not in existing_user_ids)
-        missing_groups = sorted(group_id for group_id in group_ids if group_id not in existing_group_ids)
-        if missing_users or missing_groups:
-            missing_parts: list[str] = []
-            if missing_users:
-                missing_parts.append(f"users: {', '.join(missing_users)}")
-            if missing_groups:
-                missing_parts.append(f"groups: {', '.join(missing_groups)}")
-            raise HTTPException(status_code=400, detail=f"Unknown tool access principals: {'; '.join(missing_parts)}")
-
-        try:
-            async with db.tx() as tx:
-                tx_any = cast(Any, tx)
-                policy = await tx_any.toolaccesspolicy.upsert(
-                    where={"toolConfigId": tool_id},
-                    data=cast(
-                        Any,
-                        {
-                            "create": {
-                                "toolConfig": {"connect": {"id": tool_id}},
-                                "defaultChatAccess": normalized_default_chat_access,
-                                "defaultWorkspaceAccess": normalized_default_workspace_access,
-                            },
-                            "update": {
-                                "defaultChatAccess": normalized_default_chat_access,
-                                "defaultWorkspaceAccess": normalized_default_workspace_access,
-                            },
-                        },
-                    ),
-                )
-                await tx_any.tooluseraccess.delete_many(where={"policyId": policy.id})
-                if request.users:
-                    await tx_any.tooluseraccess.create_many(
-                        data=cast(
-                            Any,
-                            [
-                                {
-                                    "policyId": policy.id,
-                                    "userId": entry.principal_id,
-                                    "chatAccess": entry.chat_access,
-                                    "workspaceAccess": entry.workspace_access,
-                                }
-                                for entry in request.users
-                            ],
-                        )
-                    )
-                await tx_any.toolauthgroupaccess.delete_many(where={"policyId": policy.id})
-                if request.groups:
-                    await tx_any.toolauthgroupaccess.create_many(
-                        data=cast(
-                            Any,
-                            [
-                                {
-                                    "policyId": policy.id,
-                                    "authGroupId": entry.principal_id,
-                                    "chatAccess": entry.chat_access,
-                                    "workspaceAccess": entry.workspace_access,
-                                }
-                                for entry in request.groups
-                            ],
-                        )
-                    )
-        except Exception as exc:
-            if _is_unique_violation(exc):
-                raise HTTPException(status_code=409, detail="Tool access policy changed concurrently; retry the update") from exc
-            raise
-
-        users_by_id = {str(getattr(user, "id", "")): user for user in existing_users}
-        groups_by_id = {str(getattr(group, "id", "")): group for group in existing_groups}
+        users_by_id, groups_by_id = await self._load_access_principals(db, written_users, written_groups)
         return ToolAccessPolicyResponse(
             tool_id=tool_id,
-            default_chat_access=normalized_default_chat_access,
-            default_workspace_access=normalized_default_workspace_access,
-            users=[
-                ToolAccessEntry(
-                    principal_id=entry.principal_id,
-                    chat_access=entry.chat_access,
-                    workspace_access=entry.workspace_access,
-                    display_name=cast(Optional[str], getattr(users_by_id.get(entry.principal_id), "displayName", None)),
-                    principal_detail=cast(Optional[str], getattr(users_by_id.get(entry.principal_id), "username", None)),
-                    orphaned=False,
-                )
-                for entry in request.users
-            ],
-            groups=[
-                ToolAccessEntry(
-                    principal_id=entry.principal_id,
-                    chat_access=entry.chat_access,
-                    workspace_access=entry.workspace_access,
-                    display_name=cast(Optional[str], getattr(groups_by_id.get(entry.principal_id), "displayName", None)),
-                    principal_detail=(
-                        str(
-                            getattr(
-                                getattr(groups_by_id.get(entry.principal_id), "provider", None),
-                                "value",
-                                getattr(groups_by_id.get(entry.principal_id), "provider", None),
-                            )
-                        )
-                        if groups_by_id.get(entry.principal_id) is not None
-                        else None
-                    ),
-                    orphaned=False,
-                )
-                for entry in request.groups
-            ],
+            **defaults,
+            users=[ToolAccessEntry(**_written_user_fields(entry, users_by_id.get(entry.principal_id))) for entry in written_users],
+            groups=[ToolAccessEntry(**_written_group_fields(entry, groups_by_id.get(entry.principal_id))) for entry in written_groups],
         )
+
+    async def replace_index_access_policy(
+        self,
+        index_name: str,
+        request: IndexAccessPolicyUpdateRequest,
+    ) -> IndexAccessPolicyResponse:
+        """Replace all explicit ACL rows and fallback defaults for one document index."""
+        db = await self._get_db()
+        index = await self._find_index_for_access(db, index_name)
+        users, groups = self._prepare_access_entries(request, supports_write=False)
+        users_by_id, groups_by_id = await self._load_access_principals(db, users, groups)
+        defaults = _normalized_defaults(request, allow_write=False, existing_mcp_access=None)
+        await self._write_access_policy(
+            db,
+            _INDEX_ACCESS_TABLES,
+            owner_id=index.id,
+            defaults=defaults,
+            update_defaults=defaults,
+            users=users,
+            groups=groups,
+            label="Index",
+        )
+        return IndexAccessPolicyResponse(
+            index_id=index.id,
+            index_name=index_name,
+            **cast(dict[str, IndexAccessLevel], defaults),
+            users=[IndexAccessEntry(**_written_user_fields(entry, users_by_id.get(entry.principal_id))) for entry in users],
+            groups=[IndexAccessEntry(**_written_group_fields(entry, groups_by_id.get(entry.principal_id))) for entry in groups],
+        )
+
+    async def _find_index_for_access(self, db: Any, index_name: str) -> Any:
+        index = await db.indexmetadata.find_unique(where={"name": index_name})
+        if index is None:
+            raise HTTPException(status_code=404, detail="Index not found")
+        return index
+
+    async def get_tool_access_summaries(self, tool_ids: list[str]) -> dict[str, AccessSummaryMode]:
+        """Summarize the ACL of many tools with one query."""
+        return await self._access_summaries(_TOOL_ACCESS_TABLES, tool_ids)
+
+    async def get_index_access_summaries(self, index_names: list[str]) -> dict[str, AccessSummaryMode]:
+        """Summarize the ACL of many document indexes with one query."""
+        return await self._access_summaries(_INDEX_ACCESS_TABLES, index_names)
+
+    async def _access_summaries(self, tables: _AccessTables, resource_keys: list[str]) -> dict[str, AccessSummaryMode]:
+        if not resource_keys:
+            return {}
+        try:
+            db = await self._get_db()
+            rows: list[dict[str, Any]] = await db.query_raw(
+                f"""
+                SELECT
+                    resource."{tables.resource_key}" AS resource_key,
+                    policy."default_chat_access"::text AS default_chat_access,
+                    policy."default_workspace_access"::text AS default_workspace_access,
+                    policy."default_mcp_access"::text AS default_mcp_access,
+                    (
+                        EXISTS (SELECT 1 FROM "{tables.user_table}" user_access WHERE user_access."policy_id" = policy."id")
+                        OR EXISTS (SELECT 1 FROM "{tables.group_table}" group_access WHERE group_access."policy_id" = policy."id")
+                    ) AS has_explicit_rules
+                FROM "{tables.resource_table}" resource
+                LEFT JOIN "{tables.policy_table}" policy ON policy."{tables.owner_column}" = resource."id"
+                WHERE resource."{tables.resource_key}" = ANY($1::text[])
+                """,
+                resource_keys,
+            )
+        except RuntimeError:
+            return {}
+        return {
+            str(row["resource_key"]): summarize_access_policy(
+                default_chat_access=row.get("default_chat_access"),
+                default_workspace_access=row.get("default_workspace_access"),
+                default_mcp_access=row.get("default_mcp_access"),
+                has_explicit_rules=bool(row.get("has_explicit_rules")),
+            )
+            for row in rows
+        }
+
+    async def preview_tool_access_policy(self, tool_id: str, request: AccessPolicyPreviewRequest) -> AccessPolicyPreviewResponse:
+        """Evaluate an unsaved tool ACL draft for one subject."""
+        db = await self._get_db()
+        tool = await db.toolconfig.find_unique(where={"id": tool_id})
+        if tool is None:
+            raise HTTPException(status_code=404, detail="Tool configuration not found")
+        return await self._preview_access_policy(
+            db,
+            request,
+            supports_write=tool_type_supports_write(getattr(tool, "toolType", None)),
+            tool_allow_write=bool(getattr(tool, "allowWrite", False)),
+        )
+
+    async def preview_index_access_policy(self, index_name: str, request: AccessPolicyPreviewRequest) -> AccessPolicyPreviewResponse:
+        """Evaluate an unsaved document index ACL draft for one subject."""
+        db = await self._get_db()
+        await self._find_index_for_access(db, index_name)
+        return await self._preview_access_policy(db, request, supports_write=False, tool_allow_write=False)
+
+    async def _preview_access_policy(
+        self,
+        db: Any,
+        request: AccessPolicyPreviewRequest,
+        *,
+        supports_write: bool,
+        tool_allow_write: bool,
+    ) -> AccessPolicyPreviewResponse:
+        draft = request.policy
+        defaults = _normalized_defaults(draft, allow_write=supports_write and tool_allow_write, existing_mcp_access=None)
+        draft_users = [_cap_entry_levels(entry, supports_write=supports_write) for entry in draft.users if _has_access_surface(entry)]
+        draft_groups = [_cap_entry_levels(entry, supports_write=supports_write) for entry in draft.groups if _has_access_surface(entry)]
+
+        subject = AccessSubject.shared_credential()
+        is_admin = False
+        subject_user: Any | None = None
+        memberships: dict[str, dict[str, Any]] = {}
+        if request.subject_kind == "user":
+            subject_user = await db.user.find_unique(where={"id": request.user_id})
+            if subject_user is None:
+                raise HTTPException(status_code=404, detail="User not found")
+            is_admin = _enum_text(getattr(subject_user, "role", None)) == "admin"
+            if not is_admin:
+                await refresh_ldap_user_groups_if_expired(subject_user.id)
+            subject = AccessSubject.authenticated_user(subject_user.id, is_admin)
+            memberships = await self._fetch_user_memberships(db, subject_user.id)
+
+        surface_results: dict[str, AccessPolicyPreviewSurfaceResult] = {}
+        for surface in _ACCESS_SURFACES:
+            matching_rules = _matching_preview_rules(
+                surface,
+                subject_user=subject_user,
+                draft_users=draft_users,
+                draft_groups=draft_groups,
+                memberships=memberships,
+            )
+            evaluation = evaluate_surface_access(
+                surface=surface,
+                default_level=defaults[f"default_{surface}_access"],
+                supports_write=supports_write,
+                subject=subject,
+                matching_rules=matching_rules,
+            )
+            write_disabled = supports_write and not tool_allow_write and evaluation.effective_level == "read_write"
+            surface_results[surface] = AccessPolicyPreviewSurfaceResult(
+                effective_level=evaluation.effective_level,
+                # Preview subjects are users or the shared credential, so the evaluator never returns service_baseline here.
+                source=cast(Literal["admin", "shared_credential_default", "not_applicable", "explicit_deny", "explicit_grant", "default"], evaluation.source),
+                default_level=evaluation.default_level,
+                write_disabled_on_tool=write_disabled,
+                winning_rules=[AccessPolicyPreviewRuleMatch(**asdict(rule)) for rule in evaluation.winning_rules],
+                overridden_rules=[AccessPolicyPreviewRuleMatch(**asdict(rule)) for rule in evaluation.overridden_rules],
+            )
+        return AccessPolicyPreviewResponse(
+            subject_kind=request.subject_kind,
+            user_id=request.user_id,
+            is_admin=is_admin,
+            supports_write=supports_write,
+            chat=surface_results["chat"],
+            workspace=surface_results["workspace"],
+            mcp=surface_results["mcp"],
+        )
+
+    async def _fetch_user_memberships(self, db: Any, user_id: str) -> dict[str, dict[str, Any]]:
+        rows: list[dict[str, Any]] = await db.query_raw(
+            """
+            SELECT
+                membership."group_id" AS group_id,
+                auth_group."display_name" AS display_name,
+                auth_group."provider"::text AS provider,
+                (membership."expires_at" IS NULL OR membership."expires_at" > CURRENT_TIMESTAMP) AS is_active
+            FROM "auth_group_memberships" membership
+            JOIN "auth_groups" auth_group ON auth_group."id" = membership."group_id"
+            WHERE membership."user_id" = $1::text
+            """,
+            user_id,
+        )
+        return {str(row["group_id"]): row for row in rows}
 
     async def list_tool_configs(self, enabled_only: bool = False) -> list[ToolConfig]:
         """List all tool configurations."""

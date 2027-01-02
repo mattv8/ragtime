@@ -7,19 +7,26 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator
 
+import jsonschema
+import referencing
+import referencing.exceptions
 from fastapi import APIRouter, HTTPException, Request
+from jsonschema.validators import validator_for
 from langchain_core.tools import StructuredTool
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, create_model
 
 from ragtime.core.tool_access import DESKTOP_ALLOWED_TOOL_TYPES
 from ragtime.desktop_connections import Connections
 from ragtime.desktop_folder_grants import GrantIdentityError
 from ragtime.desktop_folders import DesktopFolders
+from ragtime.tools.ragtime_connection import PairingError
 
 _DESCRIPTIONS = {
     "postgres": "Read a PostgreSQL table. Arguments: fields (column names), limit (1-100), optional match (column) and value.",
@@ -29,6 +36,16 @@ _DESCRIPTIONS = {
     "ssh": "Read remote machine information. Argument command: hostname, uptime, or df -h.",
     "odoo": "Read Odoo records. Arguments: model, fields (column names), query (display name substring), limit (1-25).",
 }
+
+
+def _reject_external_schema_ref(uri: str) -> Any:
+    raise referencing.exceptions.NoSuchResource(uri)
+
+
+# Hosted schemas come from a remote server: no $ref may fetch over the network or disk.
+# referencing exposes its retrieve field through an attrs alias that type checkers do not map to the keyword.
+_REGISTRY_FACTORY: Any = referencing.Registry
+_OFFLINE_SCHEMA_REGISTRY = _REGISTRY_FACTORY(retrieve=_reject_external_schema_ref)
 
 
 class _Closed(BaseModel):
@@ -52,8 +69,8 @@ class EngineeringRead(ReadArguments):
 
 
 class ToolChoice(_Closed):
-    ids: list[str] = Field(max_length=64)
-    write_ids: list[str] = Field(default_factory=list, max_length=64)
+    ids: list[str] = Field(max_length=512)
+    write_ids: list[str] = Field(default_factory=list, max_length=512)
     mcp_revision: StrictInt | None = None
 
 
@@ -82,7 +99,7 @@ class DesktopTools:
         self.git_sources = git_sources
         self.connections = connections
         self.engineering: Any = None
-        self.company: Any = None
+        self.paired_servers: Any = None
         self.mcp: Any = None
         self._mcp_snapshot: tuple[int, int] | None = None
         self.document: str | None = None
@@ -100,6 +117,15 @@ class DesktopTools:
         self._session = secrets.token_hex(16)
         self._scope_file = profile_root / "chat-scopes.json" if profile_root else None
         self._scopes: dict[str, str] = json.loads(self._scope_file.read_bytes()) if self._scope_file and self._scope_file.is_file() else {}
+        retained = {chat: scope for chat, scope in self._scopes.items() if not scope.startswith("company:")}
+        scope_file = self._scope_file
+        if scope_file is not None and retained != self._scopes:
+            with tempfile.NamedTemporaryFile(dir=scope_file.parent, delete=False) as temporary:
+                temporary.write(json.dumps(retained).encode())
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary.name, scope_file)
+            self._scopes = retained
 
     @staticmethod
     async def _load_tool_configs() -> list[Any]:
@@ -152,7 +178,7 @@ class DesktopTools:
             self.bump_tool_configs()
 
     def _scope(self, kind: str) -> str | None:
-        identity = self.vault if kind == "pdm" else getattr(self.company, "identity", None)
+        identity = self.vault if kind == "pdm" else None
         if not identity:
             return None
         return kind + ":" + hashlib.sha256(json.dumps([self.owner, identity]).encode()).hexdigest()
@@ -161,10 +187,10 @@ class DesktopTools:
         expected = self._scopes.get(conversation_id)
         if expected is None:
             return True
-        return expected in {self._scope("pdm"), self._scope("company")}
+        return expected == self._scope("pdm")
 
     def locked_chats(self) -> list[str]:
-        allowed = {self._scope("pdm"), self._scope("company")}
+        allowed = {self._scope("pdm")}
         return [chat for chat, scope in self._scopes.items() if scope not in allowed]
 
     async def verify_history(self, conversation_id: str) -> bool:
@@ -187,6 +213,46 @@ class DesktopTools:
             if item in choices:
                 self._write_selected[chat] = choices - {item}
                 self._chat_revisions[chat] = self._chat_revisions.get(chat, 0) + 1
+
+    @staticmethod
+    def _hosted_id(server: dict, item: dict) -> str:
+        kind = "tool" if item["kind"] == "tool_config" else "index"
+        return f"hosted:{server['id']}:{kind}:{item['item_id']}"
+
+    def _hosted_items(self, views: list[dict] | None = None) -> Iterator[tuple[dict, dict]]:
+        server_views = views if views is not None else (self.paired_servers.list_views() if self.paired_servers else [])
+        for server in server_views:
+            for item in server["items"]:
+                yield server, item
+
+    def on_paired_server_changed(self, server_id: str) -> None:
+        prefix = f"hosted:{server_id}:"
+        for chat, selected in self._selected.items():
+            if any(item.startswith(prefix) for item in selected):
+                self._chat_revisions[chat] = self._chat_revisions.get(chat, 0) + 1
+
+    def reconcile_server_choices(self, server_id: str, valid_ids: frozenset[str], writable_ids: frozenset[str]) -> None:
+        prefix = f"hosted:{server_id}:"
+        for chat in self._selected.keys() | self._write_selected.keys():
+            selected = self._selected.get(chat, frozenset())
+            writes = self._write_selected.get(chat, frozenset())
+            retained = frozenset(item for item in selected if not item.startswith(prefix) or item in valid_ids)
+            retained_writes = frozenset(item for item in writes if not item.startswith(prefix) or (item in writable_ids and item in retained))
+            if retained != selected or retained_writes != writes:
+                self._selected[chat] = retained
+                self._write_selected[chat] = retained_writes
+                self._chat_revisions[chat] = self._chat_revisions.get(chat, 0) + 1
+
+    def revoke_server_writes(self, server_id: str) -> None:
+        prefix = f"hosted:{server_id}:"
+        for chat, writes in self._write_selected.items():
+            retained = frozenset(item for item in writes if not item.startswith(prefix))
+            if retained != writes:
+                self._write_selected[chat] = retained
+                self._chat_revisions[chat] = self._chat_revisions.get(chat, 0) + 1
+
+    def remove_server_choices(self, server_id: str) -> None:
+        self.reconcile_server_choices(server_id, frozenset(), frozenset())
 
     def _bind_scope(self, conversation_id: str, family: str) -> None:
         scope = self._scope(family)
@@ -213,7 +279,6 @@ class DesktopTools:
             sorted(self._write_selected.get(conversation_id, ())),
             self.vault,
             self.document,
-            self._scope("company"),
         ]
         return hashlib.sha256(json.dumps(snapshot).encode()).hexdigest()
 
@@ -241,7 +306,7 @@ class DesktopTools:
         self._selected.clear()
         self._write_selected.clear()
 
-    async def choices(self, configs: list[Any] | None = None) -> dict[str, str]:
+    async def choices(self, configs: list[Any] | None = None, *, paired_views: list[dict] | None = None) -> dict[str, str]:
         self._sync_mcp_grants()
         options = {f"folder:{folder['id']}": f"Folder: {folder['label']}" for folder in await self.folders.list_folders()}
         options.update({f"toolconfig:{cfg.id}": cfg.name for cfg in (configs if configs is not None else await self._enabled_configs())})
@@ -252,8 +317,8 @@ class DesktopTools:
             options["cad:part"] = f"SolidWorks: {self.document}"
         if self.vault:
             options["pdm:vault"] = f"PDM: {self.vault[0]}"
-        if self.company:
-            options.update(self.company.choices())
+        for server, item in self._hosted_items(paired_views):
+            options[self._hosted_id(server, item)] = item["name"]
         if self.mcp:
             options.update(self.mcp.choices())
         return options
@@ -276,21 +341,13 @@ class DesktopTools:
             raise McpRevisionChanged("MCP connections changed")
         if not conversation_id or not set(ids).issubset(options) or not self.can_dispatch(conversation_id, stamp):
             raise ValueError("Unavailable desktop tool")
-        if any(item.startswith("company:") for item in ids) and any(not item.startswith("company:") for item in ids):
-            raise ValueError("Use company and local tools separately")
-        scope = self._scopes.get(conversation_id, "")
-        if scope.startswith("company:") and any(not item.startswith("company:") for item in ids):
-            raise ValueError("Use a separate chat for local tools")
-        if scope.startswith("pdm:") and any(item.startswith("company:") for item in ids):
-            raise ValueError("Use company and local tools separately")
         normalized_write_ids = frozenset(write_ids or ())
         writable = {f"toolconfig:{cfg.id}" for cfg in configs if bool(cfg.allow_write)}
+        writable.update(self._hosted_id(server, item) for server, item in self._hosted_items() if item.get("effective_allow_write"))
         if not normalized_write_ids.issubset(set(ids)) or not normalized_write_ids.issubset(writable):
             raise ValueError("Write access is not enabled for this tool")
         if "pdm:vault" in ids:
             self._bind_scope(conversation_id, "pdm")
-        if any(item.startswith("company:") for item in ids):
-            self._bind_scope(conversation_id, "company")
         self._selected[conversation_id] = frozenset(ids)
         self._write_selected[conversation_id] = normalized_write_ids
         self._chat_revisions[conversation_id] = self._chat_revisions.get(conversation_id, 0) + 1
@@ -340,7 +397,108 @@ class DesktopTools:
         options = await self.choices()
         if not self.can_dispatch(conversation_id, stamp):
             return []
-        return [self._tool(conversation_id, item, options[item]) for item in sorted(selected) if item in options and not item.startswith("toolconfig:")]
+        result = [
+            self._tool(conversation_id, item, options[item]) for item in sorted(selected) if item in options and not item.startswith(("toolconfig:", "hosted:"))
+        ]
+        skill_servers: dict[str, set[str]] = {}
+        for server, item in self._hosted_items():
+            choice = self._hosted_id(server, item)
+            if choice not in selected or server["state"] != "online" or not item.get("available", True):
+                continue
+            writes = self._write_selected.get(conversation_id, frozenset())
+            write_enabled = choice in writes and bool(item.get("effective_allow_write"))
+            result.append(self._hosted_tool(conversation_id, stamp, server, item, write_enabled))
+            for companion in item.get("companions", []) if item["kind"] == "tool_config" else []:
+                result.append(self._hosted_tool(conversation_id, stamp, server, item, False, companion))
+            if item.get("skills"):
+                skill_servers.setdefault(server["id"], set()).add(item["item_id"])
+        for server_id, tool_ids in skill_servers.items():
+
+            async def read_skill(tool_id: str, skill_id: str, *, _server_id: str = server_id, _tool_ids: set[str] = tool_ids) -> str:
+                choice = f"hosted:{_server_id}:tool:{tool_id}"
+                if (
+                    tool_id not in _tool_ids
+                    or choice not in await self.choices()
+                    or not self.can_dispatch(conversation_id, stamp)
+                    or choice not in self._selected.get(conversation_id, ())
+                ):
+                    return "Access was revoked."
+                try:
+                    output = await self.paired_servers.read_skill(_server_id, tool_id=tool_id, skill_id=skill_id)
+                    return json.dumps(output, ensure_ascii=False) if self.can_dispatch(conversation_id, stamp) else "Access was revoked."
+                except Exception:
+                    return "This read failed. Check access in Tools."
+
+            schema = create_model("HostedSkillArguments", tool_id=(str, ...), skill_id=(str, ...))
+            result.append(
+                StructuredTool.from_function(
+                    name=f"desktop_hosted_skill_{server_id[:8]}",
+                    description="Read an on-demand skill for a selected hosted tool.",
+                    coroutine=read_skill,
+                    args_schema=schema,
+                )
+            )
+        return result
+
+    def _hosted_tool(self, chat: str, grant: str, server: dict, item: dict, write_enabled: bool, companion: dict | None = None) -> StructuredTool:
+        choice = self._hosted_id(server, item)
+        kind = companion["companion_kind"] if companion else item["kind"]
+        slug = re.sub(r"[^a-zA-Z0-9_]", "_", item.get("slug") or item["name"])
+        suffix = hashlib.sha256((choice + (":" + kind if companion else "")).encode()).hexdigest()[:8]
+        name = f"desktop_hosted_{slug[:32]}_{suffix}"
+        if companion:
+            description = companion.get("description") or "Hosted companion tool."
+            schema = companion.get("input_schema") or {}
+        else:
+            description = item.get("write_description" if write_enabled else "read_description") or item.get("description") or item["name"]
+            schema = item.get("write_input_schema" if write_enabled else "read_input_schema") or {}
+            if item.get("skills"):
+                description += f" On-demand skills (call desktop_hosted_skill_{server['id'][:8]} with tool_id='{item['item_id']}'): " + ", ".join(
+                    f"{skill['name']} (skill_id='{skill['skill_id']}')" for skill in item["skills"]
+                )
+        description = f"[Server: {server['host']}] " + description
+
+        async def invoke(**kwargs: Any) -> str:
+            try:
+                try:
+                    validator_for(schema)(schema, registry=_OFFLINE_SCHEMA_REGISTRY).validate(kwargs)
+                except jsonschema.ValidationError as exc:
+                    return f"Invalid arguments: {exc.validator} constraint failed."
+                except referencing.exceptions.Unresolvable:
+                    return "Invalid arguments: schema reference could not be resolved."
+                if (
+                    choice not in await self.choices()
+                    or not self.can_dispatch(chat, grant)
+                    or choice not in self._selected.get(chat, ())
+                    or (write_enabled and choice not in self._write_selected.get(chat, ()))
+                ):
+                    return "Access was revoked."
+                output = await self.paired_servers.call_item(
+                    server["id"],
+                    kind=kind,
+                    item_id=item["item_id"],
+                    arguments=kwargs,
+                    allow_write=write_enabled,
+                    call_id=uuid.uuid4().hex,
+                    admitted=lambda: (
+                        self.can_dispatch(chat, grant)
+                        and choice in self._selected.get(chat, ())
+                        and (not write_enabled or choice in self._write_selected.get(chat, ()))
+                    ),
+                )
+                return output if write_enabled or self.can_dispatch(chat, grant) else "Access was revoked."
+            except PairingError as exc:
+                if exc.code == "access_revoked":
+                    return "Access was revoked."
+                if write_enabled:
+                    return "The server tool call failed or could not be confirmed. Do not automatically retry write operations without checking state."
+                return "This read failed. Check access in Tools."
+            except Exception:
+                if write_enabled:
+                    return "The server tool call failed or could not be confirmed. Do not automatically retry write operations without checking state."
+                return "This read failed. Check access in Tools."
+
+        return StructuredTool(name=name, description=description, coroutine=invoke, args_schema=schema)
 
     async def selected_tool_configs_for_chat(self, owner: str, conversation_id: str, expected: str | None = None) -> tuple[list[str], frozenset[str]]:
         if owner != self.owner or not conversation_id:
@@ -363,7 +521,8 @@ class DesktopTools:
             snapshot = self._mcp_snapshot
             stamp = self.queue_stamp(conversation_id)
             configs = await self._enabled_configs()
-            options = await self.choices(configs)
+            paired_views = self.paired_servers.list_views() if self.paired_servers else []
+            options = await self.choices(configs, paired_views=paired_views)
             groups = await self._tool_groups_loader()
             folders = await self.folders.list_folders()
             git_rows = await self.git_sources.list_for_tools() if self.git_sources is not None else []
@@ -375,18 +534,26 @@ class DesktopTools:
         selected = self._selected.get(conversation_id, frozenset())
         writes = self._write_selected.get(conversation_id, frozenset())
         scope_raw = self._scopes.get(conversation_id, "")
-        scope = "company" if scope_raw.startswith("company:") else "pdm" if scope_raw.startswith("pdm:") else None
-        company_selected = any(item.startswith("company:") for item in selected)
-        local_selected = any(not item.startswith("company:") for item in selected)
+        scope = "pdm" if scope_raw.startswith("pdm:") else None
         catalog: list[dict[str, Any]] = []
 
         def add(
-            item: str, name: str, tool_type: str, group_id: str | None, group_name: str | None, description: str | None = None, allow_write: bool = False
+            item: str,
+            name: str,
+            tool_type: str,
+            group_id: str | None,
+            group_name: str | None,
+            description: str | None = None,
+            allow_write: bool = False,
+            *,
+            available: bool = True,
+            unavailable_code: str | None = None,
+            disabled_reason: str | None = None,
+            source_label: str | None = None,
+            server_id: str | None = None,
         ) -> None:
             if item not in options:
                 return
-            company = item.startswith("company:")
-            unavailable = (not company and (scope == "company" or company_selected)) or (company and (scope == "pdm" or local_selected))
             catalog.append(
                 {
                     "id": item,
@@ -396,8 +563,11 @@ class DesktopTools:
                     "group_id": group_id,
                     "group_name": group_name,
                     "allow_write": allow_write,
-                    "available": not unavailable,
-                    "disabled_reason": "Use a separate chat" if unavailable else None,
+                    "available": available,
+                    "unavailable_code": unavailable_code,
+                    "disabled_reason": disabled_reason,
+                    "source_label": source_label,
+                    "server_id": server_id,
                 }
             )
 
@@ -426,9 +596,55 @@ class DesktopTools:
                     item = f"mcp:{server.id}:{tool.name}"
                     if item in options:
                         add(item, options[item], "mcp", f"mcp:{server.id}", f"MCP: {server.name}")
-        for item, label in options.items():
-            if item.startswith("company:"):
-                add(item, label, "company", "desktop:company", "Company Ragtime")
+        hosted_groups: dict[str, dict[str, Any]] = {}
+        for server in paired_views:
+            for item in server["items"]:
+                choice = self._hosted_id(server, item)
+                gid = f"hosted-group:{server['id']}:{item.get('group_id') or 'ungrouped'}"
+                gname = item.get("group_name") or "Ungrouped"
+                available = server["state"] == "online" and bool(item.get("available", True))
+                code = (
+                    None
+                    if available
+                    else {"auth_expired": "auth_expired", "offline": "server_offline", "checking": "checking"}.get(
+                        server["state"], item.get("unavailable_code") or "heartbeat_missing"
+                    )
+                )
+                reason = {
+                    "auth_expired": "Sign-in expired",
+                    "server_offline": "Server offline",
+                    "checking": "Checking server",
+                    "heartbeat_failed": "Heartbeat failed",
+                    "heartbeat_missing": "No recent heartbeat",
+                }.get(code or "")
+                add(
+                    choice,
+                    item["name"],
+                    item.get("tool_type", item["kind"]),
+                    gid,
+                    gname,
+                    item.get("description"),
+                    bool(item.get("effective_allow_write")),
+                    available=available,
+                    unavailable_code=code,
+                    disabled_reason=reason,
+                    source_label=server["host"],
+                    server_id=server["id"],
+                )
+                group = hosted_groups.setdefault(
+                    gid,
+                    {
+                        "id": gid,
+                        "name": gname,
+                        "source_label": server["host"],
+                        "server_id": server["id"],
+                        "available_count": 0,
+                        "total_count": 0,
+                        "server_state": server["state"],
+                    },
+                )
+                group["total_count"] += 1
+                group["available_count"] += int(available)
         group_ids = {entry["group_id"] for entry in catalog}
         ordered_groups = [{"id": group.id, "name": group.name} for group in groups if group.id in group_ids]
         seen = {group["id"] for group in ordered_groups}
@@ -436,7 +652,7 @@ class DesktopTools:
         for entry in sorted(catalog, key=lambda item: synthetic_order.get(item["group_id"], 2)):
             group_id = entry["group_id"]
             if group_id and group_id not in seen:
-                ordered_groups.append({"id": group_id, "name": entry["group_name"]})
+                ordered_groups.append(hosted_groups.get(group_id, {"id": group_id, "name": entry["group_name"]}))
                 seen.add(group_id)
         writable_options = {entry["id"] for entry in catalog if entry["allow_write"]}
         return {
@@ -448,6 +664,7 @@ class DesktopTools:
             "scope": scope,
             "catalog": catalog,
             "groups": ordered_groups,
+            "paired_servers": [{key: server[key] for key in ("id", "host", "origin", "state")} for server in paired_views],
         }
 
     def _tool(self, conversation_id: str, item: str, label: str) -> StructuredTool:
@@ -471,8 +688,6 @@ class DesktopTools:
                 if family == "cad"
                 else ". Use pdm.search (query) or pdm.lookup and pdm.references (document_id and folder_id)."
             )
-        elif family == "company":
-            description += ". " + self.company.description(identifier)
         elif family == "mcp":
             description += ". " + self.mcp.description(item)
 
@@ -498,8 +713,6 @@ class DesktopTools:
                     result = await self.git_sources.search(kwargs["query"], identifier, 5, local=False)
                 elif family == "connection":
                     result = await self.connections.read(identifier, arguments)
-                elif family == "company":
-                    result = await self.company.read(identifier, arguments)
                 elif family == "mcp":
                     result = await self.mcp.call(
                         item,
@@ -561,5 +774,5 @@ async def select_chat_tools(request: Request, conversation_id: str, choice: Tool
     except McpRevisionChanged as exc:
         raise HTTPException(409, await chat_tools(request, conversation_id)) from exc
     except ValueError as exc:
-        raise HTTPException(422, "Choose active local or company tools, separately.") from exc
+        raise HTTPException(422, "Unavailable or invalid desktop tool selection.") from exc
     return await chat_tools(request, conversation_id)

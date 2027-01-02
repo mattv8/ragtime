@@ -1901,9 +1901,7 @@ export function MCPRoutesPanel({
   const showWizard = showRouteWizard || showFilterWizard;
   // Only show default route filters tab when OAuth2 is configured on the default route
   const showDefaultFiltersTab =
-    ldapConfigured &&
-    settings?.mcp_default_route_auth &&
-    settings?.mcp_default_route_auth_method === 'oauth2';
+    ldapConfigured && settings?.mcp_default_route_auth_method === 'oauth2';
 
   return (
     <>

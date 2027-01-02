@@ -35,7 +35,6 @@ from ragtime.core.app_setting_defaults import (
     DEFAULT_MAX_ITERATIONS,
     DEFAULT_MAX_QUERY_RESULTS,
     DEFAULT_MAX_TOOL_OUTPUT_CHARS,
-    DEFAULT_MCP_DEFAULT_ROUTE_AUTH,
     DEFAULT_MCP_DEFAULT_ROUTE_AUTH_METHOD,
     DEFAULT_MCP_ENABLED,
     DEFAULT_OCR_CONCURRENCY_LIMIT,
@@ -578,11 +577,6 @@ class SettingsCache:
                 **_provider_connection_settings(prisma_settings),
                 # MCP settings
                 "mcp_enabled": getattr(prisma_settings, "mcpEnabled", DEFAULT_MCP_ENABLED),
-                "mcp_default_route_auth": getattr(
-                    prisma_settings,
-                    "mcpDefaultRouteAuth",
-                    DEFAULT_MCP_DEFAULT_ROUTE_AUTH,
-                ),
                 "mcp_default_route_auth_method": getattr(
                     prisma_settings,
                     "mcpDefaultRouteAuthMethod",
@@ -781,7 +775,6 @@ class SettingsCache:
                 **_provider_connection_defaults(),
                 # MCP settings
                 "mcp_enabled": DEFAULT_MCP_ENABLED,
-                "mcp_default_route_auth": DEFAULT_MCP_DEFAULT_ROUTE_AUTH,
                 "mcp_default_route_auth_method": DEFAULT_MCP_DEFAULT_ROUTE_AUTH_METHOD,
                 "mcp_default_route_password": None,
                 "mcp_default_route_client_id": None,

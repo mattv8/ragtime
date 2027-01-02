@@ -63,6 +63,12 @@ class ProposalToolTests(unittest.IsolatedAsyncioTestCase):
 class ProposalRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         use_disabled_content_protection(self)
+        patcher = mock.patch(
+            "ragtime.rag.components.resolve_tool_access",
+            new=mock.AsyncMock(side_effect=lambda **kwargs: dict.fromkeys(kwargs["tool_config_ids"], "read")),
+        )
+        self.resolve_tool_access = patcher.start()
+        self.addCleanup(patcher.stop)
         self.rag = make_rag_components(tool_skills_enabled=False)
         self.rag._tool_configs = [tool_config()]
 
@@ -126,3 +132,10 @@ class ProposalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(current_context["authenticated_actor"], True)
         context = await self.context(current_user_context=current_context)
         self.assertIn("propose_skill", [tool.name for tool in context["runtime_tools"]])
+
+    async def test_access_resolution_failure_hides_skill_tools(self):
+        self.resolve_tool_access.side_effect = RuntimeError("access unavailable")
+        context = await self.context("user-1", current_user_context={"user_id": "user-1", "authenticated_actor": True})
+        names = {tool.name for tool in context["runtime_tools"]}
+        self.assertNotIn("read_skill", names)
+        self.assertNotIn("propose_skill", names)

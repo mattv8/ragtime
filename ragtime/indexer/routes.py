@@ -297,6 +297,8 @@ from ragtime.indexer.live_visualizations import (
     render_refreshed_visualization,
 )
 from ragtime.indexer.models import (
+    AccessPolicyPreviewRequest,
+    AccessPolicyPreviewResponse,
     AnalyzeIndexRequest,
     AppSettings,
     ChatAttachmentUploadResponse,
@@ -339,6 +341,8 @@ from ragtime.indexer.models import (
     FilesystemAnalysisJobResponse,
     FilesystemConnectionConfig,
     FilesystemIndexJobResponse,
+    IndexAccessPolicyResponse,
+    IndexAccessPolicyUpdateRequest,
     IndexAnalysisResult,
     IndexConfig,
     IndexInfo,
@@ -430,6 +434,7 @@ from ragtime.indexer.visualization_retry import (
     retry_visualization_with_repair,
 )
 from ragtime.indexer.workspace_state import build_workspace_chat_state, summary_to_conversation_response
+from ragtime.oauth_callback_page import oauth_callback_headers, render_oauth_callback_page
 from ragtime.rag import rag
 from ragtime.remote_client.removal import execute_windows_cleanup, is_windows_pairing_tool, validate_cleanup_request
 from ragtime.remote_client.repository import remote_pairing_repository
@@ -887,9 +892,11 @@ async def list_indexes(_user: User = Depends(require_admin)):
     indexes = await indexer.list_indexes()
     if indexes:
         store = SearchStore(await get_db())
+        access_summaries = await repository.get_index_access_summaries([index.name for index in indexes])
         for index in indexes:
             active = await store.active(SearchScope(index.source_type, index.name))
             index.search_mode = cast(SearchMode, active.policy.mode) if active else None
+            index.access_summary = access_summaries.get(index.name, "admins_only")
     return indexes
 
 
@@ -2813,6 +2820,9 @@ async def _preserve_tool_search_settings(tool: ToolConfig, updates: dict[str, An
 async def list_tool_configs(enabled_only: bool = False, _user: User = Depends(require_admin)):
     """List all tool configurations. Admin only."""
     tools = await repository.list_tool_configs()
+    access_summaries = await repository.get_tool_access_summaries([tool.id for tool in tools if tool.id])
+    for tool in tools:
+        tool.access_summary = access_summaries.get(tool.id or "", "admins_only")
     return [with_runtime_fields(_with_pdm_link(await _with_published_search_mode(tool), tools)) for tool in tools if not enabled_only or tool.enabled]
 
 
@@ -3021,17 +3031,26 @@ async def http_api_oauth_callback(
             connected = str(getattr(result, "status", result.get("status") if isinstance(result, dict) else "")) == "connected"
         except Exception:
             connected = False
-    nonce = secrets.token_urlsafe(16)
-    message = "OAuth connection completed. You may close this window." if connected else "OAuth connection could not be completed. You may close this window."
-    body = (
-        "<!doctype html><html><head><meta charset='utf-8'><title>OAuth</title></head>"
-        f"<body><p>{message}</p><script nonce='{nonce}'>window.close();</script></body></html>"
-    )
-    headers = {
-        "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'none'; base-uri 'none'",
-        "Cache-Control": "no-store",
-    }
-    return HTMLResponse(content=body, headers=headers)
+    if connected:
+        nonce = secrets.token_urlsafe(16)
+        body = render_oauth_callback_page(
+            tone="success",
+            title="Connected - Ragtime",
+            status_label="Authorized",
+            heading="OAuth connection completed",
+            message="You can close this window.",
+            script=f"<script nonce='{nonce}'>window.close();</script>",
+        )
+    else:
+        nonce = None
+        body = render_oauth_callback_page(
+            tone="error",
+            title="Connection failed - Ragtime",
+            status_label="Not connected",
+            heading="OAuth connection could not be completed",
+            message="Close this window, then try again in Ragtime.",
+        )
+    return HTMLResponse(content=body, headers=oauth_callback_headers(script_nonce=nonce))
 
 
 def _is_filesystem_draft(tool: ToolConfig) -> bool:
@@ -4040,6 +4059,43 @@ async def update_tool_access_policy(
 ) -> ToolAccessPolicyResponse:
     """Replace all admin ACL rows and defaults for one tool."""
     return await repository.replace_tool_access_policy(tool_id, request)
+
+
+@router.post("/tools/{tool_id}/access/preview", response_model=AccessPolicyPreviewResponse, tags=["Tools"])
+async def preview_tool_access_policy(
+    tool_id: str,
+    request: AccessPolicyPreviewRequest,
+    _user: User = Depends(require_admin),
+) -> AccessPolicyPreviewResponse:
+    """Evaluate an unsaved tool ACL draft for one subject without saving it."""
+    return await repository.preview_tool_access_policy(tool_id, request)
+
+
+@router.get("/{name}/access", response_model=IndexAccessPolicyResponse)
+async def get_index_access_policy(name: str, _user: User = Depends(require_admin)) -> IndexAccessPolicyResponse:
+    """Return the admin-facing ACL policy for one document index."""
+    return await repository.get_index_access_policy(name)
+
+
+@router.put("/{name}/access", response_model=IndexAccessPolicyResponse)
+@_fence_desktop_mutation
+async def update_index_access_policy(
+    name: str,
+    request: IndexAccessPolicyUpdateRequest,
+    _user: User = Depends(require_admin),
+) -> IndexAccessPolicyResponse:
+    """Replace all admin ACL rows and defaults for one document index."""
+    return await repository.replace_index_access_policy(name, request)
+
+
+@router.post("/{name}/access/preview", response_model=AccessPolicyPreviewResponse)
+async def preview_index_access_policy(
+    name: str,
+    request: AccessPolicyPreviewRequest,
+    _user: User = Depends(require_admin),
+) -> AccessPolicyPreviewResponse:
+    """Evaluate an unsaved document index ACL draft for one subject without saving it."""
+    return await repository.preview_index_access_policy(name, request)
 
 
 @router.post("/tools/{tool_id}/export")

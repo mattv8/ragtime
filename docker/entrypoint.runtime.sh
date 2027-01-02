@@ -12,6 +12,19 @@ if [ "$DEBUG_MODE" != "true" ] && [ -z "${RUNTIME_AUTH_TOKEN:-}" ] && [ -z "${RU
 fi
 
 if [ "$DEBUG_MODE" = "true" ]; then
+	python3 - "$PORT" <<'PY'
+import socket
+import sys
+
+port = sys.argv[1]
+if not port.isascii() or not port.isdecimal() or not 1 <= int(port) <= 65535:
+    sys.exit("Invalid development listener port")
+try:
+    with socket.socket() as listener:
+        listener.bind(("0.0.0.0", int(port)))
+except OSError as error:
+    sys.exit(f"Development listener port {port} unavailable: {error}")
+PY
 	UVICORN_CMD=(
 		uvicorn runtime.main:app
 		--host 0.0.0.0

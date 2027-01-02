@@ -71,7 +71,7 @@ async def _routes_and_storage(app, context, profile: Path) -> None:
     ):
         assert "mcp" in (await client.get("/desktop/profile")).json()["capabilities"]
         paths = app.openapi()["paths"]
-        assert "/desktop/company" in paths and "/desktop/mcp/servers" in paths and "/desktop/mcp/servers/{server_id}" in paths
+        assert "/desktop/paired-servers" in paths and "/desktop/mcp/servers" in paths and "/desktop/mcp/servers/{server_id}" in paths
         assert not any(path.startswith("/mcp") for path in paths)
         assert (await client.get("/desktop/mcp/servers")).json() == []
         assert app.state.desktop_tools.mcp is app.state.mcp_operations.connections

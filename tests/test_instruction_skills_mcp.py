@@ -82,6 +82,7 @@ class InstructionSkillsMcpTests(unittest.IsolatedAsyncioTestCase):
             execute_fn=mock.AsyncMock(),
         )
         self.adapter.get_available_tools = mock.AsyncMock(return_value=[self.definition])
+        self.adapter.get_available_skill_sources = mock.AsyncMock(return_value=[self.definition])
         self.adapter.resolve_canonical_tool_id = mock.AsyncMock(return_value=None)
         self.adapter.is_tool_allowed_by_route_filter = mock.AsyncMock(return_value=False)
         self.server = Server("test")
@@ -190,9 +191,11 @@ class InstructionSkillsMcpTests(unittest.IsolatedAsyncioTestCase):
                 assert filtered_result is not None
                 filtered, adapter = filtered_result
                 adapter.get_available_tools = mock.AsyncMock(return_value=[])
+                adapter.get_available_skill_sources = mock.AsyncMock(return_value=[])
                 adapter.resolve_canonical_tool_id = mock.AsyncMock(return_value=None)
                 with (
                     mock.patch.object(mcp_server.mcp_tool_adapter, "get_available_tools", mock.AsyncMock(return_value=[])),
+                    mock.patch.object(mcp_server.mcp_tool_adapter, "get_available_skill_sources", mock.AsyncMock(return_value=[])),
                     mock.patch.object(mcp_server.mcp_tool_adapter, "resolve_canonical_tool_id", mock.AsyncMock(return_value=None)),
                 ):
                     uri = "skill://routes/default/example/SKILL.md"
@@ -231,6 +234,7 @@ class InstructionSkillsMcpTests(unittest.IsolatedAsyncioTestCase):
                     mcp_server, "classification_required", mock.AsyncMock(side_effect=policy if isinstance(policy, Exception) else None, return_value=policy)
                 ),
                 mock.patch.object(mcp_server.mcp_tool_adapter, "get_available_tools", mock.AsyncMock(return_value=[])),
+                mock.patch.object(mcp_server.mcp_tool_adapter, "get_available_skill_sources", mock.AsyncMock(return_value=[])),
                 mock.patch.object(mcp_server.mcp_tool_adapter, "resolve_canonical_tool_id", mock.AsyncMock(return_value=None)),
                 mock.patch.object(mcp_server, "authorize_external_content", mock.AsyncMock()) as guard,
                 mcp_server.mcp_request_context(None),
@@ -258,6 +262,7 @@ class InstructionSkillsMcpTests(unittest.IsolatedAsyncioTestCase):
         with (
             mock.patch.object(mcp_server, "_default_route_skills", [skill("always", "private route text")]),
             mock.patch.object(mcp_server.mcp_tool_adapter, "get_available_tools", mock.AsyncMock(return_value=[self.definition])),
+            mock.patch.object(mcp_server.mcp_tool_adapter, "get_available_skill_sources", mock.AsyncMock(return_value=[self.definition])),
             mock.patch.object(mcp_server.mcp_tool_adapter, "resolve_canonical_tool_id", mock.AsyncMock(return_value=None)),
             mock.patch.object(mcp_server, "authorize_external_content", mock.AsyncMock()),
         ):

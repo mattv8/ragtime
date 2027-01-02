@@ -110,6 +110,51 @@
   }
 }
 
+/* Chat header touch targets */
+@media (pointer: coarse) {
+  .chat-panel:not(.chat-panel-embedded, .chat-panel-desktop, .chat-panel-shared)
+    #chat-mobile-sidebar-toggle,
+  .chat-header .chat-header-actions .btn.btn-sm {
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: center;
+  }
+
+  [data-theme-pack='modern'] .chat-panel:not(.chat-panel-shared) .chat-header {
+    padding-block: var(--space-xs);
+  }
+
+  .chat-panel:not(.chat-panel-embedded, .chat-panel-desktop, .chat-panel-shared) .chat-header {
+    flex-wrap: wrap;
+  }
+
+  .chat-panel:not(.chat-panel-embedded, .chat-panel-desktop, .chat-panel-shared) .chat-header-info {
+    flex-basis: 12rem;
+    min-height: 44px;
+  }
+
+  .chat-panel:not(.chat-panel-embedded, .chat-panel-desktop, .chat-panel-shared)
+    .chat-header-actions {
+    flex-shrink: 1;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    margin-inline-start: auto;
+  }
+}
+
+@media (pointer: coarse) and (max-width: 480px) {
+  .chat-panel:not(.chat-panel-embedded, .chat-panel-desktop, .chat-panel-shared)
+    .chat-new-chat-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
+
 /* Narrow desktop breakpoint (1250px and below) — collapse user-menu to avatar only */
 @media (max-width: 1250px) {
   .user-menu-name,
@@ -906,7 +951,7 @@
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 720px) {
   .tool-access-table-row-header {
     display: none;
   }
@@ -922,7 +967,7 @@
   }
 
   .tool-access-table-row {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) var(--tool-access-actions-column-width);
     gap: var(--space-sm);
     align-items: start;
   }
@@ -947,8 +992,41 @@
     display: block;
   }
 
-  .tool-access-select {
+  .tool-access-select,
+  .tool-access-select-wrap {
     min-width: 0;
+  }
+}
+
+@media (max-width: 560px) {
+  .tool-access-table-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (pointer: coarse) {
+  .tool-access-select,
+  [data-theme-pack='modern']
+    .tool-access-editor
+    .tool-access-table
+    .tool-access-select:not(.is-locked),
+  .tool-access-select-option,
+  .tool-access-row-menu-item,
+  .tool-access-browse-hint .btn-link,
+  .tool-access-search-option,
+  .tool-access-admin-toggle,
+  .tool-access-check-controls select {
+    height: auto;
+    min-height: 44px;
+  }
+
+  .tool-access-table {
+    --tool-access-actions-column-width: 96px;
+  }
+
+  .tool-access-table .btn-icon {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 

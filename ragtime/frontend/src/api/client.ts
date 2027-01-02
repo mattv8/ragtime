@@ -192,6 +192,10 @@ import type {
   UserSpaceWorkspaceArchiveExportListResponse,
   DeleteUserSpaceWorkspaceArchiveExportResponse,
   ToolAccessPolicy,
+  AccessPolicyPreviewRequest,
+  AccessPolicyPreviewResponse,
+  IndexAccessPolicy,
+  ToolAccessEntry,
   UserSpaceRuntimeRestartBatchTask,
   WorkspaceAgentAccessStatus,
   WorkspaceExternalApiManifestResponse,
@@ -269,6 +273,12 @@ import type {
 import { getThemeSnapshot } from '@/theme/themeSnapshot';
 import { ArtifactRequestError, type ModelArtifact } from '@/utils/modelArtifact';
 import type { BuiltinInstructionSkill } from '@/utils/instructionSkills';
+import {
+  clampIndexPreviewDraft,
+  indexPolicyToToolAccessPolicy,
+  stripEmptyAccessEntries,
+  toolAccessPolicyToIndexUpdate,
+} from '@/utils/toolAccessOptions';
 import { formatPublicErrorDetail, getPublicErrorDetail } from './publicErrorDetail';
 import {
   sessionLifecycle,
@@ -353,6 +363,20 @@ import type {
 
 const API_BASE = '/indexes';
 const AUTH_BASE = '/auth';
+
+function toAccessEntryPayload({
+  principal_id,
+  chat_access,
+  workspace_access,
+  mcp_access,
+}: ToolAccessEntry) {
+  return {
+    principal_id,
+    chat_access,
+    workspace_access,
+    mcp_access: mcp_access ?? null,
+  };
+}
 
 function searchAdoption(mode?: SearchMode) {
   return mode ? { search_mode: mode, adopt_search_settings: true } : {};
@@ -2400,19 +2424,58 @@ export const api = {
       body: JSON.stringify({
         default_chat_access: policy.default_chat_access,
         default_workspace_access: policy.default_workspace_access,
-        users: policy.users.map(({ principal_id, chat_access, workspace_access }) => ({
-          principal_id,
-          chat_access,
-          workspace_access,
-        })),
-        groups: policy.groups.map(({ principal_id, chat_access, workspace_access }) => ({
-          principal_id,
-          chat_access,
-          workspace_access,
-        })),
+        default_mcp_access: policy.default_mcp_access ?? 'deny',
+        users: stripEmptyAccessEntries(policy.users).map(toAccessEntryPayload),
+        groups: stripEmptyAccessEntries(policy.groups).map(toAccessEntryPayload),
       }),
     });
     return handleResponse<ToolAccessPolicy>(response);
+  },
+
+  async previewToolAccessPolicy(
+    toolId: string,
+    request: AccessPolicyPreviewRequest,
+  ): Promise<AccessPolicyPreviewResponse> {
+    const response = await apiFetch(
+      `${API_BASE}/tools/${encodeURIComponent(toolId)}/access/preview`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(request),
+      },
+    );
+    return handleResponse<AccessPolicyPreviewResponse>(response);
+  },
+
+  async getIndexAccessPolicy(indexName: string): Promise<ToolAccessPolicy> {
+    const response = await apiFetch(`${API_BASE}/${encodeURIComponent(indexName)}/access`);
+    const indexPolicy = await handleResponse<IndexAccessPolicy>(response);
+    return indexPolicyToToolAccessPolicy(indexPolicy);
+  },
+
+  async updateIndexAccessPolicy(
+    indexName: string,
+    policy: ToolAccessPolicy,
+  ): Promise<ToolAccessPolicy> {
+    const response = await apiFetch(`${API_BASE}/${encodeURIComponent(indexName)}/access`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(toolAccessPolicyToIndexUpdate(policy)),
+    });
+    const indexPolicy = await handleResponse<IndexAccessPolicy>(response);
+    return indexPolicyToToolAccessPolicy(indexPolicy);
+  },
+
+  async previewIndexAccessPolicy(
+    indexName: string,
+    request: AccessPolicyPreviewRequest,
+  ): Promise<AccessPolicyPreviewResponse> {
+    const response = await apiFetch(`${API_BASE}/${encodeURIComponent(indexName)}/access/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...request, policy: clampIndexPreviewDraft(request.policy) }),
+    });
+    return handleResponse<AccessPolicyPreviewResponse>(response);
   },
 
   /**

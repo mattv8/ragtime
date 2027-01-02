@@ -87,6 +87,7 @@ from ragtime.core.performance import SlowRequestMiddleware
 from ragtime.core.rate_limit import LOGIN_RATE_LIMIT, SHARE_AUTH_RATE_LIMIT, OAuthTokenRateLimitMiddleware, limiter
 from ragtime.core.runtime_manager_client import close_runtime_manager_client
 from ragtime.core.ssl import setup_ssl
+from ragtime.desktop_pairing.routes import router as desktop_pairing_router
 from ragtime.git_webhooks.routes import router as git_webhook_router
 from ragtime.git_webhooks.service import git_webhook_service
 from ragtime.indexer.background_tasks import background_task_service
@@ -639,6 +640,7 @@ logger.info("Indexer API enabled at /indexes, UI served at root (/)")
 # Include MCP routes (enabled/disabled controlled via database setting)
 app.include_router(mcp_router)  # Debug endpoints at /mcp-debug/*
 app.include_router(mcp_default_filter_router)  # Default route filters at /mcp-routes/default-filters/*
+app.include_router(desktop_pairing_router)
 app.include_router(mcp_config_router)  # MCP route configuration at /mcp-routes/*
 # Add all MCP routes (default /mcp and custom /mcp/{route_path})
 for route in get_mcp_routes():
@@ -726,7 +728,7 @@ async def oauth_discovery(request: Request):
     logger.info(f"OAuth authorization server metadata requested from {request.client.host if request.client else 'unknown'}")
 
     app_settings = await get_app_settings()
-    if app_settings.get("mcp_default_route_auth") and app_settings.get("mcp_default_route_auth_method") == "client_credentials":
+    if app_settings.get("mcp_default_route_auth_method") == "client_credentials":
         return build_authorization_server_metadata(base_url, None)
 
     return build_interactive_authorization_server_metadata(base_url)
@@ -757,7 +759,7 @@ async def oauth_protected_resource(request: Request, path: str = ""):
 
     app_settings = await get_app_settings()
     if route_path is None:
-        if app_settings.get("mcp_default_route_auth") and app_settings.get("mcp_default_route_auth_method") == "client_credentials":
+        if app_settings.get("mcp_default_route_auth_method") == "client_credentials":
             logger.debug("OAuth protected-resource discovery resolved default /mcp route to client_credentials metadata")
             return build_protected_resource_metadata(base_url, None)
     else:

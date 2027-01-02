@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { apiFetch } from '@/api/client';
 import type {
   ToolGroupInfo,
@@ -9,6 +9,7 @@ import type {
 } from '@/components/shared/ToolSelectorDropdown';
 import {
   getEffectiveUserSpaceToolIdSet,
+  isUserSpaceToolAvailable,
   type UserSpaceToolSelection,
 } from '@/utils/userSpaceTools';
 
@@ -21,10 +22,27 @@ interface Grants {
   write_ids?: string[];
   mcp_revision?: number | null;
   scope?: string | null;
+  paired_servers?: Array<{
+    id: string;
+    host: string;
+    origin: string;
+    state: 'online' | 'offline' | 'auth_expired' | 'checking';
+  }>;
 }
 
 const emptyGrants: Grants = { catalog: [], groups: [], selected: [], write_ids: [] };
 const conflictMessage = 'Available MCP tools changed. Review and choose again.';
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError';
+}
+
+function isPerChatWriteConfigurable(tool: ToolSelectorTool): boolean {
+  return (
+    (tool.id.startsWith('toolconfig:') || tool.id.startsWith('hosted:')) &&
+    tool.allow_write === true
+  );
+}
 
 function normalizeGrants(grants: Grants): Grants {
   return {
@@ -44,10 +62,11 @@ function normalizeGrants(grants: Grants): Grants {
   };
 }
 
-export function useDesktopChatTools(conversationId: string | null) {
+export function useDesktopChatTools(conversationId: string | null, launchId?: string | null) {
   const [grants, setGrants] = useState<Grants>(emptyGrants);
   const [grantsPath, setGrantsPath] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const generation = useRef(0);
   const active = useRef<AbortController | null>(null);
@@ -74,16 +93,18 @@ export function useDesktopChatTools(conversationId: string | null) {
       const isCurrent = () => generation.current === current && !controller.signal.aborted;
       let conflict = false;
       let resync = false;
+      const optimistic = update ? { selectedIds: update.ids, writeIds: update.writeIds } : null;
       if (update) {
         putInFlightRef.current = true;
-        optimisticStateRef.current = { selectedIds: update.ids, writeIds: update.writeIds };
+        optimisticStateRef.current = optimistic;
         setGrants((previous) => ({
           ...previous,
           selected: update.ids,
           write_ids: update.writeIds,
         }));
       }
-      setSaving(true);
+      setSaving(Boolean(update));
+      setRefreshing(!update);
       if (!preserveError) setError('');
       try {
         const response = await apiFetch(path, {
@@ -138,7 +159,15 @@ export function useDesktopChatTools(conversationId: string | null) {
           setGrants(normalizeGrants(data));
           setGrantsPath(path);
         }
-      } catch {
+      } catch (caught) {
+        // A superseded or retired request is not a failure; the banner stays clear.
+        if (controller.signal.aborted || isAbortError(caught)) {
+          // Drop this PUT's unsaved selection, but never a newer request's optimistic state.
+          if (optimistic && optimisticStateRef.current === optimistic) {
+            optimisticStateRef.current = null;
+          }
+          return;
+        }
         if (isCurrent()) {
           setError(
             conflict
@@ -152,6 +181,7 @@ export function useDesktopChatTools(conversationId: string | null) {
       } finally {
         if (isCurrent()) {
           setSaving(false);
+          setRefreshing(false);
           if (update) {
             putInFlightRef.current = false;
             if (resync || refreshQueuedAfterPutRef.current) {
@@ -173,6 +203,7 @@ export function useDesktopChatTools(conversationId: string | null) {
     setGrantsPath(null);
     setError('');
     setSaving(false);
+    setRefreshing(false);
     putInFlightRef.current = false;
     refreshQueuedAfterPutRef.current = false;
     optimisticStateRef.current = null;
@@ -192,16 +223,28 @@ export function useDesktopChatTools(conversationId: string | null) {
       window.removeEventListener('focus', refresh);
       window.removeEventListener('ragtime-desktop-tools-changed', refresh);
     };
-  }, [path, request]);
+  }, [path, launchId, request]);
 
   const currentGrants = path && path === grantsPath ? grants : emptyGrants;
-  const availableTools = currentGrants.catalog ?? [];
+  const availableTools = useMemo(() => currentGrants.catalog ?? [], [currentGrants.catalog]);
   const selectedToolIds = new Set(currentGrants.selected);
   const writableToolIds = new Set(currentGrants.write_ids ?? []);
+  const toolsById = useMemo(
+    () => new Map(availableTools.map((tool): [string, ToolSelectorTool] => [tool.id, tool])),
+    [availableTools],
+  );
   const handleSelectionChange = (selection: UserSpaceToolSelection) => {
     const requested = getEffectiveUserSpaceToolIdSet(selection, availableTools);
     const ids = new Set(optimisticStateRef.current?.selectedIds ?? currentGrants.selected);
     for (const id of new Set([...currentGrants.selected, ...requested])) {
+      const tool = toolsById.get(id);
+      if (
+        tool &&
+        !isUserSpaceToolAvailable(tool) &&
+        !requested.has(id) &&
+        selection.explicitlyDeselectedToolId !== id
+      )
+        continue;
       if (requested.has(id) !== selectedToolIds.has(id)) {
         if (requested.has(id)) ids.add(id);
         else ids.delete(id);
@@ -227,7 +270,7 @@ export function useDesktopChatTools(conversationId: string | null) {
     });
   };
   const getToolMenuItems = (tool: ToolSelectorTool): ToolSelectorMenuItem[] =>
-    tool.id.startsWith('toolconfig:') && tool.allow_write === true
+    isPerChatWriteConfigurable(tool)
       ? [
           {
             label: 'Allow write operations in this chat',
@@ -244,13 +287,33 @@ export function useDesktopChatTools(conversationId: string | null) {
     tool: ToolSelectorTool,
     ctx: ToolSelectorStatusBadgeContext,
   ): ToolSelectorStatusBadge => {
-    if (!ctx.available)
-      return {
-        label: 'Separate chat',
-        tone: 'warning',
-        title: tool.disabled_reason || 'Use a separate chat',
-      };
-    if (tool.id.startsWith('toolconfig:') && tool.allow_write) {
+    if (!ctx.available) {
+      switch (tool.unavailable_code) {
+        case 'auth_expired':
+          return { label: 'Sign in required', tone: 'warning', title: 'Sign-in expired' };
+        case 'server_offline':
+          return { label: 'Offline', tone: 'warning', title: 'Server offline' };
+        case 'heartbeat_missing':
+          return { label: 'Unavailable', tone: 'warning', title: 'No recent heartbeat' };
+        case 'heartbeat_failed':
+          return { label: 'Unavailable', tone: 'warning', title: 'Heartbeat failed' };
+        case 'checking':
+          return { label: 'Checking', tone: 'read', title: 'Checking server' };
+        case 'separate_chat':
+          return {
+            label: 'Separate chat',
+            tone: 'warning',
+            title: tool.disabled_reason || 'Use a separate chat',
+          };
+        default:
+          return {
+            label: tool.disabled_reason === 'Use a separate chat' ? 'Separate chat' : 'Unavailable',
+            tone: 'warning',
+            title: tool.disabled_reason || 'No recent heartbeat',
+          };
+      }
+    }
+    if (isPerChatWriteConfigurable(tool)) {
       const badge: ToolSelectorStatusBadge =
         writableToolIds.has(tool.id) && ctx.selected
           ? {
@@ -281,9 +344,11 @@ export function useDesktopChatTools(conversationId: string | null) {
   return {
     availableTools,
     toolGroups: currentGrants.groups ?? [],
+    pairedServers: currentGrants.paired_servers ?? [],
     selectedToolIds,
     writableToolIds,
     saving: path ? saving : false,
+    refreshing: path ? refreshing : false,
     error: path ? error : '',
     handleSelectionChange,
     getToolMenuItems,

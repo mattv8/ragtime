@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Callable
 from ragtime.core.database import get_db
 from ragtime.indexer.repository import repository
 from ragtime.indexer.utils import safe_tool_name
+from ragtime.rag.components import _search_grant
 from ragtime.search.contracts import SearchScope
 from ragtime.solidworks.linking import (
     any_effective_write as any_effective_write,
@@ -168,12 +169,15 @@ def _linked_access(config: dict, link: PdmLink) -> Callable[[SearchScope], Await
         if not any(item["pdm_tool_id"] == link.tool_id for item in stored["pdm_links"]):
             return False
         tool = await repository.get_tool_config(link.tool_id)
-        return bool(
+        if not (
             tool
             and tool.enabled
             and tool.tool_type == "solidworks_pdm"
             and str((tool.connection_config or {}).get("database") or "").casefold() == link.vault.casefold()
-        )
+        ):
+            return False
+        grant = _search_grant.get()
+        return grant is None or await grant(link.tool_id)
 
     return allowed
 

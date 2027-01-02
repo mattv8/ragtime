@@ -98,8 +98,13 @@ class RemotePairingRepository:
                             "toolConfig": {"connect": {"id": tool.id}},
                             "defaultChatAccess": ToolAccessLevel.deny,
                             "defaultWorkspaceAccess": ToolAccessLevel.deny,
+                            "defaultMcpAccess": ToolAccessLevel.deny,
                         },
-                        "update": {"defaultChatAccess": ToolAccessLevel.deny, "defaultWorkspaceAccess": ToolAccessLevel.deny},
+                        "update": {
+                            "defaultChatAccess": ToolAccessLevel.deny,
+                            "defaultWorkspaceAccess": ToolAccessLevel.deny,
+                            "defaultMcpAccess": ToolAccessLevel.deny,
+                        },
                     },
                 )
         except Exception:

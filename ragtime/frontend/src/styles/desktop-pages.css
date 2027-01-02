@@ -8,18 +8,35 @@
   max-width: none;
 }
 
-:root:not([data-theme-pack='modern']) #desktop-workbench :is(#workbench-indexer-route, #workbench-tools-route) {
+:root:not([data-theme-pack='modern'])
+  #desktop-workbench
+  :is(#workbench-indexer-route, #workbench-tools-route) {
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
 
-:root:not([data-theme-pack='modern']) #desktop-workbench :is(#workbench-indexer-route > .card, #workbench-tools-route > .card, #tools-connections) {
+:root:not([data-theme-pack='modern'])
+  #desktop-workbench
+  :is(
+    #workbench-indexer-route > .card,
+    #workbench-tools-route > .card,
+    #tools-connections,
+    [data-tools-panel='paired-server']
+  ) {
   padding: 16px;
   margin-bottom: 0;
 }
 
-:root:not([data-theme-pack='modern']) #desktop-workbench :is(#workbench-indexer-route > .card, #workbench-tools-route > .card, #tools-connections) > p {
+:root:not([data-theme-pack='modern'])
+  #desktop-workbench
+  :is(
+    #workbench-indexer-route > .card,
+    #workbench-tools-route > .card,
+    #tools-connections,
+    [data-tools-panel='paired-server']
+  )
+  > p {
   max-width: 56rem;
 }
 
@@ -29,11 +46,15 @@
   border-radius: var(--radius-md);
 }
 
-:root:not([data-theme-pack='modern']) #desktop-workbench .meta-pill:not(.path, .indexing, .error, .files, .size) {
+:root:not([data-theme-pack='modern'])
+  #desktop-workbench
+  .meta-pill:not(.path, .indexing, .error, .files, .size) {
   background: transparent;
 }
 
-:root:not([data-theme-pack='modern']) #desktop-workbench .meta-pill:is(.path, .indexing, .error, .files, .size) {
+:root:not([data-theme-pack='modern'])
+  #desktop-workbench
+  .meta-pill:is(.path, .indexing, .error, .files, .size) {
   color: var(--color-text-primary);
 }
 
@@ -45,15 +66,25 @@
   background: transparent;
 }
 
-:root:not([data-theme-pack='modern']) #desktop-workbench #tools-connections .tool-card-badges .tool-badge:not(.badge-warning, .tool-skills-badge) {
+:root:not([data-theme-pack='modern'])
+  #desktop-workbench
+  #tools-connections
+  .tool-card-badges
+  .tool-badge:not(.badge-warning, .tool-skills-badge) {
   background: transparent;
 }
 
-:root:not([data-theme-pack='modern']) #desktop-workbench .wizard-step.navigable:not(.active, .completed) .step-number {
+:root:not([data-theme-pack='modern'])
+  #desktop-workbench
+  .wizard-step.navigable:not(.active, .completed)
+  .step-number {
   color: var(--color-text-primary);
 }
 
-:root:not([data-theme-pack='modern']) #desktop-workbench #tools-toolbar .tools-toolbar-search.settings-filter-search {
+:root:not([data-theme-pack='modern'])
+  #desktop-workbench
+  #tools-toolbar
+  .tools-toolbar-search.settings-filter-search {
   border-radius: var(--radius-md);
 }
 

@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import { ToolsPanel } from './ToolsPanel';
 import type { ToolConfig, ToolGroup, User } from '@/types';
+import { deferred } from '@/testHelpers/deferred';
 
 import {
   apiMock,
@@ -85,10 +86,79 @@ vi.mock(
   './InstructionSkillsDialog',
   async () => (await import('./ToolsPanel.testSupport')).instructionSkillsDialogMock,
 );
-vi.mock(
-  './ToolAccessModal',
-  async () => (await import('./ToolsPanel.testSupport')).toolAccessModalMock,
-);
+// Stub mirroring the ToolAccessModal contract this panel relies on: an inline load
+// error with Retry, and an inline save error when onSave rejects.
+vi.mock('./ToolAccessModal', async () => {
+  const { createElement: h, useState } = await import('react');
+  return {
+    ToolAccessModal: ({
+      open,
+      toolName,
+      policy,
+      loadError,
+      onRetryLoad,
+      onSave,
+      onClose,
+    }: {
+      open: boolean;
+      toolName: string;
+      policy?: { default_chat_access: string } | null;
+      loadError?: string | null;
+      onRetryLoad?: () => void;
+      onSave: (policy: unknown) => void | Promise<void>;
+      onClose?: () => void;
+    }) => {
+      const [saveError, setSaveError] = useState<string | null>(null);
+      if (!open) return null;
+      if (loadError) {
+        return h(
+          'div',
+          { id: 'tool-access-dialog', role: 'dialog' },
+          h(
+            'div',
+            { role: 'alert' },
+            h('p', null, loadError),
+            h('button', { type: 'button', onClick: () => onRetryLoad?.() }, 'Retry'),
+          ),
+        );
+      }
+      return h(
+        'div',
+        {
+          id: 'tool-access-dialog',
+          role: 'dialog',
+          'data-policy-chat-access': policy?.default_chat_access ?? '',
+        },
+        h('h3', null, `Tool Access ${toolName}`),
+        saveError
+          ? h('div', { role: 'alert', 'data-tool-access-save-error': '' }, saveError)
+          : null,
+        h(
+          'button',
+          {
+            type: 'button',
+            onClick: () => {
+              setSaveError(null);
+              Promise.resolve(
+                onSave({
+                  tool_id: 'tool-grouped',
+                  default_chat_access: 'read',
+                  default_workspace_access: 'deny',
+                  users: [],
+                  groups: [],
+                }),
+              ).catch((err: unknown) =>
+                setSaveError(err instanceof Error ? err.message : 'Unable to save access changes.'),
+              );
+            },
+          },
+          'Save Access',
+        ),
+        h('button', { type: 'button', onClick: () => onClose?.() }, 'Close Access'),
+      );
+    },
+  };
+});
 vi.mock('./Popover', async () => (await import('./ToolsPanel.testSupport')).popoverMock);
 vi.mock(
   './AnimatedCreateButton',
@@ -371,12 +441,13 @@ describe('ToolsPanel', () => {
     await screen.findByText('Grouped Tool');
 
     fireEvent.contextMenu(screen.getByText('Grouped Tool'));
-    await user.click(await screen.findByRole('button', { name: 'Edit Users' }));
+    await user.click(await screen.findByRole('button', { name: /^Access/ }));
 
     await waitFor(() => {
       expect(apiMock.getToolAccessPolicy).toHaveBeenCalledWith('tool-grouped');
     });
     expect(apiMock.listUsers).toHaveBeenCalledOnce();
+    expect(document.querySelector('#tool-access-dialog')).not.toBeNull();
     await user.click(screen.getByRole('button', { name: 'Save Access' }));
 
     await waitFor(() => {
@@ -388,6 +459,129 @@ describe('ToolsPanel', () => {
         }),
       );
     });
+  });
+
+  it('keeps the access modal open with a retry when the policy fails to load', async () => {
+    const user = userEvent.setup();
+    apiMock.getToolAccessPolicy.mockRejectedValueOnce(new Error('Policy service unavailable'));
+
+    render(<ToolsPanel />);
+
+    await screen.findByText('Grouped Tool');
+    fireEvent.contextMenu(screen.getByText('Grouped Tool'));
+    await user.click(await screen.findByRole('button', { name: /^Access/ }));
+
+    const dialog = document.querySelector('#tool-access-dialog') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    const loadError = await within(dialog).findByText('Policy service unavailable');
+    expect(loadError.closest('[role="alert"]')).not.toBeNull();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Retry' }));
+
+    await within(dialog).findByRole('button', { name: 'Save Access' });
+    expect(within(dialog).queryByText('Policy service unavailable')).toBeNull();
+    expect(apiMock.getToolAccessPolicy).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a stale policy response from a previously opened tool', async () => {
+    const user = userEvent.setup();
+    const stalePolicy = deferred<unknown>();
+    apiMock.getToolAccessPolicy
+      .mockImplementationOnce(() => stalePolicy.promise)
+      .mockResolvedValueOnce({
+        tool_id: 'tool-grouped',
+        default_chat_access: 'read',
+        default_workspace_access: 'deny',
+        default_mcp_access: 'deny',
+        users: [],
+        groups: [],
+      });
+
+    render(<ToolsPanel />);
+
+    await screen.findByText('Ungrouped Tool');
+    await screen.findByText('Grouped Tool');
+    fireEvent.contextMenu(screen.getByText('Ungrouped Tool'));
+    await user.click(await screen.findByRole('button', { name: /^Access/ }));
+    await user.click(screen.getByRole('button', { name: 'Close Access' }));
+    await waitFor(() => expect(document.querySelector('#tool-access-dialog')).toBeNull());
+
+    fireEvent.contextMenu(screen.getByText('Grouped Tool'));
+    await user.click(await screen.findByRole('button', { name: /^Access/ }));
+    await waitFor(() =>
+      expect(
+        document.querySelector('#tool-access-dialog')?.getAttribute('data-policy-chat-access'),
+      ).toBe('read'),
+    );
+
+    await act(async () => {
+      stalePolicy.resolve({
+        tool_id: 'tool-ungrouped',
+        default_chat_access: 'deny',
+        default_workspace_access: 'deny',
+        default_mcp_access: 'deny',
+        users: [],
+        groups: [],
+      });
+    });
+
+    expect(
+      document.querySelector('#tool-access-dialog')?.getAttribute('data-policy-chat-access'),
+    ).toBe('read');
+    await user.click(screen.getByRole('button', { name: 'Save Access' }));
+    await waitFor(() =>
+      expect(apiMock.updateToolAccessPolicy).toHaveBeenCalledWith(
+        'tool-grouped',
+        expect.objectContaining({ default_chat_access: 'read' }),
+      ),
+    );
+    expect(apiMock.updateToolAccessPolicy).not.toHaveBeenCalledWith(
+      'tool-ungrouped',
+      expect.anything(),
+    );
+  });
+
+  it('shows the saved access summary on the Access menu item after a successful save', async () => {
+    const user = userEvent.setup();
+    apiMock.updateToolAccessPolicy.mockResolvedValue({
+      tool_id: 'tool-grouped',
+      default_chat_access: 'read',
+      default_workspace_access: 'read',
+      default_mcp_access: 'read',
+      users: [],
+      groups: [],
+    });
+
+    render(<ToolsPanel />);
+
+    await screen.findByText('Grouped Tool');
+    fireEvent.contextMenu(screen.getByText('Grouped Tool'));
+    await user.click(await screen.findByRole('button', { name: /^Access/ }));
+    await user.click(await screen.findByRole('button', { name: 'Save Access' }));
+
+    await waitFor(() => {
+      expect(document.querySelector('#tool-access-dialog')).toBeNull();
+    });
+
+    fireEvent.contextMenu(screen.getByText('Grouped Tool'));
+    const item = await screen.findByRole('button', { name: /^Access/ });
+    expect(item.textContent).toContain('Everyone');
+  });
+
+  it('keeps the access modal open with the save error when saving fails', async () => {
+    const user = userEvent.setup();
+    apiMock.updateToolAccessPolicy.mockRejectedValueOnce(new Error('Save rejected by server'));
+
+    render(<ToolsPanel />);
+
+    await screen.findByText('Grouped Tool');
+    fireEvent.contextMenu(screen.getByText('Grouped Tool'));
+    await user.click(await screen.findByRole('button', { name: /^Access/ }));
+    await user.click(await screen.findByRole('button', { name: 'Save Access' }));
+
+    const dialog = document.querySelector('#tool-access-dialog') as HTMLElement;
+    expect(await within(dialog).findByText('Save rejected by server')).toBeTruthy();
+    expect(dialog.querySelector('[data-tool-access-save-error]')).not.toBeNull();
   });
 
   it('shows delete confirmation modal before deleting a tool', async () => {
@@ -629,7 +823,7 @@ describe('ToolsPanel', () => {
     await waitFor(() => expect(exportButton.disabled).toBe(false));
   });
 
-  it('lists a Skills item after Edit Users with the attachment summary', async () => {
+  it('lists a Skills item after Access with the attachment summary', async () => {
     const user = userEvent.setup();
     apiMock.getInstructionSkillSummary.mockResolvedValue({
       tools: { 'tool-ungrouped': { total: 3, enabled: 2 } },

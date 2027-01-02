@@ -58,6 +58,7 @@ def test_missing_journal_recognizes_any_generations_entry(profile, kind):
 
 def test_pending_copy_and_abandon_preserve_both_clusters(profile):
     original = profile / "postgres"
+    (profile / "paired_servers.json").write_bytes(b"enc::paired-servers")
     assert current_cluster(profile) == original
     assert previous_cluster(profile) is None
     candidate = prepare_upgrade(profile, "2")
@@ -66,7 +67,7 @@ def test_pending_copy_and_abandon_preserve_both_clusters(profile):
     if os.name == "posix":
         assert candidate.parent.stat().st_mode & 0o077 == 0
     manifest = json.loads((candidate.parent / "manifest.json").read_bytes())
-    for name in ("postgres/PG_VERSION", "postgres/base/table", "data/attachment", "connections.json"):
+    for name in ("postgres/PG_VERSION", "postgres/base/table", "data/attachment", "connections.json", "paired_servers.json"):
         contents = (profile / name).read_bytes()
         assert (candidate.parent / name).read_bytes() == contents
         assert manifest[name] == hashlib.sha256(contents).hexdigest()

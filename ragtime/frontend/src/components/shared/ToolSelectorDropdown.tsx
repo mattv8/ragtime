@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Settings, ChevronRight, X, Globe2, Wrench } from 'lucide-react';
+import { ChevronRight, X, Globe2, Wrench } from 'lucide-react';
 import { ContextMenu } from './ContextMenu';
 import { Popover } from '../Popover';
 import { useAnchoredMenuPosition } from '@/hooks/useAnchoredMenuPosition';
@@ -17,6 +17,7 @@ import {
   type UserSpaceToolSelection,
 } from '@/utils/userSpaceTools';
 import type { ToolSelectionMode } from '@/types';
+import '@/styles/desktop-paired-servers.css';
 
 export interface ToolSelectorFocusRequest {
   toolId: string;
@@ -33,16 +34,29 @@ export interface ToolSelectorTool {
   available?: boolean;
   disabled_reason?: string | null;
   allow_write?: boolean;
+  source_label?: string | null;
+  server_id?: string | null;
+  unavailable_code?:
+    | 'auth_expired'
+    | 'server_offline'
+    | 'heartbeat_missing'
+    | 'heartbeat_failed'
+    | 'checking'
+    | 'separate_chat'
+    | null;
 }
 
 export interface ToolGroupInfo {
   id: string;
   name: string;
+  source_label?: string | null;
+  server_id?: string | null;
+  available_count?: number;
+  total_count?: number;
+  server_state?: 'online' | 'offline' | 'auth_expired' | 'checking';
 }
 
-export interface ToolSelectorToolGroup {
-  id: string;
-  name: string;
+export interface ToolSelectorToolGroup extends ToolGroupInfo {
   tools: ToolSelectorTool[];
 }
 
@@ -88,9 +102,6 @@ interface ToolSelectorDropdownProps {
   saving?: boolean;
   title?: string;
   workspaceBuiltInSectionLabel?: string;
-  /** When provided, renders a "Show tool calls" toggle at the bottom of the dropdown. */
-  showToolCalls?: boolean;
-  onToggleToolCalls?: (value: boolean) => void;
   /** Generic right-click menu generator for configured tools. */
   getToolMenuItems?: (tool: ToolSelectorTool) => ToolSelectorMenuItem[];
   /** Generic right-click menu generator for configured tool groups. */
@@ -102,14 +113,12 @@ interface ToolSelectorDropdownProps {
   ) => ToolSelectorStatusBadge | null;
   focusRequest?: ToolSelectorFocusRequest | null;
   onRequestEnableWorkspaceTool?: (toolId: string) => void;
-  /** Trigger glyph: the default settings gear, or an unlabeled Wrench with a count badge. */
-  triggerIcon?: 'settings' | 'wrench';
-  /** Shown under the dropdown title. */
+  /** Shown above the search field and tool list. */
   subtitle?: ReactNode;
   /** Shown at the bottom of the dropdown surface. */
   footer?: ReactNode;
-  /** Hides the Select all / Deselect all toggle in the title row. */
-  hideBulkToggle?: boolean;
+  /** Hides the title row, including the bulk toggle. The title still names the trigger and dialog. */
+  hideTitle?: boolean;
   /** Replaces the empty-state fallback when no tools are configured at all. */
   emptyMessage?: ReactNode;
   triggerId?: string;
@@ -133,17 +142,14 @@ export function ToolSelectorDropdown({
   saving = false,
   title = 'Tools',
   workspaceBuiltInSectionLabel = 'Workspace Tools',
-  showToolCalls,
-  onToggleToolCalls,
   getToolMenuItems,
   getToolGroupMenuItems,
   getToolStatusBadge,
   focusRequest = null,
   onRequestEnableWorkspaceTool,
-  triggerIcon = 'settings',
   subtitle,
   footer,
-  hideBulkToggle = false,
+  hideTitle = false,
   emptyMessage,
   triggerId,
   routeActive = true,
@@ -178,13 +184,13 @@ export function ToolSelectorDropdown({
 
   // Build grouped structure
   const { groups, ungroupedTools } = useMemo(() => {
-    const groupMap = new Map<string, { name: string; tools: ToolSelectorTool[] }>();
+    const groupMap = new Map<string, ToolSelectorToolGroup>();
     const ungrouped: ToolSelectorTool[] = [];
 
     // Initialise groups from toolGroups prop if available
     if (toolGroups) {
       for (const g of toolGroups) {
-        groupMap.set(g.id, { name: g.name, tools: [] });
+        groupMap.set(g.id, { ...g, tools: [] });
       }
     }
 
@@ -192,7 +198,13 @@ export function ToolSelectorDropdown({
       if (tool.group_id) {
         let entry = groupMap.get(tool.group_id);
         if (!entry) {
-          entry = { name: tool.group_name || 'Group', tools: [] };
+          entry = {
+            id: tool.group_id,
+            name: tool.group_name || 'Group',
+            source_label: tool.source_label,
+            server_id: tool.server_id,
+            tools: [],
+          };
           groupMap.set(tool.group_id, entry);
         }
         entry.tools.push(tool);
@@ -204,7 +216,7 @@ export function ToolSelectorDropdown({
     // Remove groups with 0 tools
     const groupList = Array.from(groupMap.entries())
       .filter(([, v]) => v.tools.length > 0)
-      .map(([id, v]) => ({ id, name: v.name, tools: v.tools }));
+      .map(([, v]) => v);
 
     return { groups: groupList, ungroupedTools: ungrouped };
   }, [availableTools, toolGroups]);
@@ -401,6 +413,18 @@ export function ToolSelectorDropdown({
     ).length;
     return visibleSelectedCount + builtInSelectedCount;
   }, [availableTools, builtInSelectedCount, effectiveToolIds]);
+  const unavailableSelectedCount = useMemo(
+    () =>
+      availableTools.filter(
+        (tool) =>
+          !isUserSpaceToolAvailable(tool) &&
+          (selectedToolIds.has(tool.id) ||
+            (selection.mode !== 'default_all' &&
+              Boolean(tool.group_id && selectedToolGroupIds?.has(tool.group_id)))),
+      ).length,
+    [availableTools, selectedToolIds, selectedToolGroupIds, selection.mode],
+  );
+  const triggerLabel = `${title} (${effectiveSelectedCount + unavailableSelectedCount}/${totalToolCount + unavailableSelectedCount} selected${unavailableSelectedCount ? `, ${unavailableSelectedCount} unavailable` : ''})`;
 
   const searchNeedle = searchQuery.trim().toLowerCase();
   const isSearching = searchNeedle.length > 0;
@@ -412,7 +436,13 @@ export function ToolSelectorDropdown({
   const toolMatchesSearch = useCallback(
     (tool: ToolSelectorTool) => {
       if (!searchNeedle) return true;
-      return [tool.name, tool.tool_type, tool.description || '', tool.group_name || '']
+      return [
+        tool.name,
+        tool.tool_type,
+        tool.description || '',
+        tool.group_name || '',
+        tool.source_label || '',
+      ]
         .join(' ')
         .toLowerCase()
         .includes(searchNeedle);
@@ -530,11 +560,12 @@ export function ToolSelectorDropdown({
   const renderToolItem = (tool: ToolSelectorTool) => {
     const toolAvailable = isUserSpaceToolAvailable(tool);
     const disabledReason = toolAvailable ? null : tool.disabled_reason || 'No recent heartbeat';
+    const reasonId = `${titleId}-reason-${tool.id}`;
     const canRequestEnableInWorkspace =
       disabledReason === 'Disabled in Workspace' && !!onRequestEnableWorkspaceTool;
     const isFocusHighlighted =
       focusRequest?.toolId === tool.id && focusRequest.requestId === highlightedFocusRequestId;
-    const checked = toolAvailable && effectiveToolIds.has(tool.id);
+    const checked = effectiveToolIds.has(tool.id);
     const statusBadge = getToolStatusBadge
       ? getToolStatusBadge(tool, { selected: checked, available: toolAvailable })
       : tool.allow_write === true
@@ -557,12 +588,13 @@ export function ToolSelectorDropdown({
         <input
           type="checkbox"
           checked={checked}
-          aria-label={tool.name}
+          aria-label={tool.source_label ? `${tool.name}, from ${tool.source_label}` : tool.name}
           onChange={() => {
-            if (toolAvailable)
+            if (toolAvailable || checked)
               onSelectionChange(toggleUserSpaceToolSelection(selection, availableTools, tool.id));
           }}
-          disabled={readOnly || disabled || !toolAvailable}
+          disabled={readOnly || disabled || (!toolAvailable && !checked)}
+          aria-describedby={toolAvailable ? undefined : reasonId}
         />
         <span className="userspace-tool-item-body">
           <span className="userspace-tool-item-title-row">
@@ -577,15 +609,13 @@ export function ToolSelectorDropdown({
               </span>
             )}
           </span>
-          <small className="userspace-muted">
-            {toolAvailable ? (
-              tool.tool_type
-            ) : disabledReason === 'Disabled in Workspace' ? (
-              <>
-                {tool.tool_type} - Disabled in Workspace
+          <small className="userspace-muted userspace-tool-meta-line">
+            <span>{tool.tool_type}</span>
+            {disabledReason && (
+              <span>
+                <span id={reasonId}>{disabledReason}</span>
                 {canRequestEnableInWorkspace && (
                   <>
-                    ,{' '}
                     <button
                       type="button"
                       className="btn-link userspace-tool-enable-link"
@@ -600,9 +630,7 @@ export function ToolSelectorDropdown({
                     </button>
                   </>
                 )}
-              </>
-            ) : (
-              `${tool.tool_type} - ${disabledReason}`
+              </span>
             )}
           </small>
         </span>
@@ -612,6 +640,8 @@ export function ToolSelectorDropdown({
     const commonProps = {
       className: `checkbox-label userspace-tool-item ${toolAvailable ? '' : 'userspace-tool-item-disabled'} ${isFocusHighlighted ? 'highlight-setting' : ''}`,
       onContextMenu: handleContextMenu,
+      'data-tool-id': tool.id,
+      'data-tool-source': tool.id.startsWith('hosted:') ? 'hosted' : 'local',
       ref: (element: HTMLElement | null) => {
         if (element) {
           toolRowRefs.current.set(tool.id, element);
@@ -678,22 +708,14 @@ export function ToolSelectorDropdown({
             setShowDropdown(true);
           }
         }}
-        title={`${title} (${effectiveSelectedCount}/${totalToolCount} selected)`}
-        aria-label={`${title} (${effectiveSelectedCount}/${totalToolCount} selected)`}
+        title={triggerLabel}
+        aria-label={triggerLabel}
         aria-expanded={showDropdown}
         aria-haspopup="dialog"
         disabled={disabled}
       >
-        {triggerIcon === 'wrench' ? (
-          <Wrench size={16} aria-hidden="true" />
-        ) : (
-          <Settings size={14} aria-hidden="true" />
-        )}
-        {triggerIcon === 'wrench' ? (
-          effectiveSelectedCount > 0 && (
-            <span className="tool-count-badge">{effectiveSelectedCount}</span>
-          )
-        ) : (
+        <Wrench size={14} aria-hidden="true" />
+        {effectiveSelectedCount > 0 && (
           <span className="tool-count-badge">{effectiveSelectedCount}</span>
         )}
       </button>
@@ -722,16 +744,17 @@ export function ToolSelectorDropdown({
               className="userspace-tool-dropdown-surface"
               data-tool-selector-surface
               role="dialog"
-              aria-labelledby={titleId}
+              aria-label={hideTitle ? title : undefined}
+              aria-labelledby={hideTitle ? undefined : titleId}
               tabIndex={-1}
             >
-              <div className="userspace-tool-dropdown-title">
-                <h4 id={titleId}>{title}</h4>
-                <div className="userspace-tool-title-actions">
-                  {saving && (
-                    <span className="userspace-muted userspace-tool-saving">Saving...</span>
-                  )}
-                  {!hideBulkToggle && (
+              {!hideTitle && (
+                <div className="userspace-tool-dropdown-title">
+                  <h4 id={titleId}>{title}</h4>
+                  <div className="userspace-tool-title-actions">
+                    {saving && (
+                      <span className="userspace-muted userspace-tool-saving">Saving...</span>
+                    )}
                     <button
                       type="button"
                       className="userspace-tool-bulk-toggle"
@@ -746,9 +769,9 @@ export function ToolSelectorDropdown({
                           ? 'Select visible'
                           : 'Select all'}
                     </button>
-                  )}
+                  </div>
                 </div>
-              </div>
+              )}
               {subtitle && (
                 <div className="userspace-tool-dropdown-subtitle" data-tool-selector-subtitle>
                   {subtitle}
@@ -782,7 +805,7 @@ export function ToolSelectorDropdown({
                   )}
                 </div>
               )}
-              <div className="userspace-tool-list model-selector-dropdown-inner">
+              <div className="userspace-tool-list model-selector-dropdown-inner" aria-busy={saving}>
                 {builtInTools.length > 0 && (
                   <div className="userspace-tool-builtins">
                     {filteredWorkspaceBuiltInTools.length > 0 && (
@@ -821,42 +844,61 @@ export function ToolSelectorDropdown({
                       });
                     };
                     return (
-                      <div key={group.id} className="tool-group-section">
+                      <div
+                        key={group.id}
+                        className="tool-group-section"
+                        data-tool-group-id={group.id}
+                      >
                         <div
                           className={`tool-group-header ${isExpanded ? 'expanded' : ''}`}
-                          onClick={() => setExpandedGroupId(isExpanded ? null : group.id)}
                           onContextMenu={handleGroupContextMenu}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              setExpandedGroupId(isExpanded ? null : group.id);
-                            }
-                          }}
-                          aria-expanded={isExpanded}
-                          aria-label={`Tool group: ${group.name}`}
                         >
-                          <input
-                            type="checkbox"
-                            className="tool-group-checkbox"
-                            checked={checkState === 'all'}
-                            ref={(el) => {
-                              if (el) el.indeterminate = checkState === 'some';
-                            }}
-                            onChange={() => handleGroupToggle(group.id, group.tools)}
-                            disabled={
-                              readOnly || disabled || !group.tools.some(isUserSpaceToolAvailable)
-                            }
-                            onClick={(e) => e.stopPropagation()}
-                            aria-label={`Select all tools in ${group.name}`}
-                          />
-                          <span className="tool-group-name">{group.name}</span>
-                          <span className="tool-group-count">{group.tools.length}</span>
-                          <ChevronRight
-                            size={14}
-                            className={`tool-group-chevron ${isExpanded ? 'rotated' : ''}`}
-                          />
+                          <label className="tool-group-checkbox-hit">
+                            <input
+                              type="checkbox"
+                              className="tool-group-checkbox"
+                              checked={checkState === 'all'}
+                              ref={(el) => {
+                                if (el) el.indeterminate = checkState === 'some';
+                              }}
+                              onChange={() => handleGroupToggle(group.id, group.tools)}
+                              disabled={
+                                readOnly || disabled || !group.tools.some(isUserSpaceToolAvailable)
+                              }
+                              onClick={(e) => e.stopPropagation()}
+                              aria-label={`Select all tools in ${group.name}${group.source_label ? ` from ${group.source_label}` : ''}`}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            className="tool-group-header-toggle"
+                            aria-expanded={isExpanded}
+                            onClick={() => setExpandedGroupId(isExpanded ? null : group.id)}
+                          >
+                            <span className="tool-group-name">
+                              {group.name}
+                              {group.source_label && (
+                                <span className="tool-group-source-caption">
+                                  {group.source_label}
+                                </span>
+                              )}
+                            </span>
+                            <span className="tool-group-count">
+                              {group.server_state === 'offline'
+                                ? 'Offline'
+                                : group.server_state === 'auth_expired'
+                                  ? 'Sign in required'
+                                  : group.source_label &&
+                                      group.tools.filter(isUserSpaceToolAvailable).length <
+                                        group.tools.length
+                                    ? `${group.tools.filter(isUserSpaceToolAvailable).length} of ${group.tools.length} available`
+                                    : group.tools.length}
+                            </span>
+                            <ChevronRight
+                              size={14}
+                              className={`tool-group-chevron ${isExpanded ? 'rotated' : ''}`}
+                            />
+                          </button>
                         </div>
                         {isExpanded && (
                           <div className="tool-group-submenu">
@@ -881,21 +923,6 @@ export function ToolSelectorDropdown({
                     </div>
                   )}
               </div>
-              {onToggleToolCalls !== undefined && showToolCalls !== undefined && (
-                <div className="userspace-tool-calls-toggle">
-                  <label className="chat-toggle-control" title="Show/hide tool calls in messages">
-                    <span className="chat-toggle-label">Show tool calls</span>
-                    <label className="toggle-switch">
-                      <input
-                        type="checkbox"
-                        checked={showToolCalls}
-                        onChange={(e) => onToggleToolCalls(e.target.checked)}
-                      />
-                      <span className="toggle-slider"></span>
-                    </label>
-                  </label>
-                </div>
-              )}
               {footer && (
                 <div
                   className="userspace-tool-dropdown-footer"

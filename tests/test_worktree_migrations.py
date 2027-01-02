@@ -26,12 +26,17 @@ class FakeCursor:
         self.rows = rows
         self.unfinished = unfinished
         self.last_sql = ""
+        self.history_exists = True
+        self.schema_empty = False
 
     def execute(self, sql, params=None):
         self.last_sql = sql
 
     def fetchall(self):
         return self.unfinished if "finished_at IS NULL" in self.last_sql else self.rows
+
+    def fetchone(self):
+        return self.history_exists, self.schema_empty
 
     def __enter__(self):
         return self
@@ -49,6 +54,14 @@ class FakeConnection:
 
 
 class WorktreeMigrationUnitTests(unittest.TestCase):
+    def test_missing_history_is_safe_only_for_a_new_schema(self):
+        connection = FakeConnection([])
+        connection.cursor_value.history_exists = False
+        with self.assertRaisesRegex(wm.Refusal, "migration history"):
+            wm.read_active_history(connection, set())
+        connection.cursor_value.schema_empty = True
+        self.assertEqual(wm.read_active_history(connection, set()), [])
+
     def test_baseline_alias_extends_prefix_and_preserves_raw_initial_history(self):
         current = "a" * 64
         raw = "manual-applied"
@@ -371,6 +384,23 @@ class WorktreeMigrationPostgresTests(unittest.TestCase):
 
     def _helper(self, *args):
         return subprocess.run([sys.executable, str(MODULE_PATH), *args], env=self.env, check=True, capture_output=True, text=True)
+
+    def test_check_and_apply_to_fresh_database_refuses_untracked_tables(self):
+        primary = self._package("primary", False)
+        registry = self.root / "registry.json"
+        registry.write_text(json.dumps({"version": 1, "legacy_applied": [], "baseline_aliases": [], "down_migrations": []}))
+        state = self.root / "state"
+        state.mkdir()
+        plan = state / "plan.json"
+        args = ("check", "--target", str(primary), "--primary", str(primary), "--state-root", str(state), "--plan", str(plan), "--registry", str(registry))
+        self.assertEqual(json.loads(self._helper(*args).stdout)["forward"], ["20260101000000_base"])
+        self._helper("apply", "--plan", str(plan))
+        self._helper("verify", "--plan", str(plan))
+        subprocess.run(["docker", "exec", self.name, "psql", "-U", "postgres", "-d", "test", "-c", 'DROP TABLE "_prisma_migrations"'], check=True)
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            self._helper(*args[:-3], str(state / "retry/plan.json"), *args[-2:])
+        self.assertEqual(failed.exception.returncode, 2)
+        self.assertIn("migration history", failed.exception.stdout)
 
     def test_actual_prisma_up_down_up_preserves_unaffected_data(self):
         primary = self._package("primary", False)

@@ -224,7 +224,7 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
   width: min(20rem, calc(100vw - 2 * var(--space-lg)));
   overflow-wrap: anywhere;
   position: absolute;
-  inset-inline-end: var(--space-md);
+  inset-inline-end: 0;
   top: 100%;
   z-index: var(--z-dropdown);
   display: grid;
@@ -232,6 +232,73 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
   background: var(--color-widget, var(--color-surface));
   box-shadow: var(--shadow-lg);
   user-select: text;
+}
+
+#desktop-workbench #workbench-topnav #desktop-status-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  cursor: pointer;
+  outline-offset: -2px;
+}
+
+#desktop-status-chip::before {
+  content: '';
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--color-warning);
+}
+
+#desktop-status-chip[data-tone='success']::before {
+  background: var(--color-success);
+}
+
+#desktop-status-chip[data-tone='error']::before {
+  background: var(--color-error);
+}
+
+#desktop-workbench #workbench-topnav #desktop-status-chip[aria-expanded='true'] {
+  border-color: var(--color-border-strong);
+}
+
+@media (hover: hover) {
+  #desktop-workbench #workbench-topnav #desktop-status-chip:hover {
+    border-color: var(--color-border-strong);
+  }
+}
+
+#desktop-workbench #workbench-topnav #desktop-status-chip:focus-visible {
+  outline: 2px solid var(--color-input-focus);
+  outline-offset: -2px;
+}
+
+@media (pointer: coarse) {
+  #desktop-workbench #workbench-topnav #desktop-status-chip {
+    width: 44px;
+  }
+}
+
+@media (pointer: coarse) and (min-height: 461px) {
+  #desktop-workbench #workbench-topnav #desktop-status-chip {
+    height: 44px;
+  }
+}
+
+@media (forced-colors: active) {
+  #desktop-status-chip::before {
+    forced-color-adjust: none;
+    border: 1px solid CanvasText;
+  }
 }
 
 #desktop-workbench .topnav-actions {
@@ -467,12 +534,6 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
     min-width: 0;
   }
 
-  #desktop-workbench #desktop-status-chip {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
   #desktop-workbench #workbench-topnav {
     display: flex;
     flex-flow: row nowrap;
@@ -558,13 +619,6 @@ body:has(#desktop-shell[data-custom-chrome='true']) .modal-overlay > :is(.modal,
     height: 1px;
     overflow: hidden;
     clip-path: inset(50%);
-    white-space: nowrap;
-  }
-}
-
-@media (max-width: 560px) {
-  #desktop-status-chip {
-    padding-inline: var(--space-xs);
     white-space: nowrap;
   }
 }
